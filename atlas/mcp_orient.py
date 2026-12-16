@@ -162,7 +162,7 @@ class AtlasBackend:
         self.csr_tail = bool(csr_tail)
         self.lexical_only = bool(lexical_only)
         self.fusion_mode = str(fusion_mode)
-        if self.fusion_mode not in ("rrf", "tail_lift"):
+        if self.fusion_mode not in ("rrf", "tail_lift", "bounded_rrf"):
             raise ValueError(f"Unsupported fusion_mode={self.fusion_mode!r}")
         self.tail_sources = int(tail_sources)
         if self.tail_sources < 0:
@@ -170,19 +170,42 @@ class AtlasBackend:
         self.sig_2hop = sig_2hop
         self.hybrid_bm25 = hybrid_bm25
         self.folder_diversity = folder_diversity
+        if self.fusion_mode == "bounded_rrf":
+            if not self.evidence_set:
+                raise ValueError("fusion_mode='bounded_rrf' requires evidence_set=True")
+            if self.lexical_only:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with lexical_only=True")
+            if not self.hybrid_bm25:
+                raise ValueError("fusion_mode='bounded_rrf' requires hybrid_bm25=True")
+            if self.sig_2hop:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
+            if self.csr_tail:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
+            self.diversify_cad21 = False
         if self.fusion_mode == "tail_lift" and not self.evidence_set:
             raise ValueError("fusion_mode='tail_lift' requires evidence_set=True")
         if self.fusion_mode == "tail_lift" and not self.lexical_only and not self.hybrid_bm25:
             raise ValueError(_TAIL_LIFT_NEEDS_BM25F)
         self.name = (
-            "tier0_lexical" if self.lexical_only
-            else ("tier0_tail_lift" if (self.fusion_mode == "tail_lift" and self.evidence_set)
-                  else ("tier0_signature" if sig_2hop else "tier0_structural"))
+            "tier0_bounded_rrf" if self.fusion_mode == "bounded_rrf"
+            else ("tier0_lexical" if self.lexical_only
+                  else ("tier0_tail_lift" if (self.fusion_mode == "tail_lift" and self.evidence_set)
+                        else ("tier0_signature" if sig_2hop else "tier0_structural")))
         )
 
     def orient(
         self, query: str, *, k: int, hop2_quota: int, max_per_source: int, subqueries: list[str] | None = None,
     ) -> tuple[Any, Mapping[str, Any]]:
+        if self.fusion_mode == "bounded_rrf":
+            extra_b: dict[str, Any] = {}
+            if subqueries:
+                extra_b["subqueries"] = subqueries
+            result = self.atlas.orient(
+                query, k=k, n_seeds=max(8, int(k)), sig_2hop=False, hop2_quota=0,
+                max_per_source=max_per_source, hybrid_bm25=True, folder_diversity=self.folder_diversity,
+                evidence_set=True, fusion_mode="bounded_rrf", diversify_cad21=False, **extra_b,
+            )
+            return result, {}
         extra: dict[str, Any] = {}
         if self.evidence_set:
             extra["evidence_set"] = True
@@ -988,7 +1011,7 @@ class OrientServer:
             hot_bands_all = list(getattr(res, "pointer_hot_bands", ()) or ())
             adds_all = list(getattr(res, "pointer_adds", ()) or ())
             indexed_all = list(getattr(res, "pointer_indexed_lines", ()) or ())
-            wire_lane_free = getattr(self.backend, "fusion_mode", "rrf") == "tail_lift"
+            wire_lane_free = getattr(self.backend, "fusion_mode", "rrf") in ("tail_lift", "bounded_rrf")
             bl_pointers = []
             for idx_p, p in enumerate(pointers):
                 item: dict[str, Any] = {
@@ -1242,7 +1265,7 @@ class OrientServer:
                                       "pattern": r"\S"},
                             "description": "Optional distinct sub-queries or aspects of the question (up to 6).",
                         }
-                    lane_desc = "" if getattr(self.backend, "fusion_mode", "rrf") == "tail_lift" else "lane, "
+                    lane_desc = "" if getattr(self.backend, "fusion_mode", "rrf") in ("tail_lift", "bounded_rrf") else "lane, "
                     if self.output_style == "pointers_only":
                         returns_desc = "Returns top-k ranked pointers (source_id, exact line/byte spans, sha256) and snapshot metadata."
                     elif self.output_style == "free_form":
@@ -1456,7 +1479,7 @@ def _warmup_server(server: OrientServer, atlas: Any, enc: Any, args: Any) -> dic
     head_state = atlas.head().payload
     if args.hybrid_bm25 or args.evidence_set:
         bm25_warm = atlas._bm25_for(head_state)  # pre-build binary BM25 once
-        if args.fusion_mode == "tail_lift":
+        if args.fusion_mode in ("tail_lift", "bounded_rrf"):
             bm25_warm._ensure_path_index(head_state)  # prewarm path index before ready announcement
     snap = atlas.snapshot
     return {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
@@ -1594,8 +1617,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tail-sources", type=int, default=0, help="ranked additional sources (Tier-0 evidence-set only)")
     ap.add_argument("--dedup-revisions", action="store_true", help="collapse revision clusters and balance facets (Tier-0 only)")
     ap.add_argument("--csr-tail", action="store_true", help="blend a one-hop token-CSR frontier into the source tail")
-    ap.add_argument("--fusion-mode", default="rrf", choices=("rrf", "tail_lift"),
-                    help="Tier-0 evidence-set fusion mode (rrf or tail_lift with BM25F + rare-anchor 2-hop)")
+    ap.add_argument("--fusion-mode", action="append", default=None, choices=("rrf", "tail_lift", "bounded_rrf"),
+                    help="Tier-0 evidence-set fusion mode (rrf, tail_lift, or bounded_rrf)")
+    ap.add_argument("--bounded-rrf", action="store_true",
+                    help="= --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode bounded_rrf")
     ap.add_argument("--no-diversify-cad21", action="store_true",
                     help="disable the Cad21 single-facet set-cover fill (tail_lift ablation control)")
     ap.add_argument("--lean-mcp", dest="lean_mcp", action="store_true",
@@ -1627,6 +1652,34 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--max-per-source must be >= 0 (0 = uncapped)")
     if args.tail_sources < 0:
         ap.error("--tail-sources must be >= 0")
+    if isinstance(args.fusion_mode, list):
+        if len(args.fusion_mode) > 1:
+            ap.error(f"repeated/conflicting --fusion-mode declarations are forbidden: {args.fusion_mode!r}")
+        args.fusion_mode = args.fusion_mode[0] if args.fusion_mode else None
+    if args.bounded_rrf:
+        if args.fusion_mode in ("rrf", "tail_lift"):
+            ap.error(f"--bounded-rrf conflicts with --fusion-mode {args.fusion_mode}")
+        if args.backend_factory:
+            ap.error("--bounded-rrf applies to the built-in Tier-0 backend only")
+        args.evidence_set = True
+        args.hybrid_bm25 = True
+        args.folder_diversity = True
+        args.fusion_mode = "bounded_rrf"
+        args.no_diversify_cad21 = True
+    args.fusion_mode = args.fusion_mode or "rrf"
+    if args.fusion_mode == "bounded_rrf":
+        if not args.evidence_set:
+            ap.error("--fusion-mode bounded_rrf requires --evidence-set")
+        if args.bm25_only:
+            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --bm25-only")
+        if not args.hybrid_bm25:
+            ap.error("--fusion-mode bounded_rrf requires --hybrid-bm25")
+        if args.sig_2hop:
+            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --sig-2hop")
+        if args.csr_tail:
+            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --csr-tail")
+        if args.backend_factory:
+            ap.error("--fusion-mode bounded_rrf applies to the built-in Tier-0 backend only")
     if args.fusion_mode == "tail_lift" and not args.evidence_set:
         ap.error("--fusion-mode tail_lift requires --evidence-set")
     if args.bm25_only and not args.evidence_set:

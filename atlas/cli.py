@@ -3,7 +3,7 @@
   python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|harrier|hashing] [--salient]
                                [--onnx-model <bge.onnx> [--fast-cpu] [--batch-size N]] [--max-subspans N] [--max-bytes N] [--no-moments]
   python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2 (soft cap)] [--sig-2hop | --salient] [--json]
-                               [--tail-lift | --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode rrf|tail_lift]
+                               [--tail-lift | --bounded-rrf | --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode rrf|tail_lift|bounded_rrf]
 
 `maintain` builds `<atlas_dir>` on first run, then re-ingests only edited/new files and retires
 deleted ones. `orient` reads only the persisted snapshot (zero raw file reads, zero cloud
@@ -487,19 +487,42 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     if args.sig_2hop and args.salient:
         raise SystemExit("Cannot combine --sig-2hop and --salient")
     evidence, hybrid, folder = (bool(getattr(args, k, False)) for k in ("evidence_set", "hybrid_bm25", "folder_diversity"))
-    tail, fusion = bool(getattr(args, "tail_lift", False)), getattr(args, "fusion_mode", None)
-    if args.salient and (evidence or hybrid or folder or tail or fusion is not None):
-        raise SystemExit("--evidence-set / --hybrid-bm25 / --folder-diversity / --fusion-mode / --tail-lift "
-                         "cannot combine with --salient (fail-closed)")
+    tail = bool(getattr(args, "tail_lift", False))
+    bounded = bool(getattr(args, "bounded_rrf", False))
+    raw_fusion = getattr(args, "fusion_mode", None)
+    if isinstance(raw_fusion, list):
+        if len(raw_fusion) > 1:
+            raise SystemExit(
+                f"Repeated/conflicting --fusion-mode declarations {raw_fusion!r} are forbidden (fail-closed)"
+            )
+        fusion = raw_fusion[0] if raw_fusion else None
+    else:
+        fusion = raw_fusion
+    if args.salient and (evidence or hybrid or folder or tail or bounded or fusion is not None):
+        raise SystemExit("--evidence-set / --hybrid-bm25 / --folder-diversity / --fusion-mode / --tail-lift / "
+                         "--bounded-rrf cannot combine with --salient (fail-closed)")
+    if bounded and tail:
+        raise SystemExit("--bounded-rrf conflicts with --tail-lift (fail-closed)")
+    if bounded:
+        if fusion in ("rrf", "tail_lift"):
+            raise SystemExit(f"--bounded-rrf conflicts with --fusion-mode {fusion} (fail-closed)")
+        evidence = hybrid = folder = True
+        fusion = "bounded_rrf"
     if tail:  # the mcp_orient tail_lift recipe: evidence set + BM25F hybrid + folder diversity
-        if fusion == "rrf":
-            raise SystemExit("--tail-lift conflicts with --fusion-mode rrf (fail-closed)")
+        if fusion in ("rrf", "bounded_rrf"):
+            raise SystemExit(f"--tail-lift conflicts with --fusion-mode {fusion} (fail-closed)")
         evidence = hybrid = folder = True
         fusion = "tail_lift"
     fusion = fusion or "rrf"
     if fusion == "tail_lift" and not (evidence and hybrid):
         raise SystemExit("--fusion-mode tail_lift requires --evidence-set and --hybrid-bm25 (or --tail-lift) "
                          "(fail-closed)")
+    if fusion == "bounded_rrf":
+        if not (evidence and hybrid):
+            raise SystemExit("--fusion-mode bounded_rrf requires --evidence-set and --hybrid-bm25 (or --bounded-rrf) "
+                             "(fail-closed)")
+        if args.sig_2hop:
+            raise SystemExit("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --sig-2hop (fail-closed)")
     index = Path(args.index)
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}; run `maintain <corpus_dir> --index {index}` first")
@@ -621,10 +644,12 @@ def main(argv: list[str] | None = None) -> int:
     p_o.add_argument("--hybrid-bm25", action="store_true", default=False, help="fuse candidates with snapshot BM25")
     p_o.add_argument("--folder-diversity", action="store_true", default=False,
                      help="reserve at most one slot per qualified top-level folder")
-    p_o.add_argument("--fusion-mode", choices=("rrf", "tail_lift"), default=None,
-                     help="evidence-set fusion (default rrf; tail_lift needs --evidence-set --hybrid-bm25)")
+    p_o.add_argument("--fusion-mode", choices=("rrf", "tail_lift", "bounded_rrf"), action="append", default=None,
+                     help="evidence-set fusion (default rrf; tail_lift/bounded_rrf need --evidence-set --hybrid-bm25)")
     p_o.add_argument("--tail-lift", action="store_true", default=False,
                      help="= --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode tail_lift")
+    p_o.add_argument("--bounded-rrf", action="store_true", default=False,
+                     help="= --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode bounded_rrf")
 
     args = parser.parse_args(argv)
     if args.onnx_model is not None and args.salient:

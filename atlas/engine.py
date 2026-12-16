@@ -78,8 +78,371 @@ from .snapshot import (
     is_withheld_path,
     validate_manifest_format_and_tokenizer,
 )
+from .wave1c import (
+    build_delta_impact_query,
+    validate_arm4_isolated_record,
+    validate_delta_binding,
+    validate_source_delta_record,
+)
 
 _DEEP_FIELDS = ("latent_clue", "hop2_added", "deep_meta")
+_HEX64 = frozenset("0123456789abcdef")
+_OPENED_REQUIRED_KEYS = frozenset({
+    "source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenedReceipt:
+    """Complete 6-field harness-verified pointer receipt for `orient(..., opened=...)`."""
+
+    source_id: str
+    byte_start: int
+    byte_end: int
+    sha256: str
+    epoch_id: int
+    data_version: int
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_opened_receipts(opened: Any) -> tuple[_OpenedReceipt, ...]:
+    """Fail-closed parser for `opened`: accepts ONLY complete 6-field pointer receipts."""
+    if opened is None:
+        return ()
+    if isinstance(opened, (str, bytes, bytearray, Mapping)):
+        raise ValueError("opened must be a sequence of 6-field pointer receipts, not a bare string or mapping")
+    try:
+        items = list(opened)
+    except TypeError as exc:
+        raise ValueError("opened must be a sequence of 6-field pointer receipts") from exc
+    out: list[_OpenedReceipt] = []
+    for i, item in enumerate(items):
+        if isinstance(item, (str, bytes, bytearray)):
+            raise ValueError(
+                f"opened[{i}] must be a complete 6-field pointer receipt, not a bare source_id string"
+            )
+        if isinstance(item, Mapping):
+            missing = sorted(_OPENED_REQUIRED_KEYS - set(item.keys()))
+            if missing:
+                raise ValueError(f"opened[{i}] missing required receipt field(s): {missing}")
+            source_id = item["source_id"]
+            byte_start = item["byte_start"]
+            byte_end = item["byte_end"]
+            sha256 = item["sha256"]
+            epoch_id = item["epoch_id"]
+            data_version = item["data_version"]
+        elif isinstance(item, tuple):
+            if len(item) != 6:
+                raise ValueError(
+                    f"opened[{i}] tuple must have exactly 6 fields "
+                    f"(source_id, byte_start, byte_end, sha256, epoch_id, data_version), got {len(item)}"
+                )
+            source_id, byte_start, byte_end, sha256, epoch_id, data_version = item
+        elif all(hasattr(item, k) for k in _OPENED_REQUIRED_KEYS):
+            source_id = getattr(item, "source_id")
+            byte_start = getattr(item, "byte_start")
+            byte_end = getattr(item, "byte_end")
+            sha256 = getattr(item, "sha256")
+            epoch_id = getattr(item, "epoch_id")
+            data_version = getattr(item, "data_version")
+        else:
+            raise ValueError(
+                f"opened[{i}] must be a 6-field dict, 6-tuple, or Pointer receipt (got {type(item).__name__})"
+            )
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise ValueError(f"opened[{i}].source_id must be a non-empty string")
+        if not (_is_strict_int(byte_start) and _is_strict_int(byte_end)):
+            raise ValueError(f"opened[{i}] byte_start/byte_end must be strict integers")
+        if byte_start < 0 or byte_end <= byte_start:
+            raise ValueError(f"opened[{i}] invalid byte span [{byte_start}, {byte_end})")
+        if not isinstance(sha256, str) or len(sha256) != 64 or any(c not in _HEX64 for c in sha256):
+            raise ValueError(f"opened[{i}].sha256 must be a 64-char lowercase hex digest")
+        if not (_is_strict_int(epoch_id) and _is_strict_int(data_version)) or epoch_id < 0 or data_version < 0:
+            raise ValueError(f"opened[{i}] epoch_id/data_version must be non-negative integers")
+        out.append(_OpenedReceipt(
+            source_id=source_id,
+            byte_start=int(byte_start),
+            byte_end=int(byte_end),
+            sha256=sha256,
+            epoch_id=int(epoch_id),
+            data_version=int(data_version),
+        ))
+    return tuple(out)
+
+
+_FOLLOW_MAPPING_ALLOWED_KEYS = frozenset({
+    "source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version",
+    "unit_id", "source_version", "line_start", "line_end",
+})
+
+
+def _safe_error_source_label(source_id: str, tokenizer_version: int) -> str:
+    """Never interpolate custody-unsafe source paths into exception messages."""
+    if is_secret_path_v3(source_id) or _is_public_secret_path(source_id, tokenizer_version):
+        return "<redacted-unsafe-source>"
+    return repr(source_id)
+
+
+def _match_follow_id(
+    follow_id: Any,
+    receipt: _OpenedReceipt,
+    matched_ptrs: tuple[Pointer, ...],
+    is_whole_source: bool,
+) -> bool:
+    def _check_extra_ptr_fields(
+        *,
+        has_uid: bool, uid_val: Any = None,
+        has_sv: bool, sv_val: Any = None,
+        has_ls: bool, ls_val: Any = None,
+        has_le: bool, le_val: Any = None,
+    ) -> bool:
+        ok = True
+        if has_uid:
+            if uid_val is None:
+                if not is_whole_source:
+                    ok = False
+            else:
+                if not _is_strict_int(uid_val) or uid_val < 0:
+                    raise ValueError("follow_id unit_id must be a non-negative strict integer")
+                if is_whole_source or len(matched_ptrs) != 1 or matched_ptrs[0].unit_id != int(uid_val):
+                    ok = False
+        if has_sv:
+            if sv_val is None:
+                if not is_whole_source:
+                    ok = False
+            else:
+                if not isinstance(sv_val, str) or not sv_val.strip():
+                    raise ValueError("follow_id source_version must be a non-empty string")
+                if not matched_ptrs or matched_ptrs[0].source_version != sv_val:
+                    ok = False
+        if has_ls:
+            if ls_val is None:
+                if not is_whole_source:
+                    ok = False
+            else:
+                if not _is_strict_int(ls_val) or ls_val < 0:
+                    raise ValueError("follow_id line_start must be a non-negative strict integer")
+                if is_whole_source or len(matched_ptrs) != 1 or int(matched_ptrs[0].line_start) != int(ls_val):
+                    ok = False
+        if has_le:
+            if le_val is None:
+                if not is_whole_source:
+                    ok = False
+            else:
+                if not _is_strict_int(le_val) or le_val < 0:
+                    raise ValueError("follow_id line_end must be a non-negative strict integer")
+                if is_whole_source or len(matched_ptrs) != 1 or int(matched_ptrs[0].line_end) != int(le_val):
+                    ok = False
+        return ok
+
+    if isinstance(follow_id, str):
+        if not follow_id.strip():
+            raise ValueError("follow_id string must be non-empty")
+        return receipt.sha256 == follow_id
+    if isinstance(follow_id, tuple):
+        if len(follow_id) == 3:
+            src, bs, be = follow_id
+            if (
+                not isinstance(src, str) or not src.strip()
+                or not (_is_strict_int(bs) and _is_strict_int(be))
+                or bs < 0 or be <= bs
+            ):
+                raise ValueError("follow_id 3-tuple must be (source_id: str, byte_start: int, byte_end: int)")
+            return (receipt.source_id, receipt.byte_start, receipt.byte_end) == (src, int(bs), int(be))
+        if len(follow_id) == 6:
+            src, bs, be, sha, ep, dv = follow_id
+            if (
+                not isinstance(src, str) or not src.strip()
+                or not (_is_strict_int(bs) and _is_strict_int(be)) or bs < 0 or be <= bs
+                or not isinstance(sha, str) or len(sha) != 64 or any(c not in _HEX64 for c in sha)
+                or not (_is_strict_int(ep) and _is_strict_int(dv)) or ep < 0 or dv < 0
+            ):
+                raise ValueError(
+                    "follow_id 6-tuple must be (source_id, byte_start, byte_end, sha256, epoch_id, data_version)"
+                )
+            return (
+                receipt.source_id, receipt.byte_start, receipt.byte_end,
+                receipt.sha256, receipt.epoch_id, receipt.data_version,
+            ) == (src, int(bs), int(be), sha, int(ep), int(dv))
+        raise ValueError(f"follow_id tuple must have length 3 or 6 (got {len(follow_id)})")
+    if isinstance(follow_id, Mapping):
+        keys = set(follow_id.keys())
+        unknown = sorted(keys - _FOLLOW_MAPPING_ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(f"follow_id mapping contains unexpected key(s): {unknown}")
+        has_span = {"source_id", "byte_start", "byte_end"} <= keys
+        has_sha = "sha256" in keys
+        if not (has_span or has_sha):
+            raise ValueError("follow_id mapping must contain sha256 or (source_id, byte_start, byte_end)")
+        if any(k in keys for k in ("source_id", "byte_start", "byte_end")) and not has_span:
+            raise ValueError("follow_id mapping must supply all of (source_id, byte_start, byte_end) together")
+        matched = True
+        if has_span:
+            src, bs, be = follow_id["source_id"], follow_id["byte_start"], follow_id["byte_end"]
+            if (
+                not isinstance(src, str) or not src.strip()
+                or not (_is_strict_int(bs) and _is_strict_int(be)) or bs < 0 or be <= bs
+            ):
+                raise ValueError("follow_id mapping requires valid source_id, byte_start, byte_end")
+            if (receipt.source_id, receipt.byte_start, receipt.byte_end) != (src, int(bs), int(be)):
+                matched = False
+        if has_sha:
+            sha = follow_id["sha256"]
+            if not isinstance(sha, str) or len(sha) != 64 or any(c not in _HEX64 for c in sha):
+                raise ValueError("follow_id mapping sha256 must be a 64-char lowercase hex digest")
+            if receipt.sha256 != sha:
+                matched = False
+        if "epoch_id" in keys:
+            ep = follow_id["epoch_id"]
+            if not _is_strict_int(ep) or ep < 0:
+                raise ValueError("follow_id mapping epoch_id must be a non-negative integer")
+            if receipt.epoch_id != int(ep):
+                matched = False
+        if "data_version" in keys:
+            dv = follow_id["data_version"]
+            if not _is_strict_int(dv) or dv < 0:
+                raise ValueError("follow_id mapping data_version must be a non-negative integer")
+            if receipt.data_version != int(dv):
+                matched = False
+        if not _check_extra_ptr_fields(
+            has_uid="unit_id" in keys, uid_val=follow_id.get("unit_id"),
+            has_sv="source_version" in keys, sv_val=follow_id.get("source_version"),
+            has_ls="line_start" in keys, ls_val=follow_id.get("line_start"),
+            has_le="line_end" in keys, le_val=follow_id.get("line_end"),
+        ):
+            matched = False
+        return matched
+    if all(hasattr(follow_id, k) for k in ("source_id", "byte_start", "byte_end", "sha256")):
+        src = getattr(follow_id, "source_id")
+        bs = getattr(follow_id, "byte_start")
+        be = getattr(follow_id, "byte_end")
+        sha = getattr(follow_id, "sha256")
+        if (
+            not isinstance(src, str) or not src.strip()
+            or not (_is_strict_int(bs) and _is_strict_int(be)) or bs < 0 or be <= bs
+            or not isinstance(sha, str) or len(sha) != 64 or any(c not in _HEX64 for c in sha)
+        ):
+            raise ValueError("follow_id object has invalid pointer receipt fields")
+        matched = (
+            receipt.source_id == src
+            and receipt.byte_start == int(bs)
+            and receipt.byte_end == int(be)
+            and receipt.sha256 == sha
+        )
+        if hasattr(follow_id, "epoch_id"):
+            ep = getattr(follow_id, "epoch_id")
+            if not _is_strict_int(ep) or ep < 0:
+                raise ValueError("follow_id object epoch_id must be a non-negative integer")
+            if receipt.epoch_id != int(ep):
+                matched = False
+        if hasattr(follow_id, "data_version"):
+            dv = getattr(follow_id, "data_version")
+            if not _is_strict_int(dv) or dv < 0:
+                raise ValueError("follow_id object data_version must be a non-negative integer")
+            if receipt.data_version != int(dv):
+                matched = False
+        if not _check_extra_ptr_fields(
+            has_uid=hasattr(follow_id, "unit_id"), uid_val=getattr(follow_id, "unit_id", None),
+            has_sv=hasattr(follow_id, "source_version"), sv_val=getattr(follow_id, "source_version", None),
+            has_ls=hasattr(follow_id, "line_start"), ls_val=getattr(follow_id, "line_start", None),
+            has_le=hasattr(follow_id, "line_end"), le_val=getattr(follow_id, "line_end", None),
+        ):
+            matched = False
+        return matched
+    raise ValueError(f"unsupported follow_id type: {type(follow_id).__name__}")
+
+
+def _verify_opened_and_follow(
+    state: _EnginePinState,
+    receipts: tuple[_OpenedReceipt, ...],
+    follow_id: Any,
+) -> tuple[np.ndarray, set[int], tuple[int, ...]]:
+    """Verify every `opened` receipt against the pinned snapshot (fail-closed), build the
+    span-level suppression mask, and uniquely resolve `follow_id` when supplied."""
+    _ensure_cartography(state)
+    suppressed_mask = np.zeros(state.n_active, dtype=bool)
+    suppressed_uids: set[int] = set()
+    if not receipts:
+        if follow_id is not None:
+            raise ValueError("follow_id requires at least one verified receipt in opened")
+        return suppressed_mask, suppressed_uids, ()
+
+    tv = int(state.tokenizer_version)
+    src_to_idx = {name: i for i, name in enumerate(state._src_names)}
+    verified: list[tuple[_OpenedReceipt, tuple[int, ...], tuple[Pointer, ...], bool]] = []
+    for i, r in enumerate(receipts):
+        if r.epoch_id != int(state.epoch_id) or r.data_version != int(state.data_version):
+            raise ValueError(
+                f"opened[{i}] stale snapshot binding: receipt has (epoch={r.epoch_id}, "
+                f"data_version={r.data_version}), pinned snapshot has "
+                f"(epoch={state.epoch_id}, data_version={state.data_version})"
+            )
+        si = src_to_idx.get(r.source_id)
+        if si is None:
+            label = _safe_error_source_label(r.source_id, tv)
+            raise ValueError(f"opened[{i}] references missing or withdrawn source: {label}")
+        if not bool(state._src_safe_mask[si]):
+            raise ValueError(f"opened[{i}] references a custody-unsafe source (fail-closed)")
+        pos_slice = state._src_pos_idx[int(state._src_pos_off[si]): int(state._src_pos_off[si + 1])]
+        matched_uids: list[int] = []
+        matched_ptrs: list[Pointer] = []
+        is_whole_source = False
+        for p_val in pos_slice:
+            p_idx = int(p_val)
+            if not bool(state._pos_safe_mask[p_idx]):
+                continue
+            uid = int(state.active_ids[p_idx])
+            ptr = state.pointers[uid]
+            if ptr.byte_start == r.byte_start and ptr.byte_end == r.byte_end and ptr.sha256 == r.sha256:
+                matched_uids.append(uid)
+                matched_ptrs.append(ptr)
+        if not matched_uids:
+            obs = state.source_obs.get(r.source_id)
+            if (
+                obs is not None
+                and r.byte_start == 0
+                and int(obs.get("byte_len", 0)) == r.byte_end
+                and r.byte_end > 0
+                and obs.get("content_sha256") == r.sha256
+            ):
+                is_whole_source = True
+                for p_val in pos_slice:
+                    p_idx = int(p_val)
+                    if bool(state._pos_safe_mask[p_idx]):
+                        uid = int(state.active_ids[p_idx])
+                        matched_uids.append(uid)
+                        matched_ptrs.append(state.pointers[uid])
+        if not matched_uids:
+            label = _safe_error_source_label(r.source_id, tv)
+            raise ValueError(
+                f"opened[{i}] byte_range/sha256 does not match any active pinned span of {label} "
+                f"[{r.byte_start}:{r.byte_end}]"
+            )
+        for p_val in pos_slice:
+            p_idx = int(p_val)
+            uid = int(state.active_ids[p_idx])
+            ptr = state.pointers[uid]
+            if r.byte_start <= ptr.byte_start and ptr.byte_end <= r.byte_end:
+                suppressed_mask[p_idx] = True
+                suppressed_uids.add(uid)
+        verified.append((r, tuple(matched_uids), tuple(matched_ptrs), is_whole_source))
+
+    follow_uids: tuple[int, ...] = ()
+    if follow_id is not None:
+        matches = [
+            uids
+            for r, uids, ptrs, whole in verified
+            if _match_follow_id(follow_id, r, ptrs, whole)
+        ]
+        if len(matches) == 0:
+            raise ValueError("follow_id does not match any verified receipt in opened")
+        if len(matches) > 1:
+            raise ValueError("ambiguous follow_id: matches multiple verified receipts in opened")
+        follow_uids = matches[0]
+    return suppressed_mask, suppressed_uids, follow_uids
 _MAX_CLUE_CHARS = 256
 
 # Coverage honesty: every orient() result ends with this clause (also empty / aborted results).
@@ -877,9 +1240,12 @@ class _BinaryBM25:
         path_norm = 1.0 - b + b * path_dl / max(self.path_avgdl, 1e-9)
         return body_norm, path_norm
 
-    def _bm25f_term_weights(self, term: str) -> tuple[np.ndarray, np.ndarray, float, float]:
-        """`(body positions, path positions, convex body IDF, convex source-level path IDF)` of one
-        term; both position arrays are the FULL ascending postings (needs the path index)."""
+    def _bm25f_term_weights(
+        self, term: str, *, convex_idf: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, float, float]:
+        """`(body positions, path positions, body IDF, source-level path IDF)` of one term;
+        both position arrays are the FULL ascending postings (needs the path index).
+        `convex_idf=True` keeps tail_lift's convex IDF; `convex_idf=False` uses ordinary RSJ IDF."""
         rsj_scale = max(math.log(float(self.n) + 1.0), 1.0)
         src_scale = max(math.log(float(self.n_distinct_sources) + 1.0), 1.0)
         tid = self.lookup.get(term)
@@ -887,11 +1253,11 @@ class _BinaryBM25:
         p_idx = self.path_postings.get(term, np.zeros(0, dtype=np.int64))
         df_b = int(b_idx.size)
         idf_body = math.log(1.0 + (self.n - df_b + 0.5) / (df_b + 0.5)) if df_b else 0.0
-        w_idf_body = idf_body * (1.0 + idf_body / rsj_scale) if df_b else 0.0
+        w_idf_body = (idf_body * (1.0 + idf_body / rsj_scale) if convex_idf else idf_body) if df_b else 0.0
         sdf = self.path_src_df.get(term, 0)
         if sdf > 0 and p_idx.size:
             idf_path = math.log(1.0 + (self.n_distinct_sources - sdf + 0.5) / (sdf + 0.5)) * (rsj_scale / src_scale)
-            w_idf_path = idf_path * (1.0 + idf_path / rsj_scale)
+            w_idf_path = idf_path * (1.0 + idf_path / rsj_scale) if convex_idf else idf_path
         else:
             w_idf_path = 0.0
         return b_idx, p_idx, w_idf_body, w_idf_path
@@ -913,8 +1279,9 @@ class _BinaryBM25:
         delta: float = 0.0,
         path_weight: float = 2.0,
         coord_weight: float = 0.15,
+        convex_idf: bool = True,
     ) -> np.ndarray:
-        """Field-aware BM25F over active body + source_id path postings with convex IDF & multi-term coordination."""
+        """Field-aware BM25F over active body + source_id path postings with optional convex IDF & coordination."""
         out = np.zeros(self.n, dtype=np.float64)
         q_terms = self._bm25f_query_terms(query)
         if not q_terms or self.n == 0:
@@ -923,7 +1290,11 @@ class _BinaryBM25:
         body_norm, path_norm = self._bm25f_field_norms(b)
         term_hits = np.zeros(self.n, dtype=np.int32)
         for term in q_terms:
-            b_idx, p_idx, w_idf_body, w_idf_path = self._bm25f_term_weights(term)
+            b_idx, p_idx, w_idf_body, w_idf_path = (
+                self._bm25f_term_weights(term)
+                if convex_idf
+                else self._bm25f_term_weights(term, convex_idf=False)
+            )
             if b_idx.size == 0 and p_idx.size == 0:
                 continue
             if b_idx.size and p_idx.size:
@@ -4516,6 +4887,7 @@ class Atlas:
         sig_terms: int,
         max_per_source: int | None = None,
         center_multivec: bool = False,
+        exclude_units: set[int] | None = None,
     ) -> OrientationResult:
         """Zero-LLM Tier-0 two-hop over one pin: hop-1 -> sparse-signature clue -> hop-2."""
         t0 = time.perf_counter()
@@ -4525,7 +4897,7 @@ class Atlas:
             drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
             center_multivec=center_multivec,
         )
-        hop1 = self._orient_once(query, q_raw, state, **lookup)
+        hop1 = self._orient_once(query, q_raw, state, exclude_units=exclude_units, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
         bm25 = self._bm25_for(state)
         clue = clean_clue(signature_clue(state, seeds, query, n_terms=sig_terms, bm25=bm25))
@@ -4537,7 +4909,7 @@ class Atlas:
             encode_t0 = time.perf_counter()
             q2_raw = self.encoder.encode_queries([q2])[0]
             hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
-            hop2 = self._orient_once(q2, q2_raw, state, **lookup2)
+            hop2 = self._orient_once(q2, q2_raw, state, exclude_units=exclude_units, **lookup2)
         ptrs, roles, scores, added = merge_two_hop(
             hop1, hop2, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source
         )
@@ -4601,6 +4973,7 @@ class Atlas:
         checkpoint_fn: Callable[[str], None] | None,
         max_per_source: int | None = None,
         center_multivec: bool = False,
+        exclude_units: set[int] | None = None,
     ) -> OrientationResult:
         """Pure pinned latent two-hop over one Tier-0 pin (hop-1 -> Tier-1 clue -> hop-2)."""
         t0 = time.perf_counter()
@@ -4610,7 +4983,7 @@ class Atlas:
             drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
             center_multivec=center_multivec,
         )
-        hop1 =self._orient_once(query, q_raw, state, **lookup)
+        hop1 = self._orient_once(query, q_raw, state, exclude_units=exclude_units, **lookup)
         seeds = hop1.pointers[: int(hop1_seeds)]
         if hop1_seeds > 0 and not seeds:
             meta: dict[str, Any] = {"status": "hop1_empty", "seed_units": 0, "units_loaded": 0, "clue": ""}
@@ -4634,7 +5007,7 @@ class Atlas:
             encode_t0 = time.perf_counter()
             q2_raw = self.encoder.encode_queries([q2])[0]
             hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
-            hop2 = self._orient_once(q2, q2_raw, state, **lookup2)
+            hop2 = self._orient_once(q2, q2_raw, state, exclude_units=exclude_units, **lookup2)
         if clue:
             # Final fence: a clue whose memory was revoked while hop 2 ran is not released.
             used = set(meta.get("unit_keys_used", ()))
@@ -4813,19 +5186,29 @@ class Atlas:
         folder_diversity: bool,
         max_per_source: int | None,
         rank_score_sink: dict[int, np.ndarray] | None = None,
+        exclude_units: set[int] | None = None,
     ) -> OrientationResult:
         """RRF-fuse the dense/orient list with snapshot BM25, then reserve bounded folder slots."""
         _ensure_cartography(state)
         t0 = time.perf_counter()
         pool = max(k * 4, 40)
         tv = int(state.tokenizer_version)
+        excluded = frozenset(exclude_units or ())
+        fuse_safe = state._pos_safe_mask
+        if excluded:
+            fuse_safe = state._pos_safe_mask.copy()
+            for uid in excluded:
+                if 0 <= uid < len(state.id_to_pos):
+                    pos_e = int(state.id_to_pos[uid])
+                    if pos_e >= 0:
+                        fuse_safe[pos_e] = False
         lists: list[list[int]] = [
-            [p.unit_id for p in base.pointers if not _is_public_secret_path(p.source_id, tv)]
+            [p.unit_id for p in base.pointers if p.unit_id not in excluded and not _is_public_secret_path(p.source_id, tv)]
         ]
         if hybrid_bm25:
             lists.append([
-                u for u in self._bm25_for(state).top(query, pool, safe_mask=state._pos_safe_mask)
-                if not _is_public_secret_path(state.pointers[u].source_id, tv)
+                u for u in self._bm25_for(state).top(query, pool, safe_mask=fuse_safe)
+                if u not in excluded and not _is_public_secret_path(state.pointers[u].source_id, tv)
             ])
         fused: dict[int, float] = {}
         for ranked in lists:
@@ -4927,6 +5310,390 @@ class Atlas:
             scored.append((-bm25.idf(tid), term))
         return tuple(t for _, t in sorted(scored)[:top])
 
+    def _follow_neighbor_scores(
+        self,
+        state: _EnginePinState,
+        bm25: _BinaryBM25,
+        follow_uids: Sequence[int],
+        suppressed_mask: np.ndarray,
+        k: int,
+        *,
+        allow_dense: bool = True,
+        allow_graph: bool = True,
+    ) -> np.ndarray:
+        """Bounded snapshot-derived neighbor scores for an explicitly followed verified receipt.
+
+        Deterministically bounds seed work (<= 4 sorted active seed units; at most ONE aggregate
+        mean-vector dense scan independent of source size) and strictly honors dense-blind and
+        lexical-only channel policies. Zero raw disk reads, zero persistent state.
+        """
+        out = np.zeros(state.n_active, dtype=np.float64)
+        if not follow_uids or state.n_active == 0:
+            return out
+        _ensure_cartography(state)
+        eligible = state._pos_safe_mask & ~suppressed_mask
+        if not np.any(eligible):
+            return out
+        capped_seeds = tuple(sorted({int(uid) for uid in follow_uids if int(uid) in state.active_set}))[:4]
+        if not capped_seeds:
+            return out
+        bound = max(int(k) * 4, 32)
+        channels: list[np.ndarray] = []
+
+        if allow_graph:
+            graph_raw = np.zeros(state.n_active, dtype=np.float64)
+            for u in capped_seeds:
+                row = state.rows[u]
+                for dst, w in row.items():
+                    d_uid = int(dst)
+                    if 0 <= d_uid < len(state.id_to_pos):
+                        p = int(state.id_to_pos[d_uid])
+                        if p >= 0 and eligible[p] and float(w) > 0.0 and float(w) > graph_raw[p]:
+                            graph_raw[p] = float(w)
+            channels.append(graph_raw)
+
+        if allow_dense and state.dense_loaded:
+            seed_vecs = [np.asarray(state.z_for(u), dtype=np.float32) for u in capped_seeds]
+            agg = seed_vecs[0] if len(seed_vecs) == 1 else np.mean(np.stack(seed_vecs, axis=0), axis=0)
+            norm = float(np.linalg.norm(agg.astype(np.float64)))
+            if norm > 1e-8:
+                agg = (agg / np.float32(norm)).astype(np.float32)
+                dense_raw = np.asarray(state.score_dense(agg), dtype=np.float64)
+                dense_raw[~eligible] = -np.inf
+                channels.append(dense_raw)
+
+        sig_terms: list[str] = []
+        seen_sig: set[str] = set()
+        for u in capped_seeds:
+            for term in self._signature_terms(state, bm25, u, top=12):
+                if term not in seen_sig:
+                    seen_sig.add(term)
+                    sig_terms.append(term)
+                if len(sig_terms) >= 24:
+                    break
+            if len(sig_terms) >= 24:
+                break
+        if sig_terms:
+            bm25._ensure_path_index(state)
+            lex_raw = bm25.scores_bm25f(" ".join(sig_terms), coord_weight=0.0, convex_idf=False)
+            lex_raw[~eligible] = 0.0
+        else:
+            lex_raw = np.zeros(state.n_active, dtype=np.float64)
+        channels.append(lex_raw)
+
+        weight = 1.0 / float(len(channels))
+        for chan in channels:
+            pos = np.flatnonzero(eligible & np.isfinite(chan) & (chan > 0.0))
+            if not pos.size:
+                continue
+            order = pos[np.lexsort((state.active_ids[pos], -chan[pos]))][:bound]
+            out[order] += weight * (9.0 / (9.0 + np.arange(order.size, dtype=np.float64)))
+        return out
+
+    def _merge_follow_expansion(
+        self,
+        result: OrientationResult,
+        state: _EnginePinState,
+        bm25: _BinaryBM25,
+        follow_uids: Sequence[int],
+        suppressed_mask: np.ndarray,
+        *,
+        k: int,
+        max_per_source: int | None,
+        allow_dense: bool = True,
+        allow_graph: bool = True,
+    ) -> OrientationResult:
+        """Promote bounded snapshot-derived neighbors into non-evidence results within budget `k`,
+        rebuilding prose and pointer-aligned fields from the final ordered selection."""
+        if not follow_uids or k <= 0:
+            return result
+        follow_scores = self._follow_neighbor_scores(
+            state, bm25, follow_uids, suppressed_mask, k,
+            allow_dense=allow_dense, allow_graph=allow_graph,
+        )
+        pos = np.flatnonzero(follow_scores > 0.0)
+        if not pos.size:
+            return result
+        order = pos[np.lexsort((state.active_ids[pos], -follow_scores[pos]))]
+        existing_uids = {p.unit_id for p in result.pointers}
+        existing_hashes = {p.sha256 for p in result.pointers}
+        src_counts = Counter(p.source_id for p in result.pointers)
+        max_promote = min(max(1, k // 2), k)
+        candidates: list[tuple[Pointer, float]] = []
+        for p_idx in order.tolist():
+            uid = int(state.active_ids[p_idx])
+            if uid in existing_uids:
+                continue
+            ptr = state.pointers[uid]
+            if ptr.sha256 in existing_hashes:
+                continue
+            if max_per_source is not None and src_counts[ptr.source_id] >= max_per_source:
+                continue
+            candidates.append((ptr, float(follow_scores[p_idx])))
+            existing_uids.add(uid)
+            existing_hashes.add(ptr.sha256)
+            src_counts[ptr.source_id] += 1
+            if len(candidates) >= max_promote:
+                break
+        if not candidates:
+            return result
+        keep_n = max(0, k - len(candidates))
+        base_ptrs = list(result.pointers[:keep_n])
+        base_roles = list(result.pointer_roles[:keep_n])
+        base_scores = list(result.pointer_scores[:keep_n])
+        base_lanes = list(result.pointer_lanes[:keep_n]) if len(result.pointer_lanes) == len(result.pointers) else []
+        follow_lane = "hop2" if allow_dense else "lex"
+        for ptr, sc in candidates:
+            base_ptrs.append(ptr)
+            base_roles.append("follow")
+            base_scores.append(sc)
+            if base_lanes:
+                base_lanes.append(follow_lane)
+        final_ptrs = tuple(base_ptrs[:k])
+        final_roles = tuple(base_roles[:k])
+        final_scores = tuple(base_scores[:k])
+        src_summary = ", ".join(
+            f"{_esc_prose(src)} ({cnt})" for src, cnt in Counter(p.source_id for p in final_ptrs).most_common(4)
+        )
+        follow_n = sum(r == "follow" for r in final_roles)
+        hop2_n = sum(r == "hop2" for r in final_roles)
+        rebuilt_text = (
+            f"Atlas e{state.epoch_id}.v{state.data_version} ({state.public_n_units} active units): "
+            f"surfaced {len(final_ptrs)} candidate spans ({len(final_ptrs) - follow_n - hop2_n} base, "
+            f"{hop2_n} hop-2, {follow_n} follow; hash-pinned). Primary regions: {src_summary}."
+        )
+        funnel_kw: dict[str, Any] = dict(
+            selected_total=len(final_ptrs),
+            selected_direct_seeds=sum(r == "direct" for r in final_roles),
+            selected_diffused_bridges=sum(r == "bridge" for r in final_roles),
+        )
+        if result.funnel.hop2_added is not None:
+            funnel_kw["hop2_added"] = hop2_n
+        if isinstance(result.funnel.deep_meta, Mapping):
+            dm = dict(result.funnel.deep_meta)
+            dm["hop2_selected"] = hop2_n
+            dm["hop1_kept"] = max(0, len(final_ptrs) - hop2_n - follow_n)
+            funnel_kw["deep_meta"] = dm
+        return replace(
+            result,
+            orientation_text=rebuilt_text,
+            pointers=final_ptrs,
+            pointer_roles=final_roles,
+            pointer_scores=final_scores,
+            pointer_lanes=tuple(base_lanes[:k]) if base_lanes else (),
+            funnel=replace(result.funnel, **funnel_kw),
+        )
+
+    def _bounded_rrf_once(
+        self,
+        query: str,
+        subqueries: Sequence[str],
+        vecs: np.ndarray,
+        state: _EnginePinState,
+        *,
+        k: int,
+        folder_diversity: bool,
+        max_per_source: int | None,
+        facets: Sequence[str] | None = None,
+        inferred_facets: Sequence[str] = (),
+        opened_receipts: tuple[_OpenedReceipt, ...] = (),
+        follow_id: Any = None,
+    ) -> OrientationResult:
+        """Pure bounded RRF (`A5_plain`, `c=8`, `coord_weight=0.0`, ordinary RSJ body/path IDF).
+
+        Explicitly disables Cad21, rare/dense slot reserves, and all slot withholding (`main_cap = k`).
+        """
+        t0 = time.perf_counter()
+        bm25 = self._bm25_for(state)
+        _ensure_cartography(state)
+        bm25._ensure_path_index(state)
+        suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
+            state, opened_receipts, follow_id,
+        )
+        eligible_safe_mask = state._pos_safe_mask if not suppressed_uids else (state._pos_safe_mask & ~suppressed_mask)
+        safe = np.flatnonzero(eligible_safe_mask)
+        groups = bm25.sha_group[safe]
+        texts = (
+            list(facets)
+            if facets
+            else [query, *dict.fromkeys(t for t in (*subqueries, *inferred_facets) if t != query)]
+        )
+        vecs_arr = np.asarray(vecs, dtype=np.float32)
+        if vecs_arr.ndim == 1:
+            vecs_arr = vecs_arr[None, :]
+        if vecs_arr.shape[0] != len(texts):
+            raise ValueError(f"bounded_rrf expected {len(texts)} query vectors, got {vecs_arr.shape[0]}")
+
+        n_groups = max(state.n_active, int(bm25.sha_size.size))
+        representative = np.full(n_groups, -1, dtype=np.int64)
+        lex_group_hit = np.zeros(n_groups, dtype=bool)
+
+        def bounded_facet(lex: np.ndarray, dense: np.ndarray, first: bool) -> np.ndarray:
+            out = np.zeros(state.n_active, dtype=np.float64)
+            if safe.size == 0:
+                return out
+
+            def order(scores_arr: np.ndarray) -> np.ndarray:
+                s_safe = scores_arr[safe]
+                if not np.isfinite(s_safe).all():
+                    raise ValueError("nonfinite ranking score in bounded_rrf")
+                return safe[_dense_sha_seed_positions(s_safe, groups, int(safe.size))[0]]
+
+            reps = order(dense)
+            winners = order(lex)
+            winners = winners[lex[winners] > 0.0]
+            lexical = np.zeros(n_groups, dtype=np.float64)
+            if winners.size:
+                w_groups = bm25.sha_group[winners]
+                lexical[w_groups] = 4.5 / (9 + np.arange(len(winners)))
+                lex_group_hit[w_groups] = True
+            rep_groups = bm25.sha_group[reps]
+            if first:
+                representative[rep_groups] = reps
+            out[representative[rep_groups]] = (
+                4.5 / (9 + np.arange(len(reps))) + lexical[rep_groups]
+            )
+            return out
+
+        facet_arrays: list[np.ndarray] = []
+        n_texts = len(texts)
+        for i, text_i in enumerate(texts):
+            lex = bm25.scores_bm25f(text_i, coord_weight=0.0, convex_idf=False)
+            dense = state.score_dense(state.center_vector(vecs_arr[i]))
+            weight = 1.0 if n_texts == 1 else (0.5 if i == 0 else 0.5 / (n_texts - 1))
+            facet_arrays.append(weight * bounded_facet(lex, dense, i == 0))
+
+        total = sum(facet_arrays) if facet_arrays else np.zeros(state.n_active, dtype=np.float64)
+        if follow_uids and safe.size > 0:
+            follow_raw = self._follow_neighbor_scores(state, bm25, follow_uids, suppressed_mask, k)
+            if np.any(follow_raw > 0.0):
+                f_best = np.zeros(n_groups, dtype=np.float64)
+                np.maximum.at(f_best, groups, follow_raw[safe])
+                valid_g = np.flatnonzero((f_best > 0.0) & (representative >= 0))
+                if valid_g.size:
+                    follow_arr = np.zeros(state.n_active, dtype=np.float64)
+                    follow_arr[representative[valid_g]] = 0.5 * f_best[valid_g]
+                    total = total + follow_arr
+
+        pos_indices = np.flatnonzero(eligible_safe_mask & (total > 0.0))
+        positions = {int(state.active_ids[j]): int(j) for j in pos_indices.tolist()}
+
+        def ordered(scores_arr: np.ndarray) -> list[int]:
+            return sorted(positions, key=lambda u: (-float(scores_arr[positions[u]]), u))
+
+        order_ids = ordered(total)
+        folders = {u: _folder_of(state.pointers[u].source_id) for u in order_ids}
+        qualified = {folders[u] for f in facet_arrays for u in ordered(f)[:k]}
+        target = min(len(qualified), k, max(2, k // 2)) if k > 0 else 0
+        selected: list[Pointer] = []
+        seen_folders: set[str] = set()
+        seen_hashes: set[str] = set()
+        src_counts: Counter[str] = Counter()
+        while len(selected) < k:
+            reserve = folder_diversity and (k - len(selected) <= max(0, target - len(seen_folders)))
+            pick: int | None = None
+            for u in order_ids:
+                ptr = state.pointers[u]
+                if ptr.sha256 in seen_hashes or (max_per_source is not None and src_counts[ptr.source_id] >= max_per_source):
+                    continue
+                if pick is None:
+                    pick = u
+                if not reserve or (folders[u] in qualified and folders[u] not in seen_folders):
+                    pick = u
+                    break
+            if pick is None:
+                break
+            ptr = state.pointers[pick]
+            selected.append(ptr)
+            seen_folders.add(folders[pick])
+            seen_hashes.add(ptr.sha256)
+            src_counts[ptr.source_id] += 1
+
+        ptrs = tuple(selected)
+        roles = tuple("rrf" for _ in selected)
+        ptr_scores = tuple(float(total[positions[p.unit_id]]) for p in selected)
+        ptr_lanes = tuple(
+            "hybrid" if lex_group_hit[int(bm25.sha_group[positions[p.unit_id]])] else "dense"
+            for p in selected
+        )
+        final_pos = [positions[p.unit_id] for p in selected]
+        dup_counts: list[int] = []
+        sibling_out: list[tuple[str, ...]] = []
+        for p_obj, pos_u in zip(selected, final_pos):
+            g = int(bm25.sha_group[pos_u])
+            members = bm25.sha_members(g)
+            safe_members = members[state._pos_safe_mask[members]]
+            dup_counts.append(max(0, int(safe_members.size) - 1))
+            sibs = sorted(
+                {
+                    state.pointers[int(state.active_ids[int(m)])].source_id
+                    for m in safe_members.tolist()
+                    if state.pointers[int(state.active_ids[int(m)])].source_id != p_obj.source_id
+                },
+                reverse=True,
+            )[:_MAX_SIBLINGS]
+            sibling_out.append(tuple(sibs))
+
+        src_summary = ", ".join(
+            f"{_esc_prose(src)} ({cnt})" for src, cnt in Counter(p.source_id for p in selected).most_common(4)
+        )
+        text = (
+            f"Surfaced {len(ptrs)} hash-pinned candidate span(s) across {len({p.source_id for p in ptrs})} "
+            f"source(s) (bounded_rrf facets={len(texts)}, folder_diversity={folder_diversity}): {src_summary}."
+            if ptrs else
+            f"INSUFFICIENT_SIGNAL: No eligible Atlas units matched (bounded_rrf across {state.public_n_units} units)."
+        )
+        query_text = " ".join(texts)
+        coverage, unshown, unjoined, uncov_terms = bm25.query_term_coverage(
+            query, final_pos, state, score_arr=total, body_only=False,
+        )
+        zero_hit_terms, matched_terms_list = bm25.query_match_facts(
+            query_text, final_pos, safe_only=True, max_matched_per_pos=None,
+        )
+        ptr_hot_bands, ptr_indexed_lines = _pointer_line_facts(
+            state, ptrs, final_pos, total, bm25.sha_group, query=query_text, bm25=bm25,
+        )
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        return OrientationResult(
+            query=query,
+            orientation_text=text,
+            pointers=ptrs,
+            pointer_roles=roles,
+            pointer_lanes=ptr_lanes,
+            pointer_scores=ptr_scores,
+            sufficiency_score=float(ptr_scores[0]) if ptr_scores else 0.0,
+            partial=False,
+            epoch_id=state.epoch_id,
+            data_version=state.data_version,
+            path_census=_path_census(state, order_ids[:_CENSUS_POOL]),
+            sibling_sources=tuple(sibling_out),
+            warnings=(),
+            funnel=FunnelTelemetry(
+                n_active_units=state.public_n_units,
+                n_seeds=len(ptrs),
+                frontier_size=len(positions),
+                edges_examined=0,
+                dropped_mass_total=0.0,
+                selected_total=len(ptrs),
+                selected_direct_seeds=len(ptrs),
+                selected_diffused_bridges=0,
+                route_ms=dt_ms,
+            ),
+            pointer_terms=tuple(self._signature_terms(state, bm25, p.unit_id) for p in selected),
+            pointer_dup_counts=tuple(dup_counts),
+            uncovered_terms=uncov_terms,
+            zero_hit_terms=zero_hit_terms,
+            pointer_matched_terms=tuple(matched_terms_list),
+            active_source_count=int(state._src_safe_mask.sum()),
+            active_folder_counts=state._top_safe_folders,
+            query_term_coverage=tuple((t, int(c), int(n)) for t, (c, n) in coverage.items()),
+            unshown_term_sources=tuple(unshown.items()),
+            unjoined_terms=unjoined,
+            score_tail=_source_score_tail(state, total, None, k),
+            pointer_hot_bands=ptr_hot_bands,
+            pointer_indexed_lines=ptr_indexed_lines,
+        )
+
     def _evidence_once(
         self,
         query: str,
@@ -4953,7 +5720,9 @@ class Atlas:
         lexical_only: bool = False,
         fusion_mode: str = "rrf",
         diversify_cad21: bool = True,
-        dense_weight: float = 1.0,
+        dense_weight: float | None = None,
+        opened_receipts: tuple[_OpenedReceipt, ...] = (),
+        follow_id: Any = None,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -4983,15 +5752,34 @@ class Atlas:
         fused = z_lex + lam * z_dense. At lam == 0 nothing dense runs (no base orient, residual, dense
         reserve, graph bridge, Hop-2 encode, z_matrix read or cosine); the lexical lane is always on,
         near-duplicate and revision checks use tokens, and Hop-2 scores clue postings lexically.
-        `lexical_only` with fusion_mode="rrf" keeps the legacy rank-RRF binary-BM25 control."""
-        if fusion_mode not in ("rrf", "tail_lift"):
-            raise ValueError(f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf' or 'tail_lift'")
-        tail_lift = fusion_mode == "tail_lift"
+        `lexical_only` with fusion_mode="rrf" keeps the legacy rank-RRF binary-BM25 control.
+        `fusion_mode="bounded_rrf"` dispatches directly to `_bounded_rrf_once` (never falling through)."""
+        if fusion_mode not in ("rrf", "tail_lift", "bounded_rrf"):
+            raise ValueError(
+                f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'"
+            )
         if dense_weight is not None and (
             isinstance(dense_weight, bool) or not math.isfinite(float(dense_weight)) or float(dense_weight) < 0.0
         ):
             raise ValueError("dense_weight must be a finite number >= 0")
-        lam = 0.0 if lexical_only else float(dense_weight)
+        if fusion_mode == "bounded_rrf":
+            if lexical_only:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with lexical_only=True")
+            if not hybrid_bm25:
+                raise ValueError("fusion_mode='bounded_rrf' requires hybrid_bm25=True")
+            if dense_weight is not None:
+                raise ValueError("dense_weight is not supported with fusion_mode='bounded_rrf'")
+            if sig_2hop:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
+            if csr_tail:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
+            return self._bounded_rrf_once(
+                query, subqueries, vecs, state, k=k, folder_diversity=folder_diversity,
+                max_per_source=max_per_source, facets=facets, inferred_facets=inferred_facets,
+                opened_receipts=opened_receipts, follow_id=follow_id,
+            )
+        tail_lift = fusion_mode == "tail_lift"
+        lam = 0.0 if lexical_only else (1.0 if dense_weight is None else float(dense_weight))
         if not tail_lift and lam != 1.0 and not lexical_only:
             raise ValueError("dense_weight applies to fusion_mode='tail_lift' only")
         legacy_lex = lexical_only and not tail_lift  # rank-RRF binary-BM25 control
@@ -5005,6 +5793,10 @@ class Atlas:
         pool = max(k * 4, 40)
         bm25 = self._bm25_for(state)
         _ensure_cartography(state)
+        suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
+            state, opened_receipts, follow_id,
+        )
+        eligible_mask = state._pos_safe_mask if not suppressed_uids else (state._pos_safe_mask & ~suppressed_mask)
         texts = list(facets) if facets else [query, *subqueries, *inferred_facets]
         requested_count = len(texts) - len(inferred_facets)
         occ_fused_total = np.zeros(state.n_active, dtype=np.float64)
@@ -5018,11 +5810,11 @@ class Atlas:
             *,
             check_cap: bool = False,
         ) -> int | None:
-            """Best safe active occurrence of one exact-SHA group, never a secret-only alias."""
+            """Best safe eligible active occurrence of one exact-SHA group, never a secret-only or opened alias."""
             members = bm25.sha_members(int(g))
             if state._pos_safe_mask is None:
                 return None
-            eligible = members[state._pos_safe_mask[members]]
+            eligible = members[eligible_mask[members]]
             if elig_mask is not None:
                 eligible = eligible[elig_mask[eligible]]
             best_pos: int | None = None
@@ -5042,10 +5834,10 @@ class Atlas:
 
         def facet_alias_lane(fused_all: np.ndarray) -> dict[int, float]:
             """One tail_lift facet's source-capped top `pool` distinct safe SHA groups, each as its best
-            safe alias (`_alias_lane_positions`); insertion order is the rank."""
+            safe eligible alias (`_alias_lane_positions`); insertion order is the rank."""
             alias = _alias_lane_positions(
                 fused_all, bm25.sha_group, state.active_ids, state._pos_src_idx, _src_lex_rank(state),
-                state._pos_safe_mask, pool, max_per_source,
+                eligible_mask, pool, max_per_source,
             )
             return {int(state.active_ids[p]): float(fused_all[p]) for p in alias.tolist()}
 
@@ -5059,7 +5851,7 @@ class Atlas:
                 if safe is not None:
                     return int(state.active_ids[safe])
             pos = int(bm25.sha_canonical_pos[pos_u])
-            if not state._pos_safe_mask[pos]:
+            if not eligible_mask[pos]:
                 safe = best_safe_occ(grp(u), occ_fused_total)
                 if safe is not None:
                     pos = safe
@@ -5130,7 +5922,7 @@ class Atlas:
             # Prompt-matched rank-RRF control: no dense base, residual, graph, or hop-2 work.
             for text in texts:
                 ranked, raw_scores = bm25.top_with_scores(
-                    text, pool, distinct=True, safe_mask=state._pos_safe_mask,
+                    text, pool, distinct=True, safe_mask=eligible_mask,
                 )
                 lexical_scores.append(raw_scores)
                 origin_lex.update(int(u) for u in ranked)
@@ -5145,6 +5937,7 @@ class Atlas:
                 bases = [
                     self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source,
                                       sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos,
+                                      exclude_units=suppressed_uids or None,
                                       precomputed_dense=dense_scores(vecs[i]), **orient_kw)
                     for i, t in enumerate(texts[:requested_count])
                 ]
@@ -5191,19 +5984,20 @@ class Atlas:
             bases = [
                 self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source,
                                   sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos,
+                                  exclude_units=suppressed_uids or None,
                                   precomputed_dense=dense_scores(vecs[i]), **orient_kw)
                 for i, t in enumerate(texts)
             ]
             for i, (text, base) in enumerate(zip(texts, bases)):
                 dense_pos = np.asarray([int(state.id_to_pos[p.unit_id]) for p in base.pointers], dtype=np.int64)
-                dense_pos = dense_pos[state._pos_safe_mask[dense_pos]]
+                dense_pos = dense_pos[eligible_mask[dense_pos]]
                 lists = [[int(state.active_ids[i]) for i in bm25.distinct_sha(dense_pos, pool)]]
                 if hybrid_bm25:
                     lists.append([
                         u for u in bm25.top(
-                            text, pool, distinct=True, safe_mask=state._pos_safe_mask,
+                            text, pool, distinct=True, safe_mask=eligible_mask,
                         )
-                        if state._pos_safe_mask[int(state.id_to_pos[u])]
+                        if eligible_mask[int(state.id_to_pos[u])]
                     ])
                     origin_lex.update(lists[1])
                 base_role = dict(zip((p.unit_id for p in base.pointers), base.pointer_roles))
@@ -5215,11 +6009,11 @@ class Atlas:
                         sc[uid] = sc.get(uid, 0.0) + 1.0 / (_RRF_K + rank)
                 lanes.append((i, sc))
         if (residual and dense_on and state.n_active and bases[0].pointers  # never after a primary abstention
-                and state._pos_safe_mask.any()):  # the residual axis is only ever a safe row
+                and eligible_mask.any()):  # the residual axis is only ever a safe eligible row
             anchor_vec = vecs[0] if q_anchor is None else q_anchor  # whole query, never a clause
             q_cent = state.center_vector(anchor_vec)
             dense = dense_scores(anchor_vec)
-            safe_dense = dense if state._pos_safe_mask.all() else np.where(state._pos_safe_mask, dense, -np.inf)
+            safe_dense = dense if eligible_mask.all() else np.where(eligible_mask, dense, -np.inf)
             v_top = state.z_at_pos(int(np.argmax(safe_dense)))
             if state.z_q8 is not None:  # decoded INT8 row: renormalize before the projection
                 vt_norm = float(np.linalg.norm(v_top.astype(np.float64)))
@@ -5231,15 +6025,15 @@ class Atlas:
                 r_scores = state.score_dense(r)
                 lex = {
                     u for u in (
-                        bm25.top(query, pool, distinct=True, safe_mask=state._pos_safe_mask)
+                        bm25.top(query, pool, distinct=True, safe_mask=eligible_mask)
                         if hybrid_bm25 else ()
                     )
-                    if state._pos_safe_mask[int(state.id_to_pos[u])]
+                    if eligible_mask[int(state.id_to_pos[u])]
                 }
                 lane: list[int] = []
                 if tail_lift:
                     residual_elig = (
-                        state._pos_safe_mask & (r_scores > 0.0) & (r_scores >= floor)
+                        eligible_mask & (r_scores > 0.0) & (r_scores >= floor)
                         & ((dense > 0.0) | np.isin(state.active_ids, list(lex)))
                     )
                     residual_hit = np.flatnonzero(residual_elig)
@@ -5261,7 +6055,7 @@ class Atlas:
                             break
                 else:
                     residual_elig = (
-                        state._pos_safe_mask & (r_scores > 0.0) & (r_scores >= floor)
+                        eligible_mask & (r_scores > 0.0) & (r_scores >= floor)
                         & ((dense > 0.0) | np.isin(state.active_ids, list(lex)))
                     )
                     residual_hit = np.flatnonzero(residual_elig)
@@ -5599,7 +6393,7 @@ class Atlas:
                 u: penalty(u)
                 for u in scores
                 if (u not in chosen and grp(u) not in chosen_groups and grp(u) not in collapsed_groups
-                        and u not in collapsed_members
+                        and u not in collapsed_members and u not in suppressed_uids
                         and state._pos_safe_mask[int(state.id_to_pos[u])]
                         and not (capped and not under_cap(u)))
             }
@@ -5758,7 +6552,7 @@ class Atlas:
                 best_key: tuple[float, str, int] | None = None
                 posting_elig = np.zeros(state.n_active, dtype=bool)
                 posting_elig[u_idx] = True
-                posting_elig &= state._pos_safe_mask
+                posting_elig &= eligible_mask
                 seen_rare_groups: set[int] = set()
                 for p in u_idx.tolist():
                     g_cand = int(bm25.sha_group[p])
@@ -5817,7 +6611,7 @@ class Atlas:
                     if not state._pos_safe_mask.all():
                         zd0 = np.where(state._pos_safe_mask, zd0, -np.inf).astype(zd0.dtype, copy=False)
                 d_ord0 = _dense_reserve_order(zd0, state.active_ids)
-                dense_elig = state._pos_safe_mask & (zd0 >= 2.2)
+                dense_elig = eligible_mask & (zd0 >= 2.2)
                 dense_elig[path_hit_pos] = False
                 for qt_b in dense_excl_terms:
                     tid = bm25.lookup.get(qt_b)
@@ -5946,7 +6740,7 @@ class Atlas:
                     excluded_arr = np.fromiter(
                         excluded_h2_groups, dtype=bm25.sha_group.dtype, count=len(excluded_h2_groups),
                     )
-                    h2_elig_mask = state._pos_safe_mask & (h2_lex > 0.0)
+                    h2_elig_mask = eligible_mask & (h2_lex > 0.0)
                     if excluded_arr.size:
                         h2_elig_mask &= ~np.isin(bm25.sha_group, excluded_arr)
 
@@ -6086,18 +6880,21 @@ class Atlas:
                         collapsed_all_units: set[int] = set(state.active_ids[np.isin(bm25.sha_group, collapsed_group_arr)].tolist())
                     else:
                         collapsed_all_units = set()
+                    hop2_excl = collapsed_all_units | suppressed_uids
                     hop2 = self._orient_once(text2, text2_vec, state,
                                              max_per_source=max_per_source, sha_group=bm25.sha_group,
                                              sha_canonical_pos=sha_canonical_pos,
-                                             exclude_units=collapsed_all_units, **lookup2)
+                                             exclude_units=hop2_excl, **lookup2)
                     for p in hop2.pointers:
                         c = group_rep(p.unit_id)
-                        if c not in collapsed_members and c not in ranked2:
+                        if c not in collapsed_members and c not in suppressed_uids and c not in ranked2:
                             ranked2.append(c)
                     seed_set = set(seeds)
                     ranked2 = [
                         c for c in ranked2
-                        if c not in chosen and grp(c) not in chosen_groups and c not in seed_set and c not in collapsed_members
+                        if (c not in chosen and grp(c) not in chosen_groups and c not in seed_set
+                            and c not in collapsed_members and c not in suppressed_uids
+                            and eligible_mask[int(state.id_to_pos[c])])
                     ]
                     # Under-cap hop-2 candidates first; over-cap hop-2 waits until AFTER ordinary in-cap fill.
                     for rank, c in enumerate(ranked2, start=1):
@@ -6122,7 +6919,7 @@ class Atlas:
                             if legacy_lex else (-m[unit], -explicit_total.get(unit, 0.0), unit)
                         ),
                     )
-                    if u not in chosen and u not in collapsed_members and grp(u) not in collapsed_groups
+                    if u not in chosen and u not in collapsed_members and u not in suppressed_uids and grp(u) not in collapsed_groups
                 ]
             lane_pos = {fi: 0 for fi, _ in requested_merged}
             while len(selected) < k:
@@ -6188,11 +6985,60 @@ class Atlas:
             final = top2 + rest + hop2_ids
         else:
             final = sorted((u for u in selected if u not in h2_set), key=lambda u: (-total[u], u)) + hop2_ids
+        follow_score_map: dict[int, float] = {}
+        if follow_uids and k > 0:
+            follow_scores = self._follow_neighbor_scores(
+                state, bm25, follow_uids, suppressed_mask, k,
+                allow_dense=dense_on, allow_graph=(dense_on and not legacy_lex),
+            )
+            f_pos = np.flatnonzero(follow_scores > 0.0)
+            if f_pos.size:
+                f_order = f_pos[np.lexsort((state.active_ids[f_pos], -follow_scores[f_pos]))]
+                existing_uids = set(final)
+                existing_hashes = {state.pointers[u].sha256 for u in final}
+                f_src_counts = Counter(state.pointers[u].source_id for u in final)
+                max_promote = min(max(1, k // 2), k)
+                promoted: list[tuple[int, float]] = []
+                for p_idx in f_order.tolist():
+                    uid = int(state.active_ids[p_idx])
+                    if uid in existing_uids or uid in suppressed_uids or uid in collapsed_members:
+                        continue
+                    ptr = state.pointers[uid]
+                    if ptr.sha256 in existing_hashes:
+                        continue
+                    if max_per_source is not None and f_src_counts[ptr.source_id] >= max_per_source:
+                        continue
+                    promoted.append((uid, float(follow_scores[p_idx])))
+                    existing_uids.add(uid)
+                    existing_hashes.add(ptr.sha256)
+                    f_src_counts[ptr.source_id] += 1
+                    if len(promoted) >= max_promote:
+                        break
+                if promoted:
+                    keep_n = max(0, k - len(promoted))
+                    final = list(final[:keep_n])
+                    for uid, sc in promoted:
+                        srcs.setdefault(uid, state.pointers[uid].source_id)
+                        canon_of(uid)
+                        admit(uid)
+                        follow_score_map[uid] = sc
+                        admit_origin[uid] = "hop2" if dense_on else "lex"
+                        final.append(uid)
+                    final = final[:k]
+                    final_set = set(final)
+                    hop2_ids = [u for u in hop2_ids if u in final_set]
+                    h2_set = set(hop2_ids)
+                    chosen.clear()
+                    chosen.update(final_set)
+                    chosen_groups.clear()
+                    chosen_groups.update(grp(u) for u in final)
+                    selected[:] = final
         base_roles: dict[int, str] = {}
         for base in reversed(bases):
             # keyed by canonical id: a canonical exact copy no lane scored keeps its scored copy's role
             base_roles.update({canon.get(p.unit_id, p.unit_id): r for p, r in zip(base.pointers, base.pointer_roles)})
         base_roles.update((u, "hop2") for u in hop2_ids)
+        base_roles.update((u, "follow") for u in follow_score_map)
         roles = tuple(base_roles.get(u, "direct") for u in final)
         ptrs = tuple(state.pointers[u] for u in final)
         origins: dict[int, set[str]] = defaultdict(set)
@@ -6235,9 +7081,14 @@ class Atlas:
                 for unit in units:
                     if len(target) >= limit:
                         break
-                    canonical = group_rep(int(unit))
+                    u_int = int(unit)
+                    if u_int in suppressed_uids or not eligible_mask[int(state.id_to_pos[u_int])]:
+                        continue
+                    canonical = group_rep(u_int)
                     g = grp(canonical)
-                    if (canonical in collapsed_members or g in excluded_groups or g in collapsed_groups
+                    if (canonical in collapsed_members or canonical in suppressed_uids
+                            or not eligible_mask[int(state.id_to_pos[canonical])]
+                            or g in excluded_groups or g in collapsed_groups
                             or g in seen_tail_groups):
                         continue
                     if tail_lift:
@@ -6247,7 +7098,7 @@ class Atlas:
                         best_key: tuple[float, str, int] | None = None
                         for p_value in bm25.sha_members(g):
                             p = int(p_value)
-                            if not state._pos_safe_mask[p]:
+                            if not eligible_mask[p]:
                                 continue
                             uid = int(state.active_ids[p])
                             sid = state._src_names[int(state._pos_src_idx[p])]
@@ -6277,6 +7128,8 @@ class Atlas:
                 if dense_scores_tail is None:
                     anchor = vecs[0] if q_anchor is None else q_anchor
                     dense_scores_tail = np.array(dense_scores(anchor), copy=True)
+                    if not eligible_mask.all():
+                        dense_scores_tail[~eligible_mask] = -np.inf
                     if collapsed_groups:
                         collapsed_group_arr = np.fromiter(collapsed_groups, dtype=bm25.sha_group.dtype)
                         dense_scores_tail[np.isin(bm25.sha_group, collapsed_group_arr)] = -np.inf
@@ -6318,7 +7171,7 @@ class Atlas:
                     bm25.sha_group,
                     np.fromiter(masked_groups, dtype=bm25.sha_group.dtype, count=len(masked_groups)),
                 )
-                csr_elig &= state._pos_safe_mask
+                csr_elig &= eligible_mask
                 excluded_src_pos = np.fromiter(
                     (i for i, name in enumerate(state.src_names) if name in excluded_sources),
                     dtype=np.int64,
@@ -6335,7 +7188,7 @@ class Atlas:
                         df = int(bm25.df[tid])
                         if 2 <= df <= 20 * max_sha_size:
                             post = bm25.post_pos[a:b]
-                            post = post[state._pos_safe_mask[post]]
+                            post = post[eligible_mask[post]]
                             sha_df = np.unique(bm25.sha_group[post]).size
                             if 2 <= sha_df <= 20:
                                 seed_postings[tid] = (a, b)
@@ -6506,7 +7359,11 @@ class Atlas:
             for u in final:
                 pos_u = int(state.id_to_pos[u])
                 if lane_score_arr[pos_u] <= 0.0:
-                    lane_score_arr[pos_u] = float(total.get(u, 0.0))
+                    lane_score_arr[pos_u] = float(follow_score_map.get(u, total.get(u, 0.0)))
+        for u, sc_f in follow_score_map.items():
+            pos_u = int(state.id_to_pos[u])
+            if lane_score_arr[pos_u] <= 0.0:
+                lane_score_arr[pos_u] = float(sc_f)
         coverage, unshown, unjoined, uncov_terms = bm25.query_term_coverage(
             query, final_pos, state, score_arr=occ_fused_total if tail_lift else lane_score_arr,
             body_only=tail_lift,
@@ -6551,14 +7408,17 @@ class Atlas:
                             break
             other_spans_out.append(tuple(extras))
         ptr_other_spans = tuple(other_spans_out)
-        return replace(
+        ev_res = replace(
             bases[0],
             query=query,
             orientation_text=text,
             pointers=ptrs,
             pointer_roles=roles,
             pointer_lanes=ptr_lanes,
-            pointer_scores=tuple(h2_score[u] if u in h2_set else total[u] for u in final),
+            pointer_scores=tuple(
+                follow_score_map[u] if u in follow_score_map else (h2_score[u] if u in h2_set else total[u])
+                for u in final
+            ),
             # weakest requested facet (abstentions included): never the optimistic max
             sufficiency_score=min(b.sufficiency_score for b in bases),
             partial=any(b.partial for b in bases),
@@ -6591,6 +7451,7 @@ class Atlas:
             pointer_hot_bands=ptr_hot_bands,
             pointer_indexed_lines=ptr_indexed_lines,
         )
+        return ev_res
 
     def _with_pin_facts(
         self,
@@ -6674,6 +7535,11 @@ class Atlas:
         fusion_mode: str = "rrf",
         diversify_cad21: bool = True,
         dense_weight: float | None = None,
+        opened: Sequence[Any] = (),
+        follow_id: Any = None,
+        delta_record: Mapping[str, Any] | None = None,
+        delta_binding: Mapping[str, Any] | None = None,
+        arm4_isolated: bool = False,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -6743,19 +7609,70 @@ class Atlas:
         `result.loaded_manifest_sha256` carries the accepted pin's manifest identity (not in to_dict()).
         """
         started = time.perf_counter()
+        if fusion_mode not in ("rrf", "tail_lift", "bounded_rrf"):
+            raise ValueError(
+                f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'"
+            )
         if tail_sources < 0:
             raise ValueError(f"need tail_sources >= 0 (got {tail_sources})")
         if csr_tail and (not evidence_set or tail_sources <= 0):
             raise ValueError("csr_tail requires evidence_set=True and tail_sources > 0")
         if max_per_source is not None and max_per_source < 1:
             max_per_source = None  # 0 / negative = uncapped
-        explicit_subs = any(str(sq).strip() for sq in subqueries or ())  # before normalization vs `query`
+        opened_receipts = _parse_opened_receipts(opened)
+        if follow_id is not None and not opened_receipts:
+            raise ValueError("follow_id requires at least one verified receipt in opened")
+        if arm4_isolated and (opened_receipts or follow_id is not None):
+            raise ValueError("arm4_isolated=True forbids opened/follow_id to prevent trigger-derived leakage")
+        verified_binding: dict[str, Any] | None = None
+        if delta_record is not None:
+            if delta_binding is None:
+                raise ValueError(
+                    "orient(delta_record=...) requires an independently trusted delta_binding "
+                    "(use make_delta_binding() to bind snapshot, commits, and serving pin) (fail-closed)"
+                )
+            verified_binding = validate_delta_binding(delta_binding, self.head().payload)
+            bind_kw = dict(
+                expected_snapshot_id=verified_binding["corpus_snapshot_id"],
+                expected_commit_before=verified_binding["source_commit_before"],
+                expected_commit_after=verified_binding["source_commit_after"],
+            )
+            if arm4_isolated:
+                validate_arm4_isolated_record(delta_record, **bind_kw)
+            else:
+                validate_source_delta_record(delta_record, **bind_kw)
+            effective_query = build_delta_impact_query(
+                delta_record, query, arm4_isolated=arm4_isolated, **bind_kw,
+            ) or query
+        else:
+            if delta_binding is not None:
+                raise ValueError("delta_binding requires delta_record")
+            if arm4_isolated:
+                raise ValueError("arm4_isolated=True requires delta_record")
+            effective_query = query
+        explicit_subs = any(str(sq).strip() for sq in subqueries or ())  # before normalization vs `effective_query`
         subs: list[str] = []
         for sq in subqueries or ():
             sq = str(sq).strip()
-            if sq and sq != query and sq not in subs:
+            if sq and sq != effective_query and sq not in subs:
                 subs.append(sq)
         subs = subs[:6]
+        bounded_rrf = fusion_mode == "bounded_rrf"
+        if bounded_rrf:
+            if not evidence_set:
+                raise ValueError("fusion_mode='bounded_rrf' requires evidence_set=True")
+            if lexical_only:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with lexical_only=True")
+            if not hybrid_bm25:
+                raise ValueError("fusion_mode='bounded_rrf' requires hybrid_bm25=True")
+            if dense_weight is not None:
+                raise ValueError("dense_weight is not supported with fusion_mode='bounded_rrf'")
+            if sig_2hop:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
+            if deep:
+                raise ValueError("orient: evidence_set/subqueries cannot combine with deep")
+            if csr_tail:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
         evidence = bool(evidence_set or subs)
         tail_lift = evidence and fusion_mode == "tail_lift"
         if lexical_only and not evidence:
@@ -6800,27 +7717,42 @@ class Atlas:
             raise ValueError(f"need sig_terms >= 0 (got {sig_terms})")
         fuse = (hybrid_bm25 or folder_diversity) and not evidence
         k_eff = max(k * 4, 40) if fuse else k
-        auto = _split_auto_facets(query) if evidence and not explicit_subs else []  # explicit subqueries win
-        inferred_facets = (
-            _split_natural_subqueries(query)
-            if tail_lift and not explicit_subs and not auto
-            else []
-        )
+        if bounded_rrf:
+            bounded_clauses = subs if explicit_subs else (
+                _split_auto_facets(effective_query) or _split_natural_subqueries(effective_query)
+            )
+            bounded_texts = [effective_query, *dict.fromkeys(t for t in bounded_clauses if t != effective_query)]
+            auto = []
+            inferred_facets = []
+        else:
+            bounded_texts = []
+            auto = _split_auto_facets(effective_query) if evidence and not explicit_subs else []  # explicit subqueries win
+            inferred_facets = (
+                _split_natural_subqueries(effective_query)
+                if tail_lift and not explicit_subs and not auto
+                else []
+            )
         encode_t0 = time.perf_counter()
         if dense_blind:
             # This branch MUST stay before every encoder call, including a single-facet request.
             q_raw = None
             vecs = None
+        elif bounded_rrf:
+            all_vecs = np.asarray(self.encoder.encode_queries(bounded_texts), dtype=np.float32)
+            q_raw = all_vecs[0]
+            vecs = all_vecs
         elif evidence:
             # ONE encode; row 0 is always the WHOLE query (the residual anchor), never only an auto-split clause
             all_vecs = np.asarray(
-                self.encoder.encode_queries([query, *auto] if auto else [query, *subs, *inferred_facets]),
+                self.encoder.encode_queries(
+                    [effective_query, *auto] if auto else [effective_query, *subs, *inferred_facets]
+                ),
                 dtype=np.float32,
             )
             q_raw = all_vecs[0]
             vecs = all_vecs[1:] if auto else all_vecs
         else:
-            q_raw = self.encoder.encode_queries([query])[0]
+            q_raw = self.encoder.encode_queries([effective_query])[0]
         initial_encode_ms = 0.0 if dense_blind else (time.perf_counter() - encode_t0) * 1000.0
         rank_score_sinks: dict[int, np.ndarray] = {}
         if evidence:
@@ -6830,15 +7762,19 @@ class Atlas:
                 drop_warn_threshold=drop_warn_threshold, center_multivec=center_multivec,
             )
             callback = lambda pin: self._evidence_once(  # noqa: E731
-                query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
+                effective_query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
-                residual=not dense_blind, orient_kw=orient_kw, facets=auto or None,
+                residual=not dense_blind, orient_kw=orient_kw,
+                facets=bounded_texts if bounded_rrf else (auto or None),
                 inferred_facets=inferred_facets, q_anchor=q_raw,
                 sig_2hop=sig_2hop, hop1_seeds=hop1_seeds,
                 hop2_quota=0 if lexical_only and not tail_lift else hop2_quota, sig_terms=sig_terms,
                 tail_sources=tail_sources, dedup_revisions=dedup_revisions, csr_tail=csr_tail,
-                lexical_only=lexical_only, fusion_mode=fusion_mode, diversify_cad21=diversify_cad21,
-                dense_weight=lam,
+                lexical_only=lexical_only, fusion_mode=fusion_mode,
+                diversify_cad21=False if bounded_rrf else diversify_cad21,
+                dense_weight=dense_weight,
+                opened_receipts=opened_receipts,
+                follow_id=follow_id,
             )
         elif deep:
             store = self._tier1_store()
@@ -6846,9 +7782,16 @@ class Atlas:
                 raise ValueError("orient(deep=True) requires an attached kv_store (or kv_dir bank) and kv_reader")
             if store.fingerprint != self.kv_reader.fingerprint:
                 raise ModelFingerprintMismatch("kv_reader fingerprint does not match the attached Tier-1 store")
-            callback: Callable[[Pin[_EnginePinState]], OrientationResult] = (
-                lambda pin: self._orient_deep_once(
-                    query,
+
+            def _deep_orient(pin: Pin[_EnginePinState]) -> OrientationResult:
+                if opened_receipts or follow_id is not None:
+                    suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
+                        pin.payload, opened_receipts, follow_id,
+                    )
+                else:
+                    suppressed_mask, suppressed_uids, follow_uids = None, None, ()
+                base_res = self._orient_deep_once(
+                    effective_query,
                     q_raw,
                     pin.payload,
                     k=k_eff,
@@ -6865,51 +7808,116 @@ class Atlas:
                     checkpoint_fn=checkpoint_fn,
                     max_per_source=max_per_source,
                     center_multivec=center_multivec,
+                    exclude_units=suppressed_uids or None,
                 )
-            )
+                if fuse:
+                    base_res = self._fuse_hybrid(
+                        effective_query, pin.payload, base_res, k=k, hybrid_bm25=hybrid_bm25,
+                        folder_diversity=folder_diversity, max_per_source=max_per_source,
+                        rank_score_sink=rank_score_sinks,
+                        exclude_units=suppressed_uids or None,
+                    )
+                if follow_uids and suppressed_mask is not None:
+                    base_res = self._merge_follow_expansion(
+                        base_res, pin.payload, self._bm25_for(pin.payload),
+                        follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
+                        allow_dense=not dense_blind, allow_graph=not dense_blind,
+                    )
+                return base_res
+
+            callback = _deep_orient
         elif sig_2hop:
-            callback = lambda pin: self._orient_sig_2hop_once(  # noqa: E731
-                query,
-                q_raw,
-                pin.payload,
-                k=k_eff,
-                n_seeds=n_seeds,
-                alpha=alpha,
-                frontier_cap=frontier_cap,
-                edge_budget=edge_budget,
-                empty_seed_floor=empty_seed_floor,
-                drop_warn_threshold=drop_warn_threshold,
-                hop1_seeds=hop1_seeds,
-                hop2_quota=hop2_quota,
-                sig_terms=sig_terms,
-                max_per_source=max_per_source,
-                center_multivec=center_multivec,
-            )
+            def _sig_2hop_orient(pin: Pin[_EnginePinState]) -> OrientationResult:
+                if opened_receipts or follow_id is not None:
+                    suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
+                        pin.payload, opened_receipts, follow_id,
+                    )
+                else:
+                    suppressed_mask, suppressed_uids, follow_uids = None, None, ()
+                base_res = self._orient_sig_2hop_once(
+                    effective_query,
+                    q_raw,
+                    pin.payload,
+                    k=k_eff,
+                    n_seeds=n_seeds,
+                    alpha=alpha,
+                    frontier_cap=frontier_cap,
+                    edge_budget=edge_budget,
+                    empty_seed_floor=empty_seed_floor,
+                    drop_warn_threshold=drop_warn_threshold,
+                    hop1_seeds=hop1_seeds,
+                    hop2_quota=hop2_quota,
+                    sig_terms=sig_terms,
+                    max_per_source=max_per_source,
+                    center_multivec=center_multivec,
+                    exclude_units=suppressed_uids or None,
+                )
+                if fuse:
+                    base_res = self._fuse_hybrid(
+                        effective_query, pin.payload, base_res, k=k, hybrid_bm25=hybrid_bm25,
+                        folder_diversity=folder_diversity, max_per_source=max_per_source,
+                        rank_score_sink=rank_score_sinks,
+                        exclude_units=suppressed_uids or None,
+                    )
+                if follow_uids and suppressed_mask is not None:
+                    base_res = self._merge_follow_expansion(
+                        base_res, pin.payload, self._bm25_for(pin.payload),
+                        follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
+                        allow_dense=not dense_blind, allow_graph=not dense_blind,
+                    )
+                return base_res
+
+            callback = _sig_2hop_orient
         else:
-            callback = lambda pin: self._orient_once(  # noqa: E731
-                query,
-                q_raw,
-                pin.payload,
-                k=k_eff,
-                n_seeds=n_seeds,
-                steps=steps,
-                alpha=alpha,
-                frontier_cap=frontier_cap,
-                edge_budget=edge_budget,
-                transport_quota=transport_quota,
-                empty_seed_floor=empty_seed_floor,
-                drop_warn_threshold=drop_warn_threshold,
-                max_per_source=max_per_source,
-                center_multivec=center_multivec,
-                rank_score_sink=rank_score_sinks,
-            )
-        if fuse:
-            inner = callback
-            callback = lambda pin: self._fuse_hybrid(  # noqa: E731
-                query, pin.payload, inner(pin), k=k, hybrid_bm25=hybrid_bm25,
-                folder_diversity=folder_diversity, max_per_source=max_per_source,
-                rank_score_sink=rank_score_sinks,
-            )
+            def _non_evidence_orient(pin: Pin[_EnginePinState]) -> OrientationResult:
+                if opened_receipts or follow_id is not None:
+                    suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
+                        pin.payload, opened_receipts, follow_id,
+                    )
+                else:
+                    suppressed_mask, suppressed_uids, follow_uids = None, None, ()
+                base_res = self._orient_once(
+                    effective_query,
+                    q_raw,
+                    pin.payload,
+                    k=k_eff,
+                    n_seeds=n_seeds,
+                    steps=steps,
+                    alpha=alpha,
+                    frontier_cap=frontier_cap,
+                    edge_budget=edge_budget,
+                    transport_quota=transport_quota,
+                    empty_seed_floor=empty_seed_floor,
+                    drop_warn_threshold=drop_warn_threshold,
+                    max_per_source=max_per_source,
+                    center_multivec=center_multivec,
+                    exclude_units=suppressed_uids or None,
+                    rank_score_sink=rank_score_sinks,
+                )
+                if fuse:
+                    base_res = self._fuse_hybrid(
+                        effective_query, pin.payload, base_res, k=k, hybrid_bm25=hybrid_bm25,
+                        folder_diversity=folder_diversity, max_per_source=max_per_source,
+                        rank_score_sink=rank_score_sinks,
+                        exclude_units=suppressed_uids or None,
+                    )
+                if follow_uids and suppressed_mask is not None:
+                    base_res = self._merge_follow_expansion(
+                        base_res, pin.payload, self._bm25_for(pin.payload),
+                        follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
+                        allow_dense=not dense_blind, allow_graph=not dense_blind,
+                    )
+                return base_res
+
+            callback = _non_evidence_orient
+        if verified_binding is not None:
+            inner_bound = callback
+
+            def _pin_bound(pin: Pin[_EnginePinState]) -> OrientationResult:
+                validate_delta_binding(verified_binding, pin.payload)
+                return inner_bound(pin)
+
+            callback = _pin_bound
         attempt = callback
         extra_encode_ms = 0.0
         total_route_ms = 0.0
@@ -6959,7 +7967,7 @@ class Atlas:
         )
         if not evidence:
             result = self._with_pin_facts(
-                query, result, read.pin.payload, k,
+                effective_query, result, read.pin.payload, k,
                 pretrunc_scores=rank_score_sinks.get(id(read.pin.payload)),
             )
         if not result.active_folder_counts:
@@ -6967,12 +7975,12 @@ class Atlas:
             result = replace(result, active_folder_counts=read.pin.payload._top_safe_folders)
         result = _pointer_provenance(
             read.pin.payload, result, self._bm25_for(read.pin.payload),
-            query_text=" ".join([query, *subs]), lexical_only=dense_blind,
+            query_text=" ".join([effective_query, *subs]), lexical_only=dense_blind,
         )
         if tail_lift:
             result = _bridge_facts(
                 read.pin.payload, self._bm25_for(read.pin.payload), result,
-                query_text=" ".join([query, *subs]),
+                query_text=" ".join([effective_query, *subs]),
             )
         return _coverage_honest(
             self._finalize_result(result, session_id=session_id, pin_version=read.pin.version)
