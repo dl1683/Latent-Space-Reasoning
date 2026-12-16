@@ -440,6 +440,56 @@ use 2,048 bytes. Needed is the earliest sequential completion count,
 or −1 for an absent or changed support. Every whole plan matches the
 published matched8 source coverage, calls and bytes.
 
+### Resume a partially opened source
+
+The [standard-library helper](portable_read_session.py) tracks a single
+serial session. Give it a host-pinned snapshot, a range callback and the
+complete partition of each source from the trusted manifest. It accepts
+span metadata with source_id, source_version, byte_start, byte_end and
+sha256. The host must authorize each range and enforce the snapshot and
+version during I/O. The helper does not open arbitrary paths or refresh
+permissions. Discard the session on a generation or permission change.
+
+```python
+from atlas.benchmarks.portable_read_session import ReadSession
+
+session = ReadSession(snapshot_pin, fetch, calls=8, max_bytes=4096)
+# candidate comes from Reader.orient. fetch takes snapshot, id, version,
+# start and exclusive end, and returns exactly that byte range.
+parts = manifest[candidate["id"]]
+first = session.read(candidate, parts, max_range=1024)
+continuation = session.read(candidate, parts, max_range=2048)
+completed = session.opened
+```
+
+Each read returns (start, bytes) or None when there is no affordable
+unseen run at that position. The default starts at the earliest gap.
+Use start for an explicit chunk boundary. Adjacent chunks can share
+one fetch. A previously verified chunk ends the run. A failed digest
+check charges the attempted call and returned bytes, and commits none
+of that fetch. The helper keeps verified bytes privately so it can
+check the assembled whole digest even after out-of-order reads.
+Only completed sources appear in opened. Use those receipts with
+Reader.orient and follow_id, and pass the remaining call and byte
+budgets. Resume a partial candidate directly within the same session.
+
+Run the previous audit with ranges=True. All [560 fixed plans](portable_range_reads.csv)
+use the same 1,024-byte index units. Only the maximum physical range changes.
+
+| Maximum range | Evidence by 4 | Evidence by 8 | Calls | Bytes |
+|---|---:|---:|---:|---:|
+| 1,024 | 407 | 481 | 4,232 | 1,545,520 |
+| 2,048 | 423 | 481 | 4,098 | 1,565,617 |
+| First fetch 1,024 then remaining budget | 424 | 481 | 4,084 | 1,565,293 |
+| Remaining budget throughout | 424 | 481 | 4,069 | 1,567,086 |
+
+The 2,048 cap saved 134 calls overall while reading 20,097 more bytes
+than the 1,024 cap. Only 20 plans had different call or byte costs when
+the first fetch was capped versus leaving it unrestricted. The single
+and unrestricted policies reproduced the previous serial and whole
+outcomes and costs on every question. This replay covers physical reads
+only. A host that charges per indexed unit must keep charging each unit.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original

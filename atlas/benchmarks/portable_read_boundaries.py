@@ -8,6 +8,7 @@ from atlas.benchmarks.portable_corpus_basis import follow_pair
 from atlas.benchmarks.portable_directory_replay import _inventory
 from atlas.benchmarks.portable_pair_audit import orient
 from atlas.benchmarks.portable_pointers import Pointers, build
+from atlas.benchmarks.portable_read_session import ReadSession
 from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.chunk import chunk_bytes
 
@@ -63,7 +64,39 @@ def _needed(groups, label):
     return max(costs.values()) if costs.keys() == label.keys() else -1
 
 
-def audit(banks, labels):
+def _ranges(paths, groups, snapshot, *, cap=None, split_lead=False):
+    versions = {group[0].source_id: group[0].source_version for group in groups}
+
+    def fetch(pin, key, version, start, end):
+        if pin != snapshot or versions[key] != version:
+            raise ValueError("wrong range binding")
+        with paths[key].open("rb") as stream:
+            stream.seek(start)
+            return stream.read(end-start)
+
+    session = ReadSession(snapshot, fetch)
+    ends, early = {}, {}
+    for group in groups:
+        key = group[0].source_id
+        candidate = dict(id=key, bytes=group[-1].byte_end, sha256=key)
+        while True:
+            limit = 1024 if split_lead and not session.calls else cap
+            result = session.read(candidate, group, max_range=limit)
+            if result is None:
+                break
+            start, raw = result
+            if start != ends.get(key, 0):
+                raise RuntimeError("noncontiguous continuation")
+            ends[key] = start + len(raw)
+            if session.calls <= 4:
+                early[key] = ends[key]
+    expected = [g[0].source_id for g in groups if ends.get(g[0].source_id) == g[-1].byte_end]
+    if [r["id"] for r in session.opened] != expected:
+        raise RuntimeError("wrong whole-source receipts")
+    return early, ends, session.calls, session.spent
+
+
+def audit(banks, labels, *, ranges=False):
     directory, rows, positions, pointers, data, _ = _inventory(banks, "fixed")
     ids = [p.source_id for p in pointers]
     sizes = [p.byte_end for p in pointers]
@@ -94,11 +127,20 @@ def audit(banks, labels):
                         a < s.byte_end < b for j in target for s in table[j][:-1]
                         for a, b in label[ids[j]]))
                 groups = [units[1024][j] for j in plan]
-                for mode, chunks in (("whole", [[pointers[j]] for j in plan]),
-                                     ("old", [units[2048][j] for j in plan]),
-                                     ("serial", groups), ("breadth", groups)):
-                    early, ends, calls, spent = _read(paths, chunks, breadth=mode == "breadth")
-                    if mode != "breadth":
+                if ranges:
+                    modes = (("single", groups), ("double", groups), ("resume", groups), ("all", groups))
+                else:
+                    modes = (("whole", [[pointers[j]] for j in plan]),
+                             ("old", [units[2048][j] for j in plan]),
+                             ("serial", groups), ("breadth", groups))
+                for mode, chunks in modes:
+                    if ranges:
+                        early, ends, calls, spent = _ranges(
+                            paths, chunks, directory.bank_digest, cap={"single": 1024, "double": 2048}.get(mode),
+                            split_lead=mode == "resume")
+                    else:
+                        early, ends, calls, spent = _read(paths, chunks, breadth=mode == "breadth")
+                    if not ranges and mode != "breadth":
                         row[mode+"_needed"] = -1 if changed else _needed(chunks, label)
                     row[mode+"_calls"] = calls
                     row[mode+"_bytes"] = spent
