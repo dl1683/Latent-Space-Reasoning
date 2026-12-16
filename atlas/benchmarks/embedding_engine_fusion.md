@@ -185,3 +185,56 @@ which document fits next. Strict gained four and lost two vs Nominal.
 The replay reproduced the nominal receipts and all previous matched
 controls. The selected ranking rule and these caps have been examined
 on the same development questions. Independent transfer remains open.
+
+## Use the joint reader from a harness
+
+The opt-in [JointReader](joint_reader.py) accepts whole UTF-8 sources, one
+versioned pointer per source and trusted 4,096-dimensional 8B vectors keyed
+by source ID. Use the same encoder space for queries. Preserve the active
+pointer order for reproducibility. The builder verifies source bytes and
+constructs the heading graph, sign directory and packed refinement store.
+It does not retain the source bodies or full input vectors.
+
+```python
+from atlas.benchmarks.joint_reader import JointReader
+
+reader = JointReader(snapshot_id, pointers, bodies_by_id, vectors_by_id)
+# Optional. A host without search can omit proposals.
+proposals = engine.orient(
+    question, k=16, evidence_set=True, hybrid_bm25=True,
+    subqueries=[question], fusion_mode="bounded_rrf", diversify_cad21=False,
+).pointers
+plan = reader.plan(snapshot_id, query_vector, proposals, calls=8, max_bytes=4096)
+# Or plan and fetch in one call. No need to run plan first.
+pairs = reader.read(snapshot_id, query_vector, fetch, proposals)
+```
+
+The host supplies `fetch(snapshot_id, source_id, source_version, start, end)`
+and enforces the pinned snapshot and version. Return exactly the requested
+bytes. The reader verifies each digest before returning pointer/bytes pairs.
+Rebuild after changes. A mismatched proposal, duplicate source or failed
+verification raises an exception. The host owns any retries and their costs.
+This prototype covers one whole-source read per selected item. Documents
+larger than the available budget are skipped. Without proposals it uses the
+directory plan alone.
+
+### Direct reader replay
+
+On the same mixed bank, use the active pointers and map each source ID to
+its cached document vector. For each query call read with the cached query
+vector and a pinned in-memory slice callback. With the bounded proposals
+above and base_calls/base_bytes from embedding_engine_matched.csv, every
+question reproduced the strict coverage flag, call count and byte count in
+embedding_engine_costs.csv. Then use fixed caps of 8 calls and 4,096 bytes
+for both arms, independent of any prior plan or receipt. Count complete
+source sets with the same changed-target exclusion as replay.
+
+| Fixed caps | fit400 | sixth | MuSiQue | CoSQA | Total | Calls | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Directory alone | 312 | 66 | 53 | 154 | 585 | 5,645 | 2,007,333 |
+| With bounded proposals | 324 | 65 | 52 | 153 | 594 | 5,592 | 1,881,608 |
+
+The nine net gains come entirely from fit400, with one loss on each
+other panel. These totals use different budgets from the strict replay.
+They exclude search, encoding and index costs. No independent validation,
+answer quality or latency claim.

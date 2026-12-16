@@ -4,6 +4,17 @@ from itertools import zip_longest
 import numpy as np
 
 
+def expand(order, links):
+    """Protect four leads, then add up to two unambiguous heading destinations."""
+    votes = {}
+    for i in order[:4]:
+        start, end = links.indptr[i:i+2]
+        for j, weight in zip(links.indices[start:end], links.data[start:end], strict=True):
+            if j not in order[:4]:
+                votes[int(j)] = max(votes.get(j, 0.), float(weight))
+    return list(dict.fromkeys(order[:4]+sorted(votes, key=votes.get, reverse=True)[:2]+order[4:]))
+
+
 def _pack(order, weights, sizes, calls, budget):
     """Maximize additive rank utility under both caps. Earlier ranks win ties."""
     values = np.zeros((calls+1, budget+1), dtype=np.float64)

@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from atlas.benchmarks.embedding_engine_selection import expand
 from atlas.benchmarks.embedding_mentions import compile_mentions
 from atlas.benchmarks.portable_directory import _unit
 from atlas.benchmarks.verified_opens import OpenLedger
@@ -42,17 +43,6 @@ def _read(order, pointers, paths, calls, budget):
             raise RuntimeError("unverified read")
         opened.append(i)
     return opened, ledger.calls, ledger.bytes_read
-
-
-def expand(order, links):
-    """Protect four leads, then add up to two unambiguous heading destinations."""
-    votes = {}
-    for i in order[:4]:
-        start, end = links.indptr[i:i+2]
-        for j, weight in zip(links.indices[start:end], links.data[start:end], strict=True):
-            if j not in order[:4]:
-                votes[int(j)] = max(votes.get(j, 0.), float(weight))
-    return list(dict.fromkeys(order[:4]+sorted(votes, key=votes.get, reverse=True)[:2]+order[4:]))
 
 
 def replay(banks, questions, changed_bodies, *, matched=False, selection=False):
