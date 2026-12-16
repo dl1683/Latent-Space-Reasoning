@@ -763,8 +763,16 @@ class DonorCrossAttentionAdapter(nn.Module):
         if any(p.shape[0] not in (1, B) for p in parts):
             raise ValueError(f"memory batch sizes {[p.shape[0] for p in parts]} do not broadcast")
         x = torch.cat([p.expand(B, -1, -1) for p in parts], dim=1)
-        w = donor_attn.k_proj.weight
-        x = x.to(device=w.device, dtype=w.dtype)
+        proj = donor_attn.k_proj
+        w = proj.weight
+        # NF4 stores packed codes in weight. Casting activations to those
+        # bytes would silently sever the gradient to the writer and bridge.
+        dtype = w.dtype
+        if getattr(w, "quant_state", None) is not None:
+            dtype = getattr(proj, "compute_dtype", None)
+        if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+            raise ValueError("memory projection requires a floating compute dtype")
+        x = x.to(device=w.device, dtype=dtype)
         S, hd = x.shape[1], donor_attn.head_dim
         k = donor_attn.k_norm(donor_attn.k_proj(x).view(B, S, -1, hd)).transpose(1, 2)
         v = donor_attn.v_proj(x).view(B, S, -1, hd).transpose(1, 2)
@@ -822,7 +830,14 @@ class DonorCrossAttentionAdapter(nn.Module):
                 o = (torch.matmul(e.to(v.dtype).float(), v.float()) / denom).to(q.dtype)
         o = o * torch.tanh(self.gate).to(o.dtype).view(1, -1, 1, 1)
         o = o.transpose(1, 2).reshape(B, T, -1)
-        return F.linear(o, donor_attn.o_proj.weight)  # o_proj bias already added by the donor path
+        proj = donor_attn.o_proj
+        if getattr(proj.weight, "quant_state", None) is not None:
+            # Only the module knows how to decode packed weights. Qwen3
+            # uses bias-free o_proj. Never add the donor's bias twice.
+            if proj.bias is not None:
+                raise ValueError("packed memory output projection must be bias-free")
+            return proj(o)
+        return F.linear(o, proj.weight)  # o_proj bias already added by the donor path
 
 
 # --------------------------------------------------------------------------- joint attention

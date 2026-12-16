@@ -36,8 +36,18 @@ limits. Keep traces private because they contain opened bytes.
    the pooled union. Report positive and negative full-set changes,
    changed selections and irrelevant bytes separately by condition.
 
-If the free swap hurts and restoring the second input rescues the lost
-evidence, that is evidence for a content effect through this input.
+Following [review](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7753701624),
+`rescue` is clamped minus swapped full hits, conditional on the changed
+first-position cache. `residual` is clamped minus original full hits,
+holding the second input fixed. `rescue_over_off` on each matched row
+subtracts the corresponding slots-off rescue. Preserve negative changes.
+None measures the second-input effect under the original first-position
+cache. That would require injecting the free swap's second input alone.
+
+The [8B fit](native_nf4_fit.md) supervises the pooled ranking. Replacing
+the two private rows with v1+d and v2−d preserves their mean while
+potentially reversing the second ranking. Always qualify the pooled
+reader first. The intervention remains a diagnostic.
 The same recovery with slots off can reflect question processing alone.
 Neither observation establishes a better harness. Also compare a strong
 question plus verified text re-encoder, a fixed-position pause, matched

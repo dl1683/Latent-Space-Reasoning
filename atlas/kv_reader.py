@@ -739,6 +739,18 @@ class _EarlyStopEncode(Exception):
 class NativeKvReader:
     """Fast, thermal-safe local Pre-RoPE + Attention-Sink Native KV Reader for Qwen3 backbones."""
 
+    def _load_model(self):
+        """Offline subclasses changing weight representation must isolate their fingerprints."""
+        from transformers import AutoModelForCausalLM
+
+        return AutoModelForCausalLM.from_pretrained(
+            str(self.snapshot_path),
+            local_files_only=True,
+            dtype=self.dtype,
+            attn_implementation=register_masked_sdpa(),  # stock SDPA unless kv_mask() is active
+            device_map=self.device,
+        )
+
     def __init__(
         self,
         snapshot_path: str | Path,
@@ -747,7 +759,7 @@ class NativeKvReader:
         sink_prefix: str = SINK_PREFIX,
     ) -> None:
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoTokenizer
 
         self.snapshot_path = Path(snapshot_path)
         self.device = device
@@ -761,13 +773,7 @@ class NativeKvReader:
 
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(str(self.snapshot_path), local_files_only=True)
-            self.model = AutoModelForCausalLM.from_pretrained(
-                str(self.snapshot_path),
-                local_files_only=True,
-                dtype=self.dtype,
-                attn_implementation=register_masked_sdpa(),  # stock SDPA unless kv_mask() is active
-                device_map=device,
-            ).eval()
+            self.model = self._load_model().eval()
 
             eos_cfg = getattr(self.model.generation_config, "eos_token_id", None)
             stop_ids: list[int] = []

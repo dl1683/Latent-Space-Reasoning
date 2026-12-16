@@ -1,0 +1,184 @@
+"""One bounded paired optimizer step on public MuSiQue TRAIN. No model launcher."""
+from hashlib import file_digest, sha256
+import json
+from tempfile import TemporaryDirectory
+
+import torch
+from safetensors.torch import load_file, save_file
+
+from atlas.benchmarks.native_answer_loss import MatchedWorldFit, NativeWorldParameters
+from atlas.benchmarks.native_musique_navigation import TRAIN, _development_split, _separate_records, _source
+from atlas.benchmarks.native_shared_lead import build_bank
+from atlas.benchmarks.native_value_index import EvidencePlan
+from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt, read_ranked
+from atlas.gated_reader import GatedLatentReader
+
+
+INPUTS = "8e59616302a9558260a26c10e3c76b384fcf30b8aeb9dd4b0f901a4a7f014b2c"
+
+
+def _bank(path):
+    with path.open("rb") as f:
+        if file_digest(f, "sha256").hexdigest() != TRAIN:
+            raise ValueError("expected pinned MuSiQue TRAIN")
+        f.seek(0)
+        ordered = sorted(map(json.loads, f), key=lambda r: sha256(r["id"].encode()).digest())
+    fit, _ = _development_split(list(_separate_records(ordered[512:], ordered[:512])))
+    data, cases = {}, []
+    for index in (48, 118):
+        r = fit[index]
+        items = [_source(p, False) for p in r["paragraphs"]]
+        docs = {k: raw for k, raw, changed in items if not changed}
+        support = {p["idx"]: item[0] for p, item in zip(r["paragraphs"], items, strict=True)
+                   if p["is_supporting"]}
+        lead, target = [support[s["paragraph_support_idx"]] for s in r["question_decomposition"]]
+        if len(docs) != 20 or len(support) != 2 or lead == target or docs.keys() & data.keys():
+            raise ValueError("unexpected source inventory")
+        data.update(docs)
+        cases.append((r["question"], lead, target, sorted(docs.keys() - {lead, target})))
+    names = tuple(sorted(data))
+    pin = sha256(json.dumps([names, cases]).encode()).hexdigest()
+    if pin != INPUTS:
+        raise ValueError("training inventory changed")
+    return data, cases
+
+
+def training_inputs(path):
+    """Two shortest eligible two-hop inventories by 8B framed length, fixed before training."""
+    data, cases = _bank(path)
+    names = tuple(sorted(data))
+    labels = {}
+    with TemporaryDirectory() as folder:
+        _, _, paths, pointers = build_bank(data, folder)
+        for question, lead, target, negatives in cases:
+            ledger = OpenLedger(paths, 1, 4096)
+            ((_, passage),) = read_ranked(ledger, question, lambda _: (pointers[lead],))
+            labels[follow_prompt(question, passage)] = ([pointers[target]], [pointers[n] for n in negatives])
+    if len(labels) != 2:
+        raise ValueError("duplicate prompts")
+    plan = EvidencePlan(names, tuple(pointers[n] for n in names), labels, temperature=.07, weight=1.)
+    return tuple(data[n].decode() for n in names), plan, INPUTS
+
+
+def components(reader):
+    """A fresh private writer and independent transition-only control."""
+    gated = GatedLatentReader(reader.model, 1024, attach_layers=(8, 17, 26, 34)).eval()
+    with torch.no_grad():
+        for adapter in gated.adapters.values():
+            adapter.gate.fill_(.1)
+    seeds = reader.model.get_input_embeddings().weight[100:108].unsqueeze(0).float()
+    params = NativeWorldParameters(seeds, 1024).eval()
+    return MatchedWorldFit(reader, gated, params, lambda ps: torch.optim.AdamW(
+        ps, lr=1e-5, weight_decay=0., foreach=False))
+
+
+def _tensors(fit):
+    modules = {"writer": fit.params, "adapters": fit.gated.adapters, "control": fit.control}
+    return {prefix+"."+k: v for prefix, module in modules.items() for k, v in module.state_dict().items()}
+
+
+def step(fit, inputs, directory):
+    """Save private weights only, never donor tensors, documents or optimizer state."""
+    docs, plan, pin = inputs
+    directory.mkdir(exist_ok=False)
+    before = {k: t.clone() for k, t in _tensors(fit).items()}
+    result = fit.pointer_step(docs, plan, max_total_tokens=512, max_corpus_tokens=4096,
+                              max_grad_norm=1., replay_bytes=512*2**20)
+    tensors = _tensors(fit)
+    deltas = {k: float((t - before[k]).abs().max()) for k, t in tensors.items()}
+    if (result["questions"] != 2 or result["writes"] < 2
+            or not all(torch.isfinite(t).all() for t in tensors.values())
+            or not all(deltas[k] > 0 for k in ("writer.seeds", "writer.project.weight",
+                                               "writer.transition.weight", "control.weight"))
+            or not all(v > 0 for k, v in deltas.items() if k.endswith((".gate", ".bridge.weight")))):
+        raise RuntimeError("incomplete paired update")
+    path = directory / "fit.safetensors"
+    save_file(tensors, str(path))
+    saved = load_file(str(path))
+    if saved.keys() != tensors.keys() or any(not torch.equal(t, saved[k]) for k, t in tensors.items()):
+        raise RuntimeError("checkpoint mismatch")
+    with path.open("rb") as f:
+        digest = file_digest(f, "sha256").hexdigest()
+    receipt = dict(result=result, changes=deltas, inputs=pin, weights=digest)
+    (directory / "receipt.json").write_text(json.dumps(receipt, allow_nan=False), encoding="utf-8")
+    return receipt
+
+
+@torch.no_grad()
+def restore(fit, directory, *, expected_sha256):
+    """Use only a fresh private fit on the same donor. No optimizer resume."""
+    from safetensors.torch import load
+
+    if any(opt.state for opt, _ in fit._arms):
+        raise ValueError("expected fresh optimizer state")
+    receipt = json.loads((directory / "receipt.json").read_text(encoding="utf-8"))
+    blob = (directory / "fit.safetensors").read_bytes()
+    if (receipt["inputs"] != INPUTS or receipt["weights"] != expected_sha256
+            or sha256(blob).hexdigest() != expected_sha256):
+        raise ValueError("unexpected weights or training inputs")
+    tensors = _tensors(fit)
+    saved = load(blob)
+    if tensors.keys() != saved.keys() or any(
+            t.shape != saved[k].shape or t.dtype != saved[k].dtype or not torch.isfinite(saved[k]).all()
+            for k, t in tensors.items()):
+        raise ValueError("invalid fitted tensors")
+    for k, t in tensors.items():
+        t.copy_(saved[k])
+    if any(not torch.equal(t, saved[k]) for k, t in _tensors(fit).items()):
+        raise RuntimeError("failed to restore weights")
+
+
+def _read_views(rank, question, lead, paths):
+    """One ranking from the verified pooled lead. Repeat both opens for each diagnostic."""
+    results, row = {}, {}
+
+    def follow(prompt):
+        row.update(rank(prompt))
+        return row["pointers"]
+
+    for i, name in enumerate(("pooled", "first", "second")):
+        ledger = OpenLedger(paths, 2, 4096)
+        continuation = follow if not i else lambda _: row["feedback_step_rankings"][i-1]["pointers"]
+        opened = read_ranked(ledger, question, lambda _: (lead,), follow=continuation)
+        results[name] = (tuple(p.source_id for p, _ in opened), ledger.bytes_read)
+    return row, results
+
+
+def qualify(fit, path, before):
+    """In-sample wiring check on the two training cases. Never select a checkpoint here."""
+    from atlas.benchmarks.native_session import NativeSession
+
+    data, cases = _bank(path)
+    session = NativeSession(fit.reader, fit.gated, fit.params, max_total_tokens=512,
+                            slot_only_max_corpus_tokens=4096)
+    arms = (("matched", True, False, None), ("off", False, False, None),
+            ("trained_off", False, False, fit.control), ("pause", True, True, None),
+            ("off_pause", False, True, None))
+    rows = []
+    with TemporaryDirectory() as folder:
+        atlas, directory, paths, pointers = build_bank(data, folder)
+        try:
+            version = session.load_atlas(atlas, directory, data, enable_ranking=True)
+            for i, (question, lead, target, negatives) in enumerate(cases):
+                for arm, slots, pause, transition in arms:
+                    before()
+
+                    def rank(prompt):
+                        return session._rank(prompt, version=version, k=len(data), use_slots=slots,
+                                             pause=pause, trained_off=transition, details=True,
+                                             step_diagnostics=True)
+
+                    row, views = _read_views(rank, question, pointers[lead], paths)
+                    if set(row["pointers"]) != set(pointers.values()):
+                        raise RuntimeError("incomplete pooled ranking")
+                    scores = dict(zip(row["pointers"], row["pointer_scores"], strict=True))
+                    logits = torch.tensor([scores[pointers[k]] for k in [target, *negatives]]) / .07
+                    loss = torch.nn.functional.softplus(logits[1:].logsumexp(0) - logits[0])
+                    rows.append(dict(question=i, arm=arm, loss=float(loss), writes=row["writer_passes"],
+                                     hits={k: int(target in ids) for k, (ids, _) in views.items()},
+                                     bytes={k: n for k, (_, n) in views.items()},
+                                     rank=1 + [p.source_id for p in row["pointers"]
+                                               if p.source_id != lead].index(target)))
+        finally:
+            session.invalidate()
+    return rows

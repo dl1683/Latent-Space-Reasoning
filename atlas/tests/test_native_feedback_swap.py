@@ -79,6 +79,12 @@ def test_grade_counts_real_reads_and_both_directions(replay):
     output = compare(session, ("alpha", "beta"), **options)
     rows = grade(output, [{a}, {b}])
     assert [r["rescue"] for r in rows] == [1]*4
+    assert [r["residual"] for r in rows] == [0]*4
+    assert [r["rescue_over_off"] for r in rows[:2]] == [0, 0]
+    output["off"][0]["clamped"] = output["off"][0]["swapped"]
+    changed = grade(output, [{a}, {b}])
+    assert changed[0]["rescue_over_off"] == 1 and changed[2]["residual"] == -1
+    output["off"][0]["clamped"] = output["off"][0]["original"]
     assert [r["swapped"]["irrelevant_bytes"] for r in rows] == [5, 4, 5, 4]
     assert all(r["changed_selection"] and r["lost_to_swap"] for r in rows)
     assert [r["rescue"] for r in grade(output, [{b}, {a}])] == [-1]*4

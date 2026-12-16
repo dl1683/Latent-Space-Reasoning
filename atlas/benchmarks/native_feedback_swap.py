@@ -159,7 +159,10 @@ def grade(output, targets):
                                 calls=result[arm]["calls"], bytes=result[arm]["bytes"],
                                 irrelevant_bytes=sum(len(b) for p, b in reads if p not in required))
             row["rescue"] = row["clamped"]["full"] - row["swapped"]["full"]
+            row["residual"] = row["clamped"]["full"] - row["original"]["full"]
             row["changed_selection"] = choices["clamped"] != choices["swapped"]
             row["lost_to_swap"] = row["original"]["full"] - row["swapped"]["full"]
             rows.append(row)
+    for i in range(2):
+        rows[i]["rescue_over_off"] = rows[i]["rescue"] - rows[i+2]["rescue"]
     return rows
