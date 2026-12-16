@@ -8,44 +8,61 @@ from atlas.benchmarks.embedding_phrase_route import PhraseRoute
 from atlas.benchmarks.portable_corpus_basis import follow_pair
 from atlas.benchmarks.portable_directory_replay import _inventory
 from atlas.benchmarks.portable_pair_audit import orient
+from atlas.benchmarks.portable_pointers import Pointers, _extend, build
 from atlas.benchmarks.verified_opens import OpenLedger
 
 
-def expand(plan, sizes, links, *, pool=None, permutation=None, policy="pair", matched=False):
+def expand(plan, sizes, links, *, pool=None, permutation=None, policy="pair", matched=False,
+           anchors=None):
     """Extend a follow_pair plan with phrase pointers, then resume affordable reads."""
     if links.shape != (len(sizes), len(sizes)):
         raise ValueError("misaligned phrase index")
     if policy not in ("pair", "delayed", "lead"):
         raise ValueError("unknown expansion policy")
+    if anchors is not None and (policy != "delayed" or len(anchors) > 2
+                                or any(type(i) is not int or i not in (0, 1) for i in anchors)):
+        raise ValueError("expected at most two delayed anchor positions")
     keep = {"pair": 2, "delayed": 4, "lead": 1}[policy]
-    result = list(plan[:keep])
     budget = sum(sizes[i] for i in plan) if matched else 4096
     limit = len(plan) if matched else 8
-    remaining = budget - sum(sizes[i] for i in result)
-    for seed in plan[:1 if policy == "lead" else 2]:
-        if len(result) == limit:
-            break
+    seeds = (plan[:1 if policy == "lead" else 2] if anchors is None
+             else [plan[i] for i in anchors if i < len(plan)])
+
+    def neighbors(seed):
         start, end = links.indptr[seed:seed+2]
         ids = links.indices[start:end]
         for pos in np.argsort(-links.data[start:end], kind="stable"):
-            i = int(ids[pos] if permutation is None else permutation[ids[pos]])
-            if i in result or sizes[i] > remaining or (pool is not None and i not in pool):
-                continue
-            result.append(i)
-            remaining -= sizes[i]
-            if policy != "lead" or len(result) == min(4, limit):
-                break
-    for i in plan[keep:]:
-        if len(result) < limit and i not in result and sizes[i] <= remaining:
-            result.append(i)
-            remaining -= sizes[i]
-    return result
+            yield int(ids[pos] if permutation is None else permutation[ids[pos]])
+
+    return _extend(plan, sizes, neighbors, seeds, keep, budget, limit,
+                   lead=policy == "lead", pool=pool)
 
 
-def audit(banks):
+def _anchor_controls(plan, sizes, graph, pool):
+    def delayed(anchors, **kwargs):
+        return expand(plan, sizes, graph.links, policy="delayed", matched=True,
+                      anchors=anchors, **kwargs)
+
+    plans = dict(base=plan, first=delayed((0,)), second=delayed((1,)),
+                 aa=delayed((0, 0)), ab=delayed((0, 1)), ba=delayed((1, 0)),
+                 bb=delayed((1, 1)), inside=delayed((0, 1), pool=pool),
+                 shuffled=delayed((0, 1), permutation=graph.permutation))
+    cap = sum(sizes[i] for i in plan)
+    for selected in plans.values():
+        if (selected[:4] != plan[:4] or len(selected) > len(plan)
+                or len(set(selected)) != len(selected) or sum(sizes[i] for i in selected) > cap):
+            raise RuntimeError("changed prefix or exceeded original plan")
+    return plans
+
+
+def audit(banks, *, anchor_controls=False):
     directory, rows, positions, pointers, data, _ = _inventory(banks, "fixed")
     sizes = [p.byte_end for p in pointers]
     graph = PhraseRoute([data[p.source_id] for p in pointers])
+    if anchor_controls:
+        blob, pin = build(graph, bank_digest=directory.bank_digest,
+                          source_digests=[p.sha256 for p in pointers])
+        compact = Pointers(blob, digest=pin, bank_digest=directory.bank_digest, count=len(rows))
     results = []
     with TemporaryDirectory() as tmp:
         paths = {i: Path(tmp)/str(i) for i in range(len(rows))}
@@ -65,12 +82,17 @@ def audit(banks):
                 if len(calls) != min(128, len(rows)) or len(pool) != len(calls) or set(calls) != pool:
                     raise RuntimeError("wrong vector budget")
                 plan = follow_pair(directory, order, sizes, scores["partner_rank"])
-                plans = dict(base=plan, inside=expand(plan, sizes, graph.links, pool=pool),
-                             outside=expand(plan, sizes, graph.links),
-                             lead=expand(plan, sizes, graph.links, policy="lead"),
-                             delayed=expand(plan, sizes, graph.links, policy="delayed"),
-                             matched=expand(plan, sizes, graph.links, policy="delayed", matched=True),
-                             random=expand(plan, sizes, graph.links, permutation=graph.permutation))
+                if anchor_controls:
+                    plans = _anchor_controls(plan, sizes, graph, pool)
+                    if compact.extend(plan, sizes) != plans["ab"]:
+                        raise RuntimeError("packed pointers changed read order")
+                else:
+                    plans = dict(base=plan, inside=expand(plan, sizes, graph.links, pool=pool),
+                                 outside=expand(plan, sizes, graph.links),
+                                 lead=expand(plan, sizes, graph.links, policy="lead"),
+                                 delayed=expand(plan, sizes, graph.links, policy="delayed"),
+                                 matched=expand(plan, sizes, graph.links, policy="delayed", matched=True),
+                                 random=expand(plan, sizes, graph.links, permutation=graph.permutation))
                 target = {int(positions[offset+i]) for i in gold}
                 result = dict(panel=panel, ordinal=ordinal, supports=len(target),
                               lead_hit=int(plan[0] in target) if plan else 0,
@@ -80,7 +102,7 @@ def audit(banks):
                     for i in selected:
                         if ledger.open(i, 0, sizes[i], pointers[i].sha256) is None:
                             raise RuntimeError("unverified open")
-                    for count in (4, 8):
+                    for count in ((8,) if anchor_controls else (4, 8)):
                         key = name + str(count)
                         prefix = selected[:count]
                         result[key+"_full"] = int(target <= set(prefix))
@@ -92,7 +114,7 @@ def audit(banks):
     return results
 
 
-def switches(load, seeds=(None, 17, 43, 91)):
+def switches(load, seeds=(None, 17, 43, 91), *, anchor_controls=False):
     """Use cached document and question vectors. Rebuild the graph on every revision."""
     from atlas.benchmarks.embedding_switch import panel
 
@@ -105,7 +127,8 @@ def switches(load, seeds=(None, 17, 43, 91)):
             queries = np.stack([load(case[0], "q") for case in cases])
             targets = [{positions[a], positions[b]} for _, a, b, _, _ in cases]
             bank = list(data.values()), rows, None, queries, targets
-            for row, case in zip(audit({"switch": bank}), cases, strict=True):
+            rows = audit({"switch": bank}, anchor_controls=anchor_controls)
+            for row, case in zip(rows, cases, strict=True):
                 row.update(seed=str(seed), edited=int(edited), changed=int(case[-1]))
                 results.append(row)
     return results

@@ -340,6 +340,60 @@ anchor there. These are development comparisons on existing 8B vectors.
 They measure verified source coverage and do not establish a learned
 joint-state contribution or answer accuracy.
 
+### Portable phrase pointers and the second source
+
+Build once alongside the directory. Use the host's authenticated
+ordered manifest for source hashes and bank digest. Keep the artifact
+private because its positions reveal relationships. Renew both pins
+and rebuild on edits, withdrawals, authorization or order changes.
+
+```python
+from atlas.benchmarks.embedding_phrase_route import PhraseRoute
+from atlas.benchmarks.portable_pointers import build, Pointers
+
+blob, receipt = build(PhraseRoute(bodies), bank_digest=bank_digest,
+                      source_digests=ordered_sha256)
+# The harness pins receipt independently before loading.
+reader = Pointers(blob, digest=receipt, bank_digest=bank_digest, count=len(sizes))
+proposal = reader.extend(plan, sizes)
+```
+
+Here plan is the original unrestricted follow_pair plan. Pass positive
+source lengths in bank order. Only the last two lines are needed for
+expansion. The reader in portable_pointers.py runs standalone with the
+Python standard library. It returns proposed integer positions. The
+host still verifies the current source version and bytes for every read.
+The 44-byte header pins the bank and count. Each row stores 32 ordered
+positions, padded with the count, using 16 bits each through 65,535
+sources and 32 bits beyond. The 6,094-source file takes 390,060 bytes,
+additional to the vector bank, manifest and sign directory. No phrase
+weights, raw text or model are required by this step.
+
+Run audit(banks, anchor_controls=True) and switches(load, anchor_controls=True)
+in portable_pointer_expansion. Both check exact packed versus graph read
+order for the matched delayed policy. All 1,328 rows agreed. Controls
+preserve the first four positions and cap both calls and bytes at each
+original plan's actual costs. A means follow the first source and B
+the second. Repeating an anchor tries its next eligible destination.
+
+| [Prose](portable_pointer_prose_anchors.csv) | No expansion | A | B | AA | AB | BA | BB | AB in pool | AB shuffled |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Complete by eight /560 | 457 | 469 | 464 | 466 | 482 | 478 | 467 | 472 | 444 |
+| Last 160 | 120 | 126 | 123 | 123 | 130 | 128 | 121 | 123 | 117 |
+| Three or four required /103 | 46 | 53 | 57 | 53 | 68 | 66 | 60 | 59 | 45 |
+| Wrong lead /43 | 24 | 25 | 23 | 25 | 24 | 23 | 23 | 25 | 20 |
+
+AB gained 20 and lost four versus AA, including 17 gains and two losses
+on longer questions. Only four AB completions were missed by both AA
+and BB, all on longer questions. AB used 4,069 calls and 1,567,086 bytes
+versus 4,090 and 1,570,067 for AA. These are shared upper bounds per
+case. Actual costs can differ. On [synthetic edits](portable_pointer_switch_anchors.csv)
+AA completed 648/768 individual rows versus 634 for AB. Both revisions
+completed on 200/256 changed assignment pairs for AA and 201 for AB.
+The advantage depends on the corpus. These controls isolate which
+already-selected source supplies a pointer. They do not test how the
+second source was selected or establish a learned joint representation.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original
