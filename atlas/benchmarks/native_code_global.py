@@ -174,12 +174,16 @@ def evaluate(panel, scores, *, facets=None):
                            bytes=sum(y-x for _, x, y in trace))
                 if facets is not None:
                     row["files_hit"] = len(pooled.get(arm, {trace[0][0]}) & {caller, definition})
+                    row["layout_files_hit"] = sum(owner[k] == owner[trace[0][0]]
+                                                  for k in (caller, definition))
                 results.append(row)
     return results
 
 
-def run(tokenizer, model, *, before, compare_groups=False):
+def run(tokenizer, model, *, before, compare_groups=False, pair_report=None):
     """Only inside an admitted 8B runtime with the host's per-forward watchdog."""
+    if pair_report is not None and (not compare_groups or not callable(pair_report)):
+        raise ValueError("pair diagnostics require group comparison and a report callback")
     panel = prepare(tokenizer)
     language = checked_language(model, tokenizer, before, .001)
     calls = 0
@@ -206,4 +210,8 @@ def run(tokenizer, model, *, before, compare_groups=False):
              for batch in batches(panel)]
     if calls != 155:
         raise RuntimeError("unexpected forward count")
-    return evaluate(panel, scores, facets=facets), audit
+    results = evaluate(panel, scores, facets=facets)
+    if pair_report is not None:
+        from atlas.benchmarks.native_code_pair_route import replay
+        pair_report(*replay(panel, facets=facets))
+    return results, audit

@@ -159,3 +159,46 @@ forwards. The original direct span arms stay unchanged. The optional
 path reproduced all 68 full-query lexical control comparisons when both
 table inputs were populated with the lexical features above (17 queries,
 two scopes and two copies). Live hidden-state results remain pending.
+
+## Propose two connected spans before reading
+
+The [pair comparison](native_code_pair_route.py) uses the original
+70-file panel. Run `replay(prepare(tokenizer))`. Index every directed
+cross-file span pair sharing a call and definition spelling. Keep all
+ambiguous destinations. The 635 distinct pairs all fit two reads and
+2,048 bytes. After freezing the rankings, grading confirmed that every
+task has at least one valid pair. Only the first pair is opened and
+verified. Later ranks measure opportunity for a harness with a reranker.
+
+Use the preceding lexical features. First and second score just the
+caller or definition respectively. Sum adds both scores. Joint sums
+the per-feature maxima, counting shared evidence once. Divide by the
+square root of distinct 4-grams in the scored span or span union,
+floored at one. Context was added after the first comparison. It
+prioritizes the normalized maximum-pooled score over both entire files,
+then uses Sum within ties. Final ties follow ordered span indices.
+
+| [Full questions](native_code_pair_route.csv) | Verified pairs /17 | In top 4 | In top 16 | In top 64 | Verified bytes |
+|---|---:|---:|---:|---:|---:|
+| First | 3 | 4 | 6 | 10 | 28,487 |
+| Second | 3 | 6 | 8 | 13 | 28,087 |
+| Sum | 4 | 6 | 9 | 14 | 25,636 |
+| Joint | 3 | 7 | 7 | 12 | 26,252 |
+| Context | 3 | 3 | 5 | 10 | 25,439 |
+
+With short questions Sum still verified four pairs and placed 11 in
+the first 16. Rotated short questions verified zero across all arms.
+No policy exceeded the previous four verified pairs. The small familiar
+panel and the exploratory comparisons limit interpretation.
+
+Following the [review](https://github.com/dl1683/Latent-Space-Reasoning/issues/7#issuecomment-7759683423),
+the original layout remains fixed for the planned 8B run. With group
+comparison enabled, files_hit counts relevant files in the actual
+proposal scope and layout_files_hit counts them in the first span's
+encoding group. Neither implies a verified endpoint. An optional
+`pair_report(edge_count, rows)` callback enables separate two-read
+diagnostics on the retained joint and isolated query-token scores.
+Those scores use no lexical length normalization. The callback receives
+metrics only. This adds read ledgers and no model passes. A pair score
+computed before either read cannot demonstrate branch-conditioned
+reasoning.
