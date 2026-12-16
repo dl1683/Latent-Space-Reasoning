@@ -694,6 +694,76 @@ outside-pool cases. Even perfect selection here leaves 51 of 78 failures.
 This bound is specific to the protected prefix, candidate edges, tail
 order and budgets. It does not bound a reader that changes those choices.
 
+### Can joint embeddings add missing destinations at equal storage?
+
+Call `portable_pointer_expansion.audit(banks, neighbors=True)` with the
+same ordered development banks. [The compiler](portable_neighbors.py)
+centers normalized 8B source embeddings across all 6,094 sources and
+renormalizes. Dense picks the 32 closest other sources by cosine. Joint
+adds the unit direction of the phrase-weighted sum of outgoing neighbors
+to each centered unit vector and renormalizes before finding neighbors.
+Shuffled moves those messages between sources with seed 27. Mixed tables
+alternate phrase and vector lists, phrase first, skipping duplicates.
+The exact all-pairs build scores 128 rows at a time and scales quadratically.
+Each arm serves only one 390,060-byte pointer table (44-byte header and
+32 two-byte slots per source) alongside the same directory and vector
+bank. No extra vector gathers or question-dependent graph construction.
+
+As above, freeze the first four reads and match actual per-question costs.
+Available means the original follow_pair list and both anchor neighborhoods
+jointly contain every required source. Reachable also requires a feasible
+choice of pointers under the branch, tail and budget rules. Both columns
+use labels in hindsight. Complete counts actual verified plans.
+
+| [560 questions](portable_neighbors.csv) | Available | Reachable | Complete | Complete outside pool /31 |
+|---|---:|---:|---:|---:|
+| Phrase | 535 | 509 | 482 | 12 |
+| Dense | 521 | 496 | 450 | 2 |
+| Joint | 531 | 501 | 464 | 8 |
+| Shuffled | 473 | 461 | 434 | 0 |
+| Mixed dense | 540 | 510 | 482 | 12 |
+| Mixed joint | 543 | 512 | 481 | 12 |
+| Mixed shuffled | 531 | 507 | 471 | 9 |
+
+Joint alone gains 17 and loses three against dense alone. Mixed joint
+adds three reachable cases over phrase without losing any (zero-based
+fit400 #211, mu80 #1 and #69). Mixed dense misses all three and adds
+one different case. The reader converts none of the three and loses one
+previously complete case. Keep the existing default.
+
+Pass CSV dictionary readers for this replay and [the prefix cost
+audit](portable_incoming.csv) to `diagnose(results, costs, "mix_joint")`.
+Of 79 mixed joint misses, 36 cannot fit the required whole sources after
+four protected reads even with unrestricted destinations. Of the remaining
+43, twelve lack a required candidate. All 31 others admit a legal plan.
+Reordering or relaxing the one-per-anchor rule alone cannot address the
+first 48. These are source coverage counts on reused development data.
+
+#### Change the anchors independently of the index
+
+Following [the reviewer's suggestion](https://github.com/dl1683/Latent-Space-Reasoning/issues/7#issuecomment-7758284705),
+keep the four protected reads and original per-question caps. Seed switch
+is the union of the deterministic plans from all twelve ordered pairs
+of distinct protected sources. Seed bound also grants any affordable
+pointer choice or abstention on each branch. For this latter bound the
+six unordered pairs suffice because reversing two feasible choices
+preserves their cost, covered set and remaining tail. Both measures
+use hindsight and neither is a deployed reader.
+
+| Index | Fixed complete | Seed switch | Fixed reachable | Seed bound |
+|---|---:|---:|---:|---:|
+| Phrase | 482 | 492 | 509 | 517 |
+| Mixed dense | 482 | 493 | 510 | 517 |
+| Mixed joint | 481 | 492 | 512 | 519 |
+
+Among the 59 phrase failures with a correct lead, changing seeds raises
+phrase reachability from 25 to 29. Among the other 19, it rises from
+two to six. Deterministic seed switching covers five failures in each
+group. Of the three added mixed joint opportunities, fit400 #211 is
+already reachable by changing phrase anchors. Only mu80 #1 and #69
+remain unique to mixed joint against both other seed bounds. The
+strongest immediate test is selecting useful seeds without labels.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original

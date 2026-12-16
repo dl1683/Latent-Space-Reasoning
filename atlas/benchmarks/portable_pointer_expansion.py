@@ -55,15 +55,17 @@ def _anchor_controls(plan, sizes, graph, pool):
     return plans
 
 
-def audit(banks, *, anchor_controls=False, competition=False):
+def audit(banks, *, anchor_controls=False, competition=False, neighbors=False):
     directory, rows, positions, pointers, data, _ = _inventory(banks, "fixed")
     sizes = [p.byte_end for p in pointers]
     graph = PhraseRoute([data[p.source_id] for p in pointers])
-    if competition:
-        if anchor_controls:
+    if competition or neighbors:
+        if anchor_controls or (competition and neighbors):
             raise ValueError("choose one replay")
         from atlas.benchmarks.portable_competition import ceiling, compile_controls, propose
-        controls = compile_controls(graph, rows, directory, pointers)
+        from atlas.benchmarks.portable_neighbors import compile_neighbors, seed_bounds
+        compiler = compile_neighbors if neighbors else compile_controls
+        controls = compiler(graph, rows, directory, pointers)
     if anchor_controls:
         blob, pin = build(graph, bank_digest=directory.bank_digest,
                           source_digests=[p.sha256 for p in pointers])
@@ -87,7 +89,7 @@ def audit(banks, *, anchor_controls=False, competition=False):
                 if len(calls) != min(128, len(rows)) or len(pool) != len(calls) or set(calls) != pool:
                     raise RuntimeError("wrong vector budget")
                 plan = follow_pair(directory, order, sizes, scores["partner_rank"])
-                if competition:
+                if competition or neighbors:
                     plans = propose(plan, sizes, controls)
                 elif anchor_controls:
                     plans = _anchor_controls(plan, sizes, graph, pool)
@@ -107,6 +109,16 @@ def audit(banks, *, anchor_controls=False, competition=False):
                 if competition:
                     result["reachable"] = int(ceiling(plan, sizes, controls["raw"], plans["base"], target))
                     result["changed"] = int(plans["base"] != plans["joint"])
+                if neighbors:
+                    for name, table in controls.items():
+                        result[name+"_reachable"] = int(ceiling(plan, sizes, table, plans["base"], target))
+                        result[name+"_changed"] = int(plans["base"] != plans[name])
+                        result[name+"_available"] = int(target.issubset(
+                            set(plan).union(*(table.neighbors(i) for i in plan[:2]))))
+                        if name in ("raw", "mix_dense", "mix_joint"):
+                            switch, bound = seed_bounds(plan, sizes, table, plans["base"], target)
+                            result[name+"_seed_switch"] = switch
+                            result[name+"_seed_bound"] = bound
                 for name, selected in plans.items():
                     ledger = OpenLedger(paths, 8, 4096)
                     for i in selected:

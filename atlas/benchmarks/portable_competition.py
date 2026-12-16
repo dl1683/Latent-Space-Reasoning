@@ -57,7 +57,7 @@ def propose(plan, sizes, controls):
     return plans
 
 
-def ceiling(plan, sizes, table, base, target):
+def ceiling(plan, sizes, table, base, target, *, seeds=None):
     """Hindsight upper bound for any reordering, allowing either anchor to abstain."""
     budget = sum(sizes[i] for i in base)
     prefix = plan[:4]
@@ -65,17 +65,20 @@ def ceiling(plan, sizes, table, base, target):
         return True
     if len(base) <= 4:
         return False
-    branches = [[None, *(i for i in table.neighbors(a) if i not in prefix)] for a in plan[:2]]
+    seeds = plan[:2] if seeds is None else seeds
+    if len(set(seeds)) != 2 or len(seeds) != 2 or not set(seeds).issubset(prefix):
+        raise ValueError("expected two distinct protected sources")
+    branches = [[None, *(i for i in table.neighbors(a) if i not in prefix)] for a in seeds]
     if not target.issubset(set(plan).union(*branches)):
         return False
     for x in branches[0]:
         for y in branches[1]:
-            choices = dict(zip(plan[:2], (x, y)))
+            choices = dict(zip(seeds, (x, y)))
 
             def selected(i):
                 return () if choices[i] is None else (choices[i],)
 
-            result = _extend(plan, sizes, selected, plan[:2], 4, budget, len(base))
+            result = _extend(plan, sizes, selected, seeds, 4, budget, len(base))
             if target.issubset(result):
                 return True
     return False
