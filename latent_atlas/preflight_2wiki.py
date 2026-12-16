@@ -8,6 +8,7 @@ import json
 import random
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,9 @@ def main() -> None:
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--model-id", default="Qwen/Qwen3-8B")
     parser.add_argument("--model-path", type=Path)
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--num-threads", type=int, default=12)
+    parser.add_argument("--cpu-cooldown-seconds", type=float, default=3.0)
     parser.add_argument(
         "--load-in-4bit", action=argparse.BooleanOptionalAction, default=True
     )
@@ -87,11 +91,22 @@ def main() -> None:
     args = parser.parse_args()
 
     model_path = str(args.model_path) if args.model_path else args.model_id
+    psutil = None
+    if args.device == "cpu":
+        if args.num_threads < 1 or args.cpu_cooldown_seconds < 0:
+            parser.error("CPU threads must be positive and cooldown must be nonnegative")
+        torch.set_num_threads(args.num_threads)
+        try:
+            import psutil as psutil_module
+
+            psutil = psutil_module
+        except ImportError:
+            pass
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, use_fast=True)
     model_kwargs = {
         "dtype": torch.bfloat16,
         "local_files_only": True,
-        "device_map": "cuda:0",
+        "device_map": {"": "cpu"} if args.device == "cpu" else "cuda:0",
     }
     if args.load_in_4bit:
         from transformers import BitsAndBytesConfig
@@ -136,18 +151,38 @@ def main() -> None:
         "exact_set": 0,
     }
     gpu_bursts = []
+    cpu_inference_seconds = []
     with args.output.open("w", encoding="utf-8") as output:
         for ordinal, (row, sources, support, input_ids) in enumerate(selected):
             device = model.get_input_embeddings().weight.device
             input_ids = input_ids.to(device)
-            with GpuThermalGuard(
-                gpu_index=resolve_nvidia_smi_index(0),
-                max_temp_c=float(args.max_temperature_c),
-                soft_temp_c=67.0,
-                resume_temp_c=float(args.resume_temperature_c),
-                max_burst_seconds=args.max_gpu_burst_seconds,
-                require_ac=True,
-            ) as gpu_guard:
+            inference_started = time.perf_counter()
+            if args.device == "cuda":
+                with GpuThermalGuard(
+                    gpu_index=resolve_nvidia_smi_index(0),
+                    max_temp_c=float(args.max_temperature_c),
+                    soft_temp_c=67.0,
+                    resume_temp_c=float(args.resume_temperature_c),
+                    max_burst_seconds=args.max_gpu_burst_seconds,
+                    require_ac=True,
+                ) as gpu_guard:
+                    with torch.inference_mode():
+                        generated = model.generate(
+                            input_ids=input_ids,
+                            attention_mask=torch.ones_like(input_ids),
+                            max_new_tokens=args.max_new_tokens,
+                            do_sample=False,
+                            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                            eos_token_id=tokenizer.eos_token_id,
+                        )
+                    torch.cuda.synchronize(device)
+                    gpu_guard.pace(
+                        soft_temp_c=67.0, sleep_s=2.0, max_wait_s=120.0
+                    )
+                    gpu_metrics = gpu_guard.burst_summary()
+                    gpu_bursts.append(gpu_metrics)
+                cpu_metrics = None
+            else:
                 with torch.inference_mode():
                     generated = model.generate(
                         input_ids=input_ids,
@@ -157,12 +192,23 @@ def main() -> None:
                         pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
                         eos_token_id=tokenizer.eos_token_id,
                     )
-                torch.cuda.synchronize(device)
-                gpu_guard.pace(
-                    soft_temp_c=67.0, sleep_s=2.0, max_wait_s=120.0
-                )
-                gpu_metrics = gpu_guard.burst_summary()
-                gpu_bursts.append(gpu_metrics)
+                inference_seconds = time.perf_counter() - inference_started
+                cpu_inference_seconds.append(inference_seconds)
+                cpu_metrics = {
+                    "threads": args.num_threads,
+                    "inference_seconds": round(inference_seconds, 3),
+                    "rss_gib": (
+                        round(psutil.Process().memory_info().rss / 2**30, 3)
+                        if psutil is not None
+                        else None
+                    ),
+                    "free_ram_gib": (
+                        round(psutil.virtual_memory().available / 2**30, 3)
+                        if psutil is not None
+                        else None
+                    ),
+                }
+                gpu_metrics = None
             continuation = generated[0, input_ids.shape[1] :]
             answer = tokenizer.decode(continuation, skip_special_tokens=True).strip()
             ids = []
@@ -196,6 +242,8 @@ def main() -> None:
                         "load_in_4bit": args.load_in_4bit,
                         "dataset_sha256": dataset_sha256,
                         "max_new_tokens": args.max_new_tokens,
+                        "device": args.device,
+                        "cpu": cpu_metrics,
                         "gpu_guard": gpu_metrics,
                         "row_id": row["id"],
                         "question": row["question"],
@@ -215,6 +263,8 @@ def main() -> None:
             )
             if (ordinal + 1) % 8 == 0 or ordinal + 1 == len(selected):
                 print(f"completed={ordinal + 1}/{len(selected)}", flush=True)
+            if args.device == "cpu" and args.cpu_cooldown_seconds:
+                time.sleep(args.cpu_cooldown_seconds)
 
     count = len(selected)
     print(
@@ -225,6 +275,13 @@ def main() -> None:
                 "load_in_4bit": args.load_in_4bit,
                 "dataset_sha256": dataset_sha256,
                 "max_new_tokens": args.max_new_tokens,
+                "device": args.device,
+                "num_threads": args.num_threads if args.device == "cpu" else None,
+                "mean_cpu_inference_seconds": (
+                    sum(cpu_inference_seconds) / len(cpu_inference_seconds)
+                    if cpu_inference_seconds
+                    else None
+                ),
                 "gpu_bursts": gpu_bursts,
                 "model_path": model_path,
                 "rows": count,

@@ -111,6 +111,7 @@ python -m latent_atlas.preflight_2wiki `
   --data <validation.parquet> `
   --model-id Qwen/Qwen3-8B `
   --model-path <local-qwen3-8b-checkpoint> `
+  --device cpu --num-threads 12 --cpu-cooldown-seconds 3 `
   --n 64 --seed 20261201 --max-prompt-tokens 8192 `
   --max-new-tokens 16 --top-k 5 `
   --output <run-dir>/fulltext_8b.jsonl
