@@ -1409,25 +1409,7 @@ class OrientServer:
                             "description": "Optional distinct sub-queries or aspects of the question (up to 6).",
                         }
                     lane_desc = "" if getattr(self.backend, "fusion_mode", "rrf") in ("tail_lift", "bounded_rrf") else "lane, "
-                    if self.output_style == "pointers_only":
-                        returns_desc = "Returns top-k ranked pointers (source_id, exact line/byte spans, sha256) and snapshot metadata."
-                    elif self.output_style == "free_form":
-                        returns_desc = (
-                            "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
-                            f"indexed line extents, siblings, {lane_desc}terms each adds beyond earlier pointers, "
-                            "obs/edited_lines when edited), "
-                            "safe-source query-term counts, bridge terms that also occur "
-                            "in unreturned sources, score-tail facts, and a brief factual summary."
-                        )
-                    else:
-                        returns_desc = (
-                            "Returns top-k ranked pointers (source_id, exact line/byte spans, matched terms, merged hot bands, "
-                            f"indexed line extents, siblings, {lane_desc}terms each adds beyond earlier pointers, "
-                            "obs/edited_lines when edited), "
-                            "safe-source query-term counts, bridge terms that also occur "
-                            "in unreturned sources, and score-tail facts."
-                        )
-                    custody_desc = ""
+                    custody_desc, spans, line_note = "", "exact line/byte spans", ""
                     if head_state is not None:
                         top_dirs = ", ".join(folder for folder, _ in head_state._top_safe_folders[:6]) or "corpus root"
                         custody_desc = (
@@ -1435,11 +1417,39 @@ class OrientServer:
                             f"{int(head_state.public_n_units)} spans; epoch {int(head_state.epoch_id)}."
                             f"v{int(head_state.data_version)}; zero live disk reads)"
                         )
+                        # Only PUBLIC derived containers may shape the text (a private one never leaks its kind).
+                        if any(safe and (head_state.source_obs.get(name) or {}).get("kind") == "derived"
+                               for name, safe in zip(head_state._src_names, head_state._src_safe_mask)):
+                            spans = ("exact line/byte spans for raw files, page/paragraph locators with "
+                                     "UTF-8 spans for PDF/DOCX")
+                            if self.output_style != "pointers_only":
+                                line_note = " Hot bands, indexed line extents and edited_lines apply to raw files only."
+                    if self.output_style == "pointers_only":
+                        returns_desc = f"Returns top-k ranked pointers (source_id, {spans}, sha256) and snapshot metadata."
+                    elif self.output_style == "free_form":
+                        returns_desc = (
+                            f"Returns top-k ranked pointers (source_id, {spans}, matched terms, merged hot bands, "
+                            f"indexed line extents, siblings, {lane_desc}terms each adds beyond earlier pointers, "
+                            "obs/edited_lines when edited), "
+                            "safe-source query-term counts, bridge terms that also occur "
+                            "in unreturned sources, score-tail facts, and a brief factual summary."
+                        )
+                    else:
+                        returns_desc = (
+                            f"Returns top-k ranked pointers (source_id, {spans}, matched terms, merged hot bands, "
+                            f"indexed line extents, siblings, {lane_desc}terms each adds beyond earlier pointers, "
+                            "obs/edited_lines when edited), "
+                            "safe-source query-term counts, bridge terms that also occur "
+                            "in unreturned sources, and score-tail facts."
+                        )
+                    returns_desc += line_note
                     # Arm-neutral: the same factual text for every built-in retrieval configuration.
                     desc = (
-                        f"Ranked span search over a pre-built local latent snapshot of this corpus"
-                        f"{custody_desc}. {returns_desc} Contains no raw file text; non-exhaustive (top-k only); "
-                        "does not reflect unsaved disk edits."
+                        f"Corpus map: ranked span search over a pre-built local latent snapshot of this corpus"
+                        f"{custody_desc}. Query it before broad directory listings or recursive greps: one compact "
+                        f"call returns ranked candidate files and spans. {returns_desc} "
+                        "Returns pointers, not raw file text; non-exhaustive (top-k only) and does not reflect "
+                        "unsaved disk edits, so verify exact text directly in the source files."
                     )
                     result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema,
                                          "annotations": dict(TOOL_ANNOTATIONS)}]}

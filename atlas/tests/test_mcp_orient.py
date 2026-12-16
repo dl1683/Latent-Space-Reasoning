@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest import mock
 
 from atlas import Atlas, AtlasSnapshot, HashingEncoder, __main__ as atlas_main
@@ -3354,7 +3355,17 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
         desc = listed["description"]
         self.assertIn("3 files", desc)
         self.assertIn("zero live disk reads", desc)
-        for forbidden in ("offset=", "never full-Read", "call atlas_orient", "check unlisted", "In Claude Code", "Preserve pointer"):
+        # Affordance: corpus scale + "before broad listings/greps" lead, caveats preserved, arm/harness-neutral.
+        for needed in ("before broad directory listings or recursive greps", "non-exhaustive (top-k only)",
+                       "does not reflect unsaved disk edits", "merged hot bands", "query-term counts"):
+            self.assertIn(needed, desc)
+        self.assertTrue(desc.endswith("verify exact text directly in the source files."))
+        self.assertIn("one compact call returns ranked candidate files and spans.", desc)  # factual, not a promise
+        self.assertIn("(source_id, exact line/byte spans, matched terms", desc)
+        for overclaim in ("pinpoints", "the relevant files", "PDF/DOCX", "locator", "UTF-8", "raw files"):  # raw-only
+            self.assertNotIn(overclaim, desc)
+        for forbidden in ("offset=", "never full-Read", "call atlas_orient", "check unlisted", "In Claude Code",
+                          "Preserve pointer", "Claude", "Codex", "rg ", "Read("):
             self.assertNotIn(forbidden, desc)
         self.assertEqual(sorted(listed["inputSchema"]["properties"]), ["follow_id", "k", "opened", "query", "subqueries"])
         sub_schema = listed["inputSchema"]["properties"]["subqueries"]
@@ -3406,6 +3417,50 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
         self.assertNotIn("orientation_text", _bl(out_po))
         self.assertNotIn("subqueries_applied", _bl(out_po))
         self.assertEqual(set(_bl(out_po)), {"pointers", "snapshot"})
+
+    def test_lean_mcp_span_wording_follows_public_derived_containers_only(self) -> None:
+        """Raw line/byte wording always; PDF/DOCX locator/UTF-8 wording ONLY when a PUBLIC derived container is
+        served. A private (credential-path) container never shapes tools/list, so its kind cannot leak."""
+        def docx(text: str) -> bytes:
+            xml = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                   f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>").encode()
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("word/document.xml", xml)
+            return buf.getvalue()
+
+        raw = [("notes/a.md", b"Quarterly revenue notes for the public team.\n"),
+               ("notes/b.md", b"Onboarding schedule and storage tiers.\n")]
+        secret = "private_sk-live/vault.docx"
+        enc = HashingEncoder(dim=64)
+
+        def listed(extra: list[tuple[str, bytes]]):  # yields (output_style, description)
+            atlas = Atlas(AtlasSnapshot.build_from_sources([*raw, *extra], enc, include_containers=True), enc)
+            for style in ("compact_facts", "free_form", "pointers_only"):
+                srv = OrientServer(atlas, lean_mcp=True, output_style=style)
+                desc = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]
+                state = atlas.head().payload  # premise: every container is indexed as `derived`, custody as named
+                kinds = {n: (state.source_obs.get(n) or {}).get("kind") for n in state._src_names}
+                safe = dict(zip(state._src_names, map(bool, state._src_safe_mask)))
+                self.assertEqual({n for n, k in kinds.items() if k == "derived"}, {n for n, _ in extra})
+                self.assertEqual({n: safe[n] for n, _ in extra}, {n: n != secret for n, _ in extra})
+                yield style, desc["description"]
+
+        for style, desc in listed([(secret, docx("Confidential revenue paragraph for the vault."))]):
+            with self.subTest(private=style):
+                self.assertIn("2 files", desc)  # the private container is withheld from custody counts too
+                self.assertIn("exact line/byte spans", desc)
+                for leak in ("PDF/DOCX", "locator", "UTF-8", "raw files", "sk-live", "vault", "private_"):
+                    self.assertNotIn(leak, desc)
+        for style, desc in listed([("reports/memo.docx", docx("Public revenue paragraph in the memo."))]):
+            with self.subTest(public=style):
+                self.assertIn("3 files", desc)
+                self.assertIn("exact line/byte spans for raw files, page/paragraph locators with UTF-8 spans for "
+                              "PDF/DOCX", desc)
+                self.assertIn("one compact call returns ranked candidate files and spans.", desc)
+                self.assertNotIn("pinpoints", desc)
+                self.assertEqual("Hot bands, indexed line extents and edited_lines apply to raw files only." in desc,
+                                 style != "pointers_only")  # line-only fields never claimed for derived pointers
 
     def test_v3c_hot_bands_never_merge_supplemental_across_primary(self) -> None:
         atlas = self._hot_atlas(["cobalt", "quartz", "granite"], decoys=4)
