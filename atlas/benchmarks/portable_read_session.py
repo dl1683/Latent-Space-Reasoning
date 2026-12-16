@@ -5,10 +5,17 @@ from hashlib import sha256
 class ReadSession:
     """Use a trusted manifest and a host range callback locked to the active snapshot."""
 
-    def __init__(self, snapshot, fetch, *, calls=8, max_bytes=4096):
+    def __init__(self, snapshot, fetch, *, calls=8, max_bytes=4096, core_pin=None):
         if (not isinstance(snapshot, str) or not snapshot or not callable(fetch)
                 or type(calls) is not int or calls < 0 or type(max_bytes) is not int or max_bytes < 0):
             raise ValueError("invalid read session")
+        # The host must bind the portable snapshot and source-ID namespace to
+        # this exact core generation before any reads. Never relabel old receipts.
+        if core_pin is not None and (
+                not isinstance(core_pin, tuple) or len(core_pin) != 2
+                or any(type(v) is not int or v < 0 for v in core_pin) or calls > 16):
+            raise ValueError("invalid core generation or receipt limit")
+        self._core_pin, self._core_receipts = core_pin, []
         self._snapshot, self._fetch = snapshot, fetch
         self._limit, self._budget = calls, max_bytes
         self._manifest, self._parts, self._completed = {}, {}, []
@@ -18,6 +25,19 @@ class ReadSession:
     def opened(self):
         """Whole-source receipts in completion order, ready for portable_remaining.Reader."""
         return [dict(r) for r in self._completed]
+
+    @property
+    def core_opened(self):
+        """Verified range receipts in read order for core Atlas.orient(opened=...).
+
+        Requires an explicitly host-bound core_pin=(epoch_id, data_version).
+        A successful range may be followed immediately by its zero-based index;
+        unlike opened, this does not require reading an entire source.
+        The host must use the core snapshot's exact source IDs and partition.
+        """
+        if self._core_pin is None:
+            raise ValueError("core generation was not bound at session creation")
+        return [dict(r, chunk_sha256s=list(r["chunk_sha256s"])) for r in self._core_receipts]
 
     def read(self, candidate, spans, *, start=None, max_range=None):
         """Read one unseen run of adjacent units. Return (start, bytes), or None if unavailable.
@@ -86,4 +106,12 @@ class ReadSession:
                 raise ValueError("whole-source digest mismatch")
             self._completed.append(dict(id=key, bytes=size, sha256=digest))
         parts.update(staged)
+        if self._core_pin is not None:
+            hashes = [edges[pos][1] for pos in staged]
+            manifest_digest = hashes[0] if len(hashes) == 1 else sha256(
+                b"\0".join(h.encode("ascii") for h in hashes)).hexdigest()
+            epoch, generation = self._core_pin
+            self._core_receipts.append(dict(source_id=key, byte_start=start, byte_end=end,
+                sha256=manifest_digest, epoch_id=epoch, data_version=generation,
+                chunk_sha256s=hashes))
         return start, raw
