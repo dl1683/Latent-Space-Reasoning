@@ -6,6 +6,8 @@ and answer model. The reader never opens sources. A snapshot built with
 no learned weights stores one 4096-wide float32 row per source, sparse
 title links and receipt metadata. It omits the second dense neighbor bank
 and cannot run the learned joint or fused policies.
+For space-constrained harnesses, [4-bit storage](portable_codec_replay.md)
+is available with the same request format and higher CPU scan cost.
 
 ## Build and call
 

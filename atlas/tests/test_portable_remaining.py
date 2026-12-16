@@ -98,3 +98,40 @@ def test_portable_replay_verifies_and_grades_unlinked_miss():
     routed[0]["multi_title_spent"] = "41"
     with pytest.raises(ValueError, match="mismatch"):
         list(audit_rows("fixture", [result], baseline, routed))
+
+
+@pytest.mark.parametrize("codec", ["corpus4", "block4"])
+def test_nibble_snapshot_and_standalone_receipts(codec, tmp_path):
+    rng = np.random.default_rng(7)
+    rows = rng.normal(size=(130, 4096)).astype(np.float32)
+    rows[:, :64] = 0
+    rows[0] = 0
+    rows[0, 64:66] = [1, -1]
+    links = csr_matrix(([1], ([0], [129])), shape=(130, 130))
+    blob, digest = portable.export(list(map(str, range(130))), [b"a"]*130, rows,
+                                   links, runtime="r", codec=codec)
+    reader = portable.Reader(blob, digest=digest, runtime="r")
+    assert reader.rows is None and reader.packed.nbytes == 130 * 2048
+    decoded = reader._decode(0, 130)
+    assert np.isfinite(decoded).all() and not decoded[:, :64].any()
+    assert decoded[0, 64] > 0 and decoded[0, 65] < 0
+    assert (np.sum(decoded * portable._unit(rows[0]), axis=1).argmax() == 0)
+    assert reader.scores(portable._unit(rows[-1])).argmax() == 129
+    req = dict(vector=rows[0].tolist(), max_bytes=2, policy="multi_title")
+    first, = reader.plan(**req)
+    assert first["id"] == "0"
+    path = tmp_path / "packed.npz"
+    path.write_bytes(blob)
+    proc = subprocess.run([sys.executable, "-I", portable.__file__, str(path),
+                           "--digest", digest, "--runtime", "r"],
+                          input=json.dumps(dict(req, verified=first, followup=rows[1].tolist())),
+                          text=True, capture_output=True, check=True)
+    assert json.loads(proc.stdout)["candidates"][0]["id"] == "129"
+
+
+def test_codec_constraints():
+    args = (["a"], [b"source"], np.eye(1, 4096), csr_matrix((1, 1)))
+    with pytest.raises(ValueError, match="codec"):
+        portable.export(*args, runtime="test", codec="bad")
+    with pytest.raises(ValueError, match="without learned weights"):
+        portable.export(*args, np.zeros((4, 4096)), runtime="test", codec="block4")

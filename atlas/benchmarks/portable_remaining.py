@@ -9,7 +9,37 @@ import sys
 import numpy as np
 
 
-def export(ids, bodies, rows, links, weights=None, *, runtime):
+def _pack(rows, codec):
+    """Two 4-bit codes per byte. Fit only on document rows at export."""
+    n, width = rows.shape
+    if codec == "block4":
+        blocks = rows.reshape(n, -1, 64)
+        scales = np.max(np.abs(blocks), axis=2) / 7
+        codes = np.rint(blocks / np.where(scales > 0, scales, 1)[:, :, None]) + 7
+        codes = codes.reshape(rows.shape).astype(np.uint8)
+        tables = dict(scales=scales)
+    elif codec == "corpus4":
+        # Scalar Lloyd updates on one coordinate at a time.
+        codes = np.empty(rows.shape, dtype=np.uint8)
+        centers = np.empty((width, 16), dtype=np.float32)
+        for j in range(width):
+            x = rows[:, j].copy()
+            c = np.linspace(x.min(), x.max(), 16, dtype=np.float32)
+            for _ in range(8):
+                labels = np.searchsorted((c[1:] + c[:-1]) * .5, x)
+                count = np.bincount(labels, minlength=16)
+                total = np.bincount(labels, weights=x, minlength=16)
+                np.divide(total, count, out=c, where=count > 0)
+            centers[j] = c
+            codes[:, j] = np.searchsorted((c[1:] + c[:-1]) * .5, x)
+        tables = dict(centers=centers)
+    else:
+        raise ValueError("unknown row codec")
+    packed = codes[:, ::2] | (codes[:, 1::2] << 4)
+    return dict(codec=codec, packed=packed, **tables)
+
+
+def export(ids, bodies, rows, links, weights=None, *, runtime, codec="float32"):
     """Omit weights for a compact snapshot without the learned neighbor bank."""
     from atlas.benchmarks.embedding_implicit import unit
     from atlas.benchmarks.embedding_question_projection import context
@@ -28,9 +58,12 @@ def export(ids, bodies, rows, links, weights=None, *, runtime):
     a, b = graph.nonzero()
     stream = BytesIO()
     learned = {} if weights is None else dict(neighbors=context(rows, graph), weights=weights)
+    if learned and codec != "float32":
+        raise ValueError("packed rows require a snapshot without learned weights")
+    payload = dict(rows=rows) if codec == "float32" else _pack(rows, codec)
     np.savez(stream, runtime=runtime, ids=ids, sizes=list(map(len, bodies)),
              digests=[sha256(body).hexdigest() for body in bodies],
-             rows=rows, a=a, b=b, **learned)
+             **payload, **learned, a=a, b=b)
     blob = stream.getvalue()
     return blob, sha256(blob).hexdigest()
 
@@ -51,9 +84,39 @@ class Reader:
             if data["runtime"].item() != runtime:
                 raise ValueError("wrong encoder runtime")
             self.ids, self.sizes, self.digests = data["ids"], data["sizes"], data["digests"]
-            self.rows, self.neighbors = data["rows"], data.get("neighbors")
+            self.codec = data["codec"].item() if "codec" in data else "float32"
+            self.rows, self.neighbors = data.get("rows"), data.get("neighbors")
+            self.packed = data.get("packed")
+            self.centers, self.scales = data.get("centers"), data.get("scales")
             self.weights, self.a, self.b = data.get("weights"), data["a"], data["b"]
+        if self.codec not in ("float32", "corpus4", "block4"):
+            raise ValueError("unknown row codec")
         self.indptr = np.r_[0, np.bincount(self.a, minlength=len(self.ids)).cumsum()]
+
+    def _decode(self, start, stop):
+        packed = self.packed[start:stop]
+        codes = np.empty((len(packed), 4096), dtype=np.uint8)
+        codes[:, ::2] = packed & 15
+        codes[:, 1::2] = packed >> 4
+        if self.codec == "corpus4":
+            rows = self.centers[np.arange(4096), codes]
+        else:
+            rows = codes.astype(np.float32) - 7
+            blocks = rows.reshape(len(packed), 64, 64)
+            blocks *= self.scales[start:stop, :, None]
+        norm = np.linalg.norm(rows, axis=1)
+        if np.any(norm == 0) or not np.isfinite(norm).all():
+            raise ValueError("invalid decoded row")
+        return rows / norm[:, None]
+
+    def scores(self, query):
+        """Scan a unit query without retaining a reconstructed dense map."""
+        if self.codec == "float32":
+            return self.rows @ query
+        out = np.empty(len(self.ids), dtype=np.float32)
+        for start in range(0, len(out), 128):
+            out[start:start+128] = self._decode(start, start+128) @ query
+        return out
 
     def _candidate(self, i):
         return dict(id=str(self.ids[i]), bytes=int(self.sizes[i]), sha256=str(self.digests[i]))
@@ -96,7 +159,7 @@ class Reader:
         if followup is not None and (verified is None or policy not in ("multi_title", "text")):
             raise ValueError("followup requires a verified text or multi_title continuation")
         q = _unit(vector)
-        scores = self.rows @ q
+        scores = self.scores(q)
         order = np.argsort(-scores, kind="stable")
         first = next((int(i) for i in order if self.sizes[i] <= max_bytes), None)
         if verified is None:
@@ -130,7 +193,7 @@ class Reader:
         if policy in ("multi_title", "text"):
             if followup is None:
                 raise ValueError("expected a followup vector")
-            combined = scores + self.rows @ _unit(followup)
+            combined = scores + self.scores(_unit(followup))
             order = (self._multi_title(combined, first, remaining) if policy == "multi_title"
                      else np.argsort(-combined, kind="stable"))
         result = []
