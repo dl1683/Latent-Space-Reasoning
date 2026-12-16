@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from atlas import Atlas, AtlasSnapshot, HashingEncoder, chunk_bytes
+from atlas import chunk as chunk_mod
 from atlas import cli as cli_mod
 from atlas.cli import main as cli_main
 from atlas.engine import signature_clue
@@ -376,6 +377,92 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rep["sources_skipped_oversized"], 1)
             self.assertTrue(rep["saved"])
             self.assertNotIn("big.txt", orient_ids("obsidianvault ledger"))
+
+    def test_nested_dot_atlas_never_opened_any_case(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
+            # Different parents: `.atlas` and `.ATLAS` are one directory on case-insensitive filesystems.
+            _write(corpus, _code_corpus(3) + [
+                ("lower/.atlas/manifest.json", b'{"nestedatlasleak": 1}\n'),
+                ("upper/.ATLAS/manifest.json", b'{"nestedatlasleak": 2}\n'),
+                ("upper/control.txt", b"nestedcontrol visible\n"),
+            ])
+            real_open = chunk_mod._open_handle_bound
+            opened: list[Path] = []
+
+            def spy(path):
+                opened.append(Path(path))
+                return real_open(path)
+
+            with mock.patch.object(chunk_mod, "_open_handle_bound", side_effect=spy):
+                rep = _cli("maintain", str(corpus), "--index", str(idx), "--encoder", "hashing")
+            self.assertIn(corpus / "upper" / "control.txt", opened)  # non-vacuous
+            self.assertFalse([p for p in opened if ".atlas" in (part.lower() for part in p.parts)])
+            self.assertEqual((rep["sources_seen"], rep["sources_excluded_total"]), (4, 0))
+
+    def test_dot_atlas_pruned_even_with_empty_ignore_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, [("keep.txt", b"visiblecontrol\n"), (".AtLaS/manifest.json", b'{"leak": 1}\n'),
+                          ("sub/.atlas/x.txt", b"nestedleak\n"), ("node_modules/lib.txt", b"vendored\n")])
+            real_open = chunk_mod._open_handle_bound
+            opened: list[Path] = []
+
+            def spy(path):
+                opened.append(Path(path))
+                return real_open(path)
+
+            with mock.patch.object(chunk_mod, "_open_handle_bound", side_effect=spy):
+                scan = chunk_mod.scan_directory_sources(str(root), ignore_dirs=())
+            ids = [sid for sid, _ in scan.sources]
+            self.assertIn("keep.txt", ids)
+            self.assertIn("node_modules/lib.txt", ids)  # the caller's empty ignore list is honored...
+            self.assertFalse([sid for sid in ids if ".atlas" in sid.lower()])  # ...except `.atlas`
+            self.assertFalse([p for p in opened if ".atlas" in (part.lower() for part in p.parts)])
+
+    def test_honest_skip_breakdown_oversized_vs_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("atlas.cli._MAX_FILE_BYTES", 256):
+            corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
+            _write(corpus, _code_corpus(3) + [
+                ("big.TXT", b"obsidianvault " * 40),  # 560 bytes > 256
+                ("blob.bin", b"\x00\x01binary"),
+                ("pic.PNG", b"\x89PNG\x00\x00"),
+            ])
+            rep = _cli("maintain", str(corpus), "--index", str(idx), "--encoder", "hashing")
+            self.assertEqual(
+                (rep["sources_skipped_oversized"], rep["sources_skipped_binary"], rep["sources_excluded_total"]),
+                (1, 2, 3),
+            )
+            self.assertEqual(rep["sources_excluded_by_ext"], {".bin": 1, ".png": 1, ".txt": 1})
+
+    def test_streaming_scan_stats_and_sentinels(self) -> None:
+        self.assertIs(chunk_mod._stream_digest(io.BytesIO(b"a" * 300), 256), chunk_mod._OVERSIZED)
+        self.assertIs(chunk_mod._stream_digest(io.BytesIO(b"ab\x00" + b"a" * 300), 256), chunk_mod._BINARY)
+        self.assertEqual(chunk_mod._stream_digest(io.BytesIO(b"abc"), 256),
+                         (hashlib.sha256(b"abc").hexdigest(), 3))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, [("keep.md", b"walrus keep\n"), ("blob.dat", b"\x00binary"), ("big.md", b"x" * 300)])
+            expected = {sid: "0" * 64 for sid in ("keep.md", "blob.dat", "big.md")}
+            stats: dict = {}
+            streamed = []
+            real_digest = chunk_mod._stream_digest
+
+            def spy(stream, cap):
+                streamed.append(cap)
+                return real_digest(stream, cap)
+
+            with mock.patch.object(chunk_mod, "_stream_digest", side_effect=spy):
+                scan = chunk_mod.scan_directory_sources(
+                    str(root), max_file_bytes=256, skip_unchanged_sha256=expected, scan_stats=stats)
+            self.assertTrue(streamed)  # the streaming unchanged-file path ran
+            self.assertEqual(scan.excluded, ["big.md", "blob.dat"])
+            self.assertEqual(stats, {"oversized": 1, "binary": 1, "excluded_by_ext": {".dat": 1, ".md": 1}})
+            plain: dict = {}
+            same = chunk_mod.scan_directory_sources(str(root), max_file_bytes=256, scan_stats=plain)
+            self.assertEqual((same.excluded, plain), (scan.excluded, stats))  # full-read path agrees
+            self.assertEqual(chunk_mod.scan_directory_sources(str(root), max_file_bytes=256).excluded,
+                             scan.excluded)  # stats are optional and change nothing
 
     def test_newly_excluded_dir_retired(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

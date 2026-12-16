@@ -1134,6 +1134,7 @@ _IGNORE_DIRS = (
     ".venv",
     "venv",
     "data_local",
+    ".atlas",  # nested Atlas indexes are never corpus content (matched case-insensitively)
 )
 
 
@@ -1306,6 +1307,8 @@ def _open_handle_bound(path: str | Path) -> tuple[BinaryIO, os.stat_result, Path
 
 
 _UNCHANGED = object()  # `_read_scanned_file` verdict: content sha256 equals the expected digest
+_BINARY = None  # policy exclusion verdict: NUL byte in the first 4 KB (the legacy `None` verdict)
+_OVERSIZED = object()  # policy exclusion verdict: more than `max_file_bytes`
 _STREAM_CHUNK = 65_536
 _BINARY_PROBE_BYTES = 4096
 
@@ -1321,9 +1324,10 @@ def _verify_scanned_handle(actual: Path, path: Path, root: Path, excludes: tuple
         raise CustodyViolationError(f"opened handle resolves to {actual}, not the enumerated path {path}")
 
 
-def _stream_digest(stream: BinaryIO, max_file_bytes: int) -> tuple[str, int] | None:
+def _stream_digest(stream: BinaryIO, max_file_bytes: int) -> tuple[str, int] | object:
     """(sha256 hex, byte length) of `stream` from offset 0 in 64 KB chunks (no resident copy);
-    None for a policy exclusion: NUL in the first 4 KB (binary) or more than `max_file_bytes`."""
+    a policy-exclusion sentinel otherwise: `_BINARY` (NUL in the first 4 KB) or `_OVERSIZED`
+    (more than `max_file_bytes`)."""
     stream.seek(0)
     hasher, total, probed = hashlib.sha256(), 0, 0
     while True:
@@ -1333,24 +1337,25 @@ def _stream_digest(stream: BinaryIO, max_file_bytes: int) -> tuple[str, int] | N
         if probed < _BINARY_PROBE_BYTES:
             head = chunk[:_BINARY_PROBE_BYTES - probed]
             if b"\x00" in head:
-                return None
+                return _BINARY
             probed += len(head)
         total += len(chunk)
         if total > max_file_bytes:
-            return None
+            return _OVERSIZED
         hasher.update(chunk)
 
 
 def _read_scanned_file(
     path: Path, root: Path, excludes: tuple[Path, ...], max_file_bytes: int,
     expected_sha256: str | None = None,
-) -> bytes | None | object:
-    """Handle-bound scanner read: None = oversized (policy exclusion, never read); OSError for a
+) -> bytes | object:
+    """Handle-bound scanner read: `_OVERSIZED` = over the cap by `fstat` (policy exclusion, never
+    read); bytes otherwise (the caller classifies an over-cap / NUL-headed read); OSError for a
     non-regular file; `CustodyViolationError` when the opened handle is not strictly inside
     `root`, outside every exclude, and exactly the enumerated `path`, or cannot be verified.
 
     With `expected_sha256`, the file is first streamed through SHA-256 (nothing resident): a
-    match returns `_UNCHANGED`; binary / oversized returns None; 0 bytes returns b"". On a
+    match returns `_UNCHANGED`; binary / oversized returns `_BINARY` / `_OVERSIZED`; 0 bytes returns b"". On a
     mismatch the SAME descriptor is rewound, its handle re-verified, and the bytes re-read
     (bounded) must reproduce the streamed length and digest; a concurrent mutation gets one
     retry, then raises OSError (a transient read error, never a deletion)."""
@@ -1358,7 +1363,7 @@ def _read_scanned_file(
     with stream:
         _verify_scanned_handle(actual, path, root, excludes)
         if st.st_size > max_file_bytes:
-            return None
+            return _OVERSIZED
 
         def recheck_handle() -> None:  # the handle may be renamed/moved at any point while open
             try:
@@ -1379,8 +1384,8 @@ def _read_scanned_file(
                 recheck_handle()
             probe = _stream_digest(stream, max_file_bytes)
             recheck_handle()
-            if probe is None:
-                return None
+            if probe is _BINARY or probe is _OVERSIZED:
+                return probe
             digest, total = probe
             if total == 0:
                 return b""
@@ -1421,13 +1426,15 @@ def scan_directory_sources(
     exclude_paths: Iterable[str] = (),
     expected_root: str | Path | None = None,
     skip_unchanged_sha256: Mapping[str, str] | None = None,
+    scan_stats: dict[str, Any] | None = None,
 ) -> DirectoryScan:
     """The ONE canonical corpus scanner (text/code files, no domain filters).
 
     Fails closed on a missing root (`FileNotFoundError`) or a non-directory root
     (`NotADirectoryError`), so a typo can never be mistaken for "every file was deleted".
     Never follows symlinks or Windows junctions (files or directories) nor anything resolving
-    outside the root, prunes `ignore_dirs` names and the
+    outside the root, prunes `ignore_dirs` names plus `.atlas` (always, even for `ignore_dirs=()`;
+    case-insensitively, on every platform) and the
     absolute `exclude_paths` subtrees BEFORE reading any byte, and classifies every other
     regular file as a source, an observed empty file, a policy exclusion (oversized /
     binary: NUL in the first 4 KB), or a transient read error.
@@ -1448,13 +1455,17 @@ def scan_directory_sources(
     `skip_unchanged_sha256` (source_id -> full-file sha256 hex) streams those files through
     SHA-256 instead of holding their bytes: an exact match is listed in `unchanged` (no bytes),
     anything else is classified exactly as an ordinary read.
+
+    `scan_stats` (optional, diagnostic only) is filled with `oversized` and `binary` exclusion
+    counts and `excluded_by_ext` (lowercased extension -> count over every excluded file, `""` for
+    none); it never changes what is scanned or excluded.
     """
     root_p = Path(root).resolve()
     if not root_p.exists():
         raise FileNotFoundError(f"corpus root {root_p} does not exist")
     if not root_p.is_dir():
         raise NotADirectoryError(f"corpus root {root_p} is not a directory")
-    skip = set(ignore_dirs)
+    skip = {d.lower() for d in ignore_dirs} | {".atlas"}  # a nested Atlas index is never corpus content
     excludes = tuple(Path(e).resolve() for e in exclude_paths)
     for ex in excludes:
         if _within(root_p, ex):
@@ -1480,6 +1491,8 @@ def scan_directory_sources(
     errors: list[tuple[str, str]] = []
     unchanged: list[str] = []
     skip_sha = dict(skip_unchanged_sha256 or {})
+    n_oversized = n_binary = 0
+    by_ext: dict[str, int] = {}
 
     def outside_or_link(cand: Path) -> bool:
         """Symlink, Windows junction, or anything resolving outside the root (fail closed).
@@ -1514,7 +1527,7 @@ def scan_directory_sources(
         kept = []
         for d in sorted(dirnames):
             cand = cur / d
-            if d in skip or outside_or_link(cand):
+            if d.lower() in skip or outside_or_link(cand):
                 continue
             if excludes and any(_within(cand, ex) for ex in excludes):
                 continue
@@ -1534,16 +1547,29 @@ def scan_directory_sources(
                 continue
             if raw is _UNCHANGED:
                 unchanged.append(rel)
-            elif raw is None:
+                continue
+            if isinstance(raw, bytes) and raw:
+                # Same precedence as `_stream_digest`: a NUL head is binary before any size verdict.
+                if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
+                    raw = _BINARY
+                elif len(raw) > max_file_bytes:  # grew past the cap after `fstat`
+                    raw = _OVERSIZED
+            if raw is _BINARY or raw is _OVERSIZED:
                 excluded.append(rel)
+                if raw is _BINARY:
+                    n_binary += 1
+                else:
+                    n_oversized += 1
+                ext = fp.suffix.lower()
+                by_ext[ext] = by_ext.get(ext, 0) + 1
             elif not raw:
                 empty.append(rel)
-            elif len(raw) > max_file_bytes or b"\x00" in raw[:4096]:  # grew past the cap / obvious binary
-                excluded.append(rel)
             else:
                 sources.append((rel, raw))
     # Same deterministic order as a sorted recursive glob (platform path ordering).
     sources.sort(key=lambda item: Path(item[0]))
+    if scan_stats is not None:
+        scan_stats.update(oversized=n_oversized, binary=n_binary, excluded_by_ext=dict(sorted(by_ext.items())))
     return DirectoryScan(
         sources, sorted(empty, key=Path), sorted(excluded, key=Path), errors, sorted(unchanged, key=Path),
     )

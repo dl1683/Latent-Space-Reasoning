@@ -443,6 +443,9 @@ def _safe_follow_units(state: _EnginePinState, uids: Sequence[int]) -> set[int]:
     return {int(u) for u in uids if u in state.active_set and state._pos_safe_mask[state.id_to_pos[u]]}
 
 
+_VerifiedReceipt = tuple[_OpenedReceipt, tuple[int, ...], tuple[Pointer, ...], bool]
+
+
 def _verify_opened_and_follow(
     state: _EnginePinState,
     receipts: tuple[_OpenedReceipt, ...],
@@ -450,17 +453,56 @@ def _verify_opened_and_follow(
 ) -> tuple[np.ndarray, set[int], tuple[int, ...]]:
     """Verify every `opened` receipt against the pinned snapshot (fail-closed), build the
     span-level suppression mask, and uniquely resolve `follow_id` when supplied."""
+    suppressed_mask, suppressed_uids, verified = _verify_opened(state, receipts)
+    index = _resolve_follow_index(verified, follow_id)
+    return suppressed_mask, suppressed_uids, (() if index is None else verified[index][1])
+
+
+def follow_receipt_index(state: _EnginePinState, opened: Any, follow_id: Any) -> int | None:
+    """Index of the ONE verified receipt in `opened` that `follow_id` selects (None for None).
+
+    Same verification, selector semantics and ambiguity rejection as `orient(opened=...,
+    follow_id=...)`, so a caller holding a long receipt history can resolve a selector against ALL
+    of it before forwarding a bounded window (with the matched receipt's index rebased)."""
+    receipts = _parse_opened_receipts(opened)
+    return _resolve_follow_index(_verify_opened(state, receipts)[2], follow_id)
+
+
+def _resolve_follow_index(verified: Sequence[_VerifiedReceipt], follow_id: Any) -> int | None:
+    if not verified:
+        if follow_id is not None:
+            raise ValueError("follow_id requires at least one verified receipt in opened")
+        return None
+    if isinstance(follow_id, bool):
+        raise ValueError("follow_id cannot be boolean")
+    if isinstance(follow_id, int):
+        if not 0 <= follow_id < len(verified):
+            raise ValueError("follow_id index outside opened")
+        return follow_id
+    if follow_id is None:
+        return None
+    matches = [i for i, (r, uids, ptrs, whole) in enumerate(verified) if _match_follow_id(follow_id, r, ptrs, whole)]
+    if len(matches) == 0:
+        raise ValueError("follow_id does not match any verified receipt in opened")
+    if len(matches) > 1:
+        raise ValueError("ambiguous follow_id: matches multiple verified receipts in opened")
+    return matches[0]
+
+
+def _verify_opened(
+    state: _EnginePinState, receipts: tuple[_OpenedReceipt, ...],
+) -> tuple[np.ndarray, set[int], list[_VerifiedReceipt]]:
+    """Verify every `opened` receipt against the pinned snapshot (fail-closed) and build the
+    span-level suppression mask."""
     _ensure_cartography(state)
     suppressed_mask = np.zeros(state.n_active, dtype=bool)
     suppressed_uids: set[int] = set()
     if not receipts:
-        if follow_id is not None:
-            raise ValueError("follow_id requires at least one verified receipt in opened")
-        return suppressed_mask, suppressed_uids, ()
+        return suppressed_mask, suppressed_uids, []
 
     tv = int(state.tokenizer_version)
     src_to_idx = {name: i for i, name in enumerate(state._src_names)}
-    verified: list[tuple[_OpenedReceipt, tuple[int, ...], tuple[Pointer, ...], bool]] = []
+    verified: list[_VerifiedReceipt] = []
     for i, r in enumerate(receipts):
         if r.epoch_id != int(state.epoch_id) or r.data_version != int(state.data_version):
             raise ValueError(
@@ -524,26 +566,7 @@ def _verify_opened_and_follow(
                 suppressed_mask[p_idx] = True
                 suppressed_uids.add(uid)
         verified.append((r, tuple(matched_uids), tuple(matched_ptrs), is_whole_source))
-
-    follow_uids: tuple[int, ...] = ()
-    if isinstance(follow_id, bool):
-        raise ValueError("follow_id cannot be boolean")
-    if isinstance(follow_id, int):
-        if not 0 <= follow_id < len(verified):
-            raise ValueError("follow_id index outside opened")
-        follow_uids = verified[follow_id][1]
-    elif follow_id is not None:
-        matches = [
-            uids
-            for r, uids, ptrs, whole in verified
-            if _match_follow_id(follow_id, r, ptrs, whole)
-        ]
-        if len(matches) == 0:
-            raise ValueError("follow_id does not match any verified receipt in opened")
-        if len(matches) > 1:
-            raise ValueError("ambiguous follow_id: matches multiple verified receipts in opened")
-        follow_uids = matches[0]
-    return suppressed_mask, suppressed_uids, follow_uids
+    return suppressed_mask, suppressed_uids, verified
 _MAX_CLUE_CHARS = 256
 
 # Coverage honesty: every orient() result ends with this clause (also empty / aborted results).
@@ -912,6 +935,9 @@ class _EnginePinState:
     _n_observed_safe: int = 0
     _top_safe_folders: tuple[tuple[str, int], ...] = ()
     _carto_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+    # Lazy `wave1c.pin_state_digest` cache; `init=False`, so a `dataclasses.replace()` copy never
+    # inherits a stale digest.
+    _pin_digest_cache: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def n_active(self) -> int:

@@ -304,16 +304,16 @@ def _load_bank(path: Path) -> SalientBank:
 
 
 def _scan_corpus(
-    corpus: Path, exclude_dirs: tuple[Path, ...]
+    corpus: Path, exclude_dirs: tuple[Path, ...], *, scan_stats: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bytes]], list[str], set[str], list[str]]:
     """`scan_directory_sources` with `exclude_dirs` pruned BEFORE any file bytes are read.
     Returns `(sources, empty_ids, excluded_ids, read_errors)`: bytes are actually read, so a
     0-byte file is observed (never inferred from `st_size`). Callers abort on any read error,
     so every active source absent from both lists (deleted, oversized, binary, symlinked,
-    excluded) is retired."""
+    excluded) is retired. `scan_stats` is forwarded to the scanner (diagnostic counts only)."""
     scan = scan_directory_sources(
         str(corpus), max_file_bytes=_MAX_FILE_BYTES, ignore_dirs=_SKIP_DIRS,
-        exclude_paths=tuple(str(p) for p in exclude_dirs),
+        exclude_paths=tuple(str(p) for p in exclude_dirs), scan_stats=scan_stats,
     )
     return scan.sources, scan.empty, set(scan.excluded), [f"{sid}: {msg}" for sid, msg in scan.errors]
 
@@ -356,7 +356,8 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             except Exception as exc:
                 raise SystemExit(f"Linked Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
         excludes = tuple(p.resolve() for p in (index, kv_dir, default_kv) if p is not None)
-        sources, empty_ids, oversized_ids, read_errors = _scan_corpus(corpus, excludes)
+        scan_stats: dict[str, Any] = {}
+        sources, empty_ids, excluded_ids, read_errors = _scan_corpus(corpus, excludes, scan_stats=scan_stats)
         try:
             sources = unique_sources(sources, what="corpus scan")
         except ValueError as exc:
@@ -437,7 +438,10 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             "sources_empty": len(empty_ids),
             "sources_added_or_edited": len(changed),
             "sources_withdrawn": len(gone),
-            "sources_skipped_oversized": len(oversized_ids),
+            "sources_skipped_oversized": int(scan_stats.get("oversized", 0)),
+            "sources_skipped_binary": int(scan_stats.get("binary", 0)),
+            "sources_excluded_total": len(excluded_ids),
+            "sources_excluded_by_ext": dict(scan_stats.get("excluded_by_ext", {})),
             "saved": saved,
             "report": asdict(report) if report is not None else None,
             "tier1_revocation": atlas.last_tier1_revocation,

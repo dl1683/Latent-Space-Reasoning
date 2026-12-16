@@ -2,7 +2,30 @@
 from __future__ import annotations
 
 from hashlib import sha256
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
+
+MAX_FORWARDED_RECEIPTS = 16  # the bounded `opened` view forwarded to Atlas.orient (MCP maxItems)
+_RECEIPT_FIELDS = ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")
+
+
+def bounded_receipts(
+    receipts: Sequence[Any], follow_index: int | None = None, *, limit: int = MAX_FORWARDED_RECEIPTS,
+) -> tuple[list[Any], int | None]:
+    """The ONE bounded receipt view: `(forwarded, follow_id)`.
+
+    `forwarded` holds at most `limit` receipts in read order: the newest ones, with the receipt at
+    `follow_index` (an index into the FULL `receipts` list) always kept, replacing the oldest of
+    them when needed. `follow_id` is that receipt's zero-based index inside `forwarded`."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError("receipt view limit must be a positive integer")
+    n = len(receipts)
+    if follow_index is not None and (type(follow_index) is not int or not 0 <= follow_index < n):
+        raise ValueError("follow_id index outside the verified session receipts")
+    start = max(0, n - limit)
+    window = list(range(start, n))
+    if follow_index is not None and follow_index < start:
+        window = [follow_index, *range(n - limit + 1, n)]
+    return [receipts[i] for i in window], (None if follow_index is None else window.index(follow_index))
 
 
 class StaleCoreGeneration(RuntimeError):
@@ -89,6 +112,34 @@ class CoreReadSession:
         self._require_current()
         return [dict(row, chunk_sha256s=list(row["chunk_sha256s"])) for row in self._opened]
 
+    def receipt_index(self, pointer_or_receipt: Any) -> int | None:
+        """Index of a verified receipt in the full session receipt list (None = never read)."""
+        self._require_current()
+        if isinstance(pointer_or_receipt, dict):
+            values = tuple(pointer_or_receipt[k] for k in _RECEIPT_FIELDS)
+        else:
+            values = tuple(getattr(pointer_or_receipt, k) for k in _RECEIPT_FIELDS)
+        return next(
+            (i for i, row in enumerate(self._opened) if tuple(row[k] for k in _RECEIPT_FIELDS) == values),
+            None,
+        )
+
+    def forwarded_receipts(self, follow_id: Any = None) -> tuple[list[dict[str, Any]], int | None]:
+        """Bounded `opened` view (see `bounded_receipts`) and the follow_id rebased onto it.
+
+        An integer `follow_id` indexes the full session receipt list. Any other selector (sha256,
+        source_id, tuple, mapping, Pointer) is resolved against the FULL verified receipt history
+        with Atlas' own matching and ambiguity rejection BEFORE the window is cut, so the matched
+        receipt is always forwarded and only its slice-relative index reaches `Atlas.orient`."""
+        if isinstance(follow_id, bool):
+            raise ValueError("follow_id cannot be boolean")
+        receipts = self.core_opened
+        if follow_id is None or isinstance(follow_id, int):
+            return bounded_receipts(receipts, follow_id)
+        from .engine import follow_receipt_index  # lazy: the session stays importable without engine
+
+        return bounded_receipts(receipts, follow_receipt_index(self._pin.payload, receipts, follow_id))
+
     @property
     def calls(self) -> int:
         return self._calls
@@ -166,16 +217,18 @@ class CoreReadSession:
 
         include_opened ranks previously verified pointers again for a fresh answer;
         it does not reset receipts, allow a second physical read, or follow a receipt.
+        Forwards the bounded receipt view; `follow_id` is resolved against the full session list.
         """
         self._require_current()
         if "opened" in kwargs or "follow_id" in kwargs:
             raise ValueError("opened and follow_id are owned by this read session")
         if include_opened and follow_id is not None:
             raise ValueError("cannot follow a receipt while including opened pointers")
+        opened, forwarded_follow = ([], None) if include_opened else self.forwarded_receipts(follow_id)
         result = self._atlas.orient(
             query,
-            opened=None if include_opened else (self.core_opened or None),
-            follow_id=follow_id,
+            opened=opened or None,
+            follow_id=forwarded_follow,
             **kwargs,
         )
         self._register_orientation(result)

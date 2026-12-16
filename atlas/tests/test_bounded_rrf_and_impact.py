@@ -19,14 +19,17 @@ import inspect
 import io
 import json
 import math
+import os
 from pathlib import Path
+import threading
+import time
 import tempfile
 import unittest
 from unittest import mock
 
 import numpy as np
 
-from atlas import cli, engine as engine_mod, mcp_orient
+from atlas import cli, engine as engine_mod, mcp_orient, wave1c as wave1c_mod
 from atlas.embed import HashingEncoder
 from atlas.engine import Atlas
 from atlas.snapshot import AtlasSnapshot
@@ -47,7 +50,12 @@ from atlas.wave1c import (
     validate_source_delta_record,
 )
 
-GOLDEN_DIR = Path("C:/Users/devan/Projects/_agent_bridge/wave1c_source_delta/golden_fixture")
+# The cross-repo golden fixture lives beside this repository (`<projects>/_agent_bridge/...`); set
+# ATLAS_WAVE1C_GOLDEN_DIR to point elsewhere. Tests that need it skip only when it is absent.
+GOLDEN_DIR = Path(os.environ.get("ATLAS_WAVE1C_GOLDEN_DIR") or (
+    Path(__file__).resolve().parents[3] / "_agent_bridge" / "wave1c_source_delta" / "golden_fixture"))
+_needs_golden = unittest.skipUnless(
+    (GOLDEN_DIR / "source_delta_record.v1.json").is_file(), "wave1c golden fixture not available")
 
 # P1-03: Immutable frozen expected vectors captured directly from the UNMODIFIED original
 # Phase 2A.0 `run_phase_2a0_ablation.py` `A5_plain` implementation (`Lexical` + `a5`) on
@@ -1068,6 +1076,7 @@ class TestImpactApiOpenedAndFollow(unittest.TestCase):
 
 
 class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):
+    @_needs_golden
     def test_p1_10_golden_fixture_strict_ranges_nulls_dups_and_gold_custody(self) -> None:
         rec_path = GOLDEN_DIR / "source_delta_record.v1.json"
         gold_path = GOLDEN_DIR / "source_delta_gold.v1.json"
@@ -1241,6 +1250,137 @@ class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):
                 self.assertFalse(engine_mod._split_auto_facets(query))
                 self.assertFalse(engine_mod._split_natural_subqueries(query))
 
+    def test_value_edit_numerics_and_numeric_secret_guard(self):
+        def query(*ops, base="check"):
+            with mock.patch("atlas.wave1c.validate_source_delta_record", return_value={"delta_ops": list(ops)}):
+                return build_delta_impact_query({}, base)
+
+        def value_edit(old, new, doc_id="settings"):
+            return dict(doc_id=doc_id, old_text=old, new_text=new, mutation_kind="value_edit")
+
+        # value_edit: old identifiers + only the NEW value; decimals stay whole.
+        self.assertEqual(query(value_edit("rate = 0.05", "rate = 0.10")), "check settings rate 0.10")
+        self.assertEqual(query(value_edit("TIMEOUT = 30", "TIMEOUT = 60")), "check settings TIMEOUT 60")
+        self.assertEqual(query(value_edit("120", "180", doc_id="cfg")), "check cfg 180")
+        self.assertEqual(query(value_edit("120", "180", doc_id="123")), "check 123 180")
+        # Golden-shaped op (portable copy of the fixture's value_edit): `120` never enters the query.
+        golden = query(value_edit("RATE_LIMIT_RPS = 120", "RATE_LIMIT_RPS = 180", doc_id="doc_src"), base="ingress")
+        self.assertEqual(golden, "ingress doc_src RATE_LIMIT_RPS 180")
+        self.assertNotIn("120", golden.split())
+        # Old numerics are a fallback ONLY with zero identifiers and zero new numerics.
+        self.assertEqual(query(value_edit("120", "")), "check settings 120")
+        self.assertEqual(query(value_edit("LIMIT = 120", "")), "check settings LIMIT")
+        # Benign multi-number edits survive whole (ordinary decimals are values, not run fragments).
+        self.assertEqual(query(value_edit("rates", "0.05 0.10 30 60")), "check settings 0.05 0.10 30 60")
+        # Numeric admission is scoped strictly to value_edit.
+        for kind in (None, "delete", "negation"):
+            op = dict(value_edit("TIMEOUT = 30", "TIMEOUT = 60"))
+            op.pop("mutation_kind") if kind is None else op.update(mutation_kind=kind)
+            with self.subTest(kind=kind):
+                self.assertEqual(query(op), "check settings TIMEOUT")
+        secret_shape = r"(?<!\d)\d{3}[-_ ]\d{2}[-_ ]\d{4}(?!\d)|\d{9,}|6789|4111"
+        # SSN / card / long / dotted digit runs: the field contributes no digit-bearing token.
+        for secret in ("123-45-6789", "123_45_6789", "123 45 6789", "123.45 6789", "123456789", "12.345.678.9",
+                       "x_123456789", "4111 1111 1111 1111", "4111-1111-1111-1111", "4111.1111 1111 1111",
+                       "123456.789", "123 - 45 - 6789", "123  45  6789", "1234.56-789", "1234.56 - 789"):
+            with self.subTest(secret=secret):
+                q = query(value_edit("owner = 1", f"owner = {secret} 42"))
+                self.assertNotRegex(q, secret_shape)
+                # The failing new field yields no digits; with no identifier and no new value the
+                # old value is the permitted fallback.
+                self.assertEqual(q, "check settings owner 1")
+                self.assertIn("42", query(value_edit(f"owner = {secret}", "owner = 42")).split())
+        # A failing field drops digit-bearing identifiers for every mutation kind.
+        self.assertEqual(query(dict(doc_id="settings", old_text="x_123456789 = 1", new_text="KEEP_ME = 1")),
+                         "check settings KEEP_ME")
+        # doc_id and base_query are custody-checked whole too (every path, incl. the fallback).
+        for doc_id in ("123-45-6789", "x_123456789", "4111-1111-1111-1111"):
+            with self.subTest(doc_id=doc_id):
+                q = query(value_edit("A_KEY = 1", "A_KEY = 2", doc_id=doc_id))
+                self.assertNotRegex(q, secret_shape)
+                self.assertTrue(q.startswith("check") and "A_KEY" in q.split())
+        self.assertEqual(query(value_edit("A_KEY = 1", "A_KEY = 2"), base="owner 123-45-6789 policy"),
+                         "owner policy settings A_KEY 2")
+        self.assertEqual(query(dict(doc_id="123-45-6789", old_text="owner 123456789 removed", new_text=""),
+                               base="find 123456789"), "find owner removed")
+        # The composed string is re-checked: values that only form a >= 9-digit run once joined are
+        # withdrawn together (base, doc_id and identifier context survive).
+        joined = query(value_edit("A_LIMIT = 1", "A_LIMIT = 1234"), value_edit("B = 1", "B = 56789"))
+        self.assertEqual(joined, "check settings A_LIMIT")  # `1234 56789` = 9 joined digits
+        for text in ("0.05 0.10 30 60", "0.05  0.10  30  60", "rate 0.05 0.10 timeout 30 60", "v1.2.3",
+                     "12.5 3.25 0.001 60", "rate 0.05.", "0.05 - 0.10"):
+            self.assertFalse(wave1c_mod._has_numeric_secret(text), text)
+        for text in ("123-45-6789", "123 45 6789", "123.45 6789", "123.45.6789", "id 123456789", "x_123456789",
+                     "12.345.678.9", "4111 1111 1111 1111", "4111.1111 1111 1111", "3782-822463-10005",
+                     "1234 5678 9", "192.168.100.200", "123456.789", "12345.6789", "123456.789012",
+                     # multi-char separator runs and decimals joined to a further digit run
+                     "123 - 45 - 6789", "123  45  6789", "123 _ 45 . 6789", "4111 - 1111 - 1111 - 1111",
+                     "1234.56-789", "1234.56_789", "1234.56.789", "123-1234.56", "1234.56 - 789"):
+            self.assertTrue(wave1c_mod._has_numeric_secret(text), text)
+        # Benign spaced multi-number edits still survive whole after separator canonicalization.
+        self.assertEqual(query(value_edit("rates", "0.05  0.10  30  60")), "check settings 0.05 0.10 30 60")
+
+    def test_custody_safe_query_empty_fallback_is_checked(self):
+        compose = wave1c_mod._custody_safe_query
+        with mock.patch("atlas.wave1c._query_custody_safe", side_effect=lambda q: q == "") as guard:
+            self.assertEqual(compose("check 123-45-6789", [("42", True)]), "")
+        self.assertEqual(guard.call_args_list[-1], mock.call(""))  # the empty fallback is guarded too
+        with mock.patch("atlas.wave1c._query_custody_safe", return_value=False):
+            with self.assertRaises(RuntimeError):
+                compose("check", [("42", True)])
+
+    def test_pin_digest_cache_never_survives_replace(self):
+        enc = HashingEncoder(dim=32)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(
+            [("a.txt", b"alpha ledger\n"), ("b.txt", b"beta ledger\n")], enc, tokenizer_version=3), enc)
+        state = atlas.head().payload
+        self.assertIsNone(state._pin_digest_cache)
+        digest = wave1c_mod.pin_state_digest(state)
+        self.assertEqual(state._pin_digest_cache, digest)
+        self.assertEqual(digest, wave1c_mod._compute_pin_digest(state))
+        with mock.patch.object(wave1c_mod, "_compute_pin_digest", side_effect=AssertionError("recomputed")):
+            self.assertEqual(wave1c_mod.pin_state_digest(state), digest)  # cached once
+        bumped = dataclasses.replace(state, data_version=state.data_version + 1)
+        self.assertIsNone(bumped._pin_digest_cache)  # init=False: never copied by replace()
+        self.assertNotEqual(wave1c_mod.pin_state_digest(bumped), digest)
+        uid = int(state.active_ids[0])
+        moved = dataclasses.replace(state, pointers={**state.pointers, uid: dataclasses.replace(
+            state.pointers[uid], byte_end=state.pointers[uid].byte_end + 1)})
+        self.assertNotEqual(wave1c_mod.pin_state_digest(moved), digest)
+        self.assertNotIn("_pin_digest_cache", repr(state))
+        cache_field = next(f for f in dataclasses.fields(state) if f.name == "_pin_digest_cache")
+        self.assertEqual((cache_field.init, cache_field.compare, cache_field.repr), (False, False, False))
+        # Arbitrary duck-typed states are hashed afresh, never cached.
+        duck = mock.Mock(epoch_id=state.epoch_id, data_version=state.data_version,
+                         active_ids=state.active_ids, pointers=state.pointers)
+        self.assertEqual(wave1c_mod.pin_state_digest(duck), digest)
+
+    def test_pin_digest_cold_cache_computed_once_under_concurrency(self):
+        enc = HashingEncoder(dim=32)
+        state = Atlas(AtlasSnapshot.build_from_sources(
+            [("a.txt", b"alpha ledger\n")], enc, tokenizer_version=3), enc).head().payload
+        real, calls, barrier = wave1c_mod._compute_pin_digest, [], threading.Barrier(2)
+
+        def slow(st):
+            calls.append(threading.get_ident())
+            time.sleep(0.2)  # both threads are past the lock-free fast path before the cache is set
+            return real(st)
+
+        def call(out):
+            barrier.wait()
+            out.append(wave1c_mod.pin_state_digest(state))
+
+        results: list[str] = []
+        with mock.patch.object(wave1c_mod, "_compute_pin_digest", side_effect=slow):
+            threads = [threading.Thread(target=call, args=(results,)) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(results, [real(state)] * 2)
+
+    @_needs_golden
     def test_p1_09_trusted_bindings_and_arm4_trigger_mutation_invariance(self) -> None:
         rec = load_source_delta_record(GOLDEN_DIR / "source_delta_record.v1.json")
         enc = HashingEncoder(dim=64)
@@ -1262,7 +1402,13 @@ class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):
 
         result, observed = orient_wave1c_with_provenance(atlas, "ingress", rec, delta_binding=binding)
         self.assertEqual(observed, [p["to_doc_id"] for p in rec["observed_provenance"]])
+        # The golden op is a value_edit: the old identifier and only the NEW value are admitted.
+        self.assertTrue({"RATE_LIMIT_RPS", "180"} <= set(result.query.split()))
         self.assertNotIn("120", result.query.split())
+        ranked, _ = orient_wave1c_with_provenance(
+            atlas, "ingress", rec, delta_binding=binding, k=8, evidence_set=True, hybrid_bm25=True,
+            folder_diversity=True, fusion_mode="bounded_rrf")
+        self.assertEqual([p.source_id for p in ranked.pointers].index("doc_hist") + 1, 5)  # old value withheld
         with self.assertRaises(ValueError):
             orient_wave1c_with_provenance(atlas, "ingress", rec, delta_binding=unrelated_binding)
 
@@ -1339,6 +1485,7 @@ class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):
             self.assertEqual(r_orig.pointer_roles, other.pointer_roles)
             self.assertEqual(r_orig.orientation_text, other.orientation_text)
 
+    @_needs_golden
     def test_p1_11_metadata_independent_offline_judge_partitions_na_and_collateral(self) -> None:
         rec = load_source_delta_record(GOLDEN_DIR / "source_delta_record.v1.json")
         gold = load_source_delta_gold(GOLDEN_DIR / "source_delta_gold.v1.json", expected_record_id=rec["record_id"])

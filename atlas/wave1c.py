@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
+import threading
 from typing import Any
 
 from .chunk import is_secret_path_v3, redact_text_v3
@@ -177,8 +178,30 @@ def _read_strict_utf8_json(path: str | Path) -> dict[str, Any]:
     return parsed
 
 
+_PIN_DIGEST_LOCK = threading.Lock()
+
+
 def pin_state_digest(state: Any) -> str:
-    """Deterministic SHA-256 identity of a pinned serving state's active pointers & generation."""
+    """Deterministic SHA-256 identity of a pinned serving state's active pointers & generation.
+
+    A frozen engine `_EnginePinState` caches its digest once (`_pin_digest_cache`, an `init=False`
+    field, so a `dataclasses.replace()` copy starts uncached); any other object is hashed afresh."""
+    from .engine import _EnginePinState  # lazy: engine imports this module
+
+    if type(state) is _EnginePinState:
+        cached = state._pin_digest_cache
+        if isinstance(cached, str):
+            return cached
+        with _PIN_DIGEST_LOCK:  # double-checked: concurrent cold-cache callers compute it ONCE
+            cached = state._pin_digest_cache
+            if not isinstance(cached, str):
+                cached = _compute_pin_digest(state)
+                object.__setattr__(state, "_pin_digest_cache", cached)
+        return cached
+    return _compute_pin_digest(state)
+
+
+def _compute_pin_digest(state: Any) -> str:
     h = hashlib.sha256()
     h.update(f"wave1c-pin-v1:{int(state.epoch_id)}:{int(state.data_version)}\n".encode("utf-8"))
     for uid in sorted(int(u) for u in state.active_ids):
@@ -701,9 +724,105 @@ def validate_arm4_isolated_record(
     }
 
 
-def _edit_words(text: str) -> list[str]:
-    return [word for word in re.findall(r"\w+", text)
-            if word.casefold() not in {"vs", "versus"} and any(c.isalpha() for c in word)]
+# Numeric secrets `redact_text_v3` keeps: SSN shapes, card shapes, contiguous >= 9-digit runs, and
+# >= 9 digits split by `-`/`_`/space/`.`. Digit lookarounds (not `\b`) so `x_123456789` is caught.
+# Separator runs are canonicalized first (`123 - 45 - 6789` -> `123-45-6789`, `123  45` -> `123 45`).
+# A SHORT ordinary decimal (`0.05`: <= 6 digits, not joined by `-`/`_`/`.` to further digits) is one
+# value, never a fragment of a separated run, so benign multi-number edits such as `0.05 0.10 30 60`
+# survive; a longer or joined dotted token (`123456.789`, `1234.56-789`) still counts toward the run.
+_SSN_SHAPE = re.compile(r"(?<!\d)\d{3}[-_ .]\d{2}[-_ .]\d{4}(?!\d)")
+_CARD_SHAPE = re.compile(r"(?<!\d)(?:\d{4}(?:[- ]\d{4}){3}|\d{4}[- ]\d{6}[- ]\d{5})(?!\d)")
+_LONG_DIGITS = re.compile(r"(?<!\d)\d{9,}(?!\d)")
+_SEPARATED_DIGITS = re.compile(r"(?<!\d)\d+(?:[-_ .]\d+)+(?!\d)")
+_ORDINARY_DECIMAL = re.compile(r"(?<!\d)(?<!\d[-_.])\d{1,6}\.\d{1,6}(?!\d)(?![-_.]\d)")
+_SEPARATOR_RUN = re.compile(r"[ \t]*([-_.])[-_. \t]*|[ \t]+")  # -> its first `-_.`, else one space
+_SHORT_DECIMAL_DIGITS = 6
+_NUMERIC_VALUE = re.compile(r"\d+(?:\.\d+)*")
+_VALUE_EDIT_TOKEN = re.compile(r"\d+(?:\.\d+)+(?!\w)|\w+")  # decimals (`0.05`) stay whole
+
+
+def _has_numeric_secret(text: str) -> bool:
+    """Numeric-secret guard: SSN / card shapes, any contiguous >= 9-digit run, and any separated or
+    dotted run of >= 9 digits once short ordinary decimals are set aside as whole values."""
+    text = _SEPARATOR_RUN.sub(lambda m: m.group(1) or " ", text)
+    if _SSN_SHAPE.search(text) or _CARD_SHAPE.search(text) or _LONG_DIGITS.search(text):
+        return True
+    masked = _ORDINARY_DECIMAL.sub(  # `#`: a non-digit, non-separator placeholder that never fuses
+        lambda m: "#" if sum(c.isdigit() for c in m.group()) <= _SHORT_DECIMAL_DIGITS else m.group(), text)
+    return any(sum(c.isdigit() for c in m.group()) >= 9 for m in _SEPARATED_DIGITS.finditer(masked))
+
+
+def _query_custody_safe(text: str) -> bool:
+    return redact_text_v3(text) == text and not _has_numeric_secret(text)
+
+
+def _sanitized_field(text: str) -> tuple[str, bool]:
+    """(v3-redacted text, custody-safe) of one contributing query field, checked WHOLE before any
+    tokenization so a secret split across words (`123 45 6789`) is seen as one."""
+    text = str(text or "")
+    return redact_text_v3(text), _query_custody_safe(text)
+
+
+def _safe_query_words(text: str) -> list[str]:
+    """`\\w+` words of one field; a failing field contributes no digit-bearing word at all."""
+    redacted, safe = _sanitized_field(text)
+    words = re.findall(r"\w+", redacted)
+    return words if safe else [w for w in words if not any(c.isdigit() for c in w)]
+
+
+def _safe_base_query(text: str) -> str:
+    """The base query, line structure kept; when it fails custody it is v3-redacted and every
+    digit-bearing word is dropped (its alphabetic context survives)."""
+    redacted, safe = _sanitized_field(text)
+    if safe:
+        return redacted
+    return "\n".join(" ".join(w for w in line.split() if not any(c.isdigit() for c in w))
+                     for line in redacted.splitlines())
+
+
+def _edit_words(text: str, *, numeric: bool = False) -> list[str]:
+    """Edit-text words: alphabetic words, plus (only with `numeric`, i.e. a value edit) whole
+    numeric values such as `30` or `0.05`."""
+    words = _VALUE_EDIT_TOKEN.findall(text) if numeric else re.findall(r"\w+", text)
+    return [word for word in words if word.casefold() not in {"vs", "versus"}
+            and (any(c.isalpha() for c in word) or (numeric and _NUMERIC_VALUE.fullmatch(word) is not None))]
+
+
+def _field_words(op: Mapping[str, Any], field: str) -> tuple[list[str], list[str]]:
+    """(words, admitted numeric values) of one edit field. The WHOLE field is checked against v3
+    redaction and the numeric-secret guard before any word is split out: numerics are admitted only
+    for a passing `value_edit` field, words come from the redacted text, and a failing field (any
+    mutation kind) contributes no digit-bearing word at all (e.g. `x_123456789`)."""
+    redacted, safe = _sanitized_field(op[field])
+    numeric = safe and op.get("mutation_kind") == "value_edit"
+    words = _edit_words(redacted, numeric=numeric)
+    if not safe:
+        words = [w for w in words if not any(c.isdigit() for c in w)]
+    return words, [w for w in words if numeric and _NUMERIC_VALUE.fullmatch(w)]
+
+
+def _custody_safe_query(base: str, tokens: list[tuple[str, bool]]) -> str:
+    """Compose the query and return it only once it provably passes BOTH v3 redaction and the
+    numeric-secret guard, on every path: (1) everything; (2) admitted value-edit numerics withdrawn
+    as a whole (adjacent values may form a secret shape no single field held); (3) every
+    digit-bearing word dropped, v3-redacted to a fixed point; (4) the empty query. Every candidate,
+    the empty fallback included, goes through the same `_query_custody_safe` check."""
+    def compose(keep) -> str:
+        return " ".join(dict.fromkeys(filter(None, [base, *(t for t, v in tokens if keep(t, v))])))
+
+    def candidates():
+        yield compose(lambda t, v: True)
+        yield compose(lambda t, v: not v)
+        query = " ".join(w for w in compose(lambda t, v: True).split() if not any(c.isdigit() for c in w))
+        for _ in range(4):  # redaction never adds digits; collapsing its blanks can shift context
+            yield query
+            query = " ".join(redact_text_v3(query).split())
+        yield ""
+
+    for query in candidates():
+        if _query_custody_safe(query):
+            return query
+    raise RuntimeError("custody invariant broken: even the empty query failed the custody check")
 
 
 def _code_identifier(word: str) -> bool:
@@ -739,17 +858,22 @@ def build_delta_impact_query(
             expected_commit_after=expected_commit_after,
         )
     )
-    base = "\n".join(" ".join(line.split()) for line in str(base_query or "").splitlines()).strip()
-    edit_tokens = []
+    # Every contributing field (base, doc_id, edit texts) is custody-checked WHOLE before tokenizing.
+    base = "\n".join(" ".join(line.split()) for line in _safe_base_query(base_query).splitlines()).strip()
+    edit_tokens: list[tuple[str, bool]] = []  # (token, admitted value-edit numeric)
     for op in view["delta_ops"]:
-        old = _edit_words(op["old_text"])
-        new = _edit_words(op["new_text"])
-        terms = [w for w in old if _code_identifier(w)]
-        terms.extend(w for w in new if len(w) >= 3 or _code_identifier(w))
+        old, old_values = _field_words(op, "old_text")
+        new, new_values = _field_words(op, "new_text")
+        # Old identifiers locate the edited site; of the numerics only the NEW values are admitted.
+        idents = [w for w in old if _code_identifier(w)]
+        terms = [(w, False) for w in idents]
+        terms.extend((w, w in new_values) for w in new if len(w) >= 3 or _code_identifier(w) or w in new_values)
+        if old_values and not new_values and not idents and not any(_code_identifier(w) for w in new):
+            terms.extend((w, True) for w in old_values)  # nothing else identifies this value edit
         if not op["new_text"] and not terms:
-            terms = [w for w in old if len(w) >= 4][:3]
+            terms = [(w, False) for w in old if len(w) >= 4][:3]
         # Numeric path segments identify sources, even when the edit is purely numeric.
-        edit_tokens.extend(w for w in re.findall(r"\w+", op["doc_id"])
+        edit_tokens.extend((w, False) for w in _safe_query_words(op["doc_id"])
                            if w.casefold() not in {"vs", "versus"})
         edit_tokens.extend(terms)
     if base and edit_tokens:
@@ -757,7 +881,7 @@ def build_delta_impact_query(
         base = base.rstrip(";?!.: \n")
         while match := re.search(r"(?:^|\s)(?:vs|versus)$", base, re.IGNORECASE):
             base = base[:match.start()].rstrip(";?!.: \n")
-    return " ".join(dict.fromkeys(filter(None, [base, *edit_tokens])))
+    return _custody_safe_query(base, edit_tokens)
 
 
 def extract_R_from_record(record: Mapping[str, Any]) -> list[str]:

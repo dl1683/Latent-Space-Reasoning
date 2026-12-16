@@ -14,6 +14,7 @@ from urllib.response import addinfourl
 from uuid import uuid4
 
 from atlas import shell
+from atlas.core_read_session import bounded_receipts
 
 LOCAL = {"details": {"family": "qwen3"}, "modelfile": "FROM local"}
 
@@ -78,13 +79,12 @@ class ShellTest(unittest.TestCase):
         with patch.object(shell.chunk, "_read_scanned_file") as read, patch.object(
                 shell.Atlas, "orient", autospec=True, side_effect=orient) as spy:
             for mode in ("bounded_rrf", "tail_lift", "rrf"):
-                flags = [] if mode == "bounded_rrf" else ["--fusion-mode", mode, "--k", "9"]
+                flags = [] if mode == "bounded_rrf" else ["--fusion-mode", mode, "--k", "9", "--max-per-source", "0"]
                 self.assertEqual(shell.main(flags + ["orchard", "harvest"]), 0, self.err.getvalue())
-                k = 8 if not flags else 9
+                k, cap = (8, 2) if not flags else (9, None)  # default soft cap 2; 0 = uncapped
                 extra = {} if mode == "rrf" else dict(evidence_set=True, hybrid_bm25=True, folder_diversity=True)
-                self.assertEqual(spy.call_args.kwargs, dict(k=k, n_seeds=k, fusion_mode=mode,
-                                                          max_per_source=2, opened=None,
-                                                          follow_id=None, **extra))
+                self.assertEqual(spy.call_args.kwargs, dict(k=k, n_seeds=k, fusion_mode=mode, max_per_source=cap,
+                                                          opened=None, follow_id=None, **extra))
             read.assert_not_called()
         self.assertIn("[1]", self.out.getvalue())
         self.assertNotIn("orchard harvest of", self.out.getvalue())
@@ -153,6 +153,173 @@ class ShellTest(unittest.TestCase):
             self.assertEqual(s._reader.calls, 1)
         with self.assertRaisesRegex(ValueError, "cannot follow"):
             s._reader.orient("orchard", follow_id=0, include_opened=True)
+
+    def _session_for(self, files):
+        """A shell Session over a fresh corpus of `files` (name -> bytes)."""
+        base = self.root.parent / ("corpus-" + uuid4().hex)
+        base.mkdir()
+        for name, data in files.items():
+            (base / name).write_bytes(data)
+        index = base.parent / (base.name + "-index")
+        shell.cli.main(["maintain", str(base), "--index", str(index), "--encoder", "hashing"])
+        with patch.object(shell.Session, "orient", autospec=True) as run:
+            self.assertEqual(shell.main(["-d", str(base), "--index", str(index), "test"]), 0, self.err.getvalue())
+        self.out.seek(0)
+        self.out.truncate()
+        return run.call_args.args[0]
+
+    def test_bounded_receipt_view(self):
+        rows = list(range(20))
+        self.assertEqual(bounded_receipts(rows[:3], 2), ([0, 1, 2], 2))
+        self.assertEqual(bounded_receipts(rows), (rows[4:], None))
+        self.assertEqual(bounded_receipts(rows, 19), (rows[4:], 15))
+        self.assertEqual(bounded_receipts(rows, 4), (rows[4:], 0))
+        self.assertEqual(bounded_receipts(rows, 1), ([1, *rows[5:]], 0))
+        for bad in (-1, 20, True):
+            with self.assertRaises(ValueError):
+                bounded_receipts(rows, bad)
+
+    def test_follow_beyond_sixteen_receipts_keeps_identity(self):
+        s = self._session_for({f"fruit{i:02d}": f"orchard harvest of fruit{i:02d}".encode() for i in range(20)})
+        s.args.k, s.args.read_calls, s.args.read_bytes, s.args.max_per_source = 20, 40, 1 << 20, 0
+        s.execute("orchard harvest")
+        pointers = list(s.last_pointers)
+        self.assertGreaterEqual(len(pointers), 18)
+        oldest = pointers[0]
+        s.read([oldest])  # receipt 0: the one that later falls outside the newest-16 window
+        s.read(pointers[1:18])
+        self.assertEqual(len(s.session_receipts), 18)
+        orient = shell.Atlas.orient
+        with patch.object(shell.Atlas, "orient", autospec=True, side_effect=orient) as spy:
+            s.execute("/follow 1 orchard")
+        opened, follow_id = spy.call_args.kwargs["opened"], spy.call_args.kwargs["follow_id"]
+        self.assertEqual(len(opened), 16)
+        self.assertEqual(follow_id, 0)
+        fields = ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")
+        self.assertEqual(tuple(opened[follow_id][f] for f in fields), tuple(getattr(oldest, f) for f in fields))
+        self.assertEqual(opened[1:], s.session_receipts[3:])  # the newest 15 after the followed one
+        self.assertEqual(len(s.session_receipts), 18)  # full cumulative receipts stay in the session
+        self.assertEqual(s._reader.calls, 18)
+
+    def test_structural_projection_is_sanitized(self):
+        s = self.session()
+        s.args.max_per_source = 1
+        orient = shell.Atlas.orient
+        with patch.object(shell.Atlas, "orient", autospec=True, side_effect=orient) as spy:
+            s.execute("orchard harvest")
+        self.assertEqual(spy.call_args.kwargs["max_per_source"], 1)
+        out = self.out.getvalue()
+        self.assertIn("active_sources=3", out)
+        self.assertRegex(out, r"\[1\] \S+ bytes=\[\d+:\d+\] sha256=\w+ epoch=\d+ version=\d+ L1-1")
+        self.assertRegex(out, r"terms=(orchard|harvest)")
+        self.assertNotIn("orchard harvest of", out)  # zero plaintext
+        result = s.last_result
+        p = result.pointers[0]
+        secret = "sk-live-1234567890abcdefghijklmnop"
+        fake = replace(result, pointers=(replace(p, line_start=0, line_end=0),),
+                       pointer_hot_bands=(), pointer_matched_terms=(("orchard", secret, "orchard"),))
+        safe = shell._safe_query_terms(f"orchard {secret}", s.atlas.head().payload.tokenizer_version)
+        self.assertIn("orchard", safe)
+        self.assertFalse(any("1234567890" in t for t in safe))
+        self.assertEqual(shell._pointer_facts(fake, 0, safe), ["terms=orchard"])  # no L0-0, no bands
+        banded = replace(fake, pointers=(replace(p, line_start=2, line_end=4),), pointer_hot_bands=(((3, 3),),))
+        self.assertEqual(shell._pointer_facts(banded, 0, set()), ["L2-4", "hot=L3-3"])
+
+    def test_follow_selectors_resolve_against_full_history(self):
+        files = {f"fruit{i:02d}": f"orchard harvest of fruit{i:02d}".encode() for i in range(20)}
+        s = self._session_for(files)
+        s.args.k, s.args.read_calls, s.args.read_bytes, s.args.max_per_source = 20, 40, 1 << 20, 0
+        s.execute("orchard harvest")
+        pointers = list(s.last_pointers)
+        self.assertGreaterEqual(len(pointers), 18)
+        s.read(pointers[:18])  # 18 receipts: the oldest falls outside the newest-16 window
+        oldest = pointers[0]
+        fields = ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")
+        orient = shell.Atlas.orient
+        for selector in (oldest.source_id, oldest.sha256, tuple(getattr(oldest, f) for f in fields)):
+            with self.subTest(selector=selector), patch.object(
+                    shell.Atlas, "orient", autospec=True, side_effect=orient) as spy:
+                s._reader.orient("orchard", k=4, follow_id=selector)
+                opened, follow_id = spy.call_args.kwargs["opened"], spy.call_args.kwargs["follow_id"]
+                self.assertEqual(len(opened), 16)
+                self.assertIs(type(follow_id), int)  # only the slice-relative index is forwarded
+                self.assertEqual(tuple(opened[follow_id][f] for f in fields),
+                                 tuple(getattr(oldest, f) for f in fields))
+        with patch.object(shell.Atlas, "orient", autospec=True) as spy:
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                s._reader.orient("orchard", follow_id="fruit-missing")
+            spy.assert_not_called()
+
+    def test_follow_selector_ambiguity_judged_on_full_history(self):
+        # One source split into two chunks: its source_id names two receipts, the older one outside
+        # the newest-16 window. Resolving inside the window alone would silently pick the newer one.
+        files = {f"fruit{i:02d}": f"orchard harvest of fruit{i:02d}".encode() for i in range(18)}
+        files["twin"] = "".join(f"orchard twin line {i} harvest\n" for i in range(40)).encode()
+        s = self._session_for(files)
+        s.args.k, s.args.read_calls, s.args.read_bytes, s.args.max_per_source = 20, 40, 1 << 20, 0
+        s.execute("orchard harvest twin")
+        pointers = list(s.last_pointers)
+        twins = [p for p in pointers if p.source_id == "twin"]
+        others = [p for p in pointers if p.source_id != "twin"]
+        self.assertEqual(len(twins), 2)
+        self.assertGreaterEqual(len(others), 16)
+        s.read([twins[0], *others[:16], twins[1]])
+        self.assertEqual(len(s.session_receipts), 18)
+        with patch.object(shell.Atlas, "orient", autospec=True) as spy:
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                s._reader.orient("orchard", follow_id="twin")
+            spy.assert_not_called()
+        orient = shell.Atlas.orient
+        with patch.object(shell.Atlas, "orient", autospec=True, side_effect=orient) as spy:
+            s._reader.orient("orchard", k=4, follow_id=twins[0].sha256)  # unique: the older chunk
+        opened, follow_id = spy.call_args.kwargs["opened"], spy.call_args.kwargs["follow_id"]
+        self.assertEqual((opened[follow_id]["byte_start"], opened[follow_id]["byte_end"]),
+                         (twins[0].byte_start, twins[0].byte_end))
+
+    def test_chat_excerpts_prebudgeted_before_read(self):
+        s = self._session_for({"apple": b"orchard harvest of apple", "pear": b"orchard harvest of pear",
+                               "zbig": b"orchard harvest " * 40})
+        s.args.max_per_source = 0
+        cap = 100
+        with patch.object(shell.Session, "chat") as chat, patch.object(shell, "_CHAT_EXCERPT_CAP", cap):
+            s.execute("/chat orchard harvest")
+        sizes = [p.byte_end - p.byte_start for p in s.last_pointers]
+        used, expected = 0, []
+        for i, size in enumerate(sizes, 1):
+            if used + 3 * size <= cap:  # worst-case U+FFFD expansion must fit BEFORE opening
+                expected.append(i)
+                used += size  # ASCII: the actual decoded size is charged, reclaiming the margin
+        self.assertEqual(len(expected), 2)  # the second small span fits only via the reclaimed margin
+        self.assertLess(len(expected), len(sizes))
+        self.assertEqual(s._reader.calls, len(expected))  # spans over the cap were never read
+        self.assertEqual(len(s.last_read_receipts), len(expected))
+        evidence = chat.call_args.args[1]
+        for i, p in enumerate(s.last_pointers, 1):
+            label = f"[{i}] {p.source_id} bytes=[{p.byte_start}:{p.byte_end}]"
+            self.assertEqual(label in evidence, i in expected)
+        self.assertNotIn("orchard harvest orchard harvest", evidence)
+
+    def test_chat_budget_charges_replacement_expansion(self):
+        raw = b"orchard " + b"\xff" * 16
+        decoded = len(raw.decode("utf-8", errors="replace").encode("utf-8"))
+        self.assertLess(decoded, 3 * len(raw))
+        s = self._session_for({"odd": raw})
+        with patch.object(shell.Session, "chat") as chat, patch.object(shell, "_CHAT_EXCERPT_CAP", 3 * len(raw) - 1):
+            with self.assertRaisesRegex(ValueError, "no verified span fits"):
+                s.execute("/chat orchard")
+        self.assertTrue(s._reader is None or s._reader.calls == 0)  # never opened, never charged
+        chat.assert_not_called()
+        with patch.object(shell.Session, "chat") as chat, patch.object(shell, "_CHAT_EXCERPT_CAP", 3 * len(raw)):
+            s.execute("/chat orchard")
+        self.assertEqual(s._reader.calls, 1)
+        self.assertIn("[1] odd", chat.call_args.args[1])
+        # A cached span is charged its exact decoded size (no 3x bound), and is not re-read.
+        result = s.last_result
+        with patch.object(shell.Session, "chat") as chat, patch.object(shell, "_CHAT_EXCERPT_CAP", decoded), \
+                patch.object(shell.Atlas, "orient", return_value=result):
+            s.execute("/chat orchard")
+        self.assertEqual(s._reader.calls, 1)
+        self.assertIn("[1] odd", chat.call_args.args[1])
 
     def test_chat(self):
         for args in (["--chat-backend", "ollama", "/chat orchard"],

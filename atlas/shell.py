@@ -13,7 +13,7 @@ from urllib import request
 
 from . import chunk, cli
 from .__main__ import verify_snapshot_encoder
-from .core_read_session import CoreReadSession
+from .core_read_session import CoreReadSession, bounded_receipts
 from .engine import Atlas
 
 HELP = """Type a question to orient, or use /chat QUESTION (alias /c) for a local answer.
@@ -22,6 +22,9 @@ Run `atlas index [DIR]` to build or update `.atlas` inside a folder.
 /maintain updates the index. /clear forgets results, receipts and the read budget.
 /k N sets the pointer count. /model NAME sets the local reader.
 /help shows this list. /quit or /exit leaves the shell."""
+
+
+_CHAT_EXCERPT_CAP = 32 * 1024  # verified excerpt bytes (UTF-8, after decoding) sent to /chat
 
 
 def _positive(value):
@@ -36,6 +39,29 @@ def _nonnegative(value):
     if n < 0:
         raise ValueError("expected a nonnegative integer")
     return n
+
+
+def _safe_query_terms(query, tokenizer_version):
+    """Query tokens after v3 redaction, tokenized under the pin's tokenizer, secret-like dropped."""
+    tv = int(tokenizer_version)
+    text = chunk.scrub_secret_spans(chunk.redact_text_v3(query), version=tv)
+    return {t for t in chunk.tokenize_generic(text, version=tv) if not chunk.is_secret_like(t, version=tv)}
+
+
+def _pointer_facts(result, i, safe_terms):
+    """Zero-plaintext structural facts for pointer `i`: lines, hot bands, matched query terms."""
+    p, facts = result.pointers[i], []
+    if type(p.line_start) is int and type(p.line_end) is int and 1 <= p.line_start <= p.line_end:
+        facts.append(f"L{p.line_start}-{p.line_end}")
+    bands = result.pointer_hot_bands[i] if i < len(result.pointer_hot_bands) else ()
+    if bands:
+        facts.append("hot=" + ",".join(f"L{a}-{b}" for a, b in bands))
+    matched = result.pointer_matched_terms[i] if i < len(result.pointer_matched_terms) else ()
+    matched = [t for t in dict.fromkeys(matched) if t in safe_terms]
+    if matched:
+        facts.append("terms=" + ",".join(matched))
+    return facts
+
 
 
 def _loopback(url):
@@ -244,7 +270,8 @@ def _verified_range(state, root, excludes, sid, source_version, start, end):
     if not isinstance(sid, str) or any(c in sid for c in ("\\", ":", "\x00")):
         raise ValueError("invalid source path")
     parts = sid.split("/")
-    if any(p in ("", ".", "..") or p in cli._SKIP_DIRS for p in parts):
+    skip = {d.lower() for d in cli._SKIP_DIRS}
+    if any(p in ("", ".", "..") or p.lower() in skip for p in parts):
         raise ValueError("invalid or excluded source path")
     expected = state.source_obs.get(sid, {}).get("content_sha256")
     if not expected:
@@ -372,32 +399,11 @@ class Session:
         )
 
     def _receipt_index(self, pointer_or_receipt):
-        fields = (
-            "source_id",
-            "byte_start",
-            "byte_end",
-            "sha256",
-            "epoch_id",
-            "data_version",
-        )
-        values = (
-            pointer_or_receipt.source_id,
-            pointer_or_receipt.byte_start,
-            pointer_or_receipt.byte_end,
-            pointer_or_receipt.sha256,
-            pointer_or_receipt.epoch_id,
-            pointer_or_receipt.data_version,
-        ) if hasattr(pointer_or_receipt, "source_id") else tuple(
-            pointer_or_receipt[key] for key in fields
-        )
-        return next(
-            (
-                index
-                for index, receipt in enumerate(self.session_receipts)
-                if tuple(receipt[key] for key in fields) == values
-            ),
-            None,
-        )
+        """Full-session receipt index, owned by the read session (which rebases it onto the
+        bounded forwarded view), so the shell never computes its own follow offset."""
+        if self._reader is None:
+            return None
+        return self._reader.receipt_index(pointer_or_receipt)
 
     def chat(self, question, evidence):
         if self.args.chat_backend == "ollama":
@@ -438,34 +444,62 @@ class Session:
         a = self.args
         extra = {} if a.fusion_mode == "rrf" else dict(
             evidence_set=True, hybrid_bm25=True, folder_diversity=True)
+        cap = getattr(a, "max_per_source", 2) or None  # 0 = uncapped (CLI soft-cap convention)
         include_opened = chat and follow_id is None
         if self._reader is None:
-            result = self.atlas.orient(q, k=a.k, n_seeds=max(8, a.k),
-                                       max_per_source=a.max_per_source or None,
-                                       fusion_mode=a.fusion_mode,
-                                       opened=None if include_opened else (self.session_receipts or None),
-                                       follow_id=follow_id, **extra)
+            opened, follow_id = ([], None) if include_opened else bounded_receipts(self.session_receipts, follow_id)
+            result = self.atlas.orient(q, k=a.k, n_seeds=max(8, a.k), fusion_mode=a.fusion_mode,
+                                       max_per_source=cap, opened=opened or None, follow_id=follow_id,
+                                       **extra)
         else:
-            result = self._reader.orient(q, k=a.k, n_seeds=max(8, a.k),
-                                         max_per_source=a.max_per_source or None,
-                                         fusion_mode=a.fusion_mode,
-                                         follow_id=follow_id, include_opened=include_opened, **extra)
+            result = self._reader.orient(q, k=a.k, n_seeds=max(8, a.k), fusion_mode=a.fusion_mode,
+                                         max_per_source=cap, follow_id=follow_id,
+                                         include_opened=include_opened, **extra)
         if self._reader is not None:
             self.session_receipts = self._reader.core_opened
         self.question, self.last_pointers, self.last_result = q, result.pointers, result
         print(result.orientation_text)
+        state = self.atlas.head().payload
+        same_pin = (int(state.epoch_id), int(state.data_version)) == (result.epoch_id, result.data_version)
+        safe_terms = _safe_query_terms(q, state.tokenizer_version) if same_pin else set()
+        summary = []
+        if result.active_source_count is not None:
+            summary.append(f"active_sources={int(result.active_source_count)}")
+        unjoined = [t for t in dict.fromkeys(result.unjoined_terms) if t in safe_terms]
+        if unjoined:
+            summary.append("unjoined=" + ",".join(unjoined))
+        if summary:
+            print(" ".join(summary))
         labels = []
         for i, p in enumerate(result.pointers, 1):
             label = f"[{i}] {p.source_id} bytes=[{p.byte_start}:{p.byte_end}]"
             labels.append(label)
-            print(f"{label} sha256={p.sha256} epoch={p.epoch_id} version={p.data_version}")
+            facts = "".join(" " + f for f in _pointer_facts(result, i - 1, safe_terms))
+            print(f"{label} sha256={p.sha256} epoch={p.epoch_id} version={p.data_version}{facts}")
         if chat:
             if not labels:
                 raise ValueError("no evidence to open")
-            spans = self.read(result.pointers)
-            evidence_rows = [
-                (label, span) for label, span in zip(labels, spans) if span is not None
-            ]
+            # Budget WHOLE spans before each read; spans are never truncated. An uncached span is
+            # opened only if its worst case fits: decoding replaces each invalid byte with U+FFFD
+            # (3 UTF-8 bytes), so it can never exceed 3x its raw size. A cached span costs its exact
+            # decoded size. After a read only the actual decoded size is charged, so the unused
+            # worst-case margin stays available to later spans. A span that cannot fit is never
+            # opened and never spends read budget.
+            evidence_rows, used, fits, first_new = [], 0, False, len(self.session_receipts)
+            for label, p in zip(labels, result.pointers):
+                cached = self._read_cache.get(self._receipt_key(p))
+                bound = len(cached.encode("utf-8")) if cached is not None else 3 * (int(p.byte_end) - int(p.byte_start))
+                if used + bound > _CHAT_EXCERPT_CAP:
+                    continue
+                fits = True
+                text = self.read([p])[0]
+                if text is None:
+                    continue
+                used += len(text.encode("utf-8"))  # <= bound
+                evidence_rows.append((label, text))
+            self.last_read_receipts = self.session_receipts[first_new:]  # every receipt this turn added
+            if not fits:
+                raise ValueError("no verified span fits the chat excerpt cap")
             if not evidence_rows:
                 raise ValueError("no verified evidence remains within the session read budget")
             evidence = "\n\n".join(f"{label}\n{text}" for label, text in evidence_rows)
@@ -541,7 +575,8 @@ def main(argv=None):
     parser.add_argument("--index", type=Path, default=None)
     parser.add_argument("-d", "--dir", "--corpus", dest="corpus", default=None)
     parser.add_argument("--k", type=_positive, default=8)
-    parser.add_argument("--max-per-source", type=_nonnegative, default=2)
+    parser.add_argument("--max-per-source", type=_nonnegative, default=2,
+                        help="soft per-source pointer cap (0 = uncapped)")
     parser.add_argument("--encoder", choices=("auto", *cli._ENCODERS), default="auto")
     parser.add_argument("--onnx-model", type=Path)
     parser.add_argument("--fast-cpu", action="store_true")
