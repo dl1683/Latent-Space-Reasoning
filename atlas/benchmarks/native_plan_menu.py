@@ -92,9 +92,9 @@ def score_menu(menu, table, values):
     return scores
 
 
-def audit(banks, *, packets=False, schedules=False, residual=False, budgets=False):
+def audit(banks, *, packets=False, schedules=False, residual=False, budgets=False, common=False):
     """Offline inventory and cached embedding diagnostics. No native model launch."""
-    if sum((packets, schedules, residual, budgets)) > 1:
+    if sum((packets, schedules, residual, budgets, common)) > 1:
         raise ValueError("choose a single diagnostic")
     from atlas.benchmarks.embedding_phrase_route import PhraseRoute
     from atlas.benchmarks.portable_corpus_basis import follow_pair
@@ -130,6 +130,11 @@ def audit(banks, *, packets=False, schedules=False, residual=False, budgets=Fals
                         or sum(sizes[i] for i in p) > budget):
                     raise ValueError("illegal menu plan")
             target = {int(positions[offset+i]) for i in gold}
+            if common:
+                from atlas.benchmarks.native_plan_common import measure
+                metrics = measure(menu, plan, sizes, table, target, rows=rows, query=query)
+                yield dict(panel=panel, ordinal=ordinal, **metrics)
+                continue
             if residual or budgets:
                 if budgets:
                     from atlas.benchmarks.native_plan_budget import measure
