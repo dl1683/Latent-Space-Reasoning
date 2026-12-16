@@ -67,7 +67,7 @@ def plans(index, graph, question):
     return dict(bm25=order, linked=np.r_[order[0], tail[np.argsort(-expanded[tail], kind="stable")]])
 
 
-def evaluate(data, cases):
+def evaluate(data, cases, *, feedback=False):
     ids = sorted(data)
     index = BM25Index.build([data[k].decode() for k in ids])
     receipts = [(len(data[k]), sha256(data[k]).hexdigest()) for k in ids]
@@ -83,16 +83,36 @@ def evaluate(data, cases):
         for question, support in cases:
             chosen = {}
             row = {}
-            for name, order in plans(index, graph, question).items():
+            orders = plans(index, graph, question)
+            for name, order in orders.items():
                 ledger = OpenLedger(paths, 8, 4096)
                 chosen[name] = read(ledger, receipts, order)
                 row[name+"_opens"] = ledger.verified
                 row[name+"_bytes"] = ledger.bytes_read
+            if feedback:
+                from atlas.benchmarks.joint_mteb_diffusion import PRF_EXPANSION_TERMS
+
+                ledger = OpenLedger(paths, 8, 4096)
+                lead = next(int(i) for i in orders["bm25"] if receipts[i][0] <= ledger.max_bytes)
+                raw = ledger.open(lead, 0, *receipts[lead])
+                if raw is None:
+                    raise ValueError("lead verification failed")
+                tokens = _tokens(question)
+                extra = set(_tokens(raw.decode())) - set(tokens)
+                expansion = sorted(extra, key=lambda t: (-index.idf[t], t))[:PRF_EXPANSION_TERMS]
+                scores, _ = index.score(tokens, extra_terms=expansion)
+                ranked = np.argsort(-scores, kind="stable")
+                chosen["feedback"] = {lead} | read(ledger, receipts, ranked[ranked != lead])
+                row["feedback_opens"] = ledger.verified
+                row["feedback_bytes"] = ledger.bytes_read
             target = {ids.index(k) for k in support}
             terms = set(_tokens(question))
             gap = {i for i in target if terms.isdisjoint(index.tokens_by_document[i])}
             if not gap:
                 raise ValueError("no zero-overlap support")
+            if feedback:
+                row["any_heading"] = sum(bool(graph.getrow(i).nnz) for i in gap)
+                row["feedback_positive"] = sum(int(scores[i] > 0) for i in gap)
             row.update(supports=len(target), gaps=len(gap),
                        affordable=int(len(target) <= 8 and sum(receipts[i][0] for i in target) <= 4096),
                        connected=sum(bool(target.intersection(graph.getrow(i).indices)) for i in gap))

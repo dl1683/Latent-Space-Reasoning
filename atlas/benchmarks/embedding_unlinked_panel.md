@@ -1,0 +1,89 @@
+# Evidence without shared question tokens or direct title mentions
+
+The [two-search comparison](portable_search_session.md) had only six
+zero-overlap supports. The previous 40-question 2Wiki stress panel had
+38 direct title shortcuts. This new public TRAIN diagnostic tests a
+more specific question. Can the harness find a required passage when
+neither the question nor another support names it in an obvious way?
+
+## Frozen selection
+
+Use the pinned first 2Wiki TRAIN shard and MuSiQue-Ans TRAIN JSONL from
+embedding_2wiki and native_musique_navigation. Select questions with at
+least two supports and one whole support, heading included, sharing no
+case-folded Unicode word tokens with the question. No stopword removal.
+
+Exclude normalized questions and support titles or bodies seen in the
+six previous 2Wiki groups, the 40-case gap panel, the first 512 MuSiQue
+records by ID hash and the first 336 eligible MuSiQue records disjoint
+from those 512. Interleave both datasets in SHA-256 record-ID order.
+Earlier accepted supports and questions also enter the exclusion set.
+Match titles against titles and bodies against bodies using case folding
+and collapsed whitespace. This does not detect all paraphrases.
+
+For each zero-overlap support reject direct title-in-body mentions
+in either direction with any other support. Test contiguous tokens under
+both Atlas and BM25 tokenization, including one-word names and the prefix
+before an opening parenthesis. Check unchanged support bytes and require
+that all gold passages fit eight calls and 4,096 bytes. The labels enter
+selection and grading only. Keep remaining unchanged distractors after
+excluding titles and bodies used by prior inventories and accepted
+supports. Deduplicate identical sources and pool across questions.
+This alters the distractor distribution. The resulting small bank is
+for diagnosis, with no estimate of natural prevalence or transfer.
+
+| TRAIN source | Gap candidates | Excluded by reuse checks | Direct mentions | Accepted |
+|---|---:|---:|---:|---:|
+| 2Wiki | 740 | 156 | 563 | 21 |
+| MuSiQue | 94 | 80 | 4 | 10 |
+
+229 sources, 95,463 bytes, 70 distinct supports, one zero-overlap
+support per question. The SHA-256 of sorted source IDs, question and
+support order, and dataset tags is pinned in embedding_unlinked_panel.
+Only one gap has a compiled heading edge to any source in this bank.
+That edge connects to a source outside the question's gold set.
+Undetected aliases, indirect links and information in distractors remain
+possible. Do not interpret a hit as proof of latent reasoning.
+
+## Blind controls
+
+Each policy gets a fresh eight-call, 4,096-byte ledger. Full coverage
+requires verified reads of all supporting passages. BM25 uses stable
+canonical order even for tied zero scores. Linked propagates BM25 scores
+one hop across the existing bidirectional title graph, keeping the lead.
+Feedback reads the first affordable BM25 source, verifies it, then adds
+up to three highest-IDF non-query terms from its bytes to a second BM25
+search at half weight. Both searches share the read ledger.
+
+| Method | Complete /31 | Gap hits /31 | Opens | Bytes |
+|---|---:|---:|---:|---:|
+| BM25 | 0 | 0 | 239 | 102361 |
+| Linked | 1 | 1 | 238 | 103113 |
+| Feedback | 0 | 0 | 239 | 102405 |
+
+The linked hit was the sole gap with any compiled edge. Feedback gave
+three gap sources positive scores but selected none within budget.
+These controls establish a lexical baseline only. No model outcome
+has been measured here. An independent 8B retriever remains necessary
+to isolate any additional contribution from a joint corpus representation.
+
+Tokenizer-only preflight with the pinned Qwen3-VL-Embedding-8B processor
+and native_text_control's document and question templates counted 29,129
+document tokens and 1,204 question tokens. Longest frames were 619 and
+50 tokens. The existing eight-input, 1,200-padded-token batch rule gives
+36 document and four question batches, 31,099 padded tokens combined.
+No truncation, model forward, GPU reservation or training was needed to
+obtain these counts.
+
+```python
+from atlas.benchmarks.embedding_unlinked_panel import select
+from atlas.benchmarks.embedding_gap_panel import evaluate
+
+data, cases, panels, counts, pin = select(wiki, musique)
+rows = evaluate(data, cases, feedback=True)
+```
+
+The [paired rows](embedding_unlinked_panel.csv) contain global zero-based
+ordinals and aggregate read and coverage fields. Connected counts gap
+sources linked to another support. Any heading counts gap sources linked
+anywhere in the pool. Irrelevant counts reads outside the labeled set.

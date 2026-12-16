@@ -1,6 +1,7 @@
 import pytest
 
 from atlas.benchmarks.embedding_gap_panel import _gap, evaluate
+from atlas.benchmarks.embedding_unlinked_panel import _mentions, _reason
 
 
 def test_whole_support_must_have_no_overlap_including_title():
@@ -27,3 +28,23 @@ def test_direct_connection_is_distinct_from_successful_read():
     assert over["connected"] and not over["linked_gaps"] and not over["affordable"]
     with pytest.raises(ValueError, match="zero-overlap"):
         evaluate(data, [("apple", {"lead"})])
+
+
+def test_support_heading_screen_in_both_directions():
+    assert _mentions("North Field (film)", "A North-Field story")
+    assert _mentions("Omega", "From OMEGA.")
+    assert not _mentions("Omega", "Omegas")
+    gap = ("North Field (film)", "Remote clue")
+    assert _reason("apple", [("Origin", "Apple harvest"), gap]) == "eligible"
+    assert _reason("apple", [("Origin", "Apple North Field"), gap]) == "mention"
+    assert _reason("apple", [("Remote", "Apple harvest"), gap]) == "mention"
+    assert _reason("apple", [("Origin", "Apple"), ("APPLE", "Remote")]) == "overlap"
+
+
+def test_feedback_seeds_only_from_verified_lead():
+    data = {f"other{i}": b"apple unrelated" for i in range(10)}
+    data.update(lead=b"Apple\napple apple apple aurora", gap=b"Winter\naurora")
+    row, = evaluate(data, [("apple", {"lead", "gap"})], feedback=True)
+    assert row["feedback_positive"] == row["feedback_gaps"] == row["feedback"] == 1
+    assert row["feedback_opens"] == 8 and not row["any_heading"]
+    assert row["bm25_gaps"] == row["linked_gaps"] == 0
