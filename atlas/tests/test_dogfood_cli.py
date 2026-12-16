@@ -7,15 +7,18 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from atlas import Atlas, AtlasSnapshot, HashingEncoder, chunk_bytes
 from atlas import chunk as chunk_mod
 from atlas import cli as cli_mod
+from atlas import shell as shell_mod
 from atlas.cli import main as cli_main
 from atlas.engine import signature_clue
 from atlas.salient import SalientBank
@@ -463,6 +466,39 @@ class CliTests(unittest.TestCase):
             self.assertEqual((same.excluded, plain), (scan.excluded, stats))  # full-read path agrees
             self.assertEqual(chunk_mod.scan_directory_sources(str(root), max_file_bytes=256).excluded,
                              scan.excluded)  # stats are optional and change nothing
+
+    def test_stray_nul_txt_indexed_with_raw_byte_custody(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
+            body = bytearray(_lines_text(120))  # multi-unit; the stray NULs sit past the first unit
+            mark = body.index(b"line 80 ")
+            body[mark - 1] = 0  # the newline before line 80 becomes a stray NUL
+            body[mark + 40] = 0
+            body[mark:mark + 7] = b"nulvoxa"  # unique term inside the NUL-bearing unit
+            raw = bytes(body)
+            _write(corpus, _code_corpus(3) + [
+                ("notes.txt", raw),
+                ("wide.txt", ("utf16 text " * 40).encode("utf-16-le")),
+                ("blob.md", b"text\x00" + b"x" * 400),
+            ])
+            rep = _cli("maintain", str(corpus), "--index", str(idx), "--encoder", "hashing")
+            self.assertEqual((rep["sources_added_or_edited"], rep["sources_skipped_binary"]), (4, 2))
+            self.assertEqual(rep["sources_excluded_by_ext"], {".md": 1, ".txt": 1})
+            out = _cli("orient", "nulvoxa", "--index", str(idx), "--k", "5", "--json")
+            ptrs = [p for p in out["pointers"] if p["source_id"] == "notes.txt"]
+            self.assertTrue(ptrs)
+            p = ptrs[0]
+            span = (corpus / "notes.txt").read_bytes()[p["byte_start"]:p["byte_end"]]
+            self.assertEqual((corpus / "notes.txt").read_bytes(), raw)  # never mutated on disk
+            self.assertIn(b"\x00", span)  # the pointer covers the raw NUL...
+            self.assertEqual(hashlib.sha256(span).hexdigest(), p["sha256"])  # ...and verifies on raw bytes
+            self.assertEqual(p["source_version"], hashlib.sha256(raw).hexdigest()[:16])
+            # The shell's own handle-bound verified read accepts the pointer and returns the raw bytes.
+            state = SimpleNamespace(source_obs={"notes.txt": {"content_sha256": hashlib.sha256(raw).hexdigest()}})
+            got = shell_mod._verified_bytes(state, Path(os.path.realpath(corpus)), (), SimpleNamespace(**p))
+            self.assertEqual(got, span)
+            again = _cli("maintain", str(corpus), "--index", str(idx))  # streamed path admits it too
+            self.assertEqual((again["saved"], again["sources_withdrawn"]), (False, 0))
 
     def test_newly_excluded_dir_retired(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

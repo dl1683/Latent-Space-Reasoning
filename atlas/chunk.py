@@ -5,6 +5,7 @@ prose, source code, personal logs, configs, and regulatory filings.
 """
 from __future__ import annotations
 
+import codecs
 from collections import Counter
 from dataclasses import dataclass, field
 import functools
@@ -144,6 +145,13 @@ class RawUnit:
     text: str
     line_start: int = 0  # 1-indexed inclusive line span (0 = unknown)
     line_end: int = 0
+
+    def __post_init__(self) -> None:
+        # Index view only: a stray NUL (e.g. an admitted `.txt`) reads as one space, 1-for-1, for every
+        # dense / lexical consumer, including `dataclasses.replace(u, text=...)` after redaction. The
+        # pointer (`byte_start`, `byte_end`, `sha256`) stays bound to the exact raw bytes.
+        if "\x00" in self.text:
+            object.__setattr__(self, "text", self.text.replace("\x00", " "))
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -926,6 +934,8 @@ def tokenize_generic(text: str, *, version: int = TOKENIZER_VERSION_CURRENT) -> 
     bare 1-digit numerals, minus the v2 stoplist and secret-like tokens.
     v3: the v2 grammar over the v3 custody redaction, judged by the v3 rules (spans keep their case)."""
     _check_tokenizer_version(version)
+    if "\x00" in text:  # same index view as `RawUnit.text` (defense in depth; NUL is a separator anyway)
+        text = text.replace("\x00", " ")
     if version == TOKENIZER_VERSION_V1:
         return [w for w in _TOKEN_RE_V1.findall(text.lower()) if len(w) > 2 and w not in _STOPWORDS_V1]
     return _grammar_tokens(scrub_secret_spans(text, version=version), version)
@@ -1307,10 +1317,110 @@ def _open_handle_bound(path: str | Path) -> tuple[BinaryIO, os.stat_result, Path
 
 
 _UNCHANGED = object()  # `_read_scanned_file` verdict: content sha256 equals the expected digest
-_BINARY = None  # policy exclusion verdict: NUL byte in the first 4 KB (the legacy `None` verdict)
+_BINARY = None  # policy exclusion verdict: not admissible text (the legacy `None` verdict)
 _OVERSIZED = object()  # policy exclusion verdict: more than `max_file_bytes`
+_TEXT = object()  # `_TextAdmissionClassifier` verdict: admissible text (so far, before `eof()`)
 _STREAM_CHUNK = 65_536
 _BINARY_PROBE_BYTES = 4096
+# Conservative stray-NUL `.txt` exception (every limit applies only once a NUL has been seen).
+_TXT_MAX_NULS = 64
+_TXT_MAX_DENSITY_DIV = 200  # NUL and control-byte counts each <= 0.5% of the file (integer test)
+_TXT_NUL_WINDOW = 16  # every 16-byte window holds fewer than 4 NULs
+_TXT_HEAD_BYTES = 8
+_TXT_NUL_REJECT_HEADS = (
+    b"\xff\xfe", b"\xfe\xff", b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff",  # UTF-16 / UTF-32 BOMs
+    b"%PDF-", b"PK\x03\x04", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"\xff\xd8\xff", b"MZ", b"\x7fELF",
+    b"\x93NUMPY", b"\x1f\x8b",
+)
+_TXT_CTRL_BYTES = bytes(b for b in range(32) if b not in (0, 9, 10, 12, 13))  # C0 minus NUL, \t \n \x0c \r
+
+
+def _is_txt(path: str | Path) -> bool:
+    return Path(path).suffix.lower() == ".txt"
+
+
+class _TextAdmissionClassifier:
+    """The ONE scanner admission policy, fed the bytes of one file in order (any chunking).
+
+    Non-`.txt` (legacy, unchanged): a NUL in the first 4 KB is `_BINARY`, else more than
+    `max_file_bytes` is `_OVERSIZED`. A `.txt` with zero NULs is admitted exactly as before (even
+    invalid UTF-8). A `.txt` holding NULs is admitted only as stray NULs in real text: no NUL pair,
+    fewer than 4 NULs in any 16-byte window, at most 64 NULs, no UTF-16/32 BOM or binary magic head,
+    strict UTF-8 over the whole file, and NULs and other control bytes each <= 0.5% of the file.
+
+    Every `.txt` rule is judged only on the first `max_file_bytes` bytes and every mid-stream rule is
+    monotone, so the verdict (including `_BINARY` before `_OVERSIZED`) is a function of the bytes
+    alone: the streaming digest and a full read agree for any chunk size. The decision never alters
+    a byte; `RawUnit` blanks NULs only in its index text.
+    """
+
+    __slots__ = ("is_txt", "cap", "total", "head", "nuls", "ctrl", "recent", "utf8_ok", "nul_tripped", "decoder")
+
+    def __init__(self, is_txt: bool, max_file_bytes: int) -> None:
+        self.is_txt, self.cap = bool(is_txt), max_file_bytes
+        self.total = self.nuls = self.ctrl = 0
+        self.head = b""
+        self.recent: tuple[int, ...] = ()  # absolute offsets of the last (up to 3) NULs
+        self.utf8_ok, self.nul_tripped = True, False
+        self.decoder = codecs.getincrementaldecoder("utf-8")("strict") if self.is_txt else None
+
+    def feed(self, chunk: bytes) -> object:
+        """`_TEXT` (keep reading), `_BINARY`, or `_OVERSIZED` after the next bytes of the file."""
+        if not self.is_txt:
+            if self.total < _BINARY_PROBE_BYTES and b"\x00" in chunk[:_BINARY_PROBE_BYTES - self.total]:
+                return _BINARY
+        else:
+            self._scan_txt(chunk[:max(0, self.cap - self.total)])
+            if self._txt_binary():
+                return _BINARY
+        self.total += len(chunk)
+        return _OVERSIZED if self.total > self.cap else _TEXT
+
+    def eof(self) -> object:
+        """Final verdict once every byte was fed without an exclusion: `_TEXT` or `_BINARY`."""
+        if not self.is_txt or self.nuls == 0:
+            return _TEXT
+        if self.utf8_ok:
+            try:
+                self.decoder.decode(b"", final=True)
+            except UnicodeDecodeError:
+                self.utf8_ok = False
+        if (
+            self._txt_binary() or self.nuls * _TXT_MAX_DENSITY_DIV > self.total
+            or self.ctrl * _TXT_MAX_DENSITY_DIV > self.total
+        ):
+            return _BINARY
+        return _TEXT
+
+    def _scan_txt(self, part: bytes) -> None:
+        if len(self.head) < _TXT_HEAD_BYTES:
+            self.head += part[:_TXT_HEAD_BYTES - len(self.head)]
+        if self.utf8_ok:
+            try:
+                self.decoder.decode(part)
+            except UnicodeDecodeError:
+                self.utf8_ok = False
+        self.ctrl += len(part) - len(part.translate(None, _TXT_CTRL_BYTES))
+        i = part.find(0)
+        while i >= 0 and not self.nul_tripped:  # at most `_TXT_MAX_NULS + 1` iterations per file
+            pos, r = self.total + i, self.recent
+            self.nuls += 1
+            if (r and pos - r[-1] == 1) or (len(r) == 3 and pos - r[0] < _TXT_NUL_WINDOW) or self.nuls > _TXT_MAX_NULS:
+                self.nul_tripped = True
+            self.recent = (r + (pos,))[-3:]
+            i = part.find(0, i + 1)
+
+    def _txt_binary(self) -> bool:
+        return self.nuls > 0 and (
+            self.nul_tripped or not self.utf8_ok or self.head.startswith(_TXT_NUL_REJECT_HEADS)
+        )
+
+
+def _classify_bytes(raw: bytes, *, is_txt: bool, max_file_bytes: int) -> object:
+    """`_TextAdmissionClassifier` over one in-memory read: `_TEXT`, `_BINARY`, or `_OVERSIZED`."""
+    cls = _TextAdmissionClassifier(is_txt, max_file_bytes)
+    verdict = cls.feed(raw)
+    return cls.eof() if verdict is _TEXT else verdict
 
 
 def _verify_scanned_handle(actual: Path, path: Path, root: Path, excludes: tuple[Path, ...]) -> None:
@@ -1324,24 +1434,21 @@ def _verify_scanned_handle(actual: Path, path: Path, root: Path, excludes: tuple
         raise CustodyViolationError(f"opened handle resolves to {actual}, not the enumerated path {path}")
 
 
-def _stream_digest(stream: BinaryIO, max_file_bytes: int) -> tuple[str, int] | object:
+def _stream_digest(stream: BinaryIO, max_file_bytes: int, *, is_txt: bool = False) -> tuple[str, int] | object:
     """(sha256 hex, byte length) of `stream` from offset 0 in 64 KB chunks (no resident copy);
-    a policy-exclusion sentinel otherwise: `_BINARY` (NUL in the first 4 KB) or `_OVERSIZED`
-    (more than `max_file_bytes`)."""
+    a policy-exclusion sentinel otherwise: `_BINARY` or `_OVERSIZED`, judged by the same
+    `_TextAdmissionClassifier` as a full read (`is_txt`: the conservative stray-NUL `.txt` rule)."""
     stream.seek(0)
-    hasher, total, probed = hashlib.sha256(), 0, 0
+    hasher = hashlib.sha256()
+    cls = _TextAdmissionClassifier(is_txt, max_file_bytes)
     while True:
         chunk = stream.read(_STREAM_CHUNK)
         if not chunk:
-            return hasher.hexdigest(), total
-        if probed < _BINARY_PROBE_BYTES:
-            head = chunk[:_BINARY_PROBE_BYTES - probed]
-            if b"\x00" in head:
-                return _BINARY
-            probed += len(head)
-        total += len(chunk)
-        if total > max_file_bytes:
-            return _OVERSIZED
+            verdict = cls.eof()
+            return (hasher.hexdigest(), cls.total) if verdict is _TEXT else verdict
+        verdict = cls.feed(chunk)
+        if verdict is not _TEXT:
+            return verdict
         hasher.update(chunk)
 
 
@@ -1359,6 +1466,7 @@ def _read_scanned_file(
     mismatch the SAME descriptor is rewound, its handle re-verified, and the bytes re-read
     (bounded) must reproduce the streamed length and digest; a concurrent mutation gets one
     retry, then raises OSError (a transient read error, never a deletion)."""
+    is_txt = _is_txt(path)
     stream, st, actual = _open_handle_bound(path)
     with stream:
         _verify_scanned_handle(actual, path, root, excludes)
@@ -1382,7 +1490,9 @@ def _read_scanned_file(
         for _attempt in (0, 1):
             if _attempt:
                 recheck_handle()
-            probe = _stream_digest(stream, max_file_bytes)
+            # `is_txt` is passed only when set, so non-`.txt` calls keep the 2-argument form.
+            probe = (_stream_digest(stream, max_file_bytes, is_txt=True) if is_txt
+                     else _stream_digest(stream, max_file_bytes))
             recheck_handle()
             if probe is _BINARY or probe is _OVERSIZED:
                 return probe
@@ -1437,7 +1547,8 @@ def scan_directory_sources(
     case-insensitively, on every platform) and the
     absolute `exclude_paths` subtrees BEFORE reading any byte, and classifies every other
     regular file as a source, an observed empty file, a policy exclusion (oversized /
-    binary: NUL in the first 4 KB), or a transient read error.
+    binary: NUL in the first 4 KB, or for `.txt` anything but stray NULs in real text, see
+    `_TextAdmissionClassifier`), or a transient read error.
 
     Custody is bound to kernel handles, not re-resolved pathnames: the root must lie outside
     every exclude (`ValueError`), its opened directory handle must be the resolved root and no
@@ -1549,11 +1660,10 @@ def scan_directory_sources(
                 unchanged.append(rel)
                 continue
             if isinstance(raw, bytes) and raw:
-                # Same precedence as `_stream_digest`: a NUL head is binary before any size verdict.
-                if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
-                    raw = _BINARY
-                elif len(raw) > max_file_bytes:  # grew past the cap after `fstat`
-                    raw = _OVERSIZED
+                # The same classifier as `_stream_digest` (an over-cap read grew past the cap after `fstat`).
+                verdict = _classify_bytes(raw, is_txt=_is_txt(fp), max_file_bytes=max_file_bytes)
+                if verdict is not _TEXT:
+                    raw = verdict
             if raw is _BINARY or raw is _OVERSIZED:
                 excluded.append(rel)
                 if raw is _BINARY:

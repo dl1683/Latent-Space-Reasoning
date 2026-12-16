@@ -1,0 +1,445 @@
+"""Deterministic, bounded PDF/DOCX text extraction with derived-span custody.
+
+A container file (PDF, DOCX) is never pointed into by raw byte offsets. Instead a
+*derived* pointer names the whole-file SHA-256, the SHA-256 of a pinned extractor
+spec, a stable locator (`pdf:page=N`, `docx:para=N`), a UTF-8 byte span inside that
+locator's extracted text, and the span's SHA-256. `verify_derived_span` re-derives
+the span from the raw container bytes and checks every link of that chain.
+
+Extraction is fail-closed: any encryption, corruption, unsupported encoding, unsafe
+XML, or limit breach raises `ContainerExtractionError` and returns no partial output.
+The limits below are output/structural limits; they are not guaranteed peak-memory
+bounds for the MuPDF C parser. No OCR is performed: image-only pages are counted in
+`uncovered_pages`, never silently filled.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import zipfile
+import zlib
+from dataclasses import dataclass
+from typing import Any, Mapping
+from xml.etree import ElementTree as ET
+
+MAX_CONTAINER_BYTES = 32 * 1024 * 1024
+# PDF output/structural limits.
+MAX_PAGES = 500
+MAX_PAGE_BYTES = 512 * 1024
+MAX_EXTRACTED_BYTES = 8 * 1024 * 1024
+# DOCX archive/XML limits.
+MAX_ZIP_ENTRIES = 1024
+MAX_XML_BYTES = 16 * 1024 * 1024
+MAX_XML_DEPTH = 64
+READ_CHUNK_BYTES = 64 * 1024
+
+DOCX_PART = "word/document.xml"
+EXCLUDED_PART_CATEGORIES = ("headers", "footers", "comments", "footnotes", "endnotes", "media")
+_EXCLUDED_PART_PATTERNS = (
+    ("headers", re.compile(r"word/header[^/]*\.xml")),
+    ("footers", re.compile(r"word/footer[^/]*\.xml")),
+    ("comments", re.compile(r"word/comments[^/]*\.xml")),
+    ("footnotes", re.compile(r"word/footnotes\.xml")),
+    ("endnotes", re.compile(r"word/endnotes\.xml")),
+    ("media", re.compile(r"word/media/.*[^/]")),  # any file (even 1 char), never the directory entry
+)
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_XML_DECL_ENCODING = re.compile(rb"\A<\?xml[^>]*?\bencoding\s*=\s*[\"']([^\"']*)[\"']")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+class ContainerExtractionError(ValueError):
+    """Fail-closed extraction failure; `reason` is a stable machine-readable code."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+class ExtractorUnavailableError(RuntimeError):
+    """The pinned extractor backend (PyMuPDF) is not importable."""
+
+    reason = "extractor_unavailable"
+
+
+class SpanVerificationError(ValueError):
+    """A derived span failed custody verification; `reason` names the failed step."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedSegment:
+    locator: str
+    utf8_bytes: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerExtract:
+    container: str  # "pdf" | "docx"
+    status: str  # "ok" | "empty_container"
+    file_sha256: str
+    extractor_spec_sha256: str
+    segments: tuple[DerivedSegment, ...]
+    total_pages: int | None = None
+    extracted_pages: int | None = None
+    uncovered_pages: int | None = None
+    total_paragraphs: int | None = None
+    extracted_paragraphs: int | None = None
+    excluded_parts: tuple[tuple[str, int], ...] | None = None
+    kind: str = "derived"
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical_json(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def spec_sha256(spec: Mapping[str, Any]) -> str:
+    return _sha256(canonical_json(dict(spec)))
+
+
+def _load_fitz():
+    try:
+        import fitz  # PyMuPDF
+    except ImportError as exc:
+        raise ExtractorUnavailableError("PyMuPDF (fitz) is required for PDF extraction") from exc
+    return fitz
+
+
+def _pdf_flags(fitz) -> int:
+    return int(fitz.TEXT_DEHYPHENATE | fitz.TEXT_PRESERVE_WHITESPACE)
+
+
+def pdf_extractor_spec() -> dict[str, Any]:
+    fitz = _load_fitz()
+    return {
+        "name": "pymupdf_text_v1",
+        "fitz_version": list(fitz.version),
+        "flags": _pdf_flags(fitz),
+        "sort": True,
+        "page_order": "0..N-1",
+        "line_ending": "lf",
+        "encoding": "utf-8",
+    }
+
+
+def docx_extractor_spec() -> dict[str, Any]:
+    return {
+        "name": "docx_xml_v1",
+        "part": DOCX_PART,
+        "accepted_xml_encoding": "utf-8",
+        "paragraph_numbering": "xml_order_all_w_p_including_tables",
+        "tab": "\t",
+        "br": "\n",
+        "include_ins": True,
+        "exclude_del": True,
+        "excluded_parts": list(EXCLUDED_PART_CATEGORIES),
+        "encoding": "utf-8",
+    }
+
+
+def _require_bytes(raw: Any, reason: str) -> bytes:
+    if isinstance(raw, (bytearray, memoryview)):
+        raw = bytes(raw)
+    if not isinstance(raw, bytes):
+        raise TypeError("container bytes must be bytes-like")
+    if len(raw) > MAX_CONTAINER_BYTES:
+        raise ContainerExtractionError(reason, "container exceeds max_container_bytes")
+    return raw
+
+
+def extract_pdf(raw: bytes) -> ContainerExtract:
+    """Extract per-page LF-normalized UTF-8 text; reject every encrypted/repaired/oversized PDF."""
+    fitz = _load_fitz()
+    raw = _require_bytes(raw, "resource_limit_pdf")
+    spec_hash = spec_sha256(pdf_extractor_spec())
+    flags = _pdf_flags(fitz)
+    try:
+        doc = fitz.open(stream=raw, filetype="pdf")
+    except Exception as exc:
+        raise ContainerExtractionError("corrupt_pdf", type(exc).__name__) from exc
+    try:
+        if bool(doc.is_encrypted) or bool(doc.needs_pass) or bool((doc.metadata or {}).get("encryption")):
+            raise ContainerExtractionError("encrypted_pdf")
+        if doc.is_repaired:
+            raise ContainerExtractionError("corrupt_pdf", "document required repair")
+        total = int(doc.page_count)
+        if total > MAX_PAGES:
+            raise ContainerExtractionError("resource_limit_pdf", "page count exceeds max_pages")
+        segments: list[DerivedSegment] = []
+        extracted_bytes = 0
+        for p in range(total):
+            try:
+                text = doc.load_page(p).get_text("text", flags=flags, sort=True)
+                data = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+            except Exception as exc:
+                raise ContainerExtractionError("corrupt_pdf", f"page {p}: {type(exc).__name__}") from exc
+            if len(data) > MAX_PAGE_BYTES:
+                raise ContainerExtractionError("resource_limit_pdf", f"page {p} exceeds max_page_bytes")
+            extracted_bytes += len(data)
+            if extracted_bytes > MAX_EXTRACTED_BYTES:
+                raise ContainerExtractionError("resource_limit_pdf", "output exceeds max_extracted_bytes")
+            if data.strip():
+                segments.append(DerivedSegment(f"pdf:page={p}", data))
+        if doc.is_repaired:  # MuPDF may repair lazily while loading pages.
+            raise ContainerExtractionError("corrupt_pdf", "document required repair")
+    finally:
+        doc.close()
+    return ContainerExtract(
+        container="pdf",
+        status="ok" if segments else "empty_container",
+        file_sha256=_sha256(raw),
+        extractor_spec_sha256=spec_hash,
+        segments=tuple(segments),
+        total_pages=total,
+        extracted_pages=len(segments),
+        uncovered_pages=total - len(segments),
+    )
+
+
+def _read_docx_part(raw: bytes) -> tuple[bytes, tuple[tuple[str, int], ...]]:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except Exception as exc:  # any archive-parser failure on hostile input fails closed
+        raise ContainerExtractionError("corrupt_docx", type(exc).__name__) from exc
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise ContainerExtractionError("resource_limit_docx", "archive exceeds max_zip_entries")
+        counts = dict.fromkeys(EXCLUDED_PART_CATEGORIES, 0)
+        parts = []
+        for info in infos:
+            if info.flag_bits & 0x1:
+                raise ContainerExtractionError("encrypted_docx")
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ContainerExtractionError("unsupported_docx", "compression method")
+            name = info.filename.lower()
+            if name == DOCX_PART:  # case-folded so `Word/Document.xml` counts as a duplicate
+                parts.append(info)
+            for category, pattern in _EXCLUDED_PART_PATTERNS:
+                if pattern.fullmatch(name):
+                    counts[category] += 1
+        if len(parts) != 1 or parts[0].filename != DOCX_PART:
+            raise ContainerExtractionError("corrupt_docx", f"need exactly one exact {DOCX_PART} entry")
+        info = parts[0]
+        if info.file_size > MAX_XML_BYTES:
+            raise ContainerExtractionError("resource_limit_docx", "declared XML size exceeds max_xml_bytes")
+        buf = bytearray()
+        try:
+            with zf.open(info) as fh:
+                while len(buf) <= MAX_XML_BYTES:
+                    chunk = fh.read(min(READ_CHUNK_BYTES, MAX_XML_BYTES + 1 - len(buf)))
+                    if not chunk:
+                        break
+                    buf += chunk
+        except Exception as exc:  # zipfile raises BadZipFile (CRC), EOFError, zlib.error, struct.error, ...
+            raise ContainerExtractionError("corrupt_docx", type(exc).__name__) from exc
+    xml_bytes = bytes(buf)
+    if len(xml_bytes) > MAX_XML_BYTES:
+        raise ContainerExtractionError("resource_limit_docx", "streamed XML exceeds max_xml_bytes")
+    if len(xml_bytes) != info.file_size:
+        raise ContainerExtractionError("corrupt_docx", "XML size does not match ZIP header")
+    if zlib.crc32(xml_bytes) & 0xFFFFFFFF != info.CRC:
+        raise ContainerExtractionError("corrupt_docx", "XML CRC32 does not match ZIP header")
+    return xml_bytes, tuple(counts.items())
+
+
+def _decode_docx_xml(xml_bytes: bytes) -> str:
+    """Return the BOM-free XML text after strict UTF-8, NUL, and DTD/entity checks.
+
+    The returned `str` is the ONLY thing fed to the XML parser: a `str` feed pins expat to
+    UTF-8, so its own encoding autodetection can never diverge from this validation. NUL is
+    rejected outright because BOM-less ASCII UTF-16LE/BE (and UTF-32) is byte-valid UTF-8.
+    """
+    if xml_bytes.startswith(b"\xef\xbb\xbf"):
+        xml_bytes = xml_bytes[3:]
+    if xml_bytes.startswith(b"\xef\xbb\xbf"):  # a second BOM would hide the declaration from the check below
+        raise ContainerExtractionError("unsupported_encoding_docx", "XML has more than one BOM")
+    if b"\x00" in xml_bytes:
+        raise ContainerExtractionError("unsupported_encoding_docx", "XML contains NUL bytes (UTF-16/32?)")
+    try:
+        text = xml_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ContainerExtractionError("unsupported_encoding_docx", "XML is not valid UTF-8") from exc
+    declared = _XML_DECL_ENCODING.match(xml_bytes)
+    if declared is not None and declared.group(1).lower() != b"utf-8":
+        raise ContainerExtractionError("unsupported_encoding_docx", "XML declares a non-UTF-8 encoding")
+    lowered = text.lower()
+    if "<!doctype" in lowered or "<!entity" in lowered:
+        raise ContainerExtractionError("unsafe_xml_docx", "DOCTYPE/ENTITY declarations are not allowed")
+    return text
+
+
+def extract_docx(raw: bytes) -> ContainerExtract:
+    """Extract `word/document.xml` paragraphs in start-tag document order (tables included)."""
+    raw = _require_bytes(raw, "resource_limit_docx")
+    xml_bytes, excluded = _read_docx_part(raw)
+    xml_text = _decode_docx_xml(xml_bytes)
+    parser = ET.XMLPullParser(events=("start", "end"))
+    tags: list[str] = []  # open-element path; len(tags) is the current depth
+    del_depth = 0
+    next_ordinal = 0
+    extracted_bytes = 0
+    stack: list[tuple[int, list[str]]] = []  # open paragraphs: (ordinal, text parts)
+    emitted: list[tuple[int, bytes]] = []
+
+    def append(piece: str) -> None:
+        nonlocal extracted_bytes
+        # Only run content counts: a <w:tab/> tab-stop in <w:pPr><w:tabs> is layout, not text.
+        if not stack or not tags or tags[-1] != _W + "r" or del_depth > 0 or not piece:
+            return
+        extracted_bytes += len(piece.encode("utf-8"))
+        if extracted_bytes > MAX_EXTRACTED_BYTES:
+            raise ContainerExtractionError("resource_limit_docx", "output exceeds max_extracted_bytes")
+        stack[-1][1].append(piece)
+
+    def drain() -> None:
+        nonlocal del_depth, next_ordinal
+        for event, elem in parser.read_events():
+            tag = elem.tag
+            if event == "start":
+                tags.append(tag)
+                if len(tags) > MAX_XML_DEPTH:
+                    raise ContainerExtractionError("resource_limit_docx", "XML depth exceeds max_xml_depth")
+                if tag == _W + "p":
+                    stack.append((next_ordinal, []))
+                    next_ordinal += 1
+                elif tag == _W + "del":
+                    del_depth += 1
+                continue
+            tags.pop()
+            if tag == _W + "t":
+                append(elem.text or "")
+            elif tag == _W + "tab":
+                append("\t")
+            elif tag == _W + "br":
+                append("\n")
+            elif tag == _W + "del":
+                del_depth -= 1
+            elif tag == _W + "p":
+                ordinal, parts = stack.pop()
+                text = "".join(parts)
+                if text.strip():
+                    emitted.append((ordinal, text.encode("utf-8")))
+            elem.clear()
+
+    try:
+        for start in range(0, len(xml_text), READ_CHUNK_BYTES):
+            parser.feed(xml_text[start:start + READ_CHUNK_BYTES])
+            drain()
+        parser.close()
+        drain()
+    except ET.ParseError as exc:
+        raise ContainerExtractionError("corrupt_docx", "malformed XML") from exc
+    emitted.sort()
+    segments = tuple(DerivedSegment(f"docx:para={o}", data) for o, data in emitted)
+    return ContainerExtract(
+        container="docx",
+        status="ok" if segments else "empty_container",
+        file_sha256=_sha256(raw),
+        extractor_spec_sha256=spec_sha256(docx_extractor_spec()),
+        segments=segments,
+        total_paragraphs=next_ordinal,
+        extracted_paragraphs=len(segments),
+        excluded_parts=excluded,
+    )
+
+
+# Salon R5 section 5 canonical pointer identities (exact key sets).
+_POINTER_FIELDS = {
+    "raw": ("kind", "source_id", "file_sha256", "epoch_id", "data_version", "byte_start", "byte_end",
+            "span_sha256"),
+    "derived": ("kind", "source_id", "epoch_id", "data_version", "file_sha256", "extractor_spec_sha256",
+                "locator", "utf8_start", "utf8_end", "derived_span_sha256"),
+}
+_HASH_FIELDS = frozenset({"file_sha256", "span_sha256", "extractor_spec_sha256", "derived_span_sha256"})
+_INT_FIELDS = frozenset({"epoch_id", "data_version", "byte_start", "byte_end", "utf8_start", "utf8_end"})
+
+
+def canonical_pointer_identity(pointer: Mapping[str, Any]) -> bytes:
+    """Strict sorted-key compact JSON identity of a raw or derived pointer (exact key set)."""
+    if not isinstance(pointer, Mapping):
+        raise ValueError("pointer must be a mapping")
+    kind = pointer.get("kind")
+    if kind not in _POINTER_FIELDS:
+        raise ValueError("pointer kind must be 'raw' or 'derived'")
+    fields = _POINTER_FIELDS[kind]
+    if set(pointer.keys()) != set(fields):
+        raise ValueError(f"{kind} pointer must have exactly the fields {sorted(fields)}")
+    for key in fields:
+        value = pointer[key]
+        if key in _INT_FIELDS:
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{key} must be a non-negative int")
+        elif key in _HASH_FIELDS:
+            if not isinstance(value, str) or not _HEX64.fullmatch(value):
+                raise ValueError(f"{key} must be a 64-char lowercase hex digest")
+        elif not isinstance(value, str) or not value:
+            raise ValueError(f"{key} must be a non-empty string")
+    start, end = (("byte_start", "byte_end") if kind == "raw" else ("utf8_start", "utf8_end"))
+    if pointer[end] <= pointer[start]:
+        raise ValueError(f"{start} must be < {end}")
+    return canonical_json({key: pointer[key] for key in fields})
+
+
+def verify_derived_span(
+    raw_container_bytes: bytes,
+    *,
+    file_sha256: str,
+    extractor_spec_sha256: str,
+    locator: str,
+    utf8_start: int,
+    utf8_end: int,
+    derived_span_sha256: str,
+) -> bytes:
+    """Re-derive and return the exact span bytes, or raise `SpanVerificationError`."""
+    raw = bytes(raw_container_bytes) if isinstance(raw_container_bytes, (bytearray, memoryview)) else raw_container_bytes
+    if not isinstance(raw, bytes):
+        raise TypeError("raw_container_bytes must be bytes-like")
+    # (1) whole-file identity.
+    if not isinstance(file_sha256, str) or _sha256(raw) != file_sha256:
+        raise SpanVerificationError("file_sha256_mismatch")
+    # (2) the locator prefix selects the extractor; the pointer must name its exact active spec.
+    # DOCX never touches PyMuPDF; only `pdf:` locators raise ExtractorUnavailableError without it.
+    if isinstance(locator, str) and locator.startswith("docx:"):
+        expected_spec, extractor = docx_extractor_spec(), extract_docx
+    elif isinstance(locator, str) and locator.startswith("pdf:"):
+        expected_spec, extractor = pdf_extractor_spec(), extract_pdf
+    else:
+        raise SpanVerificationError("unknown_locator")
+    if not isinstance(extractor_spec_sha256, str) or extractor_spec_sha256 != spec_sha256(expected_spec):
+        raise SpanVerificationError("extractor_spec_mismatch")
+    # (3) deterministic re-extraction from the same bytes.
+    try:
+        extracted = extractor(raw)
+    except ContainerExtractionError as exc:
+        raise SpanVerificationError("extraction_failed", exc.reason) from exc
+    if extracted.file_sha256 != file_sha256 or extracted.extractor_spec_sha256 != extractor_spec_sha256:
+        raise SpanVerificationError("extraction_failed", "re-extraction identity drifted")
+    # (4) exactly one matching locator.
+    matches = [s for s in extracted.segments if s.locator == locator]
+    if not matches:
+        raise SpanVerificationError("locator_missing")
+    if len(matches) > 1:
+        raise SpanVerificationError("locator_duplicate")
+    seg = matches[0].utf8_bytes
+    # (5) strict integer offsets, in range, on UTF-8 character boundaries.
+    if type(utf8_start) is not int or type(utf8_end) is not int:
+        raise SpanVerificationError("offset_type")
+    if not 0 <= utf8_start < utf8_end <= len(seg):
+        raise SpanVerificationError("offset_range")
+    if (seg[utf8_start] & 0xC0) == 0x80 or (utf8_end < len(seg) and (seg[utf8_end] & 0xC0) == 0x80):
+        raise SpanVerificationError("utf8_boundary")
+    span = seg[utf8_start:utf8_end]
+    # (6) exact span hash.
+    if not isinstance(derived_span_sha256, str) or _sha256(span) != derived_span_sha256:
+        raise SpanVerificationError("derived_span_sha256_mismatch")
+    return span
