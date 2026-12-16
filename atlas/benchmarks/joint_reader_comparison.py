@@ -1,4 +1,5 @@
 """Four frozen read policies on one content-addressed 8B bank."""
+from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -8,22 +9,39 @@ import numpy as np
 
 from atlas.benchmarks.joint_mteb_diffusion import BM25Index, _tokens
 from atlas.benchmarks.joint_reader import JointReader, Source
+from atlas.benchmarks.joint_reader_screen import overlap
 from atlas.benchmarks.portable_directory import _unit
 from atlas.benchmarks.verified_opens import OpenLedger
+from atlas.chunk import tokenize_generic
 
 
 PANEL = "40da4d4245f3cc2630baea39a04213b2f6b4781da3aee47e99959b0f83090fa6"
+REFERENCE = "a1fa8fdf98e23c461d5290a00517b2f0c8dd6e3b025cfe148146963c474db7ad"
 
 
-def check_panel(additions, cases):
-    """Check the unscored TRAIN selection independently of input iteration order."""
+def check_panel(additions, cases, bank):
+    """Bind selection, actual source bytes and every support frequency before scoring."""
+    cases = tuple(cases)
     receipt = sorted((panel, sha256(q.encode()).hexdigest(), sorted(freq.items()))
                      for panel, q, gold, freq in cases)
     raw = json.dumps([sorted(additions), receipt], separators=(",", ":")).encode()
     if (sha256(raw).hexdigest() != PANEL
-            or any(gold != set(freq) for _, _, gold, freq in cases)
+            or any(gold != set(freq) or not gold <= additions.keys() for _, _, gold, freq in cases)
             or any(sha256(body).hexdigest() != key for key, body in additions.items())):
         raise ValueError("different screened panel")
+    _check_bank(additions, cases, bank, REFERENCE)
+
+
+def _check_bank(additions, cases, bank, reference):
+    prior = sorted(bank.keys() - additions.keys())
+    if (not additions.keys() <= bank.keys()
+            or sha256("".join(prior).encode()).hexdigest() != reference
+            or any(sha256(b).hexdigest() != k for k, b in bank.items())):
+        raise ValueError("different reference inventory or source bytes")
+    df = Counter(t for b in bank.values() for t in set(tokenize_generic(b.decode())))
+    for _, question, gold, freq in cases:
+        if overlap(question, bank, gold, df, len(bank)) != freq:
+            raise ValueError("support frequencies differ from final bank")
 
 
 def _pack(order, pointers):

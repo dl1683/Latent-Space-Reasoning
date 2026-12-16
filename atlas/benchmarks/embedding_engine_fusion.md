@@ -370,11 +370,26 @@ total support size is 3,211 bytes.
 from atlas.benchmarks import joint_reader_screen, joint_reader_comparison
 
 _, additions, cases = joint_reader_screen.panel(wiki, mu, code_root)
-joint_reader_comparison.check_panel(additions, cases)
 bank = {**reference_by_digest, **additions}
-assert len(bank) == 8236
+joint_reader_comparison.check_panel(additions, cases, bank)
 results = list(joint_reader_comparison.replay(bank, document_rows, query_rows, cases))
 ```
+
+Before scoring, check_panel authenticates the additions and expected
+support labels, checks all actual source bytes against their keys, verifies
+the reference digest set and recomputes document frequencies for every
+support on the merged bank. The SHA-256 of concatenated sorted lowercase
+source digest strings (no separators) from the cached 6,606 sources was
+`a1fa8fdf98e23c461d5290a00517b2f0c8dd6e3b025cfe148146963c474db7ad`.
+The TRAIN rebuild matched it. The 8,236-source bank produced
+`b8ee0b17253fd841afcc1459820040fc366d1a6c96a27f0ada21bee6017e5694`.
+All 286 support scores matched. This check covers the source and label
+inventory. Vector provenance is a separate responsibility.
+
+This comparison uses independently encoded sources. It tests index
+behavior, including links between documents. It cannot measure gains
+from joint contextual encoding. The weak group permits shared common
+tokens, combinations of common terms and paths through distractors.
 
 For each arm sum its weak and strict hit columns against the corresponding
 weak and strict source counts. Sum full against the number of questions.

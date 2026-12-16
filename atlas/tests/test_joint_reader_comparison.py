@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from atlas.benchmarks.joint_reader import Source
-from atlas.benchmarks.joint_reader_comparison import _pack, _verify, check_panel, replay
+from atlas.benchmarks.joint_reader_comparison import _check_bank, _pack, _verify, check_panel, replay
 
 
 def test_shared_read_limits_and_failed_digest(tmp_path):
@@ -23,6 +23,26 @@ def test_shared_read_limits_and_failed_digest(tmp_path):
         _verify(paths, (p,))
 
 
+def test_final_bank_identity_and_recomputed_frequencies():
+    def source(b):
+        return {sha256(b).hexdigest(): b}
+
+    prior = source(b"copper copper")
+    addition = source(b"copper meadow")
+    ref = sha256(next(iter(prior)).encode()).hexdigest()
+    support = next(iter(addition))
+    cases = [("demo", "copper", {support}, {support: 2})]
+    bank = {**prior, **addition}
+    _check_bank(addition, cases, bank, ref)
+    for modified in ({**source(b"copper other"), **addition},
+                     {**prior, support: b"changed"}, prior):
+        with pytest.raises(ValueError, match="inventory"):
+            _check_bank(addition, cases, modified, ref)
+    cases[0][3][support] = 1
+    with pytest.raises(ValueError, match="frequencies"):
+        _check_bank(addition, cases, bank, ref)
+
+
 def test_labels_only_change_scoring():
     data = {}
     for i in range(110):
@@ -35,7 +55,7 @@ def test_labels_only_change_scoring():
     queries = {q: vectors[keys[0]]}
     cases = [("one", q, {keys[0]}, {keys[0]: n}) for n in (1, 2, 6)]
     with pytest.raises(ValueError, match="different screened panel"):
-        check_panel(data, cases)
+        check_panel(data, cases, data)
     rows = list(replay(data, vectors, queries, cases))
     assert [(r["weak"], r["strict"]) for r in rows] == [(0, 0), (1, 0), (1, 1)]
     for arm in ("bm25", "dense", "reader", "follow"):
