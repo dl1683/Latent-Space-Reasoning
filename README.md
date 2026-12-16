@@ -119,7 +119,7 @@ if opened is not None:
 
 The session rejects stale generations and never turns an unverified read into a receipt. The host callback still owns source-ID resolution and file access.
 
-`atlas.shell --chat` uses the local Transformers backend by default with the pinned Qwen3-8B NF4 checkpoint, CPU inference, 12 threads, a 12 GiB free-RAM floor, and a 64-token answer cap. The model loads on the first chat request and stays resident for that shell session. Verified source reads use one pinned `CoreReadSession` across orientations, with a default total cap of 8 reads and 65,536 bytes; `/clear` resets that read session. Set `--hf-model-path` to a local snapshot directory if needed. The optional `--chat-backend ollama` selects the loopback Ollama backend instead.
+`atlas.shell --chat` uses the local Transformers backend by default with the pinned Qwen3-8B NF4 checkpoint, CPU inference, 12 threads, a 12 GiB free-RAM floor, and a 64-token answer cap. The model loads on the first chat request and stays resident for that shell session. Orientations use a soft two-pointer-per-source cap by default; set `--max-per-source 0` to disable it for a comparison. Verified source reads use one pinned `CoreReadSession` across orientations, with a default total cap of 8 reads and 65,536 bytes; `/clear` resets that read session. Set `--hf-model-path` to a local snapshot directory if needed. The optional `--chat-backend ollama` selects the loopback Ollama backend instead.
 
 ### CLI check
 

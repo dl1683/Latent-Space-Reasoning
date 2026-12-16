@@ -83,11 +83,18 @@ class ShellTest(unittest.TestCase):
                 k = 8 if not flags else 9
                 extra = {} if mode == "rrf" else dict(evidence_set=True, hybrid_bm25=True, folder_diversity=True)
                 self.assertEqual(spy.call_args.kwargs, dict(k=k, n_seeds=k, fusion_mode=mode,
-                                                          opened=None, follow_id=None, **extra))
+                                                          max_per_source=2, opened=None,
+                                                          follow_id=None, **extra))
             read.assert_not_called()
         self.assertIn("[1]", self.out.getvalue())
         self.assertNotIn("orchard harvest of", self.out.getvalue())
         self.http.assert_not_called()
+
+    def test_source_cap_can_be_disabled_for_comparison(self):
+        orient = shell.Atlas.orient
+        with patch.object(shell.Atlas, "orient", autospec=True, side_effect=orient) as spy:
+            self.assertEqual(shell.main(["--max-per-source", "0", "orchard"]), 0, self.err.getvalue())
+        self.assertIsNone(spy.call_args.kwargs["max_per_source"])
 
     def test_repl_receipts(self):
         orient = shell.Atlas.orient

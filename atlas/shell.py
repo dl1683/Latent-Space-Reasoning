@@ -31,6 +31,13 @@ def _positive(value):
     return n
 
 
+def _nonnegative(value):
+    n = int(value)
+    if n < 0:
+        raise ValueError("expected a nonnegative integer")
+    return n
+
+
 def _loopback(url):
     match = re.fullmatch(r"http://(localhost|[0-9.]+|\[[0-9a-f:.]+\])(?::([0-9]+))?/?", url.lower())
     if not match or not 1 <= int(match[2] or 80) <= 65535:
@@ -432,10 +439,14 @@ class Session:
         extra = {} if a.fusion_mode == "rrf" else dict(
             evidence_set=True, hybrid_bm25=True, folder_diversity=True)
         if self._reader is None:
-            result = self.atlas.orient(q, k=a.k, n_seeds=max(8, a.k), fusion_mode=a.fusion_mode,
+            result = self.atlas.orient(q, k=a.k, n_seeds=max(8, a.k),
+                                       max_per_source=a.max_per_source or None,
+                                       fusion_mode=a.fusion_mode,
                                        opened=self.session_receipts or None, follow_id=follow_id, **extra)
         else:
-            result = self._reader.orient(q, k=a.k, n_seeds=max(8, a.k), fusion_mode=a.fusion_mode,
+            result = self._reader.orient(q, k=a.k, n_seeds=max(8, a.k),
+                                         max_per_source=a.max_per_source or None,
+                                         fusion_mode=a.fusion_mode,
                                          follow_id=follow_id, **extra)
         if self._reader is not None:
             self.session_receipts = self._reader.core_opened
@@ -528,6 +539,7 @@ def main(argv=None):
     parser.add_argument("--index", type=Path, default=None)
     parser.add_argument("-d", "--dir", "--corpus", dest="corpus", default=None)
     parser.add_argument("--k", type=_positive, default=8)
+    parser.add_argument("--max-per-source", type=_nonnegative, default=2)
     parser.add_argument("--encoder", choices=("auto", *cli._ENCODERS), default="auto")
     parser.add_argument("--onnx-model", type=Path)
     parser.add_argument("--fast-cpu", action="store_true")
