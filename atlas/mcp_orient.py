@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import math
+import re
 import socket
 import sys
 import threading
@@ -46,9 +47,31 @@ MAX_QUERY_CHARS, MAX_K, TOP_FOLDERS = 2000, 30, 16
 MAX_SUBQUERIES, MAX_SUBQUERY_CHARS = 6, 400
 TOKEN_ENV, AUTH_TIMEOUT_S, MAX_FRAME_BYTES = "ATLAS_MCP_TOKEN", 5.0, 1 << 20
 MAX_CONNECTIONS = 16  # warm daemon: concurrent connections (incl. pre-auth); excess are closed at accept
+_DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}
+_RECEIPT_FIELDS = {
+    "source_id": {"type": "string", "minLength": 1, "pattern": r"\S"},
+    "byte_start": {"type": "integer", "minimum": 0},
+    "byte_end": {"type": "integer", "minimum": 1},
+    "sha256": _DIGEST,
+    "epoch_id": {"type": "integer", "minimum": 0},
+    "data_version": {"type": "integer", "minimum": 0},
+}
+_IMPACT_PROPERTIES = {
+    "opened": {
+        "type": ["array", "null"], "maxItems": 16,
+        "items": {
+            "type": "object", "additionalProperties": False, "required": list(_RECEIPT_FIELDS),
+            "properties": {
+                **_RECEIPT_FIELDS, "chunk_sha256s": {"type": "array", "minItems": 1, "items": _DIGEST},
+            },
+        },
+    },
+    "follow_id": {"type": ["string", "integer", "null"], "minLength": 1, "minimum": 0},
+}
 SCHEMA = {
     "type": "object",
     "properties": {
+        **_IMPACT_PROPERTIES,
         "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS,
                   "description": "Question or follow-up lead to orient over the corpus."},
         # Matches call_orient exactly: `k: null` is the server default (a whole float like 1.0 is a JSON
@@ -132,6 +155,50 @@ class RpcError(Exception):
         self.code, self.message = code, message
 
 
+def _json_integer(value: Any) -> Any:
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+def _supports_impact_orient(backend: Any) -> bool:
+    return getattr(backend, "supports_impact_orient", False) is True
+
+
+def _impact_kwargs(opened: Any, follow_id: Any) -> dict[str, Any]:
+    if opened is None and follow_id is None:
+        return {}
+    invalid = RpcError(-32602, "Invalid opened receipts or follow_id")
+    if not isinstance(opened, list) or len(opened) > _IMPACT_PROPERTIES["opened"]["maxItems"]:
+        raise invalid
+    receipts = []
+    for item in opened:
+        if (not isinstance(item, dict) or not _RECEIPT_FIELDS.keys() <= item.keys()
+                or item.keys() - _RECEIPT_FIELDS.keys() - {"chunk_sha256s"}):
+            raise invalid
+        r = item.copy()
+        if not isinstance(r["source_id"], str) or not r["source_id"].strip():
+            raise invalid
+        for field in ("byte_start", "byte_end", "epoch_id", "data_version"):
+            r[field] = _json_integer(r[field])
+            if type(r[field]) is not int or r[field] < 0:
+                raise invalid
+        hashes = r.get("chunk_sha256s", [r["sha256"]])
+        if (r["byte_end"] <= r["byte_start"] or not isinstance(hashes, list) or not hashes
+                or any(not isinstance(h, str) or not re.fullmatch(_DIGEST["pattern"], h)
+                       for h in [r["sha256"], *hashes])):
+            raise invalid
+        receipts.append(r)
+    extra: dict[str, Any] = {"opened": receipts}
+    if follow_id is not None:
+        follow_id = _json_integer(follow_id)
+        if isinstance(follow_id, str):
+            if not follow_id.strip() or sum(follow_id in (r["sha256"], r["source_id"]) for r in receipts) != 1:
+                raise invalid
+        elif type(follow_id) is not int or not 0 <= follow_id < len(receipts):
+            raise invalid
+        extra["follow_id"] = follow_id
+    return extra
+
+
 class _NoEncoder:
     """Fail-closed encoder stub for the prompt-matched BM25-only startup mode."""
 
@@ -146,6 +213,7 @@ class AtlasBackend:
     """The built-in Tier-0 Atlas path; Tier-1 adapters are selected at process startup."""
 
     kind = "tier0"
+    supports_impact_orient = True
 
     def __init__(
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
@@ -195,22 +263,24 @@ class AtlasBackend:
 
     def orient(
         self, query: str, *, k: int, hop2_quota: int, max_per_source: int, subqueries: list[str] | None = None,
+        opened: list[dict[str, Any]] | None = None, follow_id: str | int | None = None,
     ) -> tuple[Any, Mapping[str, Any]]:
+        extra: dict[str, Any] = {}
+        if opened is not None:
+            extra["opened"] = opened
+        if follow_id is not None:
+            extra["follow_id"] = follow_id
+        if subqueries:
+            extra["subqueries"] = subqueries
         if self.fusion_mode == "bounded_rrf":
-            extra_b: dict[str, Any] = {}
-            if subqueries:
-                extra_b["subqueries"] = subqueries
             result = self.atlas.orient(
                 query, k=k, n_seeds=max(8, int(k)), sig_2hop=False, hop2_quota=0,
                 max_per_source=max_per_source, hybrid_bm25=True, folder_diversity=self.folder_diversity,
-                evidence_set=True, fusion_mode="bounded_rrf", diversify_cad21=False, **extra_b,
+                evidence_set=True, fusion_mode="bounded_rrf", diversify_cad21=False, **extra,
             )
             return result, {}
-        extra: dict[str, Any] = {}
         if self.evidence_set:
             extra["evidence_set"] = True
-        if subqueries:
-            extra["subqueries"] = subqueries
         if self.tail_sources:
             extra["tail_sources"] = self.tail_sources
         if self.dedup_revisions:
@@ -834,8 +904,7 @@ class OrientServer:
         q, k = args.get("query"), args.get("k")
         if k is None:  # absent or JSON null: the server default
             k = self.default_k
-        if isinstance(k, float) and math.isfinite(k) and k.is_integer():
-            k = int(k)  # JSON Schema `integer` admits whole floats (1.0): accept exactly what is advertised
+        k = _json_integer(k)
         if not isinstance(q, str) or not q.strip():
             raise RpcError(-32602, "query must be a non-empty string")
         q = q.strip()
@@ -854,7 +923,11 @@ class OrientServer:
                                        f"(<= {MAX_SUBQUERY_CHARS} chars each)")
             subs = [x.strip() for x in subs]
         use_subs = bool(subs) and bool(getattr(self.backend, "supports_subqueries", False))
-        extra = {"subqueries": subs} if use_subs else {}
+        extra = _impact_kwargs(args.get("opened"), args.get("follow_id"))
+        if extra and not _supports_impact_orient(self.backend):
+            raise RpcError(-32602, "Backend does not support opened or follow_id")
+        if use_subs:
+            extra["subqueries"] = subs
         if not self._orient_lock.acquire(timeout=self.orient_wait_s):
             busy = "atlas_orient busy: inference queue timeout" if self.lean_mcp else BUSY_TEXT
             return self._mcp_tool_result(busy, is_error=True)
@@ -868,7 +941,14 @@ class OrientServer:
                     break
                 generation = self._adopted_disk_token
                 t0 = time.perf_counter()  # after acquisition: backend execution only, never queue wait
-                call = self.backend.orient(q, k=k, hop2_quota=min(3, k), max_per_source=self.max_per_source, **extra)
+                try:
+                    call = self.backend.orient(
+                        q, k=k, hop2_quota=min(3, k), max_per_source=self.max_per_source, **extra,
+                    )
+                except ValueError:
+                    if "opened" in extra:
+                        raise RpcError(-32602, "Invalid opened receipts or follow_id") from None
+                    raise
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 backend_invocations += 1
                 total_backend_ms += elapsed_ms
@@ -1258,6 +1338,8 @@ class OrientServer:
                         },
                         "required": ["query"],
                     }
+                    if _supports_impact_orient(self.backend):
+                        schema["properties"].update(_IMPACT_PROPERTIES)
                     if getattr(self.backend, "supports_subqueries", False):
                         schema["properties"]["subqueries"] = {
                             "type": ["array", "null"], "minItems": 0, "maxItems": MAX_SUBQUERIES,
@@ -1307,6 +1389,9 @@ class OrientServer:
                     }
                     if not supports_subs:  # never advertise what is ignored
                         props.pop("subqueries")
+                    if not _supports_impact_orient(self.backend):
+                        for field in _IMPACT_PROPERTIES:
+                            props.pop(field)
                     schema = {**SCHEMA, "properties": props}
                     desc = DESCRIPTION if supports_subs else DESCRIPTION.replace(SUBQUERIES_HINT, "")
                     result = {"tools": [{"name": TOOL, "description": desc, "inputSchema": schema,

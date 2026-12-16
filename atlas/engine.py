@@ -21,6 +21,7 @@ import dataclasses
 from dataclasses import asdict, dataclass, field, replace
 import datetime
 import hashlib
+import heapq
 import json
 import math
 import re
@@ -94,7 +95,7 @@ _OPENED_REQUIRED_KEYS = frozenset({
 
 @dataclass(frozen=True, slots=True)
 class _OpenedReceipt:
-    """Complete 6-field harness-verified pointer receipt for `orient(..., opened=...)`."""
+    """Harness receipt with optional ordered snapshot chunk hashes for `orient(..., opened=...)`."""
 
     source_id: str
     byte_start: int
@@ -102,6 +103,14 @@ class _OpenedReceipt:
     sha256: str
     epoch_id: int
     data_version: int
+    chunk_sha256s: tuple[str, ...] | None = None
+
+
+def _parse_chunk_hashes(value: Any) -> tuple[str, ...]:
+    if (not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray))
+            or not value or any(not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h) for h in value)):
+        raise ValueError("chunk_sha256s requires a non-empty sequence of lowercase SHA-256 digests")
+    return tuple(value)
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -109,7 +118,7 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _parse_opened_receipts(opened: Any) -> tuple[_OpenedReceipt, ...]:
-    """Fail-closed parser for `opened`: accepts ONLY complete 6-field pointer receipts."""
+    """Fail-closed parser for `opened`: requires six pointer fields and validates optional manifests."""
     if opened is None:
         return ()
     if isinstance(opened, (str, bytes, bytearray, Mapping)):
@@ -124,7 +133,10 @@ def _parse_opened_receipts(opened: Any) -> tuple[_OpenedReceipt, ...]:
             raise ValueError(
                 f"opened[{i}] must be a complete 6-field pointer receipt, not a bare source_id string"
             )
+        manifest = None
         if isinstance(item, Mapping):
+            if "chunk_sha256s" in item:
+                manifest = _parse_chunk_hashes(item["chunk_sha256s"])
             missing = sorted(_OPENED_REQUIRED_KEYS - set(item.keys()))
             if missing:
                 raise ValueError(f"opened[{i}] missing required receipt field(s): {missing}")
@@ -142,6 +154,8 @@ def _parse_opened_receipts(opened: Any) -> tuple[_OpenedReceipt, ...]:
                 )
             source_id, byte_start, byte_end, sha256, epoch_id, data_version = item
         elif all(hasattr(item, k) for k in _OPENED_REQUIRED_KEYS):
+            if getattr(item, "chunk_sha256s", None) is not None:
+                manifest = _parse_chunk_hashes(item.chunk_sha256s)
             source_id = getattr(item, "source_id")
             byte_start = getattr(item, "byte_start")
             byte_end = getattr(item, "byte_end")
@@ -168,14 +182,14 @@ def _parse_opened_receipts(opened: Any) -> tuple[_OpenedReceipt, ...]:
             byte_end=int(byte_end),
             sha256=sha256,
             epoch_id=int(epoch_id),
-            data_version=int(data_version),
+            data_version=int(data_version), chunk_sha256s=manifest,
         ))
     return tuple(out)
 
 
 _FOLLOW_MAPPING_ALLOWED_KEYS = frozenset({
     "source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version",
-    "unit_id", "source_version", "line_start", "line_end",
+    "unit_id", "source_version", "line_start", "line_end", "chunk_sha256s",
 })
 
 
@@ -241,7 +255,7 @@ def _match_follow_id(
     if isinstance(follow_id, str):
         if not follow_id.strip():
             raise ValueError("follow_id string must be non-empty")
-        return receipt.sha256 == follow_id
+        return follow_id in (receipt.sha256, receipt.source_id)
     if isinstance(follow_id, tuple):
         if len(follow_id) == 3:
             src, bs, be = follow_id
@@ -279,7 +293,10 @@ def _match_follow_id(
             raise ValueError("follow_id mapping must contain sha256 or (source_id, byte_start, byte_end)")
         if any(k in keys for k in ("source_id", "byte_start", "byte_end")) and not has_span:
             raise ValueError("follow_id mapping must supply all of (source_id, byte_start, byte_end) together")
-        matched = True
+        matched = (
+            "chunk_sha256s" not in keys
+            or _parse_chunk_hashes(follow_id["chunk_sha256s"]) == receipt.chunk_sha256s
+        )
         if has_span:
             src, bs, be = follow_id["source_id"], follow_id["byte_start"], follow_id["byte_end"]
             if (
@@ -315,7 +332,7 @@ def _match_follow_id(
         ):
             matched = False
         return matched
-    if all(hasattr(follow_id, k) for k in ("source_id", "byte_start", "byte_end", "sha256")):
+    if isinstance(follow_id, Pointer):
         src = getattr(follow_id, "source_id")
         bs = getattr(follow_id, "byte_start")
         be = getattr(follow_id, "byte_end")
@@ -355,6 +372,62 @@ def _match_follow_id(
     raise ValueError(f"unsupported follow_id type: {type(follow_id).__name__}")
 
 
+def _verify_manifest(state: _EnginePinState, r: _OpenedReceipt, positions: np.ndarray) -> list[Pointer]:
+    """Check a trusted snapshot partition for consistency. Only the host can attest raw reads."""
+    hashes = _parse_chunk_hashes(r.chunk_sha256s)
+    chunks = []
+    for pos in positions:
+        ptr = state.pointers[int(state.active_ids[pos])]
+        if ptr.byte_start < r.byte_end and ptr.byte_end > r.byte_start:
+            if ptr.source_id != r.source_id or not state._pos_safe_mask[pos]:
+                raise ValueError("opened manifest intersects an invalid or withheld chunk")
+            chunks.append(ptr)
+    chunks.sort(key=lambda c: (c.byte_start, c.byte_end, c.unit_id))
+    if len(chunks) != len(hashes):
+        raise ValueError("opened manifest chunk count mismatch")
+    cursor = r.byte_start
+    for chunk, digest in zip(chunks, hashes):
+        if (chunk.byte_start != cursor or chunk.byte_end <= cursor or chunk.byte_end > r.byte_end
+                or chunk.source_version != chunks[0].source_version or chunk.sha256 != digest):
+            raise ValueError("opened manifest partition mismatch")
+        cursor = chunk.byte_end
+    expected = hashes[0] if len(hashes) == 1 else hashlib.sha256(
+        b"\0".join(h.encode("ascii") for h in hashes)
+    ).hexdigest()
+    if cursor != r.byte_end or r.sha256 != expected:
+        raise ValueError("opened manifest extent or digest mismatch")
+    return chunks
+
+
+def _top_k_deterministic(pos_arr: np.ndarray, scores_arr: np.ndarray, active_ids: np.ndarray,
+                         k: int) -> np.ndarray:
+    """Select by descending score, resolving even partition-boundary ties by unit ID."""
+    if k <= 0 or not pos_arr.size:
+        return pos_arr[:0]
+    if k < len(pos_arr):
+        scores = scores_arr[pos_arr]
+        cutoff = scores[np.argpartition(scores, -k)[-k]]
+        above = pos_arr[scores > cutoff]
+        tied = pos_arr[scores == cutoff]
+        need = k - len(above)
+        ties = tied[np.argpartition(active_ids[tied], need - 1)[:need]]
+        pos_arr = np.concatenate((above, ties))
+    return pos_arr[np.lexsort((active_ids[pos_arr], -scores_arr[pos_arr]))]
+
+
+def _seed_relevance(bm25: _BinaryBM25, lex: np.ndarray, dense: np.ndarray | None,
+                    i: int = 0, count: int = 1) -> np.ndarray:
+    weight = 1.0 if count == 1 else (0.5 if i == 0 else 0.5 / (count - 1))
+    scores = 2.0 * np.asarray(lex, dtype=np.float64) / max(math.log(float(bm25.n) + 1.0), 1.0)
+    if dense is not None:
+        scores += np.maximum(0.0, np.asarray(dense, dtype=np.float64))
+    return weight * scores
+
+
+def _safe_follow_units(state: _EnginePinState, uids: Sequence[int]) -> set[int]:
+    return {int(u) for u in uids if u in state.active_set and state._pos_safe_mask[state.id_to_pos[u]]}
+
+
 def _verify_opened_and_follow(
     state: _EnginePinState,
     receipts: tuple[_OpenedReceipt, ...],
@@ -387,6 +460,13 @@ def _verify_opened_and_follow(
         if not bool(state._src_safe_mask[si]):
             raise ValueError(f"opened[{i}] references a custody-unsafe source (fail-closed)")
         pos_slice = state._src_pos_idx[int(state._src_pos_off[si]): int(state._src_pos_off[si + 1])]
+        if r.chunk_sha256s is not None:
+            chunks = _verify_manifest(state, r, pos_slice)
+            uids = tuple(c.unit_id for c in chunks)
+            suppressed_mask[state.id_to_pos[list(uids)]] = True
+            suppressed_uids.update(uids)
+            verified.append((r, uids, tuple(chunks), False))
+            continue
         matched_uids: list[int] = []
         matched_ptrs: list[Pointer] = []
         is_whole_source = False
@@ -431,7 +511,13 @@ def _verify_opened_and_follow(
         verified.append((r, tuple(matched_uids), tuple(matched_ptrs), is_whole_source))
 
     follow_uids: tuple[int, ...] = ()
-    if follow_id is not None:
+    if isinstance(follow_id, bool):
+        raise ValueError("follow_id cannot be boolean")
+    if isinstance(follow_id, int):
+        if not 0 <= follow_id < len(verified):
+            raise ValueError("follow_id index outside opened")
+        follow_uids = verified[follow_id][1]
+    elif follow_id is not None:
         matches = [
             uids
             for r, uids, ptrs, whole in verified
@@ -5281,7 +5367,8 @@ class Atlas:
             ),
         )
 
-    def _signature_terms(self, state: _EnginePinState, bm25: _BinaryBM25, uid: int, top: int = 6) -> tuple[str, ...]:
+    def _signature_terms(self, state: _EnginePinState, bm25: _BinaryBM25, uid: int, top: int = 6,
+                         *, witness_cache: dict[int, bool] | None = None) -> tuple[str, ...]:
         """Up to `top` highest-IDF terms of the unit's PERSISTED sparse signature (snapshot-only).
 
         Never emits raw rare tokens: a term must be in the signature, occur in >= 2 active units
@@ -5303,11 +5390,15 @@ class Atlas:
             if (tid is None or int(bm25.df[tid]) < 2 or not _TERM_SHAPE.fullmatch(term)
                     or _secret_like(term, version=bm25.tokenizer_version) or not _egress_safe_term(term)):
                 continue
-            postings = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
-            postings = postings[src_v3_safe[state._pos_src_idx[postings]]] if postings.size else postings
-            if _independent_witnesses(state, bm25, postings) is None:
-                continue
-            scored.append((-bm25.idf(tid), term))
+            witnessed = witness_cache.get(tid) if witness_cache is not None else None
+            if witnessed is None:
+                postings = bm25.post_pos[int(bm25.off[tid]):int(bm25.off[tid + 1])]
+                postings = postings[src_v3_safe[state._pos_src_idx[postings]]]
+                witnessed = _independent_witnesses(state, bm25, postings) is not None
+                if witness_cache is not None:
+                    witness_cache[tid] = witnessed
+            if witnessed:
+                scored.append((-bm25.idf(tid), term))
         return tuple(t for _, t in sorted(scored)[:top])
 
     def _follow_neighbor_scores(
@@ -5320,6 +5411,8 @@ class Atlas:
         *,
         allow_dense: bool = True,
         allow_graph: bool = True,
+        seed_query_scores: np.ndarray | None = None,
+        exclude_follow_sources: bool = True,
     ) -> np.ndarray:
         """Bounded snapshot-derived neighbor scores for an explicitly followed verified receipt.
 
@@ -5331,12 +5424,26 @@ class Atlas:
         if not follow_uids or state.n_active == 0:
             return out
         _ensure_cartography(state)
+        seeds = _safe_follow_units(state, follow_uids)
         eligible = state._pos_safe_mask & ~suppressed_mask
-        if not np.any(eligible):
+        if exclude_follow_sources:
+            sources = {state._pos_src_idx[state.id_to_pos[u]] for u in follow_uids if u in state.active_set}
+            for src in sources:
+                eligible[state._src_pos_idx[state._src_pos_off[src]:state._src_pos_off[src + 1]]] = False
+        if not seeds or not np.any(eligible):
             return out
-        capped_seeds = tuple(sorted({int(uid) for uid in follow_uids if int(uid) in state.active_set}))[:4]
-        if not capped_seeds:
-            return out
+
+        # Witnesses depend on the pin and term, never on the proposing seed.
+        witness_cache: dict[int, bool] = {}
+        signatures: dict[int, tuple[str, ...]] = {}
+
+        def priority(u: int) -> tuple[float, float, int]:
+            rel = float(seed_query_scores[state.id_to_pos[u]]) if seed_query_scores is not None else 0.0
+            terms = signatures[u] = self._signature_terms(state, bm25, u, top=12, witness_cache=witness_cache)
+            mean = sum(bm25.idf(bm25.lookup[t]) for t in terms) / len(terms) if terms else 0.0
+            return (rel if math.isfinite(rel) else 0.0, mean, -u)
+
+        capped_seeds = heapq.nlargest(4, seeds, key=priority)
         bound = max(int(k) * 4, 32)
         channels: list[np.ndarray] = []
 
@@ -5365,7 +5472,7 @@ class Atlas:
         sig_terms: list[str] = []
         seen_sig: set[str] = set()
         for u in capped_seeds:
-            for term in self._signature_terms(state, bm25, u, top=12):
+            for term in signatures[u]:
                 if term not in seen_sig:
                     seen_sig.add(term)
                     sig_terms.append(term)
@@ -5402,13 +5509,25 @@ class Atlas:
         max_per_source: int | None,
         allow_dense: bool = True,
         allow_graph: bool = True,
+        query: str = "",
+        q_raw: np.ndarray | None = None,
+        seed_query_scores: np.ndarray | None = None,
     ) -> OrientationResult:
         """Promote bounded snapshot-derived neighbors into non-evidence results within budget `k`,
         rebuilding prose and pointer-aligned fields from the final ordered selection."""
         if not follow_uids or k <= 0:
             return result
+        if seed_query_scores is None and query:
+            _ensure_cartography(state)
+            bm25._ensure_path_index(state)
+            lex = bm25.scores_bm25f(query, coord_weight=0.0, convex_idf=False)
+            seed_query_scores = _seed_relevance(bm25, lex, None)
+            if allow_dense and state.dense_loaded and q_raw is not None:
+                centered = state.center_vector(q_raw)
+                for u in _safe_follow_units(state, follow_uids):
+                    seed_query_scores[state.id_to_pos[u]] += max(0.0, float(np.dot(state.z_for(u), centered)))
         follow_scores = self._follow_neighbor_scores(
-            state, bm25, follow_uids, suppressed_mask, k,
+            state, bm25, follow_uids, suppressed_mask, k, seed_query_scores=seed_query_scores,
             allow_dense=allow_dense, allow_graph=allow_graph,
         )
         pos = np.flatnonzero(follow_scores > 0.0)
@@ -5556,34 +5675,45 @@ class Atlas:
             return out
 
         facet_arrays: list[np.ndarray] = []
+        seed_query_scores = np.zeros(state.n_active, dtype=np.float64) if follow_uids else None
         n_texts = len(texts)
         for i, text_i in enumerate(texts):
             lex = bm25.scores_bm25f(text_i, coord_weight=0.0, convex_idf=False)
             dense = state.score_dense(state.center_vector(vecs_arr[i]))
             weight = 1.0 if n_texts == 1 else (0.5 if i == 0 else 0.5 / (n_texts - 1))
+            if seed_query_scores is not None:
+                seed_query_scores += _seed_relevance(bm25, lex, dense, i, n_texts)
             facet_arrays.append(weight * bounded_facet(lex, dense, i == 0))
 
         total = sum(facet_arrays) if facet_arrays else np.zeros(state.n_active, dtype=np.float64)
-        if follow_uids and safe.size > 0:
-            follow_raw = self._follow_neighbor_scores(state, bm25, follow_uids, suppressed_mask, k)
-            if np.any(follow_raw > 0.0):
-                f_best = np.zeros(n_groups, dtype=np.float64)
-                np.maximum.at(f_best, groups, follow_raw[safe])
-                valid_g = np.flatnonzero((f_best > 0.0) & (representative >= 0))
-                if valid_g.size:
-                    follow_arr = np.zeros(state.n_active, dtype=np.float64)
-                    follow_arr[representative[valid_g]] = 0.5 * f_best[valid_g]
-                    total = total + follow_arr
+        base_total = total.copy()
+        follow_arr = np.zeros(state.n_active, dtype=np.float64)
+        if follow_uids and safe.size:
+            follow_raw = self._follow_neighbor_scores(
+                state, bm25, follow_uids, suppressed_mask, k, seed_query_scores=seed_query_scores,
+            )
+            follow_sources = {state.pointers[u].source_id for u in follow_uids}
+            f_best = np.zeros(n_groups, dtype=np.float64)
+            np.maximum.at(f_best, groups, follow_raw[safe])
+            for g in np.flatnonzero((f_best > 0.0) & (representative >= 0)):
+                pos = representative[g]
+                if state.pointers[int(state.active_ids[pos])].source_id not in follow_sources:
+                    follow_arr[pos] = 0.5 * f_best[g]
+            total += follow_arr
 
         pos_indices = np.flatnonzero(eligible_safe_mask & (total > 0.0))
-        positions = {int(state.active_ids[j]): int(j) for j in pos_indices.tolist()}
-
-        def ordered(scores_arr: np.ndarray) -> list[int]:
-            return sorted(positions, key=lambda u: (-float(scores_arr[positions[u]]), u))
-
-        order_ids = ordered(total)
+        order = pos_indices[np.lexsort((state.active_ids[pos_indices], -total[pos_indices]))]
+        order_ids = state.active_ids[order].tolist()
         folders = {u: _folder_of(state.pointers[u].source_id) for u in order_ids}
-        qualified = {folders[u] for f in facet_arrays for u in ordered(f)[:k]}
+        qualified = set()
+        requested = {query, *subqueries}
+        best_groups: dict[str, int] = {}
+        for name, scores in zip([*texts, None], [*facet_arrays, follow_arr], strict=True):
+            positive = pos_indices[scores[pos_indices] > 0.0]
+            top = _top_k_deterministic(positive, scores, state.active_ids, k)
+            qualified.update(folders[int(state.active_ids[p])] for p in top)
+            if name is not None and name in requested and top.size:
+                best_groups[name] = int(bm25.sha_group[top[0]])
         target = min(len(qualified), k, max(2, k // 2)) if k > 0 else 0
         selected: list[Pointer] = []
         seen_folders: set[str] = set()
@@ -5609,14 +5739,23 @@ class Atlas:
             seen_hashes.add(ptr.sha256)
             src_counts[ptr.source_id] += 1
 
+        if len(selected) < k:
+            for u in order_ids:
+                ptr = state.pointers[u]
+                if ptr.sha256 not in seen_hashes:
+                    selected.append(ptr)
+                    seen_hashes.add(ptr.sha256)
+                    if len(selected) == k:
+                        break
+
         ptrs = tuple(selected)
-        roles = tuple("rrf" for _ in selected)
-        ptr_scores = tuple(float(total[positions[p.unit_id]]) for p in selected)
-        ptr_lanes = tuple(
-            "hybrid" if lex_group_hit[int(bm25.sha_group[positions[p.unit_id]])] else "dense"
-            for p in selected
-        )
-        final_pos = [positions[p.unit_id] for p in selected]
+        final_pos = [int(state.id_to_pos[p.unit_id]) for p in selected]
+        chosen_groups = {int(bm25.sha_group[p]) for p in final_pos}
+        uncovered = any(best_groups.get(t) not in chosen_groups for t in requested)
+        roles = tuple("follow" if follow_arr[p] > 0 and follow_arr[p] >= base_total[p] else "rrf"
+                      for p in final_pos)
+        ptr_scores = tuple(float(total[p]) for p in final_pos)
+        ptr_lanes = tuple("hybrid" if lex_group_hit[bm25.sha_group[p]] else "dense" for p in final_pos)
         dup_counts: list[int] = []
         sibling_out: list[tuple[str, ...]] = []
         for p_obj, pos_u in zip(selected, final_pos):
@@ -5661,17 +5800,17 @@ class Atlas:
             pointer_roles=roles,
             pointer_lanes=ptr_lanes,
             pointer_scores=ptr_scores,
-            sufficiency_score=float(ptr_scores[0]) if ptr_scores else 0.0,
+            sufficiency_score=max((float(base_total[p]) for p in final_pos), default=0.0),
             partial=False,
             epoch_id=state.epoch_id,
             data_version=state.data_version,
             path_census=_path_census(state, order_ids[:_CENSUS_POOL]),
             sibling_sources=tuple(sibling_out),
-            warnings=(),
+            warnings=("UNCOVERED_FACET",) if uncovered else (),
             funnel=FunnelTelemetry(
                 n_active_units=state.public_n_units,
                 n_seeds=len(ptrs),
-                frontier_size=len(positions),
+                frontier_size=len(order_ids),
                 edges_examined=0,
                 dropped_mass_total=0.0,
                 selected_total=len(ptrs),
@@ -5883,6 +6022,7 @@ class Atlas:
         admit_origin: dict[int, str] = {}  # reserve slots that name their own lane
         tl_lex_mask = np.zeros(state.n_active, dtype=bool)
         tl_dense_mask = np.zeros(state.n_active, dtype=bool)
+        seed_query_scores = np.zeros(state.n_active, dtype=np.float64) if follow_uids else None
         lexical_scores: list[np.ndarray] = []
         floor = float(orient_kw.get("empty_seed_floor", 0.0))
         cad21_zd_all: np.ndarray | None = None
@@ -5920,10 +6060,12 @@ class Atlas:
 
         if legacy_lex:
             # Prompt-matched rank-RRF control: no dense base, residual, graph, or hop-2 work.
-            for text in texts:
+            for i, text in enumerate(texts):
                 ranked, raw_scores = bm25.top_with_scores(
                     text, pool, distinct=True, safe_mask=eligible_mask,
                 )
+                if seed_query_scores is not None:
+                    seed_query_scores += _seed_relevance(bm25, raw_scores, None, i, len(texts))
                 lexical_scores.append(raw_scores)
                 origin_lex.update(int(u) for u in ranked)
                 bases.append(lexical_base(text, ranked, raw_scores))
@@ -5969,6 +6111,10 @@ class Atlas:
                         cad21_zd_all = z_dense  # Cad21 dense lane (single-facet requests only)
                     fused_all = z_lex + z_dense
                     tl_dense_mask |= z_dense > 0.0
+                if seed_query_scores is not None:
+                    seed_query_scores += _seed_relevance(
+                        bm25, lex_all if lex_on else z_lex, dense_all if dense_on else None, i, len(texts),
+                    )
                 tl_lex_mask |= z_lex > 0.0
                 fused_facets.append(fused_all)
                 occ_fused_total += fused_all
@@ -5993,13 +6139,12 @@ class Atlas:
                 dense_pos = dense_pos[eligible_mask[dense_pos]]
                 lists = [[int(state.active_ids[i]) for i in bm25.distinct_sha(dense_pos, pool)]]
                 if hybrid_bm25:
-                    lists.append([
-                        u for u in bm25.top(
-                            text, pool, distinct=True, safe_mask=eligible_mask,
-                        )
-                        if eligible_mask[int(state.id_to_pos[u])]
-                    ])
-                    origin_lex.update(lists[1])
+                    ranked, raw_scores = bm25.top_with_scores(text, pool, distinct=True, safe_mask=eligible_mask)
+                    lists.append(ranked)
+                    origin_lex.update(ranked)
+                if seed_query_scores is not None:
+                    lex = raw_scores if hybrid_bm25 else bm25.scores(text)
+                    seed_query_scores += _seed_relevance(bm25, lex, dense_scores(vecs[i]), i, len(texts))
                 base_role = dict(zip((p.unit_id for p in base.pointers), base.pointer_roles))
                 for u in lists[0]:
                     (origin_graph if base_role.get(u) == "bridge" else origin_dense).add(u)
@@ -6989,6 +7134,7 @@ class Atlas:
         if follow_uids and k > 0:
             follow_scores = self._follow_neighbor_scores(
                 state, bm25, follow_uids, suppressed_mask, k,
+                seed_query_scores=seed_query_scores,
                 allow_dense=dense_on, allow_graph=(dense_on and not legacy_lex),
             )
             f_pos = np.flatnonzero(follow_scores > 0.0)
@@ -7723,7 +7869,7 @@ class Atlas:
             )
             bounded_texts = [effective_query, *dict.fromkeys(t for t in bounded_clauses if t != effective_query)]
             auto = []
-            inferred_facets = []
+            inferred_facets = [] if explicit_subs else bounded_texts[1:]
         else:
             bounded_texts = []
             auto = _split_auto_facets(effective_query) if evidence and not explicit_subs else []  # explicit subqueries win
@@ -7821,6 +7967,7 @@ class Atlas:
                     base_res = self._merge_follow_expansion(
                         base_res, pin.payload, self._bm25_for(pin.payload),
                         follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
+                        query=effective_query, q_raw=None if dense_blind else q_raw,
                         allow_dense=not dense_blind, allow_graph=not dense_blind,
                     )
                 return base_res
@@ -7863,6 +8010,7 @@ class Atlas:
                     base_res = self._merge_follow_expansion(
                         base_res, pin.payload, self._bm25_for(pin.payload),
                         follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
+                        query=effective_query, q_raw=None if dense_blind else q_raw,
                         allow_dense=not dense_blind, allow_graph=not dense_blind,
                     )
                 return base_res
@@ -7905,6 +8053,7 @@ class Atlas:
                     base_res = self._merge_follow_expansion(
                         base_res, pin.payload, self._bm25_for(pin.payload),
                         follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
+                        query=effective_query, q_raw=None if dense_blind else q_raw,
                         allow_dense=not dense_blind, allow_graph=not dense_blind,
                     )
                 return base_res

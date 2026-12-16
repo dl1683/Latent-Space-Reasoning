@@ -31,6 +31,8 @@ from atlas.embed import HashingEncoder
 from atlas.engine import Atlas
 from atlas.snapshot import AtlasSnapshot
 from atlas.wave1c import (
+    build_delta_impact_query,
+    orient_wave1c_with_provenance,
     evaluate_wave1c_partitions,
     extract_D_from_record,
     extract_R_from_record,
@@ -440,6 +442,281 @@ class TestImpactApiOpenedAndFollow(unittest.TestCase):
         ]
         snap = AtlasSnapshot.build_from_sources(sources, enc, max_bytes=450, tokenizer_version=3)
         return Atlas(snap, enc), dict(sources)
+
+    def test_read_session_manifest_and_follow_resolution(self):
+        from atlas.benchmarks.portable_read_session import ReadSession
+
+        atlas, sources = self._build_multispan_atlas()
+        state = atlas.head().payload
+        src = "svc/multi.py"
+        raw = sources[src]
+        spans = [state.pointers[u] for u in state.active_ids if state.pointers[u].source_id == src]
+        host = ReadSession("pin", lambda pin, key, version, a, b: sources[key][a:b])
+        candidate = dict(id=src, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        start, data = host.read(candidate, spans, max_range=spans[1].byte_end)
+        hashes = [p.sha256 for p in spans if start <= p.byte_start and p.byte_end <= start + len(data)]
+        digest = hashlib.sha256("\0".join(hashes).encode("ascii")).hexdigest()
+        r = dict(source_id=src, byte_start=start, byte_end=start + len(data), sha256=digest,
+                 epoch_id=state.epoch_id, data_version=state.data_version, chunk_sha256s=hashes)
+
+        def verify(items, follow=None):
+            return engine_mod._verify_opened_and_follow(state, engine_mod._parse_opened_receipts(items), follow)
+
+        self.assertEqual(engine_mod._parse_opened_receipts([r])[0].chunk_sha256s, tuple(hashes))
+        for follow in (0, src, digest, r, (src, start, start + len(data))):
+            mask, suppressed, seeds = verify([r], follow)
+            self.assertEqual(seeds, tuple(p.unit_id for p in spans[:2]))
+            self.assertEqual(suppressed, set(seeds))
+            self.assertEqual(set(state.active_ids[mask]), suppressed)
+        self.assertEqual(verify([r, spans[2]], 1)[2], (spans[2].unit_id,))
+        for follow in (True, False, -1, 2, 0.0, "", "absent", src, {**r, "chunk_sha256s": hashes[::-1]}):
+            with self.subTest(follow=follow), self.assertRaises(ValueError):
+                verify([r, spans[2]], follow)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            verify([r, {**r, "epoch_id": state.epoch_id + 1}], False)
+        for bad in ([], (), None, digest, digest.encode(), ["A" * 64], [1], hashes[::-1], hashes[:1]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                verify([{**r, "chunk_sha256s": bad}])
+        single = {**r, "byte_end": spans[0].byte_end, "sha256": hashes[0], "chunk_sha256s": hashes[:1]}
+        self.assertEqual(verify([single], single)[2], (spans[0].unit_id,))
+        all_hashes = [p.sha256 for p in spans]
+        full = {**r, "byte_end": len(raw), "chunk_sha256s": all_hashes,
+                "sha256": hashlib.sha256("\0".join(all_hashes).encode("ascii")).hexdigest()}
+        content = {k: v for k, v in full.items() if k != "chunk_sha256s"}
+        content["sha256"] = candidate["sha256"]
+        self.assertEqual(verify([full, content], full)[2], tuple(p.unit_id for p in spans))
+        with self.assertRaises(ValueError):
+            verify([full], {**full, "unit_id": None})
+        whole = {**full, "sha256": candidate["sha256"]}
+        for bad in ({**single, "chunk_sha256s": hashes}, whole, {**r, "sha256": "0" * 64},
+                    {**r, "byte_start": 1}, {**r, "byte_end": r["byte_end"] + 1},
+                    {**r, "byte_end": len(raw) + 1}):
+            with self.assertRaises(ValueError):
+                verify([bad])
+        # Simulate holes at either endpoint, a gap, overlap, duplicate and mixed versions.
+        for i, patch in ((0, dict(byte_start=1)), (1, dict(byte_end=r["byte_end"] - 1)),
+                         (1, dict(byte_start=spans[1].byte_start + 1)),
+                         (1, dict(byte_start=spans[1].byte_start - 1)),
+                         (1, dict(byte_start=0, byte_end=spans[0].byte_end)),
+                         (1, dict(source_version="other"))):
+            ptrs = {p.unit_id: p for p in spans}
+            ptrs[spans[i].unit_id] = dataclasses.replace(spans[i], **patch)
+            with self.assertRaises(ValueError):
+                engine_mod._verify_manifest(dataclasses.replace(state, pointers=ptrs),
+                                            engine_mod._parse_opened_receipts([r])[0], np.arange(len(spans)))
+
+    def test_collision_and_typed_cli_selectors(self):
+        enc = HashingEncoder(dim=64)
+        digest = hashlib.sha256(b"alpha").hexdigest()
+        sources = [("123", b"alpha"), (digest, b"other")]
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc), enc)
+        state = atlas.head().payload
+        opened = [{key: getattr(state.pointers[u], key) for key in engine_mod._OPENED_REQUIRED_KEYS}
+                  for u in state.active_ids]
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            atlas.orient("q", opened=opened, follow_id=digest)
+        with mock.patch.object(Path, "read_text", return_value=json.dumps(opened)):
+            for value, expected in (("123", "123"), ("source:123", 0), ("source:" + digest, 1),
+                                    ("sha:" + digest, 0), ("index:1", 1)):
+                self.assertEqual(cli._impact_options("receipts", value, False)["follow_id"], expected)
+
+    def test_soft_cap_ties_and_follow_attribution(self):
+        top = engine_mod._top_k_deterministic
+        ids = np.array([9, 8, 2, 4, 1])
+        scores = np.array([1., 2., 1., 1., 1.])
+        for k in (0, 1, 3, 5, 7):
+            self.assertEqual(ids[top(np.arange(5), scores, ids, k)].tolist(), [8, 1, 2, 4, 9][:k])
+        atlas, _ = self._build_multispan_atlas()
+        kw = dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", k=7)
+        raw = atlas.orient("alpha_anchor", max_per_source=None, **kw)
+        capped = atlas.orient("alpha_anchor", max_per_source=1, **kw)
+        first = {}
+        for p in raw.pointers:
+            first.setdefault(p.source_id, p)
+        self.assertEqual(capped.pointers, (*first.values(), *(p for p in raw.pointers if p not in first.values())))
+        self.assertEqual(len(capped.pointers), 7)
+        enc = HashingEncoder(dim=64)
+        sources = [(f"doc{i}", f"unique{i} content".encode()) for i in range(16)]
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc), enc)
+        state = atlas.head().payload
+        base = atlas.orient("nomatchesxyz", k=15, opened=[state.pointers[0]], evidence_set=True,
+                            hybrid_bm25=True, fusion_mode="bounded_rrf")
+        follow = np.zeros(state.n_active)
+        follow[state.id_to_pos[base.pointers[-1].unit_id]] = 1
+        with mock.patch.object(atlas, "_follow_neighbor_scores", return_value=follow):
+            result = atlas.orient("nomatchesxyz", k=1, opened=[state.pointers[0]], follow_id=0,
+                                  evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf")
+        self.assertEqual(result.pointer_roles, ("follow",))
+        self.assertEqual(result.sufficiency_score, base.pointer_scores[-1])
+        self.assertTrue({"LOW_CONFIDENCE", "UNCOVERED_FACET"} <= set(result.warnings))
+
+    def test_requested_vs_inferred_facets_and_seed_weights(self):
+        enc = HashingEncoder(dim=64)
+        left, right = "apricot orchard", "quantum circuit"
+        sources = [("a", left.encode()), ("b", right.encode()), ("c", b"unrelated")]
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc), enc)
+        kw = dict(k=1, evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf")
+        explicit = atlas.orient(left, subqueries=[right], **kw)
+        self.assertIn("UNCOVERED_FACET", explicit.warnings)
+        inferred = atlas.orient(left + "; " + right, **kw)
+        self.assertNotIn("UNCOVERED_FACET", inferred.warnings)
+
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        texts = [left, right, "unrelated"]
+        expected = np.zeros(state.n_active)
+        for weight, text, raw in zip((0.5, 0.25, 0.25), texts, enc.encode_queries(texts)):
+            lex = bm25.scores_bm25f(text, coord_weight=0.0, convex_idf=False)
+            dense = state.score_dense(state.center_vector(raw))
+            expected += weight * (2 * lex.astype(float) / math.log(bm25.n + 1) + np.maximum(0, dense))
+        with mock.patch.object(atlas, "_follow_neighbor_scores", wraps=atlas._follow_neighbor_scores) as spy:
+            atlas.orient(left, subqueries=texts[1:], opened=[state.pointers[0]], follow_id=0, **kw)
+        np.testing.assert_allclose(spy.call_args.kwargs["seed_query_scores"], expected)
+
+    def test_follow_alias_guard(self):
+        atlas, sources = self._build_multispan_atlas()
+        state = atlas.head().payload
+        p = state.pointers[1]
+        alias = sources[p.source_id][p.byte_start:p.byte_end]
+        enc = HashingEncoder(dim=64)
+        snap = AtlasSnapshot.build_from_sources([(p.source_id, sources[p.source_id]), ("copy", alias)],
+                                                 enc, max_bytes=450, tokenizer_version=3)
+        atlas = Atlas(snap, enc)
+        state = atlas.head().payload
+        kw = dict(k=6, evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", opened=[state.pointers[0]])
+        # Force the unread original to win the dense SHA tie independently of path encoding.
+        dense = np.zeros(state.n_active)
+        dense[1] = 1
+        self.enterContext(mock.patch.object(type(state), "score_dense", return_value=dense))
+        before = atlas.orient("alpha_anchor", **kw)
+        self.assertIn(p.unit_id, [x.unit_id for x in before.pointers])
+        follow = np.zeros(state.n_active)
+        follow[-1] = 1
+        with mock.patch.object(atlas, "_follow_neighbor_scores", return_value=follow):
+            after = atlas.orient("alpha_anchor", follow_id=0, **kw)
+        self.assertEqual(before.pointer_scores, after.pointer_scores)
+        self.assertEqual(before.pointers, after.pointers)
+
+    def test_deep_seed_across_routes(self):
+        enc = HashingEncoder(dim=64)
+        raw = b"".join((f"section{i} common filler " * 8 + "\n").encode() for i in range(8))
+        sources = [("long", raw), ("external", b"section7 common external"), ("other", b"common filler")]
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, min_bytes=100, max_bytes=210), enc)
+        state = atlas.head().payload
+        receipt = dict(source_id="long", byte_start=0, byte_end=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+                       epoch_id=state.epoch_id, data_version=state.data_version)
+        query = "section7"
+        for opts in ({}, dict(sig_2hop=True), dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf"),
+                     dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", dense_weight=0.0),
+                     dict(evidence_set=True, lexical_only=True), dict(evidence_set=True, hybrid_bm25=True)):
+            with self.subTest(opts=opts), mock.patch.object(
+                atlas, "_follow_neighbor_scores", wraps=atlas._follow_neighbor_scores,
+            ) as neighbors, mock.patch.object(
+                atlas, "_signature_terms", wraps=atlas._signature_terms,
+            ) as signatures, mock.patch.object(type(state), "score_dense", autospec=True,
+                                              side_effect=type(state).score_dense) as scans:
+                atlas.orient(query, opened=[receipt], follow_id=0, k=2, hop2_quota=1, **opts)
+                seeds = neighbors.call_args.args[2]
+                self.assertGreater(len(seeds), 4)
+                scores = neighbors.call_args.kwargs["seed_query_scores"]
+                self.assertEqual(max(seeds, key=lambda u: scores[state.id_to_pos[u]]), seeds[-1])
+                calls = [c.args[2] for c in signatures.call_args_list if c.kwargs.get("top") == 12]
+                self.assertCountEqual(calls, seeds)
+                if opts.get("lexical_only") or opts.get("dense_weight") == 0:
+                    scans.assert_not_called()
+                if not opts or opts.get("fusion_mode") == "bounded_rrf":
+                    self.assertLessEqual(scans.call_count, 2)
+
+        # Exercise the merge helper directly in dense-blind mode, including a non-null raw vector.
+        base = atlas.orient(query, k=2)
+        mask, _, seeds = engine_mod._verify_opened_and_follow(
+            state, engine_mod._parse_opened_receipts([receipt]), 0,
+        )
+        with mock.patch.object(type(state), "score_dense", side_effect=AssertionError), \
+                mock.patch.object(type(state), "center_vector", side_effect=AssertionError), \
+                mock.patch.object(type(state), "z_for", side_effect=AssertionError), \
+                mock.patch.object(atlas, "_follow_neighbor_scores", wraps=atlas._follow_neighbor_scores) as spy:
+            atlas._merge_follow_expansion(base, state, atlas._bm25_for(state), seeds, mask, k=2,
+                                          max_per_source=None, query=query, q_raw=np.ones(64), allow_dense=False)
+        scores = spy.call_args.kwargs["seed_query_scores"]
+        self.assertEqual(max(seeds, key=lambda u: scores[state.id_to_pos[u]]), seeds[-1])
+
+    def test_follow_reuses_witnesses_and_expands_global_top_four(self):
+        enc = HashingEncoder(dim=64)
+        sources = [("long", b"gateway budget localword\n" * 80), ("other", b"gateway budget external")]
+        atlas = Atlas(AtlasSnapshot.build_from_sources(
+            sources, enc, tokenizer_version=3, min_bytes=100, max_bytes=200,
+        ), enc)
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        engine_mod._ensure_cartography(state)
+        seeds = list(map(int, state.active_ids[:-1]))
+        self.assertGreater(len(seeds), 5)
+        scores = np.zeros(state.n_active)
+        scores[state.id_to_pos[seeds[-1]]] = 1
+
+        def priority(u):
+            terms = atlas._signature_terms(state, bm25, u, top=12)
+            mean = sum(bm25.idf(bm25.lookup[t]) for t in terms) / len(terms) if terms else 0
+            return scores[state.id_to_pos[u]], mean, -u
+
+        expected = sorted(seeds, key=priority, reverse=True)[:4]
+        rows = mock.MagicMock()
+        rows.__getitem__.return_value = {}
+        with mock.patch.object(engine_mod, "_independent_witnesses",
+                               wraps=engine_mod._independent_witnesses) as checks:
+            atlas._follow_neighbor_scores(
+                dataclasses.replace(state, rows=rows), bm25, seeds, np.zeros(state.n_active, dtype=bool),
+                2, allow_dense=False, seed_query_scores=scores,
+            )
+        self.assertEqual([c.args[0] for c in rows.__getitem__.call_args_list], expected)
+        self.assertGreater(checks.call_count, 0)
+        self.assertLessEqual(checks.call_count, len({t for u in seeds for t in state.sparse_signatures[u]}))
+
+    def test_follow_excludes_sources_outside_seed_cap(self):
+        enc = HashingEncoder(dim=64)
+        sources = [(str(i), f"file{i}".encode()) for i in range(4)]
+        sources.extend([("multi", b"alpha payload line\n" * 40), ("external", b"extra")])
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, max_bytes=400), enc)
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        # Four preferred seeds point at an unread sibling of the fifth seed and an external source.
+        external = int(state.active_ids[-1])
+        rows = {u: {5: 1., external: 1.} for u in range(4)}
+        scores = np.ones(state.n_active)
+        scores[4] = 0
+        with mock.patch.object(atlas, "_signature_terms", return_value=()):
+            result = atlas._follow_neighbor_scores(
+                dataclasses.replace(state, rows=rows), bm25, (0, 1, 2, 3, 4),
+                np.zeros(state.n_active, dtype=bool), 2, allow_dense=False, seed_query_scores=scores,
+            )
+        self.assertEqual(np.flatnonzero(result).tolist(), [external])
+
+    def test_cli_impact_receipts(self):
+        atlas, _ = self._build_multispan_atlas()
+        ptr = atlas.head().payload.pointers[0]
+        r = {key: getattr(ptr, key) for key in engine_mod._OPENED_REQUIRED_KEYS}
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = Path(tmp) / "idx"
+            atlas.save(idx)
+            path = Path(tmp) / "opened.json"
+            base = ["orient", "alpha_anchor", "--index", str(idx), "--encoder", "hashing", "--json"]
+            args = [*base, "--opened-json", str(path)]
+            for bad in (base + ["--follow-id", "index:0"], args, args + ["--salient"]):
+                with self.assertRaises(SystemExit):
+                    cli.main(bad)
+            for data in (b"\xff", b"[", b"{}", b"[{}]", b'[{"a":1,"a":2}]'):
+                path.write_bytes(data)
+                with self.assertRaises(SystemExit):
+                    cli.main(args)
+            path.write_text(json.dumps([r]), encoding="utf-8")
+            for value in ("index:0", "source:" + ptr.source_id, "sha:" + ptr.sha256, ptr.source_id):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(cli.main([*args, "--follow-id", value]), 0)
+                self.assertNotIn(ptr.unit_id, [p["unit_id"] for p in json.loads(out.getvalue())["pointers"]])
+            for value in ("index:1", "index:-1", "index:0.0", "sha:bad", "source:missing", "missing"):
+                with self.assertRaises(SystemExit):
+                    cli.main([*args, "--follow-id", value])
 
     def test_orient_signature_has_minimal_impact_params_and_no_edited_sources(self) -> None:
         params = set(inspect.signature(Atlas.orient).parameters.keys())
@@ -928,6 +1205,42 @@ class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_source_delta_record(dup_file)
 
+    def test_edit_context_preserves_base_facets(self):
+        op = dict(doc_id="settings", old_text="120",
+                  new_text="service gateway throttle budget deployment region traffic policy limits")
+        with mock.patch("atlas.wave1c.validate_source_delta_record", return_value={"delta_ops": [op]}):
+            for base in ("Which clients depend on gateway limits?", "check deployment;", "compare rate vs",
+                         "compare gateway rate vs", "compare gateway rate vs.", "compare gateway rate versus",
+                         "rate limit; queue depth", "rate limit\nqueue depth"):
+                with self.subTest(base=base):
+                    query = build_delta_impact_query({}, base)
+                    self.assertIn("settings", query.split())
+                    for split in (engine_mod._split_auto_facets, engine_mod._split_natural_subqueries):
+                        self.assertEqual(len(split(query)), len(split(base)))
+
+    def test_numeric_document_context_survives_numeric_edit(self):
+        op = dict(doc_id="123", old_text="120", new_text="180")
+        with mock.patch("atlas.wave1c.validate_source_delta_record", return_value={"delta_ops": [op]}):
+            self.assertEqual(build_delta_impact_query({}, "check"), "check 123")
+
+    def test_edit_query_terms_and_splitters(self):
+        for old, new, expected in (
+            ("120", "180", ""),
+            ("RATE_LIMIT_RPS = 120", "RATE_LIMIT_RPS = 180", "RATE_LIMIT_RPS"),
+            ("ordinary stale text fooBar", "current limit", "fooBar current limit"),
+            ("discard ordinary deleted English prose", "", "discard ordinary deleted"),
+            ("discard THRESHOLD prose", "", "THRESHOLD"),
+            ("stale prose", "one two three; VS.\nfour five six versus seven? eight!\rnine vs ten",
+             "one two three four five six seven eight nine ten"),
+        ):
+            op = dict(doc_id="settings", old_text=old, new_text=new)
+            with self.subTest(old=old), mock.patch("atlas.wave1c.validate_source_delta_record",
+                                                    return_value={"delta_ops": [op]}):
+                query = build_delta_impact_query({}, "  check   impact ")
+                self.assertEqual(query, ("check impact settings " + expected).strip())
+                self.assertFalse(engine_mod._split_auto_facets(query))
+                self.assertFalse(engine_mod._split_natural_subqueries(query))
+
     def test_p1_09_trusted_bindings_and_arm4_trigger_mutation_invariance(self) -> None:
         rec = load_source_delta_record(GOLDEN_DIR / "source_delta_record.v1.json")
         enc = HashingEncoder(dim=64)
@@ -946,6 +1259,12 @@ class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):
             source_commit_before=rec["source_commit_before"],
             source_commit_after=rec["source_commit_after"],
         )
+
+        result, observed = orient_wave1c_with_provenance(atlas, "ingress", rec, delta_binding=binding)
+        self.assertEqual(observed, [p["to_doc_id"] for p in rec["observed_provenance"]])
+        self.assertNotIn("120", result.query.split())
+        with self.assertRaises(ValueError):
+            orient_wave1c_with_provenance(atlas, "ingress", rec, delta_binding=unrelated_binding)
 
         # P1-09: Missing, wrong-pin, or mismatched snapshot/commit bindings MUST fail closed BEFORE encoding!
         with mock.patch.object(atlas.encoder, "encode_queries", side_effect=AssertionError("encoded before binding check")):

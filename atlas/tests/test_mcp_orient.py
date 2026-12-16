@@ -2678,6 +2678,65 @@ class McpDefaultsTests(unittest.TestCase):
         got = [(c["k"], c["n_seeds"], c["max_per_source"]) for c in calls]
         self.assertEqual(got, [(12, 12, 1), (2, 8, 1), (20, 20, 0)])
 
+    def test_impact_listing_and_dispatch(self) -> None:
+        atlas = self._atlas()
+        ptr = atlas.orient("refund policy", k=1).pointers[0]
+        receipt = {key: getattr(ptr, key) for key in mcp_orient._RECEIPT_FIELDS}
+        receipt.update(byte_start=float(ptr.byte_start), chunk_sha256s=[ptr.sha256])
+        args = dict(query="gateway", opened=[receipt], follow_id=0.0)
+        frame = dict(jsonrpc="2.0", id=1, method="tools/call",
+                     params=dict(name=mcp_orient.TOOL, arguments=args))
+
+        def properties(server):
+            listing = server.handle(dict(jsonrpc="2.0", id=2, method="tools/list"))
+            return listing["result"]["tools"][0]["inputSchema"]["properties"]
+
+        for lean in (False, True):
+            srv = OrientServer(atlas, lean_mcp=lean, evidence_set=True, hybrid_bm25=True,
+                               fusion_mode="bounded_rrf" if lean else "rrf")
+            props = properties(srv)
+            self.assertFalse(props["opened"]["items"]["additionalProperties"])
+            self.assertEqual(props["opened"]["maxItems"], 16)
+            self.assertIn("follow_id", props)
+            with mock.patch.object(atlas, "orient", wraps=atlas.orient) as call:
+                self.assertFalse(srv.call_orient(args)["isError"])
+                self.assertIs(type(call.call_args.kwargs["follow_id"]), int)
+                self.assertIs(type(call.call_args.kwargs["opened"][0]["byte_start"]), int)
+                self.assertFalse(srv.handle(frame)["result"]["isError"])
+                out = io.StringIO()
+                mcp_orient.serve(srv, [json.dumps(frame)], out)
+                self.assertFalse(json.loads(out.getvalue())["result"]["isError"])
+                srv.call_orient(dict(query="gateway", opened=None, follow_id=None))
+                self.assertTrue({"opened", "follow_id"}.isdisjoint(call.call_args.kwargs))
+            tier = _MockTier1Backend(atlas, _MockNativeReader())
+            tmp = self.enterContext(tempfile.TemporaryDirectory())
+            custom = OrientServer(atlas, backend=tier, lean_mcp=lean, receipt_path=Path(tmp) / "r.jsonl")
+            self.assertTrue({"opened", "follow_id"}.isdisjoint(properties(custom)))
+            self.assertEqual(custom.handle(frame)["error"]["code"], -32602)
+            tier.supports_impact_orient = "false"
+            self.assertTrue({"opened", "follow_id"}.isdisjoint(properties(custom)))
+            self.assertEqual(custom.handle(frame)["error"]["code"], -32602)
+            with self.assertRaises(mcp_orient.RpcError):
+                custom.call_orient(args)
+            tier.supports_impact_orient = True
+            self.assertEqual(properties(custom)["opened"], props["opened"])
+
+    def test_impact_invalid_arguments_scrubbed(self) -> None:
+        srv = OrientServer(self._atlas())
+        r = dict(source_id="private-marker", byte_start=0, byte_end=1, sha256="a" * 64,
+                 epoch_id=0, data_version=0)
+        bad = [dict(opened=[r], follow_id=f) for f in (True, False, -1, 1, 0.5, "", "missing")]
+        bad.extend([dict(follow_id=0), dict(opened=[r] * 17), dict(opened=[{}]), dict(opened=[r])])
+        for patch in (dict(extra=True), dict(byte_start=False), dict(byte_end=0), dict(epoch_id=-1),
+                      dict(data_version=1.1), dict(sha256="A" * 64), dict(source_id=" "),
+                      dict(chunk_sha256s=[]), dict(chunk_sha256s=None), dict(chunk_sha256s=["bad"])):
+            bad.append(dict(opened=[{**r, **patch}]))
+        for fields in bad:
+            reply = srv.handle(dict(jsonrpc="2.0", id=1, method="tools/call",
+                                    params=dict(name=mcp_orient.TOOL, arguments=dict(query="q", **fields))))
+            self.assertEqual(reply["error"]["code"], -32602)
+            self.assertNotIn("private-marker", str(reply))
+
     def test_tier1_signature_unchanged(self) -> None:
         atlas = self._atlas()
         seen: list[dict] = []
@@ -2717,7 +2776,7 @@ class McpDefaultsTests(unittest.TestCase):
         self.assertEqual(tool["inputSchema"], {**mcp_orient.SCHEMA,
                                                "properties": {**mcp_orient.SCHEMA["properties"], "k": k_schema}})
         self.assertEqual(tool["annotations"], mcp_orient.TOOL_ANNOTATIONS)
-        self.assertEqual(sorted(tool["inputSchema"]["properties"]), ["k", "query", "subqueries"])
+        self.assertEqual(sorted(tool["inputSchema"]["properties"]), ["follow_id", "k", "opened", "query", "subqueries"])
         self.assertEqual(tool["inputSchema"]["required"], ["query"])
 
 
@@ -3297,7 +3356,7 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
         self.assertIn("zero live disk reads", desc)
         for forbidden in ("offset=", "never full-Read", "call atlas_orient", "check unlisted", "In Claude Code", "Preserve pointer"):
             self.assertNotIn(forbidden, desc)
-        self.assertEqual(sorted(listed["inputSchema"]["properties"]), ["k", "query", "subqueries"])
+        self.assertEqual(sorted(listed["inputSchema"]["properties"]), ["follow_id", "k", "opened", "query", "subqueries"])
         sub_schema = listed["inputSchema"]["properties"]["subqueries"]
         self.assertEqual(sub_schema["description"], "Optional distinct sub-queries or aspects of the question (up to 6).")
         self.assertEqual((sub_schema["minItems"], sub_schema["maxItems"]), (0, mcp_orient.MAX_SUBQUERIES))
@@ -3312,7 +3371,7 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
         )
         self.assertFalse(limited.backend.supports_subqueries)
         limited_listed = limited.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"][0]
-        self.assertEqual(sorted(limited_listed["inputSchema"]["properties"]), ["k", "query"])
+        self.assertEqual(sorted(limited_listed["inputSchema"]["properties"]), ["follow_id", "k", "opened", "query"])
 
         out = srv.call_orient({"query": "cloud infrastructure diffusion", "k": 1})
         self.assertFalse(out["isError"])

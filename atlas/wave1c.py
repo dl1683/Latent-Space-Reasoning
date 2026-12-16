@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping
 import copy
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -700,6 +701,15 @@ def validate_arm4_isolated_record(
     }
 
 
+def _edit_words(text: str) -> list[str]:
+    return [word for word in re.findall(r"\w+", text)
+            if word.casefold() not in {"vs", "versus"} and any(c.isalpha() for c in word)]
+
+
+def _code_identifier(word: str) -> bool:
+    return "_" in word or bool(re.search(r"[a-z][A-Z]", word)) or (len(word) >= 3 and word.isupper())
+
+
 def build_delta_impact_query(
     record: Mapping[str, Any],
     base_query: str = "",
@@ -729,20 +739,43 @@ def build_delta_impact_query(
             expected_commit_after=expected_commit_after,
         )
     )
-    parts: list[str] = []
-    base = str(base_query or "").strip()
-    if base:
-        parts.append(base)
+    base = "\n".join(" ".join(line.split()) for line in str(base_query or "").splitlines()).strip()
+    edit_tokens = []
     for op in view["delta_ops"]:
-        bits = [op["doc_id"]]
-        if op.get("old_text"):
-            bits.append(op["old_text"])
-        if op.get("new_text") and op["new_text"] != op.get("old_text"):
-            bits.append(op["new_text"])
-        clause = " ".join(b.strip() for b in bits if b and b.strip())
-        if clause and clause not in parts:
-            parts.append(clause)
-    return "; ".join(parts)
+        old = _edit_words(op["old_text"])
+        new = _edit_words(op["new_text"])
+        terms = [w for w in old if _code_identifier(w)]
+        terms.extend(w for w in new if len(w) >= 3 or _code_identifier(w))
+        if not op["new_text"] and not terms:
+            terms = [w for w in old if len(w) >= 4][:3]
+        # Numeric path segments identify sources, even when the edit is purely numeric.
+        edit_tokens.extend(w for w in re.findall(r"\w+", op["doc_id"])
+                           if w.casefold() not in {"vs", "versus"})
+        edit_tokens.extend(terms)
+    if base and edit_tokens:
+        # A terminal separator becomes an interior split once context follows it.
+        base = base.rstrip(";?!.: \n")
+        while match := re.search(r"(?:^|\s)(?:vs|versus)$", base, re.IGNORECASE):
+            base = base[:match.start()].rstrip(";?!.: \n")
+    return " ".join(dict.fromkeys(filter(None, [base, *edit_tokens])))
+
+
+def extract_R_from_record(record: Mapping[str, Any]) -> list[str]:
+    """Return frozen observed-provenance document IDs in record order."""
+    validated = validate_source_delta_record(record)
+    return [pv["to_doc_id"] for pv in validated["observed_provenance"]]
+
+
+def orient_wave1c_with_provenance(
+    atlas: Any, query: str, delta_record: Mapping[str, Any], *,
+    delta_binding: Mapping[str, Any], **orient_kw: Any,
+) -> tuple[Any, list[str]]:
+    """Return Arm-2/5 orientation and observed provenance separately for deterministic union."""
+    if orient_kw.get("arm4_isolated"):
+        raise ValueError("Arm-4 cannot consume provenance")
+    observed = extract_R_from_record(delta_record)
+    result = atlas.orient(query, delta_record=delta_record, delta_binding=delta_binding, **orient_kw)
+    return result, observed
 
 
 def orient_arm4_isolated(
@@ -765,8 +798,10 @@ def orient_arm4_isolated(
     if "follow_id" in orient_kw and orient_kw["follow_id"] is not None:
         raise ValueError("orient_arm4_isolated forbids follow_id to prevent trigger-derived leakage")
     binding = validate_delta_binding(delta_binding, atlas.head().payload)
+    if not isinstance(delta_record, Mapping) or "observed_provenance" not in delta_record:
+        raise ValueError("Arm-4 requires a source delta record with an observed_provenance field")
     stripped = strip_arm4_triggers(
-        delta_record,
+        {**delta_record, "observed_provenance": []},
         expected_snapshot_id=binding["corpus_snapshot_id"],
         expected_commit_before=binding["source_commit_before"],
         expected_commit_after=binding["source_commit_after"],
@@ -900,12 +935,6 @@ def extract_D_from_record(record: Mapping[str, Any]) -> list[str | tuple[str, st
         else:
             out.extend(trig["candidate_doc_ids"])
     return out
-
-
-def extract_R_from_record(record: Mapping[str, Any]) -> list[str]:
-    """Offline evaluator helper: extract frozen observed-provenance target set `R(f)`."""
-    validated = validate_source_delta_record(record)
-    return [pv["to_doc_id"] for pv in validated["observed_provenance"]]
 
 
 def extract_edited_from_record(record: Mapping[str, Any]) -> list[tuple[str, str]]:

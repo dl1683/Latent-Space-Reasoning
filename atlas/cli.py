@@ -30,7 +30,7 @@ from .embed import (
     HARRIER_NATIVE_DIM, ONNX_MAX_BATCH, Encoder, OnnxCpuEncoder, discover_default_bge_snapshot,
     discover_default_nomic_snapshot, validate_encoder_for_snapshot,
 )
-from .engine import Atlas
+from .engine import Atlas, _OPENED_REQUIRED_KEYS, _parse_opened_receipts
 from .kv_reader import KvBankStore
 from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
 from .snapshot import (
@@ -478,7 +478,55 @@ def _sync_salient(atlas: Atlas, sources: dict[str, bytes], enc: Encoder, existin
         _close(tok_enc)
 
 
+def _impact_options(path: str | None, follow: str | None, salient: bool) -> dict[str, Any]:
+    if path is None and follow is None:
+        return {}
+    if salient:
+        raise SystemExit("--salient rerank does not apply receipt suppression. Omit --opened-json and --follow-id.")
+    if path is None:
+        raise SystemExit("--follow-id requires --opened-json")
+
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate receipt key")
+        return obj
+
+    try:
+        opened = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+        allowed = _OPENED_REQUIRED_KEYS | {"chunk_sha256s"}
+        if not isinstance(opened, list) or any(not isinstance(r, dict) or r.keys() - allowed for r in opened):
+            raise ValueError("expected receipt array")
+        _parse_opened_receipts(opened)
+    except (OSError, ValueError, RecursionError):
+        raise SystemExit("Invalid --opened-json. Expected a UTF-8 JSON array of complete receipts.") from None
+    extra = {"opened": opened}
+    if follow is None:
+        return extra
+    prefix, sep, value = follow.partition(":")
+    if sep and prefix == "index":
+        if not value.isascii() or not value.isdecimal():
+            raise SystemExit("Invalid --follow-id index")
+        try:
+            index = int(value)
+        except ValueError:
+            raise SystemExit("Invalid --follow-id index") from None
+        if index >= len(opened):
+            raise SystemExit("--follow-id index outside opened")
+        extra["follow_id"] = index
+    elif sep and prefix in ("source", "sha"):
+        field = "source_id" if prefix == "source" else "sha256"
+        matches = [i for i, r in enumerate(opened) if r[field] == value]
+        if len(matches) != 1:
+            raise SystemExit("--follow-id must match exactly one opened receipt")
+        extra["follow_id"] = matches[0]
+    else:
+        extra["follow_id"] = follow
+    return extra
+
+
 def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
+    impact = _impact_options(getattr(args, "opened_json", None), getattr(args, "follow_id", None), args.salient)
     if int(args.k) < 1:
         raise SystemExit("--k must be >= 1")
     if int(args.max_per_source) < 0:
@@ -549,10 +597,15 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
             extra.update(evidence_set=True, n_seeds=max(8, int(args.k)))
         if fusion != "rrf":
             extra["fusion_mode"] = fusion
-        res = atlas.orient(
-            args.query, k=args.k, sig_2hop=args.sig_2hop, hop2_quota=min(3, max(args.k, 0)),
-            max_per_source=cap, **extra,
-        )
+        try:
+            res = atlas.orient(
+                args.query, k=args.k, sig_2hop=args.sig_2hop, hop2_quota=min(3, max(args.k, 0)),
+                max_per_source=cap, **extra, **impact,
+            )
+        except ValueError:
+            if impact:
+                raise SystemExit("Invalid --opened-json receipt binding or --follow-id") from None
+            raise
         if args.json:
             return res.to_dict()
         text, rows = res.orientation_text, zip(res.pointers, res.pointer_roles, res.pointer_scores)
@@ -639,6 +692,8 @@ def main(argv: list[str] | None = None) -> int:
     p_o.add_argument("--encoder", **enc_kw)
     p_o.add_argument("--onnx-model", type=Path, default=None, help=onnx_help)
     p_o.add_argument("--json", action="store_true")
+    p_o.add_argument("--opened-json", metavar="PATH", help="UTF-8 JSON array of verified opened receipts")
+    p_o.add_argument("--follow-id", help="index:N (zero-based), source:ID, sha:HEX, or exact source ID/SHA")
     p_o.add_argument("--salient", action="store_true", default=False, help=sal_help)
     p_o.add_argument("--evidence-set", action="store_true", default=False, help="multi-facet evidence-set selection")
     p_o.add_argument("--hybrid-bm25", action="store_true", default=False, help="fuse candidates with snapshot BM25")
