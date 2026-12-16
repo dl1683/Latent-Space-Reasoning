@@ -16,11 +16,38 @@ def extend(order, selected, neighbors, sizes, remaining):
     return next((i for i in eligible if i in neighbors), eligible[0] if eligible else None)
 
 
-def replay(bank, questions, lookup):
+def residual_scores(scores, affinity, lead):
+    """Remove the score variation explained by resemblance to the verified lead.
+
+    Estimate a slope on the remaining corpus only. The intercept cancels in
+    ranking. A constant lead profile conveys no information.
+    """
+    mask = np.arange(len(scores)) != lead
+    if mask.sum() < 2:
+        return scores.copy()
+    x = affinity[mask].astype(np.float64)
+    y = scores[mask].astype(np.float64)
+    x -= x.mean()
+    energy = x @ x
+    if energy <= 1e-12:
+        return scores.copy()
+    return scores - affinity * float((x @ (y - y.mean())) / energy)
+
+
+def proposals(priority, opened, sizes, remaining):
+    """Return affordable source positions, best first, without performing reads."""
+    order = np.argsort(-priority, kind="stable")
+    return [int(i) for i in order if i not in opened and sizes[i] <= remaining]
+
+
+def replay(bank, questions, lookup, *, residual=False, linked_cap=False):
     """lookup(prompt) returns a frozen follow-up vector or None for a cache miss.
 
     Yield None for missing prompts. Every policy independently verifies the
     same lead. Reserve the last actual text read for a possible replacement.
+    With residual=True also test one promotion after any early title choice.
+    The latter arms report changes relative to early_titles.
+    Set linked_cap=True to further limit them to early_titles actual spend.
     """
     bodies, rows, links, queries, targets = bank
     rows, queries = unit(rows), unit(queries)
@@ -93,6 +120,28 @@ def replay(bank, questions, lookup):
                 first = extend(tail, {lead}, neighbors, sizes, base.bytes_read - sizes[lead])
                 ranking = tail if first is None else np.r_[first, tail[tail != first]]
                 plans[name] = ledger, {lead} | read(ledger, receipts, ranking)
+            if residual:
+                title_ledger, linked = plans["early_titles"]
+                cap = title_ledger if linked_cap else base
+                mentions = set(graph.getrow(lead).indices)
+                protected = next((i for i in tail if i in mentions and i in linked), None)
+                affinity = rows @ rows[lead]
+                scores = q + f
+                priorities = {
+                    "direct": scores - scores[lead] * affinity,
+                    "corpus": residual_scores(scores, affinity, lead),
+                    "question_first": q, "follow_first": f,
+                }
+                for name, priority in priorities.items():
+                    ledger, _ = start(cap.calls, cap.bytes_read)
+                    selected = {lead}
+                    if protected is not None:
+                        selected.update(read(ledger, receipts, [protected]))
+                    if ledger.calls < cap.calls:
+                        ranked = proposals(priority, selected, sizes, cap.bytes_read - ledger.bytes_read)
+                        selected.update(read(ledger, receipts, ranked[:1]))
+                    selected.update(read(ledger, receipts, (i for i in tail if i not in selected)))
+                    plans[name] = ledger, selected
             # Only grading below this line uses support labels.
             missing = target - prefix
             required = target | {lead}
@@ -104,4 +153,32 @@ def replay(bank, questions, lookup):
                 result[name] = dict(full=target <= selected, calls=ledger.calls,
                                     spent=ledger.bytes_read, changed=selected != chosen,
                                     off_support=sum(len(bodies[i]) for i in selected - target))
+            if residual:
+                result.update(fits_budget=len(required) <= cap.calls and
+                              sum(sizes[i] for i in required) <= cap.bytes_read,
+                              missing_link=bool((target - linked) & mentions))
+                for name in priorities:
+                    result[name]["changed"] = plans[name][1] != linked
+                # Offline proposal reach beyond the linked set. A hit here
+                # requires replacing existing reads, with gold hindsight.
+                if not target <= linked and result["fits_budget"]:
+                    for name, priority in dict(priorities, early_titles=scores).items():
+                        unseen = proposals(priority, linked, sizes, cap.bytes_read - sizes[lead])
+                        result[name]["completion_rank"] = max(unseen.index(i) + 1 for i in target - linked)
             yield result
+
+
+def audit_rows(panel, records):
+    """Export outcome pairs by public panel ordinal without prompts or source IDs."""
+    for index, record in enumerate(records):
+        if record is None:
+            continue
+        row = dict(panel=panel, ordinal=index)
+        for key in ("lead_hit", "fits_budget", "missing_link"):
+            row[key] = int(record[key])
+        for arm in ("text", "early_titles", "direct", "corpus", "question_first", "follow_first"):
+            for key in ("full", "calls", "spent", "off_support"):
+                row[arm + "_" + key] = int(record[arm][key])
+            if arm != "text":
+                row[arm + "_rank"] = record[arm].get("completion_rank", "")
+        yield row

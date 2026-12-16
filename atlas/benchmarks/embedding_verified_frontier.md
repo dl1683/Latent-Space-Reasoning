@@ -76,3 +76,54 @@ for arm in ("question", "follow", "text", "early_titles", "early_latent",
 Private caches are excluded. An encoder with complete coverage will
 evaluate a different population. Ledger costs exclude offline indexing,
 embedding inference and cached vector access.
+
+## Early proposals beyond title links
+
+Following [the independent audit](native_nf4_fit.md), keep the exact lead,
+original per-question **text** caps and all 214 early-title successes.
+Preserve the early title promotion wherever one exists. Give one remaining
+read to the highest affordable proposal and resume fused text. With
+`residual=True`, `replay` grades four alternatives. No tuning or extra
+inference. This is an exploratory comparison on the same cached records.
+
+Let s be the sum of question and follow-up cosines and a the cosine to
+the lead. Direct subtracts s[lead] times a from s, removing the lead
+direction from the combined query. Corpus subtracts beta times a, with
+beta = cov(s, a) / var(a) over all other sources. This asks whether the
+corpus distribution improves the estimate of redundant evidence. The two
+other controls promote by question or follow-up cosine alone.
+
+| First priority after link | 2Wiki full (gain/loss) | MuSiQue full (gain/loss) | Total calls | Total verified bytes |
+|---|---:|---:|---:|---:|
+| Fused text | 156 | 58 | 2176 | 806401 |
+| Question | 157 (1/0) | 58 (0/0) | 2176 | 806366 |
+| Follow-up | 156 (0/0) | 58 (0/0) | 2176 | 804361 |
+| Direct | 161 (6/1) | 58 (3/3) | 2132 | 799388 |
+| Corpus | 161 (6/1) | 56 (2/4) | 2124 | 797512 |
+
+Of the 53 and 13 early-title misses, 45 and 13 fit the original caps
+with just the lead and gold sources. Of these, **41 and 13** had no edge
+from the lead to any still-missing source in the symmetrized title graph.
+This narrower definition permits indirect links and undetected aliases.
+The ceiling ignores the cost of any irrelevant protected title choice.
+All direct and corpus recoveries were in this subset. On 2Wiki the two
+methods gave identical full-hit decisions. On MuSiQue, direct alone
+succeeded twice and corpus alone never succeeded. Repeating with the
+stricter actual title spend (`linked_cap=True`) gave the same paired
+totals against early titles. Keep direct as a control. Neither method
+shows a consistent gain across corpora.
+
+The [paired CSV](embedding_verified_frontier.csv) uses zero-based public
+panel ordinals, preserving gaps for absent prompts. Generate rows with
+`audit_rows(panel, replay(bank, questions, lookup, residual=True))` for
+fit400 and mu80. `fits_budget` is the hindsight ceiling above.
+`missing_link` flags any missing source linked directly to the lead.
+Rank columns are populated only for affordable early-title misses. They
+give the worst rank of any missing source among proposals outside the
+early-title set, filtering only by individual affordability after the lead.
+`early_titles_rank` uses fused text. These are candidate diagnostics, with
+no extra reads. On the 54 cases without a detected direct shortcut, both
+direct and corpus placed all missing evidence in the first eight proposals
+on the same 14/41 and 4/13 cases. Fused text reached 8/41 and 8/13.
+The remaining challenge includes finding genuinely different candidates,
+especially on MuSiQue where suppressing lead similarity lost coverage.
