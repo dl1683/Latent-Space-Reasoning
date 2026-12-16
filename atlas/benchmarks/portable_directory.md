@@ -616,6 +616,46 @@ lists offers a test of question-conditioned selection. Neither simple
 vector differences nor destination similarity justify changing the
 default plan. No answer quality assessment or new model execution.
 
+### Does the question identify the missing pair?
+
+Run `audit(banks, conditioned=True)` with the same ordered fit400, sixth
+and mu80 banks. Freeze the first two sources, outgoing edges and costs
+above. Gather the union of candidate endpoints once per question. This
+touches a median of 51 distinct positions outside the 128-row pool
+(95th percentile 60, maximum 63). Source budgets exclude this vector
+traffic. The replay uses cached 4,096-dimensional 8B embeddings.
+
+For unit vectors, sum scores q·C + q·D. Composition divides that sum by
+the length of C+D. Fusion ranks each branch by question similarity, then
+uses the inverse square root of the product of both question ranks and
+both link ranks. Shifted controls substitute the previous question
+within each panel, wrapping at the start, only for this scoring step.
+
+| [Complete evidence sets](portable_conditioned.csv) /560 | Matched 4 | Matched 8 | Common 4 | Common 8 |
+|---|---:|---:|---:|---:|
+| Original plan | 425 | 482 | 425 | 482 |
+| Link ranks | 413 | 474 | 414 | 479 |
+| Sum | 353 | 467 | 353 | 482 |
+| Composition | 350 | 465 | 351 | 482 |
+| Fusion | 380 | 476 | 376 | 478 |
+| Shifted sum | 299 | 435 | 296 | 456 |
+| Shifted composition | 297 | 431 | 294 | 457 |
+| Shifted fusion | 350 | 457 | 349 | 477 |
+
+With matched budgets, fusion gains five questions and loses eleven
+relative to the original plan at eight reads. The aggregate masks
+variation. Sum gets 336 vs 352 on fit400, 75 vs 74 on sixth and 56 vs
+56 on mu80. These are reused development panels. The metric measures
+source coverage and says nothing about generated answers.
+
+Among the 79 four-source cases with two correct anchors, 77 admit a
+complete pair under matched costs. By read four, sum and composition
+both recover zero complete sets, fusion 19, link ranks 37 and the
+original plan 34. This slice uses labels only for diagnosis. Keep the
+existing reader. A useful joint representation needs to distinguish
+which additional sources complete the evidence even when those sources
+score poorly against the question in isolation.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original

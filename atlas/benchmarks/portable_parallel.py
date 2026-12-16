@@ -77,7 +77,11 @@ def choose(plan, sizes, choices, *, full):
         return {}
     result = {}
     for name, score in scores.items():
-        i, j = np.unravel_index(np.argmax(np.where(valid, score, -np.inf)), valid.shape)
+        usable = valid & np.isfinite(score)
+        if not usable.any():
+            result[name] = list(plan)
+            continue
+        i, j = np.unravel_index(np.argmax(np.where(usable, score, -np.inf)), valid.shape)
         arm = [*plan[:2], int(x[i]), int(y[j])]
         available = room - int(cost[i, j])
         for k in plan[2:]:
@@ -104,11 +108,50 @@ def reachable(plan, target, sizes, choices, *, full):
     return bool(valid.any())
 
 
-def audit(banks):
+def question_scores(query, left, right):
+    """Compare independent query alignment, pair composition and link-rank fusion."""
+    q = _normalized(np.asarray(query, dtype=np.float32)[None])[0]
+    x, y = _normalized(left), _normalized(right)
+    if (q.shape != (4096,) or x.shape[1:] != q.shape or y.shape[1:] != q.shape
+            or not np.isfinite(q).all() or not q.any()):
+        raise ValueError("expected a finite nonzero 8B question and aligned vectors")
+    a, b = x @ q, y @ q
+    total = a[:, None] + b
+    norm = np.sqrt(np.clip(2 + 2*(x @ y.T), 0, 4))
+    pair = np.divide(total, norm, out=np.full_like(total, -np.inf), where=norm > 1e-5)
+
+    def product(scores):
+        # Input rows are already ordered by outgoing phrase weight.
+        order = np.argsort(-scores, kind="stable")
+        return (1 + np.arange(len(scores))) * (1 + np.argsort(order))
+
+    fused = (product(a)[:, None]*product(b)[None, :]) ** -.5
+    return dict(query=total, composed=pair, fused=fused)
+
+
+def question_options(plan, sizes, links, gather, query, wrong):
+    """Gather only the union of both branches. The wrong question never changes the prefix."""
+    if len(plan) < 2:
+        return None
+    a, b = plan[:2]
+    x, y = [np.asarray(_neighbors(links, i, (a, b)), dtype=np.intp) for i in (a, b)]
+    if not len(x) or not len(y):
+        return None
+    ids, inverse = np.unique(np.r_[x, y], return_inverse=True)
+    vectors = gather(ids)
+    left, right = vectors[inverse[:len(x)]], vectors[inverse[len(x):]]
+    price = np.asarray(sizes)
+    rank = (np.arange(1, len(x)+1)[:, None]*np.arange(1, len(y)+1)[None, :]) ** -.5
+    scores = dict(rank=rank, **question_scores(query, left, right))
+    scores.update({"wrong_"+k: v for k, v in question_scores(wrong, left, right).items()})
+    return x, y, price[x, None] + price[y], scores
+
+
+def audit(banks, *, conditioned=False):
     directory, rows, positions, pointers, data, _ = _inventory(banks, "fixed")
     sizes = [p.byte_end for p in pointers]
     links = PhraseRoute([data[p.source_id] for p in pointers]).links
-    codes = sketch(rows)
+    codes = None if conditioned else sketch(rows)
     permutation = np.random.default_rng(27).permutation(len(rows))
     results = []
     with TemporaryDirectory() as tmp:
@@ -121,17 +164,30 @@ def audit(banks):
                 order, scores = orient(directory, q, lambda idx: rows[idx])
                 initial = follow_pair(directory, order, sizes, scores["partner_rank"])
                 plan = expand(initial, sizes, links, policy="delayed", matched=True)
-                choices = options(plan, sizes, links, codes, permutation, reference=rows)
+                extra = set()
+                if conditioned:
+                    def gather(ids):
+                        extra.update(set(ids).difference(order))
+                        return rows[ids]
+
+                    choices = question_options(plan, sizes, links, gather, q, queries[ordinal-1])
+                    arms = ("base", "rank", "query", "composed", "fused",
+                            "wrong_query", "wrong_composed", "wrong_fused")
+                else:
+                    choices = options(plan, sizes, links, codes, permutation, reference=rows)
+                    arms = ("base", "rank", "destination", "relation", "shuffled",
+                            "cosine", "displacement", "permuted", "wide_cosine", "wide_displacement")
                 target = {int(positions[offset+j]) for j in gold}
                 row = dict(panel=panel, ordinal=ordinal, supports=len(target),
                            lead_hits=len(set(plan[:2]) & target))
+                if conditioned:
+                    row["additional_positions"] = len(extra)
                 for full in (False, True):
                     proposals = choose(plan, sizes, choices, full=full)
                     tag = "cap" if full else "matched"
                     row[tag+"_eligible"] = int(bool(proposals))
                     row[tag+"_reachable"] = int(reachable(plan, target, sizes, choices, full=full))
-                    for name in ("base", "rank", "destination", "relation", "shuffled",
-                                 "cosine", "displacement", "permuted", "wide_cosine", "wide_displacement"):
+                    for name in arms:
                         if full and name == "base":
                             continue
                         selected = proposals.get(name, plan)
