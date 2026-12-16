@@ -132,7 +132,8 @@ def audit(banks, *, packets=False, schedules=False, residual=False, budgets=Fals
             target = {int(positions[offset+i]) for i in gold}
             if common:
                 from atlas.benchmarks.native_plan_common import measure
-                metrics = measure(menu, plan, sizes, table, target, rows=rows, query=query)
+                metrics = measure(menu, plan, sizes, table, target, rows=rows, query=query,
+                                  selected=lambda sub: sub.first[0] if sub.first else None)
                 yield dict(panel=panel, ordinal=ordinal, **metrics)
                 continue
             if residual or budgets:

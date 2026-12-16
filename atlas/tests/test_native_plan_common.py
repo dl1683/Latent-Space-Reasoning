@@ -38,6 +38,15 @@ def test_ignore_ineligible_pairs_and_never_rank_other_first():
         compare(sub, scores)
 
 
+def test_fixed_first_and_reverse_reported_separately():
+    sub = Schedule((), ((0, 2), (0, 3), (1, 3), (1, 2)), (0, 1), ((2, 3), (3, 2)))
+    scores = {0: {2: 1., 3: 0.}, 1: {3: 1., 2: 0.}}
+    row = grade(sub, compare(sub, scores), {0, 2}, selected=0)
+    assert row["selected"] == 1
+    assert row["selected_own"] == 1 and row["selected_swap"] == 0
+    assert grade(sub, compare(sub, scores), {0, 2}, selected=1)["selected_swap"] == 1
+
+
 def test_question_level_bounds_and_schedule_alignment():
     root = Path(__file__).resolve().parents[1]/"benchmarks"
     with (root/"native_plan_common.csv").open() as f, (root/"native_plan_schedule.csv").open() as g:
@@ -53,3 +62,5 @@ def test_question_level_bounds_and_schedule_alignment():
         assert 0 <= r["contrast_possible"] <= r["informative"] <= 2*r["eligible"]
         assert r["own_only"]+r["swap_only"] <= r["informative"]
         assert abs(r["own_only"]-r["swap_only"]) <= 2*r["contrast_possible"]
+        assert r["selected"] <= 2*r["eligible"]
+        assert r["selected_own"] <= r["selected"] and r["selected_swap"] <= r["selected"]

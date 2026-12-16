@@ -39,8 +39,12 @@ def compare(sub, scores):
     return tuple(result)
 
 
-def grade(sub, comparisons, target):
-    """Offline only. Count both directions within each question, never as trials."""
+def grade(sub, comparisons, target, *, selected=None):
+    """Grade all reversals plus an optional fixed first, offline.
+
+    selected is a label-blind deployed first-position policy. Report its
+    forward outcome separately from the reversed assignment.
+    """
     n = len(sub.prefix)
     tails = {}
     for plan in sub.plans:
@@ -51,7 +55,8 @@ def grade(sub, comparisons, target):
     states = sum(bool(ys) for ys in sub.successors)
     row = dict(states=states, possible=states*(states-1)//2, eligible=len(comparisons),
                changed_order=0, changed_top=0, target_present=0, informative=0,
-               contrast_possible=0, own_only=0, swap_only=0)
+               contrast_possible=0, own_only=0, swap_only=0,
+               selected=0, selected_own=0, selected_swap=0)
     for pair in comparisons:
         x, z = pair.left, pair.right
         a, b = pair.left_order, pair.right_order
@@ -65,6 +70,10 @@ def grade(sub, comparisons, target):
             row["informative"] += int(0 < len(hits) < len(a))
             row["own_only"] += int(own[0] in hits and swap[0] not in hits)
             row["swap_only"] += int(swap[0] in hits and own[0] not in hits)
+            if selected == first:
+                row["selected"] += 1
+                row["selected_own"] += int(own[0] in hits)
+                row["selected_swap"] += int(swap[0] in hits)
         # Paired effect is d(top_x) - d(top_z). If d is constant the two
         # directions must cancel, regardless of the quality of either state.
         left, right = successes
@@ -72,7 +81,7 @@ def grade(sub, comparisons, target):
     return row
 
 
-def measure(menu, original, sizes, table, target, *, rows, query):
+def measure(menu, original, sizes, table, target, *, rows, query, selected):
     """Diagnostic control using cached 8B residual scores at the eight-first limit."""
     from atlas.benchmarks.portable_directory import _unit
 
@@ -90,4 +99,5 @@ def measure(menu, original, sizes, table, target, *, rows, query):
             state = q - first[j]*vectors[j]
             values = vectors[[positions[y] for y in ys]] @ state
             scores[x] = dict(zip(ys, values, strict=True))
-    return grade(sub, compare(sub, scores), target)
+    chosen_first = selected(sub)
+    return grade(sub, compare(sub, scores), target, selected=chosen_first)
