@@ -130,6 +130,50 @@ def test_never_shares_dense_bank_identity():
         _ = NativeNF4Reader.__new__(NativeNF4Reader).fingerprint
 
 
+@pytest.mark.skipif(not os.getenv("ATLAS_QWEN3_8B") or not os.getenv("ATLAS_MUSIQUE_TRAIN"),
+                    reason="needs pinned tokenizer and public fit file")
+def test_ordinary_control_prompts_and_alias_grading(monkeypatch, tmp_path):
+    from transformers import AutoTokenizer
+    from atlas.benchmarks.native_nf4_fit import _bank, _ordinary_answers, grade_answers
+    from atlas.benchmarks.native_shared_lead import build_bank
+    from atlas.kv_reader import CHAT_SINK_PREFIX, serialize_exact_prefix_units
+
+    path = Path(os.environ["ATLAS_MUSIQUE_TRAIN"])
+    tok = AutoTokenizer.from_pretrained(os.environ["ATLAS_QWEN3_8B"], local_files_only=True)
+    data, cases = _bank(path)
+    _, _, paths, pointers = build_bank(data, tmp_path)
+    prefix = CHAT_SINK_PREFIX + serialize_exact_prefix_units([data[k].decode() for k in sorted(data)])
+    ids = tok(prefix).input_ids
+    assert len(ids) == 2941
+    reader = SimpleNamespace(sink_prefix=CHAT_SINK_PREFIX)
+    seen, outputs = [], []
+    sentinel = object()
+
+    def capture(reader, bank, text, *, max_new_tokens, stop_at_newline, checkpoint_fn):
+        assert max_new_tokens == 32 and stop_at_newline
+        checkpoint_fn("query")
+        if bank is None:
+            assert text.startswith(CHAT_SINK_PREFIX)
+            seen.append(text[len(CHAT_SINK_PREFIX):])
+        else:
+            assert bank is sentinel and seen[-1] == text
+            assert tok(prefix + text).input_ids == ids + tok(text, add_special_tokens=False).input_ids
+        return dict(memory_tokens=2941 if bank is not None else 0, latent_steps=0,
+                    transition_mode="none", generated_tokens=1, text="Mansur Yavaş" if i == 0 else "4")
+
+    monkeypatch.setattr("atlas.native_generate.generate_from_bank", capture)
+    for i, (question, lead, _, _) in enumerate(cases):
+        rows = _ordinary_answers(reader, sentinel, question, pointers[lead], paths, lambda: None)
+        outputs.extend(dict(question=i, isolate=False, **r) for r in rows)
+        assert data[lead].decode() not in seen[-2] and data[lead].decode() in seen[-1]
+    assert [len(tok(s, add_special_tokens=False).input_ids) for s in seen] == [31, 109, 33, 87]
+    scores = grade_answers(path, outputs)
+    assert all(s["em"] == 1 and "text" not in s for s in scores)
+    assert [s["alias_only"] for s in scores] == [True]*4 + [False]*4
+    with pytest.raises(ValueError, match="incomplete"):
+        grade_answers(path, outputs[:-1])
+
+
 def test_paired_prefill_cache_rejects_changes_and_releases(monkeypatch):
     def prefill(self, ids):
         return (ids.clone(), ids.clone(), ids.shape[1])

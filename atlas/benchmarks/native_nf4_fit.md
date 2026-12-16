@@ -378,3 +378,45 @@ Later covers the remaining rows and must differ to demonstrate any
 effect on stored state. Neither digest establishes useful retrieval.
 Keep numerical parity checks, ordinary donor answer evaluation and
 measured memory use separate from this wiring result.
+
+### Ordinary answers and a conflicting accepted alias
+
+Before generating any answers, audited the pinned TRAIN references against
+the 40 actual source texts. After the existing MuSiQue answer normalization,
+each accepted answer occurs as a contiguous token sequence in just one
+passage, the target. None occurs in the verified lead. Yet a string hit
+can be misleading even in the right passage.
+
+* Question 0 asks who was in charge of the birth city. The Ankara
+  passage identifies Melih Gökçek as mayor and Mansur Yavaş as his
+  challenger in the election described there. The record accepts both
+  names. A Yavaş prediction alone gets dataset exact match while
+  misidentifying the officeholder described by that passage.
+* Question 1 has only the reference 4. The Kansas passage states the
+  district count directly. A correct number could still come from
+  prior knowledge or chance.
+
+For these two fit cases freeze two views of the same predictions. Report
+normalized F1 and exact match against all references and separately
+against the primary answer. Flag alias-only exact matches. Primary exact
+match is a conservative string check and can miss valid paraphrases.
+Inspect the private outputs against the source for any grounding claim.
+Never use the references to choose a prompt, lead or model setting.
+
+For separately admitted answer runs only, supply a fresh private list
+as `answer_log` to `qualify`. The default still ranks only. Each visibility
+condition adds eight greedy generations with no adapters active, no
+private latent steps and no answer options. Cross original question vs
+question plus one verified lead with absent vs retained bank. Append
+`Give only the short answer.` on a new line before the chat tail. Stop at
+newline, model stop or 32 tokens. Each call uses a fresh cache fork.
+The supplied lead is an oracle intervention. The bank-absent arm with
+the lead still has passage text. Compare both bank-absent outputs across
+visibility runs as a reproducibility check.
+
+The tokenizer-only replay verified that all four prefix-plus-suffix
+sequences equal monolithic tokenization exactly. Suffix lengths in case
+order are 31, 109, 33 and 87. The longest answer path needs at most
+3,082 positions (2,941 + 109 + 32). Use `grade_answers(path, answer_log)`
+after collection. Only aggregate scores should leave the private run.
+No generated answer, quality result or model admission is implied.

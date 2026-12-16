@@ -56,16 +56,19 @@ class PairedReader(NativeNF4Reader):
         super().close()
 
 
-def _bank(path):
+def _fit_records(path):
     with path.open("rb") as f:
         if file_digest(f, "sha256").hexdigest() != TRAIN:
             raise ValueError("expected pinned MuSiQue TRAIN")
         f.seek(0)
         ordered = sorted(map(json.loads, f), key=lambda r: sha256(r["id"].encode()).digest())
     fit, _ = _development_split(list(_separate_records(ordered[512:], ordered[:512])))
+    return fit[48], fit[118]
+
+
+def _bank(path):
     data, cases = {}, []
-    for index in (48, 118):
-        r = fit[index]
+    for r in _fit_records(path):
         items = [_source(p, False) for p in r["paragraphs"]]
         docs = {k: raw for k, raw, changed in items if not changed}
         support = {p["idx"]: item[0] for p, item in zip(r["paragraphs"], items, strict=True)
@@ -361,12 +364,69 @@ def competition(row, lead, target, negatives):
                 margin=scores[target]-scores[best], boundary_judged=int(best in negatives))
 
 
-def qualify(fit, path, before):
+def _answer_suffix(prompt):
+    from atlas.benchmarks.native_answer_loss import _question_suffix
+
+    return _question_suffix(prompt + "\nGive only the short answer.")
+
+
+def _ordinary_answers(reader, bank, question, lead, paths, before):
+    """Private greedy outputs from the donor, without slots or latent steps."""
+    from atlas.native_generate import generate_from_bank
+
+    for supplied in (False, True):
+        prompt = question
+        if supplied:
+            ledger = OpenLedger(paths, 1, 4096)
+            ((_, passage),) = read_ranked(ledger, question, lambda _: (lead,))
+            prompt = follow_prompt(question, passage)
+        suffix = _answer_suffix(prompt)
+        for use_bank in (False, True):
+            before()
+            text = suffix if use_bank else reader.sink_prefix + suffix
+            result = generate_from_bank(reader, bank if use_bank else None, text,
+                                        max_new_tokens=32, stop_at_newline=True,
+                                        checkpoint_fn=lambda _: before())
+            if (result["memory_tokens"] != (2941 if use_bank else 0) or result["latent_steps"]
+                    or result["transition_mode"] != "none" or result["generated_tokens"] > 32):
+                raise RuntimeError("unexpected answer conditions")
+            yield dict(supplied=supplied, use_bank=use_bank, lead_bytes=len(passage) if supplied else 0,
+                       **result)
+
+
+def grade_answers(path, outputs):
+    """Score a complete private run after generation. Never publish raw answers here."""
+    from atlas.benchmarks.pilot_block_compose_musique import answer_f1_em
+
+    records = _fit_records(path)
+    expected = {(i, lead, bank) for i in range(2) for lead in (False, True) for bank in (False, True)}
+    results = []
+    for row in outputs:
+        key = row["question"], row["supplied"], row["use_bank"]
+        if key not in expected:
+            raise ValueError("unexpected or repeated answer condition")
+        expected.remove(key)
+        record = records[key[0]]
+        primary = [record["answer"]]
+        aliases = primary + record["answer_aliases"]
+        f1, em = answer_f1_em(row["text"], aliases)
+        primary_f1, primary_em = answer_f1_em(row["text"], primary)
+        results.append(dict(question=key[0], supplied=key[1], use_bank=key[2], isolate=row["isolate"],
+                            f1=f1, em=em, primary_f1=primary_f1, primary_em=primary_em,
+                            alias_only=bool(em and not primary_em)))
+    if expected or len({r["isolate"] for r in results}) != 1:
+        raise ValueError("incomplete or mixed visibility run")
+    return results
+
+
+def qualify(fit, path, before, *, answer_log=None):
     """In-sample wiring check on the two training cases. Never select a checkpoint here."""
     from atlas.benchmarks.native_session import NativeSession
 
     data, cases = _bank(path)
     exact = isinstance(fit.reader, FitVisibilityReader)
+    if answer_log is not None and (not exact or type(answer_log) is not list or answer_log):
+        raise ValueError("answer capture requires exact prefill and a fresh private list")
     if exact and getattr(fit.reader, "_restored", None) != (CUTOFF, _fit_versions(fit)):
         raise ValueError("restore the frozen cutoff fit before exact comparison")
     settings = (dict(max_total_tokens=4096) if exact else
@@ -376,7 +436,7 @@ def qualify(fit, path, before):
             ("pause", True, True, None), ("off_pause", False, True, None)]
     if not exact:
         arms.insert(2, ("trained_off", False, False, fit.control))
-    rows = []
+    rows, answers = [], []
     with TemporaryDirectory() as folder:
         atlas, directory, paths, pointers = build_bank(data, folder)
         try:
@@ -410,6 +470,12 @@ def qualify(fit, path, before):
                                      hits={k: int(target in ids) for k, (ids, _) in views.items()},
                                      bytes={k: n for k, (_, n) in views.items()},
                                      **extra, **competition(row, lead, target, negatives)))
+                if answer_log is not None:
+                    answers.extend(dict(question=i, isolate=fit.reader.isolate, **answer)
+                                   for answer in _ordinary_answers(
+                                       fit.reader, bank, question, pointers[lead], paths, before))
         finally:
             session.invalidate()
+    if answer_log is not None:
+        answer_log.extend(answers)
     return rows
