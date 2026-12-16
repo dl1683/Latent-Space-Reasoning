@@ -14,6 +14,40 @@ from atlas.gated_reader import DonorCrossAttentionAdapter
 from atlas.snapshot import Pointer
 
 
+def test_prefill_isolation_preserves_sink_positions_and_causality():
+    from atlas.benchmarks.native_nf4_fit import prefill_visibility
+
+    groups = [0, 0, 1, 1, 1, 2, 3, 3]
+    for isolate in (True, False):
+        mask = prefill_visibility(2, [3, 1, 2], isolate=isolate)
+        assert mask.shape == (1, 1, 8, 8) and mask.dtype == torch.bool
+        for i, group in enumerate(groups):
+            for j, prior in enumerate(groups):
+                assert mask[0, 0, i, j].item() == (
+                    j <= i and (not isolate or prior in (0, group)))
+    for invalid in ([], [0], [True], [4095]):
+        with pytest.raises(ValueError, match="frame lengths"):
+            prefill_visibility(2, invalid, isolate=True)
+
+
+@pytest.mark.skipif(not os.getenv("ATLAS_QWEN3_8B") or not os.getenv("ATLAS_MUSIQUE_TRAIN"),
+                    reason="needs local Qwen3-8B tokenizer and pinned public TRAIN file")
+def test_exact_fit_framing_without_weights():
+    from atlas.benchmarks.native_nf4_fit import exact_preflight
+
+    path = Path(os.environ["ATLAS_MUSIQUE_TRAIN"])
+    snapshot = Path(os.environ["ATLAS_QWEN3_8B"])
+    result = exact_preflight(path, snapshot)
+    assert result["prefix_sha256"] == "ff3920e875208bf446f23e2fe56b0c927a62220890526bdca50b4aff7ff68077"
+    assert result["sources"] == 40 and result["prefix"] == 2941
+    assert result["windows"] == [504]*5 + [436]
+    assert result["visible_pairs"] == [4326211, 139448]
+    assert result["lead_target_ranges"] == [((917, 990), (1575, 1791)), ((2325, 2374), (2817, 2861))]
+    assert result["kv_bytes"] == 433668096 and result["longest"] == 3078
+    with pytest.raises(ValueError, match="insufficient room"):
+        exact_preflight(path, snapshot, limit=3077)
+
+
 def test_never_shares_dense_bank_identity():
     with pytest.raises(RuntimeError, match="dense bank"):
         _ = NativeNF4Reader.__new__(NativeNF4Reader).fingerprint

@@ -294,3 +294,57 @@ caps must remain fixed, and the 214 title-assisted successes must
 remain in the denominator to measure regressions. The number without
 direct title shortcuts is not reported and cannot be inferred from
 these aggregates. Do not tune on the cached evaluation subset.
+
+## Exact versus isolated prefill on the two fit cases
+
+The earlier six-window writer placed **both** verified leads in different
+windows from their targets. A target's frozen within-window value could
+never attend to its lead. A recurrent slot could carry information across
+the boundary, and the follow-up prompt also contained the verified lead.
+The six-window outcome therefore leaves the full-context question open.
+
+CPU preflight used the pinned Qwen3-8B tokenizer and configuration, the
+one-read training inventory and the session's sorted source order. Both
+local fit files matched their published SHA-256 digests. No donor weights
+loaded or forward executed. Token ranges are zero-based and half-open.
+
+| Case | Lead range | Target range | Original windows, one-based | Follow-up suffix |
+|---|---|---|---|---:|
+| 0 | [917, 990) | [1575, 1791) | 2 → 4 | 103 |
+| 1 | [2325, 2374) | [2817, 2861) | 5 → 6 | 81 |
+
+The canonical prefix is 2,941 tokens, including the three-token header
+once. Its little-endian int64 token SHA-256 is
+`ff3920e875208bf446f23e2fe56b0c927a62220890526bdca50b4aff7ff68077`.
+All 40 pointer spans fall inside their own frames. Repeating the header
+per document would cost 3,058 tokens. After removing duplicate headers
+the isolated frames concatenate to exactly the canonical IDs.
+The old window lengths were 504 × 5 and 436, with 15 repeated header
+positions. The exact BF16 KV payload is 433,668,096 bytes. The longer
+follow-up plus two private steps and 32 answer tokens fits 3,078 positions.
+Neither figure bounds peak process memory.
+
+```python
+from atlas.benchmarks.native_nf4_fit import exact_preflight, prefill_visibility
+
+receipt = exact_preflight(musique_path, snapshot)
+mask = prefill_visibility(receipt["header"], receipt["frame_lengths"], isolate=True)
+```
+
+Use identical absolute positions and one header for both conditions.
+Full causal prefill allows 4,326,211 token pairs. Isolation allows
+139,448, retaining causal attention to the header and the current
+document's whole frame. Both boolean masks survived the installed
+Transformers causal mask builder unchanged. This checks mask construction
+only. The stock reader still passes no explicit mask during prefill.
+
+For independent review before any model run, apply the masks only to
+corpus prefill in separate sessions. Never share the ID-only PairedReader
+cache across masks. Confirm visibility at every layer, unchanged header
+and first-frame K/V, and an effect on later rows. Keep all corpus rows
+visible to the subsequent writer and query. Use the frozen cutoff fit,
+compare slots on/off crossed with feedback/pause, and grade the same
+two verified opens separately from ordinary donor answers. Isolation
+still permits integration at query time. Any difference measures the
+additional effect of cross-document prefill on these two fit cases.
+This preflight grants no launch or extension to other inventories.

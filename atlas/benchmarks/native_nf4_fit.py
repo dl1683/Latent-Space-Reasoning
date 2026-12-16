@@ -104,6 +104,89 @@ def training_inputs(path, *, one_read=False):
     return tuple(data[n].decode() for n in names), plan, INPUTS
 
 
+def prefill_visibility(header, lengths, *, isolate):
+    """CPU plan for corpus prefill only. True permits attention, including the diagonal."""
+    if (type(header) is not int or header < 1 or not lengths or type(isolate) is not bool
+            or any(type(n) is not int or n < 1 for n in lengths)
+            or header + sum(lengths) > 4096):
+        raise ValueError("expected positive frame lengths within the 4096-token fit budget")
+    groups = torch.repeat_interleave(torch.arange(len(lengths)+1), torch.tensor([header, *lengths]))
+    allowed = torch.ones((len(groups), len(groups)), dtype=torch.bool).tril_()
+    if isolate:
+        allowed[:, header:] &= groups[:, None] == groups[None, header:]
+    return allowed[None, None]
+
+
+def exact_preflight(path, snapshot, *, limit=4096, answer_tokens=32):
+    """Tokenizer only. Compare exact and isolated framing before donor admission."""
+    from types import SimpleNamespace
+    from transformers import AutoConfig, AutoTokenizer
+    from transformers.masking_utils import create_causal_mask
+    from atlas.benchmarks.native_answer_loss import _question_suffix, _writer_windows
+    from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader, register_masked_sdpa
+
+    if snapshot.name != "b968826d9c46dd6066d109eabc6255188de91218":
+        raise ValueError("expected pinned Qwen3-8B")
+    if type(answer_tokens) is not int or not 1 <= answer_tokens <= 512:
+        raise ValueError("invalid answer budget")
+    config = AutoConfig.from_pretrained(snapshot, local_files_only=True)
+    config._attn_implementation = register_masked_sdpa()
+    if set(config.layer_types) != {"full_attention"}:
+        raise ValueError("expected full attention at every layer")
+    tokenizer = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
+    header = tokenizer(CHAT_SINK_PREFIX, add_special_tokens=True, return_tensors="pt").input_ids
+    reader = SimpleNamespace(sink_prefix=CHAT_SINK_PREFIX, sink_ids=header,
+                             sink_len=header.shape[1], tokenizer=tokenizer,
+                             model=SimpleNamespace(config=config))
+    reader._framed_cpu_ids = NativeKvReader._framed_cpu_ids.__get__(reader)
+    docs, plan, pin = training_inputs(path, one_read=True)
+    ids = NativeKvReader.strict_exact_prefix_ids(reader, docs, max_total_tokens=limit)
+    builder, _ = plan.prepare(reader, ids, docs, tuple(plan.labels))
+    if len(builder.spans) != len(docs):
+        raise ValueError("missing pointer coverage")
+    pieces = [reader._framed_cpu_ids((doc,), max_total_tokens=limit)[:, reader.sink_len:]
+              for doc in docs]
+    if not torch.equal(torch.cat([header, *pieces], dim=1), ids):
+        raise ValueError("isolated frame tokens differ from the exact stream")
+    lengths = [piece.shape[1] for piece in pieces]
+    boundaries = {}
+    start = reader.sink_len
+    for name, length in zip(plan.names, lengths, strict=True):
+        boundaries[name] = (start, start+length)
+        start += length
+    for pointer, left, right in builder.spans:
+        begin, end = boundaries[pointer.source_id]
+        if not begin <= left < right <= end:
+            raise ValueError("pointer crosses a frame boundary")
+    n = ids.shape[1]
+    visible = []
+    for isolate in (False, True):
+        mask = prefill_visibility(reader.sink_len, lengths, isolate=isolate)
+        prepared = create_causal_mask(
+            config=config, inputs_embeds=torch.empty((1, n, config.hidden_size), dtype=torch.bfloat16),
+            attention_mask=mask, past_key_values=None, position_ids=torch.arange(n)[None])
+        if prepared is None or prepared.dtype != torch.bool or not torch.equal(prepared, mask):
+            raise ValueError("prefill visibility changed during mask construction")
+        visible.append(int(mask.sum()))
+    windows = list(_writer_windows(ids, reader.sink_len, 512-8))
+    suffixes = [tokenizer(_question_suffix(prompt), add_special_tokens=False,
+                          truncation=False).input_ids for prompt in plan.labels]
+    longest = n + max(8, max(map(len, suffixes)) + 2 + answer_tokens)
+    if longest > min(limit, config.max_position_embeddings):
+        raise ValueError("insufficient room for exact writer or query")
+    width = config.num_key_value_heads * config.head_dim
+    positions = {p: (start, end) for p, start, end in builder.spans}
+    return dict(inputs=pin, prefix_sha256=sha256(ids.numpy().tobytes()).hexdigest(),
+                sources=len(docs), header=reader.sink_len, prefix=n,
+                isolated_total=n + (len(docs)-1)*reader.sink_len,
+                windows=[w.shape[1] for w in windows], visible_pairs=visible, frame_lengths=lengths,
+                kv_bytes=n * 2 * config.num_hidden_layers * width * 2,
+                follow_suffixes=list(map(len, suffixes)), answer_tokens=answer_tokens,
+                longest=longest, lead_target_ranges=[
+                    (positions[plan.read_limits[q][1]], positions[positive[0]])
+                    for q, (positive, _) in plan.labels.items()])
+
+
 def components(reader):
     """A fresh private writer and independent transition-only control."""
     gated = GatedLatentReader(reader.model, 1024, attach_layers=(8, 17, 26, 34)).eval()
