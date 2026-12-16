@@ -38,6 +38,7 @@ class TestCoreReceipts(unittest.TestCase):
                          sha256=spans[0].sha256, chunk_sha256s=[spans[0].sha256]))
         self.assertEqual(session.opened, [candidate])
         self.assertEqual((session.calls, session.spent), (2, 12))
+        self.assertEqual((session.remaining_calls, session.remaining_bytes), (6, 4084))
 
     def test_rejected_reads_never_become_receipts(self):
         raw, candidate, spans = fixture()

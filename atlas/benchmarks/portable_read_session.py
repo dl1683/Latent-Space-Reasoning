@@ -39,6 +39,16 @@ class ReadSession:
             raise ValueError("core generation was not bound at session creation")
         return [dict(r, chunk_sha256s=list(r["chunk_sha256s"])) for r in self._core_receipts]
 
+    @property
+    def remaining_calls(self):
+        """Read calls still available in this pinned session."""
+        return max(0, self._limit - self.calls)
+
+    @property
+    def remaining_bytes(self):
+        """Source bytes still available in this pinned session."""
+        return max(0, self._budget - self.spent)
+
     def read(self, candidate, spans, *, start=None, max_range=None):
         """Read one unseen run of touching/overlapping units; partial span sets are allowed.
 

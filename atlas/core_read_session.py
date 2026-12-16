@@ -97,6 +97,16 @@ class CoreReadSession:
     def spent(self) -> int:
         return self._spent
 
+    @property
+    def remaining_calls(self) -> int:
+        """Read calls still available in this pinned session."""
+        return max(0, self._max_calls - self._calls)
+
+    @property
+    def remaining_bytes(self) -> int:
+        """Verified source bytes still available in this pinned session."""
+        return max(0, self._max_bytes - self._spent)
+
     def read(self, pointer: Any) -> tuple[int, bytes] | None:
         """Fetch and verify one exact pointer; failed bytes never produce a receipt."""
         self._require_current()

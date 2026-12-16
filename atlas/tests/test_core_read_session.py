@@ -41,6 +41,8 @@ class CoreReadSessionTests(unittest.TestCase):
         self.assertEqual(opened[0], selected.byte_start)
         self.assertEqual(session.calls, 1)
         self.assertEqual(session.spent, len(opened[1]))
+        self.assertEqual(session.remaining_calls, 3)
+        self.assertEqual(session.remaining_bytes, 1024 - len(opened[1]))
         receipt = session.core_opened[0]
         self.assertEqual(receipt["source_id"], selected.source_id)
         self.assertEqual(receipt["epoch_id"], initial.epoch_id)
@@ -110,6 +112,7 @@ class CoreReadSessionTests(unittest.TestCase):
         unread = next(pointer for pointer in result.pointers if pointer.unit_id != selected.unit_id)
         self.assertIsNone(session.read(unread))
         self.assertEqual(session.calls, 1)
+        self.assertEqual(session.remaining_calls, 0)
         self.assertEqual(len(session.core_opened), 1)
 
 

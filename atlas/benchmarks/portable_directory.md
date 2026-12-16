@@ -473,6 +473,8 @@ can check the assembled whole digest once they cover the entire source,
 including after out-of-order reads. Only fully covered sources appear in
 opened. Resume a partial candidate or add newly offered spans in the same
 session; the call and byte budgets remain cumulative.
+Inspect `remaining_calls` and `remaining_bytes` before allocating the next
+retrieval step so each comparison arm receives the same downstream budget.
 
 For core receipts, construct with `core_pin=(epoch_id, data_version)` and
 pass spans carrying those generation fields. `core_opened` then emits one
