@@ -70,15 +70,60 @@ def build(rows, links, *, bank_digest, row_keys=None, replayable=False):
             raise ValueError("replayable builds require row keys")
         state["active"] = codes.max(axis=1) + 1
         codes = _assign(centered, tables, state["active"])
-    return _snapshot(bank_digest, codes, tables, links, **state)
+    return _snapshot(bank_digest, codes, links, tables=tables, **state)
 
 
-def _snapshot(bank_digest, codes, tables, links, **state):
+def _planes():
+    return np.random.default_rng(27).integers(0, 2, (64, 6, 64), dtype=np.int8)*2 - 1
+
+
+def _contributions(rows):
+    """Fixed assignments let the corpus averages change without moving surviving rows."""
+    x = _unit(rows)
+    if x.ndim != 2 or x.shape[1] != 4096:
+        raise ValueError("expected 4096-wide rows")
+    blocks = np.rint(x * 32767).astype("<i2").reshape(len(x), 64, 64)
+    # Six fixed sign projections per block. Accumulate in int32, including ties.
+    responses = np.einsum("nbi,bki->nbk", blocks, _planes(), dtype=np.int32)
+    codes = np.packbits(responses > 0, axis=-1, bitorder="little")[:, :, 0].T.copy()
+    fingerprints = np.array([list(sha256(row.tobytes()).digest()) for row in blocks], np.uint8)
+    return blocks, codes, fingerprints
+
+
+def _accumulate(sums, blocks, codes, sign):
+    for i, labels in enumerate(codes):
+        np.add.at(sums[i], labels, sign * blocks[:, i].astype(np.int64))
+
+
+def build_additive(rows, links, *, row_keys, bank_digest, fixed=False):
+    """Use integer corpus averages or fixed sign reconstruction with no fitted statistics."""
+    n = len(rows)
+    keys = _manifest(row_keys, n)
+    if not n or links.shape != (n, n):
+        raise ValueError("misaligned corpus")
+    if len(bank_digest) != 64 or len(bytes.fromhex(bank_digest)) != 32:
+        raise ValueError("expected bank SHA-256")
+    blocks, codes, fingerprints = _contributions(rows)
+    if fixed:
+        return _snapshot(bank_digest, codes, links, planes_digest=sha256(_planes().tobytes()).hexdigest(),
+                         key_digest=_key_digest(keys))
+    sums = np.zeros((64, 64, 64), np.int64)
+    _accumulate(sums, blocks, codes, 1)
+    return _snapshot(bank_digest, codes, links, sums=sums, fingerprints=fingerprints,
+                     key_digest=_key_digest(keys))
+
+
+def _snapshot(bank_digest, codes, links, **state):
     graph = links.maximum(links.T).tocsr()
     graph.eliminate_zeros()
     out = BytesIO()
-    np.savez(out, bank_digest=bank_digest, codes=codes, tables=tables,
-             indptr=graph.indptr, indices=graph.indices, **state)
+    # Preserve the original serialization order for existing fitted snapshots.
+    if "tables" in state:
+        np.savez(out, bank_digest=bank_digest, codes=codes, tables=state.pop("tables"),
+                 indptr=graph.indptr, indices=graph.indices, **state)
+    else:
+        np.savez(out, bank_digest=bank_digest, codes=codes, **state,
+                 indptr=graph.indptr, indices=graph.indices)
     blob = out.getvalue()
     return blob, sha256(blob).hexdigest()
 
@@ -91,7 +136,22 @@ class Directory:
             if data["bank_digest"].item() != bank_digest:
                 raise ValueError("wrong bank")
             self.bank_digest = bank_digest
-            self.codes, self.tables = data["codes"], data["tables"]
+            self.codes = data["codes"]
+            self.sums = data.get("sums")
+            self.planes_digest = data["planes_digest"].item() if "planes_digest" in data else None
+            if self.planes_digest is not None:
+                planes = _planes()
+                if sha256(planes.tobytes()).hexdigest() != self.planes_digest:
+                    raise ValueError("sign projection mismatch")
+                bits = np.unpackbits(np.arange(64, dtype=np.uint8)[:, None], axis=1,
+                                     bitorder="little")[:, :6].astype(np.float32)
+                self.tables = (2 * bits - 1) @ planes.astype(np.float32)
+            elif self.sums is None:
+                self.tables = data["tables"]
+            else:
+                self.fingerprints = data["fingerprints"]
+                counts = np.stack([np.bincount(c, minlength=64) for c in self.codes])
+                self.tables = (self.sums / np.maximum(counts[:, :, None], 1) / 32767).astype(np.float32)
             self.indptr, self.indices = data["indptr"], data["indices"]
             self.key_digest = data["key_digest"].item() if "key_digest" in data else None
             self.mean = data.get("mean")
@@ -108,12 +168,12 @@ class Directory:
                            row_keys=row_keys, bank_digest=bank_digest)
 
     def revise(self, added, links, *, removed, prior_keys, row_keys, bank_digest):
-        """Retire explicit versions and add replacements. Shared fit statistics persist.
+        """Retire explicit versions and add replacements.
 
-        This removes routing references only. Refit to exclude contributions
-        to the original mean and reconstruction tables.
+        For additive directories supply removed as a key-to-old-vector mapping.
+        For fitted or fixed-sign directories pass retired keys only. Fitted statistics persist.
         """
-        if self.key_digest is None or self.mean is None:
+        if self.key_digest is None:
             raise ValueError("build with row_keys before extending")
         prior_keys = _manifest(prior_keys, self.count)
         if _key_digest(prior_keys) != self.key_digest:
@@ -123,8 +183,8 @@ class Directory:
             raise ValueError("expected new bank SHA-256")
         if isinstance(removed, (str, bytes)):
             raise ValueError("expected explicit retired keys")
-        removed = tuple(removed)
-        retired = set(_manifest(removed, len(removed)))
+        removed_keys = tuple(removed)
+        retired = set(_manifest(removed_keys, len(removed_keys)))
         prior = set(prior_keys)
         if not retired <= prior or prior.intersection(added):
             raise ValueError("expected unchanged prior keys and explicit retired versions")
@@ -136,7 +196,35 @@ class Directory:
         positions = {k: i for i, k in enumerate(keys)}
         keep = [i for i, k in enumerate(prior_keys) if k not in retired]
         codes = np.empty((64, n), np.uint8)
-        codes[:, [positions[prior_keys[i]] for i in keep]] = self.codes[:, keep]
+        retained = [positions[prior_keys[i]] for i in keep]
+        codes[:, retained] = self.codes[:, keep]
+        if self.planes_digest is not None:
+            if added:
+                codes[:, [positions[k] for k in added]] = _contributions([added[k] for k in added])[1]
+            return _snapshot(bank_digest, codes, links, planes_digest=self.planes_digest,
+                             key_digest=_key_digest(keys))
+        if self.sums is not None:
+            sums = self.sums.copy()
+            fingerprints = np.empty((n, 32), np.uint8)
+            fingerprints[retained] = self.fingerprints[keep]
+            if retired:
+                from collections.abc import Mapping
+                if not isinstance(removed, Mapping):
+                    raise ValueError("additive removal requires old vectors")
+                prior_positions = {k: i for i, k in enumerate(prior_keys)}
+                source = [prior_positions[k] for k in removed_keys]
+                blocks, labels, hashes = _contributions([removed[k] for k in removed_keys])
+                if (not np.array_equal(hashes, self.fingerprints[source])
+                        or not np.array_equal(labels, self.codes[:, source])):
+                    raise ValueError("retired vector mismatch")
+                _accumulate(sums, blocks, labels, -1)
+            if added:
+                dest = [positions[k] for k in added]
+                blocks, labels, hashes = _contributions([added[k] for k in added])
+                codes[:, dest], fingerprints[dest] = labels, hashes
+                _accumulate(sums, blocks, labels, 1)
+            return _snapshot(bank_digest, codes, links, sums=sums, fingerprints=fingerprints,
+                             key_digest=_key_digest(keys))
         # Deleting the last occupant must not make a centroid unavailable to
         # future inserts. Pre-revision snapshots used contiguous cluster IDs.
         active = self._active if self._active is not None else self.codes.max(axis=1) + 1
@@ -144,14 +232,14 @@ class Directory:
         if retired or self._active is not None:
             state["active"] = active
         if not added:
-            return _snapshot(bank_digest, codes, self.tables, links, **state)
+            return _snapshot(bank_digest, codes, links, tables=self.tables, **state)
         dest = [positions[k] for k in added]
         rows = _unit(list(added.values()))
         if rows.shape != (len(added), 4096):
             raise ValueError("expected 4096-wide additions")
         blocks = (rows - self.mean).reshape(len(added), 64, 64)
         codes[:, dest] = _assign(blocks, self.tables, active)
-        return _snapshot(bank_digest, codes, self.tables, links, **state)
+        return _snapshot(bank_digest, codes, links, tables=self.tables, **state)
 
     def order(self, query):
         """Omit the query's dot product with the common mean from all scores."""

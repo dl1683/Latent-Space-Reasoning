@@ -92,7 +92,9 @@ def growth(banks, questions):
     return stats, results
 
 
-def replay(banks, *, questions=None, compare_reads=False):
+def replay(banks, *, questions=None, compare_reads=False, codec="fitted"):
+    if codec not in ("fitted", "additive", "fixed"):
+        raise ValueError("unknown directory codec")
     if compare_reads and questions is None:
         raise ValueError("read comparison needs the external search ranking")
     bodies = [body for bank in banks.values() for body in bank[0]]
@@ -109,7 +111,12 @@ def replay(banks, *, questions=None, compare_reads=False):
     digest = sha256("".join(sorted(ids)).encode())
     digest.update(rows.tobytes())
     start = perf_counter()
-    blob, receipt = build(rows, links, bank_digest=digest.hexdigest())
+    if codec == "fitted":
+        blob, receipt = build(rows, links, bank_digest=digest.hexdigest())
+    else:
+        from atlas.benchmarks.portable_directory import build_additive
+        blob, receipt = build_additive(rows, links, bank_digest=digest.hexdigest(),
+                                       row_keys=sorted(ids), fixed=codec == "fixed")
     directory = Directory(blob, digest=receipt, bank_digest=digest.hexdigest())
     stats = dict(sources=len(rows), directory_bytes=len(blob), row_bytes=rows.nbytes,
                  edges=links.nnz, build_seconds=perf_counter()-start)

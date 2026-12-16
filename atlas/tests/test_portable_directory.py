@@ -10,6 +10,64 @@ from scipy.sparse import csr_matrix
 from atlas.benchmarks.portable_directory import Directory, build
 
 
+def test_fixed_sign_control_same_groups_and_source_independent_scores():
+    from atlas.benchmarks.portable_directory import build_additive
+
+    rows = np.random.default_rng(32).normal(size=(91, 4096)).astype(np.float32)
+    keys = list(map(str, range(91)))
+    graph = csr_matrix((91, 91))
+    args = dict(bank_digest="a"*64, row_keys=keys)
+    blob, pin = build_additive(rows, graph, **args)
+    learned = Directory(blob, digest=pin, bank_digest="a"*64)
+    blob, pin = build_additive(rows, graph, **args, fixed=True)
+    fixed = Directory(blob, digest=pin, bank_digest="a"*64)
+    assert np.array_equal(fixed.codes, learned.codes)
+    assert fixed.sums is fixed.mean is None
+    assert not np.array_equal(learned.tables, fixed.tables)
+    trimmed = fixed.revise({}, csr_matrix((50, 50)), removed=keys[50:], prior_keys=keys,
+                           row_keys=keys[:50], bank_digest="b"*64)
+    assert trimmed == build_additive(rows[:50], csr_matrix((50, 50)), row_keys=keys[:50],
+                                     bank_digest="b"*64, fixed=True)
+    subset = Directory(trimmed[0], digest=trimmed[1], bank_digest="b"*64)
+    assert subset.order(rows[0]).tolist() == [i for i in fixed.order(rows[0]) if i < 50]
+    assert subset.extend(dict(zip(keys[50:], rows[50:])), graph, prior_keys=keys[:50],
+                         **args) == (blob, pin)
+
+
+def test_additive_revision_matches_clean_build_including_serialized_statistics():
+    from atlas.benchmarks.portable_directory import build_additive
+
+    rng = np.random.default_rng(391)
+    rows = rng.normal(size=(108, 4096)).astype(np.float32)
+    keys = [str(i) for i in range(len(rows))]
+    graph = csr_matrix(([1], ([0], [99])), shape=(100, 100))
+    old, pin = build_additive(rows[:100], graph, bank_digest="a"*64, row_keys=keys[:100])
+    d = Directory(old, digest=pin, bank_digest="a"*64)
+    current = list(range(107, 10, -1))
+    links = csr_matrix(([1], ([0], [1])), shape=(97, 97))
+    new_keys = [keys[i] for i in current]
+    args = dict(prior_keys=keys[:100], row_keys=new_keys, bank_digest="b"*64)
+    retired = {keys[i]: rows[i] for i in range(11)}
+    added = {keys[i]: rows[i] for i in range(100, 108)}
+    blob, digest = d.revise(added, links, removed=retired, **args)
+    assert (blob, digest) == build_additive(rows[current], links, bank_digest="b"*64, row_keys=new_keys)
+    new = Directory(blob, digest=digest, bank_digest="b"*64)
+    assert new.revise(retired, graph, removed=added, prior_keys=new_keys, row_keys=keys[:100],
+                      bank_digest="a"*64) == (old, pin)
+    with pytest.raises(ValueError, match="old vectors"):
+        d.revise(added, links, removed=list(retired), **args)
+    wrong = dict(retired)
+    wrong["0"] = rows[1]
+    with pytest.raises(ValueError, match="retired vector mismatch"):
+        d.revise(added, links, removed=wrong, **args)
+    # Withdrawal must remove the old contribution even when another document shares its buckets.
+    before, p = build_additive(rows[[0, 0]], csr_matrix((2, 2)), row_keys=["a", "b"], bank_digest="a"*64)
+    twin = Directory(before, digest=p, bank_digest="a"*64)
+    after = twin.revise({}, csr_matrix((1, 1)), removed={"a": rows[0]}, prior_keys=["a", "b"],
+                        row_keys=["b"], bank_digest="b"*64)
+    assert after == build_additive(rows[:1], csr_matrix((1, 1)), row_keys=["b"], bank_digest="b"*64)
+
+
 def test_extend_reorders_prior_codes_and_replaces_graph_without_refitting():
     rows = np.random.default_rng(21).normal(size=(77, 4096)).astype(np.float32)
     keys = [str(i) for i in range(77)]

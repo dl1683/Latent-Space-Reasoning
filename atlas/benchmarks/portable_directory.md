@@ -24,6 +24,82 @@ in order and verify each suggested source against the manifest. The
 callback can use a memory-mapped matrix. It receives 96 positions, then
 at most 32 more. No request needs a full dense similarity scan.
 
+## Reversible sign codes
+
+For a directory that matches a clean build after withdrawal, try the
+fixed decoder. The query API stays the same.
+
+```python
+from atlas.benchmarks.portable_directory import Directory, build_additive
+
+blob, digest = build_additive(rows, links, row_keys=keys, bank_digest=pin, fixed=True)
+directory = Directory(blob, digest=digest, bank_digest=pin)
+updated, receipt = directory.revise(
+    new_vectors_by_key, updated_links, removed=retired_keys,
+    prior_keys=keys, row_keys=updated_keys, bank_digest=updated_pin)
+```
+
+Unit-normalize each 4,096-wide vector, round coordinates scaled by
+32,767 and split into 64 blocks. Six seeded sign projections per block
+give a six-bit address stored in one byte. Positive is one, zero is zero.
+The fixed reader reconstructs each address as the sum of its six signed
+projection vectors. It verifies the regenerated projection digest and
+materializes 1 MiB of float32 lookup tables in RAM. The snapshot contains
+codes, graph and pins, with no corpus-trained centers or document text.
+
+For a corpus-dependent comparison use `fixed=False`. Decode the same
+addresses by averaging assigned document blocks. Store int64 sums and
+a 32-byte contribution digest per row. For withdrawal pass
+`removed={key: original_vector, ...}` to verify and subtract contributions.
+Preserve the exact build inputs. Reusing already normalized backing
+vectors changed three of 6,094 quantized contributions in this run.
+That would trigger a mismatch. Fixed reconstruction needs only retired
+keys. Both require the new graph and backing pin.
+
+### Paired results without external search
+
+Run `portable_directory_replay.replay(banks, codec="fixed")` and repeat
+with `"additive"` and `"fitted"` on the 6,094-source inventory below.
+Keep identical queries, 128 full vectors for reranking, title graph,
+planner and eight verified reads within 4,096 bytes. Codes only skips
+exact rescoring. Plain omits link expansion during candidate selection.
+All columns except pool count complete sets out of 560.
+
+| Reconstruction | Codes only | Plain | Shuffled links | Linked pool contains all | Linked complete |
+|---|---:|---:|---:|---:|---:|
+| Fitted spherical clusters | 123 | 308 | 306 | 421 | 349 |
+| Sign codes, corpus averages | 188 | 355 | 354 | 480 | 398 |
+| Sign codes, fixed | 341 | 390 | 388 | 529 | 435 |
+
+Fixed linked routing preserved the first choice of the full 6,094-row
+scan on all 560 questions. It gained two complete sets and lost one
+against that scan (434). It gained 89 and lost three against fitted
+linked routing, and gained 39 and lost two against corpus averages.
+It completed 382/480 2Wiki and 53/80 MuSiQue sets with 4,358 opens,
+1,656,805 bytes and 1,080,159 off-target bytes. The fixed control was
+added after seeing the average results. These are exploratory findings
+on familiar TRAIN questions. The fixed code uses no learned cross-source
+state, and explicit title links still contribute.
+
+### Withdrawal and search checks
+
+Repeat the 4,000-source withdrawal below. With the same ordering,
+inputs, graph and pins, each updated snapshot matched its own clean
+2,094-source build byte for byte. Reinsertion restored each original
+snapshot exactly. These checks cover the directory only. The host
+still owns deletion from old snapshots, search indexes and backing stores.
+The fixed snapshot took 426,082 bytes, versus 2,718,224 for sums and
+fingerprints, excluding the 99,844,096-byte full vector matrix.
+
+For the single-search directory follow policy all three methods recovered
+435/560. On the reduced inventory fixed recovered 128/160 and averages
+127/160, against 127/160 for a fresh spherical fit. Graph follow with
+BM25 still leads on the full bank at 439. [Paired rows](portable_additive.csv)
+use additive and reduced for corpus averages with search, fixed_search
+and fixed_reduced for the fixed counterpart, and initial and fresh for
+the fitted controls from portable_retire.csv. Codes, plain, links and
+shuffled fields use no external search.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original
