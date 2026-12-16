@@ -138,3 +138,60 @@ smaller on 35 questions. These are uncompressed ASCII byte counts only.
 The comparison excludes any shared snapshot, descriptions, instructions,
 model tokens and vector transfers. A harness still needs a signal for
 choosing among opaque IDs. Keep the full packet for parity comparisons.
+
+## Execute one verified exchange
+
+The [serial session](native_plan_session.py) handles the prefix and
+continuation with one ReadSession. Use whole-source pointers, a trusted
+host packet, and a host range callback pinned to the same inventory.
+The callback receives snapshot, source ID, version, start and exclusive
+end. It must check the active snapshot and return the requested bytes.
+
+```python
+from atlas.benchmarks.native_plan_session import PlanSession
+from atlas.benchmarks.native_plan_packet import Packet
+
+packet = Packet.build(original, baseline, sizes, table.neighbors)
+host = PlanSession(packet, pointers, snapshot, fetch)
+ticket, payload, prefix = host.start()
+
+# The harness sees the offer and verified (position, bytes) pairs.
+offer = Packet.decode(payload)
+action = "base"  # Or [], [destination], or [first, second].
+# A client with a scored menu can use offer.action_for(chosen_plan).
+suffix = host.finish(ticket, action)
+verified = prefix + suffix
+receipts = host.opened
+calls, spent = host.costs
+```
+
+Associate each host object with one request. Return only the ticket and
+action to that object. The ticket catches stale replies across questions.
+It does not authenticate a remote client. A wrong ticket or invalid action
+allows correction without another fetch. Once continuation I/O starts,
+the offer closes even if verification fails. Actual calls and returned
+bytes remain charged. Only successfully verified reads earn receipts.
+Position IDs in the response refer to the host inventory throughout.
+
+### Replay on the 560 development questions
+
+Run `list(atlas.benchmarks.native_plan_session.audit(banks))` with the
+same cached 8B banks. The client is simulated in process. Each arm has
+its own session, uses an in-memory range callback, and serializes the
+packet and response. Adaptive reuses the previously tested 128-row
+ranking and full phrase table to choose an order, then converts that
+order to a packet action. The compact offer alone lacks those signals.
+
+| [Verified sessions](native_plan_session.csv) | Complete | Gains vs baseline | Losses | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|
+| Baseline | 482 | 0 | 0 | 4,069 | 1,567,086 |
+| Skip both insertions | 452 | 3 | 33 | 3,710 | 1,459,827 |
+| Adaptive | 483 | 3 | 2 | 4,044 | 1,534,709 |
+
+Baseline and adaptive reproduce the earlier per-question completion,
+calls and bytes. Adaptive sends 357 baseline actions (coded -1), two
+empty actions, 23 single destinations and 178 pairs. Skipping insertions
+and adaptive recover disjoint sets of three baseline misses each. The
+union of all three arms covers 488 in hindsight. Skipping alone recovers
+mu80 #29 and #73 in the 23-case review slice. The remaining 21 still
+need a different plan. No answers were generated or graded.

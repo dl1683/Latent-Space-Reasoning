@@ -95,6 +95,22 @@ class Packet:
         rows = dict(zip(self.prefix, self.branches))
         return build_menu(pointers, self.original, self.baseline, rows.__getitem__)
 
+    def action_for(self, plan):
+        """Convert a chosen menu order to a minimal action without opening sources."""
+        plan = tuple(plan)
+        if any(type(i) is not int for i in plan):
+            raise ValueError("expected integer source positions")
+        if plan == self.baseline:
+            return "base"
+        for count in range(3):
+            action = list(plan[len(self.prefix):len(self.prefix)+count])
+            try:
+                if self.resolve(action) == plan:
+                    return action
+            except ValueError:
+                continue
+        raise ValueError("plan does not belong to this request")
+
 
 def measure(menu, original, sizes, table, target):
     """Check transport, then report only sizes and coverage flags."""
