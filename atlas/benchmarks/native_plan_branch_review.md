@@ -33,3 +33,28 @@ After qualification and separate admission, use an immutable joint-corpus pin an
 Compare (1) competent matched sequential text harness, (2) current pooled/reuse/assigned controls, (3) isolated donor state with the same transition, (4) fixed branch state and (5) shuffled h_x between distinct legal first branches of the same question, retaining the true first-destination scores. The last intervention tests dependence on which candidate was considered, not simply whether any second latent vector improves ranking. A candidate-specific conditional reader should improve verified completion or grounded answer parity at the same read cap, and lose its incremental benefit on branch-state swapping. Count gains and losses against actual controls, never the oracle. If gains survive swaps or disappear versus isolated or text controls, do not credit joint-corpus path reasoning. If the full menu misses evidence, improve the representation's candidate reach in a separate matched comparison, not by tuning this scorer on impossible examples.
 
 No model run, frozen-panel extension, new hardware reservation, or implementation claim. A future experiment must be separately admitted; the present one-read-after-lead qualification cannot test this two-destination mechanism.
+
+## 2026-12-16: branch schedule feedback and residual control decision
+
+Reconciled [schedule and row-budget feedback](https://github.com/dl1683/Latent-Space-Reasoning/issues/7#issuecomment-7759807858), including the ordered-plan correction in #7759710223. Accept full-depth ordered packets, caching one state per first destination, and the eight-first shared schedule as a compute-limited development option (4,155 updates instead of 50,158, preserves 516/517 reachable sets). Keep the full offline ceiling. Do not restrict native pilots to two additional vectors merely because aggregate residual accuracy ties.
+
+Independent read-only join of native_plan_session.csv, native_plan_schedule.csv, native_plan_residual.csv and native_plan_budget.csv at 526aa2fc; all 560 unique panel/ordinal keys aligned. Every measured completion is within its schedule's reach bound, and none of the uncapped residual plans exceeds the original per-question base calls or bytes. Results:
+
+| Arm | Complete /560 | Gain vs base | Loss vs base | New vs prior three-arm union /72 |
+|---|---:|---:|---:|---:|
+| Base | 482 | 0 | 0 | 0 |
+| Fixed state | 451 | 4 | 35 | 0 |
+| Residual state | 460 | 6 | 28 | 1 |
+| Rotated residual state | 455 | 7 | 34 | 3 |
+| Residual, two extra rows | 460 | 7 | 29 | 2 |
+| Rotated, two extra rows | 458 | 7 | 31 | 4 |
+
+The residual's nine wins against rotated states ALL already succeed in the previous base/abstain/adaptive union. Of its four losses against rotation, two are new relative to that union. On the 29 reachable prior-union misses, residual recovers only fit400:237; rotation recovers that same case plus fit400:73 and :103. At two extra rows, residual adds :217, while rotation adds :88. The hindsight union of all three earlier arms, uncapped controls and all six extra-row caps reaches 493/560 (five new, all fit400), not an executable policy. No ceiling violations. Therefore the measured residual operation does not justify further geometry tuning for the core mission. Keep it only as a cheap control; the baseline remains stronger. These are familiar cached development examples, not native or grounded-answer evidence.
+
+### Tighten the native branch intervention without changing the admitted qualification
+
+There is a second causal hazard in rotating branch states. In the residual control h_z=q-(q·z)z, the donor z's own score h_z·z=0 for unit z. If z is a legal second after actual first x, rotating to h_z mechanically suppresses that candidate compared with a state not orthogonal to it. This is not necessarily evidence of better or worse conditional reasoning. Native transitions may have a different self-effect; do not assume they share this residual identity.
+
+For the next separately admitted branch pilot, preserve the main same-menu comparison and add a diagnostic on common legal seconds excluding both first destinations x and z. For paired branches, cache h_x and h_z once. On that shared set Y, compare the actual second-choice ordering under h_x with the counterfactual ordering under h_z for the SAME first x; hold first scores, read costs and tail rules fixed. Also evaluate the reverse assignment. Log how many pairs have at least two common seconds, and report target-present counts only in the offline grader. This distinguishes changes to second-source preferences from first-branch score changes, differing feasible menus, and direct donor-as-second self-effects. A positive swap effect is only evidence of conditional state use; it becomes useful joint reasoning only if correct evidence/answer recovery improves against the matched isolated-state and competent sequential text controls. Do not count the same question multiple times as independent evidence. No extra encoder forwards are inherently required for this diagnostic if the branch states and compatible second-source scores are retained.
+
+Decision: keep the 8B qualification and authorization gates intact. The next worthwhile mechanism is a model-native branch transition over the genuinely joint state, not another cached-vector heuristic. Kill a candidate reader if it only reshuffles existing wins, cannot retain answer-quality parity, or loses its incremental benefit to an isolated-state or appropriate swap control. Full text/prefix-cached harness and matching actual costs remain necessary baselines. No new model execution or evaluation extension in this review.
