@@ -71,3 +71,57 @@ the observed cosine. These are descriptive diagnostics on reused data.
 The 32 comparisons are correlated. A fresh test should randomize name
 order independently of downstream order and include unrelated records
 after the same edit to measure global drift.
+
+## A position shortcut solves the entire path
+
+The [factorized readout](embedding_binding_path.py) uses one snapshot at
+a time and a known lead. It chooses two intermediate records among the
+four remaining records, predicts which one applies to the lead, and
+matches them one-to-one to the remaining two destinations. This is a
+supervised diagnostic on the same eight templates. All readers know the
+two-by-two structure. No comparison version enters inference.
+
+| [64 cases](embedding_binding_path.csv) | Path with supplied pair | Pair found | Path with pair search | Both versions /32 with search |
+|---|---:|---:|---:|---:|
+| Native 8B | 32 | 7 | 4 | 2 |
+| Native with word positions | 64 | 7 | 7 | 3 |
+| Same, lexical pair search | 64 | 64 | 64 | 32 |
+| Lexical with word positions | 64 | 64 | 64 | 32 |
+| Lexical with one-slot shift | 0 | 64 | 0 | 0 |
+| Lexical with counts alone | 0 | 64 | 0 | 0 |
+
+Search takes the largest dot product among the six pairs in stable
+opaque ID order. Native uses the unit 8B endpoints. Lexical uses binary
+word presence, so its score counts shared words. The lexical-pair variant
+changes only this search step relative to native with word positions.
+
+For each fold use the seven training templates to learn a subject
+direction and an ordinal direction separately with the signed mean
+method above. Use the sum of the two intermediate rows for subject and
+the difference for ordinal. This keeps the subject score invariant
+to candidate order. Multiply the signs to pick a record. The downstream
+match maximizes summed similarity of the two assigned links, equivalent
+to testing the dot product of the two pair differences. Ties within
+1e-12 on subject, ordinal or assignment do not earn a path hit.
+
+The positional control replaces only the subject feature with a 32-slot
+vector counting intermediate records whose word at each position also
+occurs anywhere in the lead. Words are lowercased regex word runs in
+these public synthetic records. The learned subject direction in **every
+fold** has just two nonzero entries, positive at zero-based position 4
+and negative at 6. The same name slots recur in all eight templates.
+Aggregating the counts, or moving just the test overlap features one
+slot later, produces 64 ties. The shift is a feature intervention,
+not a new model run on rewritten text.
+
+Reproduce with `list(embedding_binding_path.audit(capture))` on the
+same checked arrays. The vocabulary is the union of snapshot words,
+with no frequency weighting. Held-out words contribute no fitted
+ordinal coefficient. The pair search and lexical features use corpus
+text at index time. No verified read or answer metric is implied.
+
+This fixture can test whether an implementation follows a changed
+relation. Perfect performance here cannot establish a joint embedding
+advantage. Vary the number and placement of words before and between
+names, vary record overlap, and hold out different sentence structures
+before using a replacement panel for model comparisons.

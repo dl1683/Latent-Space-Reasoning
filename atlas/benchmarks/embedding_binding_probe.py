@@ -37,7 +37,7 @@ def probe(features, signs):
     return scores, alignment[-1], int((alignment >= alignment[-1]-1e-12).sum()), unit
 
 
-def audit(capture):
+def checked_rows(capture):
     rows = capture["rows"].astype(np.float64)
     if (tuple(capture["digest"]) != DIGESTS or rows.shape != (2, 8, 4, 5, 4096)
             or not np.allclose(np.linalg.norm(rows, axis=-1), 1., atol=1e-5)
@@ -46,6 +46,11 @@ def audit(capture):
         raise ValueError("unexpected reference capture")
     if not np.array_equal(rows[0, :, :, 0], rows[1, :, :, 0]):
         raise ValueError("causal prefix changed")
+    return rows
+
+
+def audit(capture):
+    rows = checked_rows(capture)
     for hop, start in (("direct", 1), ("indirect", 3)):
         pair = rows[..., start, :] - rows[..., start+1, :]
         for task, signs in labels(hop).items():
