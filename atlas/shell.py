@@ -356,7 +356,7 @@ def main(argv=None):
     parser.add_argument("--onnx-model", type=Path)
     parser.add_argument("--fast-cpu", action="store_true")
     parser.add_argument("--fusion-mode", choices=("bounded_rrf", "rrf", "tail_lift"), default="bounded_rrf")
-    parser.add_argument("--model", type=_model, default="qwen3:1.7b")
+    parser.add_argument("--model", type=_model, default="qwen3:8b")
     parser.add_argument("--ollama-url", type=_loopback, default="http://127.0.0.1:11434")
     parser.add_argument("--chat", action="store_true")
     parser.add_argument("query", nargs="*")

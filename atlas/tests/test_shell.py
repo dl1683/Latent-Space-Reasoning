@@ -115,7 +115,7 @@ class ShellTest(unittest.TestCase):
             self.assertEqual(shell.main(args), 0, self.err.getvalue())
             show, chat = (c.args[0] for c in self.http.call_args_list)
             self.assertEqual(show.full_url, "http://127.0.0.1:11434/api/show")
-            self.assertEqual(json.loads(show.data), {"model": "qwen3:1.7b"})
+            self.assertEqual(json.loads(show.data), {"model": "qwen3:8b"})
             self.assertEqual(chat.full_url, "http://127.0.0.1:11434/api/chat")
             body = json.loads(chat.data)
             self.assertEqual(body["options"], {"num_gpu": 0})
