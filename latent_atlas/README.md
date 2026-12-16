@@ -73,6 +73,33 @@ atlas.save_adapter("<run-dir>/atlas_adapter.safetensors")
 snapshot.save("<pin-directory>")
 ```
 
+For a memory constrained run with a larger backbone, the loader accepts a
+Transformers quantization config and `projection_rank` to factor the three
+4096-by-4096 trainable reader projections. The default remains full rank for
+compatibility with existing adapters. This reduces reader parameter and
+optimizer memory; it does not establish that the factorized reader retains
+answer or evidence quality.
+
+```python
+import torch
+from transformers import BitsAndBytesConfig
+
+atlas = load_pretrained_atlas(
+    "Qwen/Qwen3-8B",
+    pretrained_path="<local-checkpoint>",
+    model_revision="<checkpoint-revision>",
+    dtype=torch.bfloat16,
+    quantization_config=BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_use_double_quant=True,
+    ),
+    projection_rank=16,
+    local_files_only=True,
+)
+```
+
 ## First 64-question pilot
 
 The pilot used a fixed 64-question validation sample from a public multi-hop dataset and 64 disjoint training episodes. Joint and independent arms used separate readers with the same initialization, architecture, examples, seed, 128 global slots, 16-token detail windows, optimizer and five-source output budget.

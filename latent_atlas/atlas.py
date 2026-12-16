@@ -303,6 +303,27 @@ class _SourceTokens:
     offsets: list[tuple[int, int]]
 
 
+class _LowRankLinear(nn.Module):
+    """Bias-free low-rank projection used to bound Atlas reader state."""
+
+    def __init__(self, hidden_size: int, rank: int, *, identity_residual: bool = False) -> None:
+        super().__init__()
+        if rank < 1 or rank > hidden_size:
+            raise ValueError("low-rank projection rank must be in [1, hidden_size]")
+        self.left = nn.Linear(hidden_size, rank, bias=False)
+        self.right = nn.Linear(rank, hidden_size, bias=False)
+        nn.init.normal_(self.left.weight, std=hidden_size**-0.5)
+        if identity_residual:
+            nn.init.zeros_(self.right.weight)
+        else:
+            nn.init.normal_(self.right.weight, std=rank**-0.5)
+        self.identity_residual = identity_residual
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        projected = self.right(self.left(value))
+        return value + projected if self.identity_residual else projected
+
+
 class ICAEAtlas(nn.Module):
     """ICAE-style corpus compressor and optional-memory reader.
 
@@ -320,6 +341,7 @@ class ICAEAtlas(nn.Module):
         detail_tokens: int = 16,
         model_id: str = "unknown",
         model_revision: str = "unknown",
+        projection_rank: int | None = None,
     ) -> None:
         super().__init__()
         if memory_tokens < 1:
@@ -344,17 +366,35 @@ class ICAEAtlas(nn.Module):
         )
         nn.init.normal_(self.memory_token_embeddings, mean=0.0, std=initializer_range)
         self.slot_type = nn.Embedding(2, hidden_size, device=embedding.device, dtype=torch.float32)
+        self.projection_rank = projection_rank
+        if projection_rank is not None and not 1 <= projection_rank <= hidden_size:
+            raise ValueError("projection_rank must be in [1, hidden_size]")
+        adapter_projection: nn.Module
+        pointer_projection: Callable[[], nn.Module]
+        if projection_rank is None:
+            dense_adapter = nn.Linear(
+                hidden_size, hidden_size, bias=False,
+                device=embedding.device, dtype=torch.float32,
+            )
+            nn.init.eye_(dense_adapter.weight)
+            adapter_projection = dense_adapter
+            pointer_projection = lambda: nn.Linear(
+                hidden_size, hidden_size, bias=False,
+                device=embedding.device, dtype=torch.float32,
+            )
+        else:
+            adapter_projection = _LowRankLinear(
+                hidden_size, projection_rank, identity_residual=True
+            ).to(device=embedding.device, dtype=torch.float32)
+            pointer_projection = lambda: _LowRankLinear(hidden_size, projection_rank).to(
+                device=embedding.device, dtype=torch.float32
+            )
         self.memory_adapter = nn.Sequential(
             nn.LayerNorm(hidden_size, device=embedding.device, dtype=torch.float32),
-            nn.Linear(hidden_size, hidden_size, bias=False, device=embedding.device, dtype=torch.float32),
+            adapter_projection,
         )
-        nn.init.eye_(self.memory_adapter[1].weight)
-        self.pointer_query = nn.Linear(hidden_size, hidden_size, bias=False).to(
-            device=embedding.device, dtype=torch.float32
-        )
-        self.pointer_key = nn.Linear(hidden_size, hidden_size, bias=False).to(
-            device=embedding.device, dtype=torch.float32
-        )
+        self.pointer_query = pointer_projection()
+        self.pointer_key = pointer_projection()
         self.pointer_scale = nn.Parameter(
             torch.tensor(10.0, device=embedding.device, dtype=torch.float32)
         )
@@ -1063,6 +1103,8 @@ def load_pretrained_atlas(
     dtype: torch.dtype | None = None,
     device_map: str | dict[str, Any] | None = "auto",
     local_files_only: bool = False,
+    quantization_config: Any | None = None,
+    projection_rank: int | None = None,
 ) -> ICAEAtlas:
     """Load an instruction backbone and add the ICAE-style memory interface."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1076,6 +1118,8 @@ def load_pretrained_atlas(
         model_kwargs["dtype"] = dtype
     if device_map is not None:
         model_kwargs["device_map"] = device_map
+    if quantization_config is not None:
+        model_kwargs["quantization_config"] = quantization_config
     backbone = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
     return ICAEAtlas(
         backbone,
@@ -1083,6 +1127,7 @@ def load_pretrained_atlas(
         memory_tokens=memory_tokens,
         detail_tokens=detail_tokens,
         model_id=model_id,
+        projection_rank=projection_rank,
         model_revision=(
             model_revision
             or getattr(backbone.config, "_commit_hash", None)
