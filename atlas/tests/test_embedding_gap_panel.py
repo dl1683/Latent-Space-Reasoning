@@ -82,3 +82,29 @@ def test_follow_input_and_budget_use_verified_natural_lead():
         assert ledger.verified == ledger.calls == 1 and ledger.bytes_read == 5
         assert prompt == follow_prompt("apple", data["a"])
         assert ledger.open("b", 0, 5, receipt["sha256"]) == b"apple"
+
+
+def test_bridge_audit_separates_new_competitors_and_uses_only_verified_feedback():
+    from atlas.benchmarks.embedding_gap_panel import bridge_audit
+
+    reference = {"lead": b"Start\napple apple aurora", "gap": b"End\naurora"}
+    bank = dict(reference, extra=b"Elsewhere\naurora aurora aurora")
+    cases = [("apple", {"lead", "gap"})]
+
+    def scores(keys, question, key, raw):
+        assert question == "apple" and key == "lead" and raw == reference["lead"]
+        return [float(k == "gap") for k in keys]
+
+    rows = {r["method"]: r for r in bridge_audit(bank, cases, scorers={"control": scores},
+                                                  reference=reference)}
+    assert rows["passage"]["same_lead"] == 1
+    assert rows["passage"]["gap_rank"] == 2 and rows["passage"]["added_ahead"] == 1
+    assert rows["control"]["gap_rank"] == 1 and rows["control"]["full"] == 1
+    assert rows["bm25"]["tied"] == 2 and rows["bm25"]["gap_positive"] == 0
+    for r in rows.values():
+        assert r["opens"] == 3 and r["off"] == len(bank["extra"])
+        assert r["spent"] == sum(map(len, bank.values()))
+    with pytest.raises(ValueError, match="unchanged subset"):
+        list(bridge_audit(bank, cases, reference={"gap": b"changed"}))
+    with pytest.raises(ValueError, match="invalid bridge scores"):
+        list(bridge_audit(bank, cases, scorers={"control": lambda *_: [float("nan")]*3}))

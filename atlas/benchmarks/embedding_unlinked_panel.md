@@ -242,3 +242,57 @@ including the older distractors. Do not mix span sums and whole passages.
   gap and full hits, paired changes, verified calls, total and off-target
   bytes. Keep answer grading separate. No tuning, joint-state attribution
   or model launch follows from this preflight.
+
+## Fixed first read and competition from new sources
+
+Following the independent review, replayed the frozen bridge-only
+controls. Call `bridge_audit(bank, cases, reference=data)` from
+embedding_gap_panel with the original 229 documents as data, first
+on that bank and then on the mixed inventory. Join the [186 rows](embedding_unlinked_bridge.csv)
+by bank, ordinal and method. Each control independently verifies the
+first source and spends at most one proposal before resuming question
+order. The original BM25 and passage controls reproduce all earlier
+opens, bytes, gap hits and complete sets per case. Linked here gets
+one proposal with canonical key ties. The earlier end-to-end linked
+policy reranked the entire tail and retained BM25 order within ties.
+Its one complete set in each bank does not survive the one-proposal rule.
+
+| Sources | Proposal | Positive gap score | Gap in top 3 with positive score | All remaining supports in top 128 | Full /31 | Off-target bytes |
+|---|---|---:|---:|---:|---:|---:|
+| 229 | Question | 0 | 0 | 5 | 0 | 80,896 |
+| 229 | Linked | 1 | 1 | 4 | 0 | 80,896 |
+| 229 | Passage | 31 | 20 | 27 | 12 | 77,850 |
+| 6,323 | Question | 0 | 0 | 0 | 0 | 83,668 |
+| 6,323 | Linked | 1 | 1 | 1 | 0 | 82,644 |
+| 6,323 | Passage | 30 | 9 | 18 | 8 | 81,601 |
+
+Top 128 includes zero scores in key order. The five small-bank
+question inclusions illustrate the risk of counting tie placement as
+retrieval. Rank excludes the verified lead. Top three is a diagnostic,
+with no extra opens. The proposal policy and questions remain fixed.
+
+For each mixed-bank passage ranking, count new sources ahead of the
+gap. Subtracting that count from rank keeps the mixed-bank statistics
+and removes new competitors from the ordering. This retrospective
+comparison never enters the reader.
+
+| Lost completion ordinal | Same lead | Mixed rank | Added sources ahead | Rank among original candidates |
+|---|---|---:|---:|---:|
+| 3 | Yes | 6 | 5 | 1 |
+| 12 | Yes | 5 | 4 | 1 |
+| 23 | No | 5,293 | 5,098 | 195 |
+| 25 | Yes | 2 | 1 | 1 |
+
+All four previously ranked first. Across all eleven losses from the
+top three, eight kept the same lead and remained in the top three
+among original candidates. Three changed leads. For ordinal 23 the
+new query and corpus statistics both changed, so their individual
+effects are unresolved. The practical target is to distinguish the
+right continuation among similar candidates while preserving existing
+successes. No case-specific routing or rank cutoff was fitted.
+
+For matched future scores, pass a `scorers` dictionary of callbacks.
+Each receives sorted source IDs, the question, the natural lead ID
+and its verified bytes and must return aligned finite scores. Each
+uses a fresh ledger and the same original tail. No embedding model
+ran in this replay.

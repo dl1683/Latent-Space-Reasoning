@@ -57,7 +57,7 @@ def panel(wiki, musique):
 
 
 def plans(index, graph, question):
-    """Blind BM25 and a one-hop control. Break all ties in canonical order."""
+    """Blind BM25 and one hop. Legacy linked ties retain the original BM25 order."""
     scores, _ = index.score(_tokens(question))
     order = np.argsort(-scores, kind="stable")
     expanded = scores.copy()
@@ -65,6 +65,88 @@ def plans(index, graph, question):
     np.maximum.at(expanded, a, scores[b])
     tail = order[1:]
     return dict(bm25=order, linked=np.r_[order[0], tail[np.argsort(-expanded[tail], kind="stable")]])
+
+
+def bridge_audit(data, cases, *, scorers=None, reference=None):
+    """One verified proposal after the natural lead. Labels enter only after all opens.
+
+    Optional callbacks take (sorted IDs, question, lead ID, verified bytes)
+    and return one finite score per ID in that order. No extra source text.
+    """
+    from atlas.benchmarks.portable_search_session import passage_search
+
+    keys = tuple(sorted(data))
+    positions = {k: i for i, k in enumerate(keys)}
+    reference = data if reference is None else reference
+    if not reference or any(data.get(k) != raw for k, raw in reference.items()):
+        raise ValueError("reference must be an unchanged subset")
+    original_keys = tuple(sorted(reference))
+    old = np.array([k in reference for k in keys])
+    index = BM25Index.build([data[k].decode() for k in keys])
+    prior = index if len(original_keys) == len(keys) else BM25Index.build(
+        [data[k].decode() for k in original_keys])
+    receipts = [(len(data[k]), sha256(data[k]).hexdigest()) for k in keys]
+    pointers = [SimpleNamespace(source_id=k, byte_start=0, byte_end=n, sha256=d)
+                for k, (n, d) in zip(keys, receipts, strict=True)]
+    links = compile_mentions(pointers, data)
+    a, b = links.maximum(links.T).nonzero()
+    scorers = {} if scorers is None else scorers
+    methods = ("bm25", "linked", "passage")
+    if scorers.keys() & set(methods):
+        raise ValueError("cannot replace frozen controls")
+    with TemporaryDirectory() as tmp:
+        paths = {i: Path(tmp)/str(i) for i in range(len(keys))}
+        for i, path in paths.items():
+            path.write_bytes(data[keys[i]])
+        for ordinal, (question, support) in enumerate(cases):
+            tokens = _tokens(question)
+            original, _ = index.score(tokens)
+            order = np.argsort(-original, kind="stable")
+            lead = next(int(i) for i in order if receipts[i][0] <= 4096)
+            tail = order[order != lead]
+            traces = {}
+            for method in (*methods, *scorers):
+                ledger = OpenLedger(paths, 8, 4096)
+                raw = ledger.open(lead, 0, *receipts[lead])
+                if raw is None:
+                    raise ValueError("lead verification failed")
+                if method == "bm25":
+                    scores = original
+                elif method == "linked":
+                    scores = original.copy()
+                    np.maximum.at(scores, a, original[b])
+                elif method == "passage":
+                    scores, _ = passage_search(index, tokens, raw)
+                else:
+                    scores = np.array(scorers[method](keys, question, keys[lead], raw), dtype=float)
+                    if scores.shape != original.shape or not np.isfinite(scores).all():
+                        raise ValueError("invalid bridge scores")
+                ranked = np.argsort(-scores, kind="stable")
+                ranked = ranked[ranked != lead]
+                candidate = next((int(i) for i in ranked if (method != "passage" or scores[i] > 0)
+                                  and receipts[i][0] <= 4096 - len(raw)), None)
+                plan = tail if candidate is None else np.r_[candidate, tail]
+                selected = {lead} | read(ledger, receipts, plan)
+                traces[method] = ranked, scores, selected, ledger.bytes_read
+
+            target = {positions[k] for k in support}
+            gap, = (i for i in target if set(tokens).isdisjoint(index.tokens_by_document[i]))
+            if gap == lead or not old[gap]:
+                raise ValueError("expected an unopened reference gap")
+            prior_order = np.argsort(-prior.score(tokens)[0], kind="stable")
+            prior_lead = next(original_keys[i] for i in prior_order if len(data[original_keys[i]]) <= 4096)
+            for method, (ranked, scores, selected, spent) in traces.items():
+                # A zero score can rank in the top 128 by key alone.
+                shortlist = set(ranked[:128])
+                ahead = ranked[:int(np.flatnonzero(ranked == gap)[0])]
+                yield dict(ordinal=ordinal, method=method, lead_gold=int(lead in target), lead_bytes=receipts[lead][0],
+                           same_lead=int(keys[lead] == prior_lead), gap_rank=len(ahead)+1,
+                           added_ahead=int((~old[ahead]).sum()),
+                           gap_positive=int(scores[gap] > 0),
+                           tied=int((scores[ranked] == scores[gap]).sum()),
+                           all128=int(target - {lead} <= shortlist), gap_hit=int(gap in selected),
+                           full=int(target <= selected), opens=len(selected), spent=spent,
+                           off=sum(receipts[i][0] for i in selected - target))
 
 
 def _feedback(index, tokens, raw, *, audit):
