@@ -144,3 +144,69 @@ metadata and source text. The replay uses in-memory arrays and measures
 neither network traffic nor latency. The gains here support broader
 linked proposals on this development set. They do not isolate a benefit
 from residual coding or learned joint reasoning.
+
+## Revise the fixed directory and block4 store together
+
+The plain block4 path accepts new vectors and copies surviving compressed
+rows directly. Use distinct immutable version keys for replacements.
+Supply the refreshed heading graph in the final row order and a new
+trusted bank digest. No old full-width embeddings are required.
+
+```python
+from atlas.benchmarks.portable_directory import Directory
+from atlas.benchmarks.portable_residual import Refinement
+
+(db, dp), (blocks, bp) = store.revise(
+    added_vectors_by_key, refreshed_links, removed=retired_keys,
+    prior_keys=old_keys, row_keys=new_keys, bank_digest=new_pin)
+new_directory = Directory(db, digest=dp, bank_digest=new_pin)
+new_store = Refinement(new_directory, blocks, digest=bp)
+ranking = new_directory.route(query, new_store.gather)
+```
+
+Keep both receipts and any optional phrase table bound to the same
+snapshot. Publish them together after rebuilding affected links. The
+caller owns snapshot publication and authentication. This operation
+rewrites both artifacts, so copying is linear in retained rows. It
+does not incrementally update the phrase graph. The learned subspace
+and residual codec still require a separate rebuild.
+
+### When vectors change but the links stay stale
+
+Append the default synthetic `embedding_switch.panel` to the mixed
+inventory in prose, code, switch order. Materialize both versions in
+the same logical source order using the cached 8B document and query
+embeddings as in `portable_pointer_expansion.switches`. Call
+`portable_revision_replay.replay({**banks, "cosqa": code}, before, after)`.
+Only the 96 switch queries are evaluated. The real prose and code
+records are distractors. Of 7,182 sources, 64 dispatch records change
+version and 7,118 keep their packed rows. For validation only, a full
+rebuild supplies the comparison arrays and the replay's bank pins.
+The revised block artifact matches all 16,565,481 bytes. The revised
+500,066-byte directory matches the rebuilt codes, tables, graph and
+ordered key digest.
+
+Both versions contain the old and new trip notices. Route using the
+current directory and block store. Baseline uses Directory.plan.
+Current follows the first proposed source's phrase links for up to
+three more reads and resumes the affordable tail. Stale uses exactly
+the same current vectors, pointers and verified bytes, but transfers
+the old graph by logical identity into the new order. This is a
+deliberate offline intervention. All arms are capped at the baseline's
+actual calls and bytes per question. Success requires both the dispatch
+and its assigned trip. Other counts opening the alternate trip.
+
+| [64 changed assignments](portable_revision.csv) | Before | After | Both | Other after | After calls | After bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline | 0 | 0 | 0 | 0 | 512 | 38,327 |
+| Current | 54 | 58 | 51 | 0 | 510 | 37,900 |
+| Stale | 54 | 0 | 0 | 58 | 507 | 37,773 |
+
+All 58 current successes had a correct first source after the edit.
+Forty required evidence outside the initial 128 candidates. In exactly
+those 58 successful cases the stale arm opened the previous trip.
+Among 32 unchanged assignments, both graph arms completed the same
+31 in both versions. The synthetic records repeat distinctive names,
+favoring explicit phrase links. These counts demonstrate a dependency
+on refreshing relationships. They do not establish general semantic
+binding, native joint reasoning or generated answer correctness.

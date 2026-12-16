@@ -4,7 +4,7 @@ from io import BytesIO
 
 import numpy as np
 
-from atlas.benchmarks.portable_directory import _unit
+from atlas.benchmarks.portable_directory import Directory, _unit
 from atlas.benchmarks.portable_remaining import _pack
 from atlas.benchmarks.portable_subspace import Subspace
 
@@ -31,8 +31,12 @@ def export(index, rows, *, bank_digest, residual=True):
         x -= center
         for i in range(0, len(x), 128):
             x[i:i+128] -= _predict(index, slice(i, i+128))
+    return _serialize(_pack(x, "block4"), center, residual, parent)
+
+
+def _serialize(payload, center, residual, parent):
     stream = BytesIO()
-    np.savez(stream, **_pack(x, "block4"), center=center, residual=residual, parent=parent)
+    np.savez(stream, **payload, center=center, residual=residual, parent=parent)
     blob = stream.getvalue()
     return blob, sha256(blob).hexdigest()
 
@@ -56,6 +60,30 @@ class Refinement:
         self.index = index
         b = np.arange(256, dtype=np.uint8)
         self.pairs = np.stack([b & 15, b >> 4], axis=1).astype(np.float32) - 7
+
+    def revise(self, added, links, *, removed, prior_keys, row_keys, bank_digest):
+        """Return new (directory, block4) blob/digest pairs without the prior float bank."""
+        if self.residual or not isinstance(self.index, Directory) or self.index.planes_digest is None:
+            raise ValueError("expected a fixed directory and plain block4 store")
+        if any(isinstance(seq, (str, bytes)) for seq in (prior_keys, row_keys, removed)):
+            raise ValueError("expected explicit sequences of keys")
+        prior_keys, row_keys, removed = tuple(prior_keys), tuple(row_keys), tuple(removed)
+        directory = self.index.revise(added, links, removed=removed, prior_keys=prior_keys,
+                                      row_keys=row_keys, bank_digest=bank_digest)
+        old = {key: i for i, key in enumerate(prior_keys)}
+        kept = [(j, old[k]) for j, k in enumerate(row_keys) if k in old]
+        packed = np.empty((len(row_keys), 2048), dtype=np.uint8)
+        scales = np.empty((len(row_keys), 64), dtype=np.float32)
+        if kept:
+            dest, src = np.asarray(kept).T
+            packed[dest] = self.packed[src]
+            scales[dest] = self.scales[src]
+        if added:
+            fresh = [j for j, k in enumerate(row_keys) if k in added]
+            new = _pack(_unit([added[row_keys[j]] for j in fresh]), "block4")
+            packed[fresh], scales[fresh] = new["packed"], new["scales"]
+        payload = dict(codec="block4", packed=packed, scales=scales)
+        return directory, _serialize(payload, self.center, False, bank_digest)
 
     def gather(self, ids):
         ids = np.asarray(ids)
