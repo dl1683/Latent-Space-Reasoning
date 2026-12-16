@@ -48,7 +48,34 @@ def _verify(paths, plan):
     return opened, ledger.calls, ledger.bytes_read
 
 
-def replay(data, vectors, queries, cases):
+def _controls(reader, q, raw, centered):
+    """Cross shortlist construction, vector precision and use of heading links."""
+    directory, pointers = reader._directory, reader._sources
+    proposal = directory.order(q)
+
+    def pair(label, order):
+        yield label, _pack(order, pointers)
+        linked = directory.plan(order, reader._sizes)
+        yield label+"_plan", tuple(pointers[i] for i in linked)
+
+    for label, scores in (("center", centered), ("raw", raw @ _unit(q))):
+        exact = np.argsort(-scores, kind="stable")
+        yield from pair(label+"128", exact[:128])
+        # Exact scores already rank the first 96, so the top eight seed the tail.
+        near = set()
+        for i in exact[:8]:
+            near.update(directory.indices[directory.indptr[i]:directory.indptr[i+1]])
+        tail = exact[96:]
+        linked = np.isin(tail, list(near))
+        pool = np.r_[exact[:96], np.r_[tail[linked], tail[~linked]][:32]]
+        yield from pair(label+"_links", pool[np.lexsort((pool, -scores[pool]))])
+    for codec, gather in (("float", lambda ids: raw[ids]), ("block", reader._store.gather)):
+        for policy in ("plain", "links"):
+            order = directory.rerank(q, gather, proposal, policy=policy)
+            yield from pair(codec+"_"+policy, order)
+
+
+def replay(data, vectors, queries, cases, *, controls=False):
     """Use source SHA-256 keys and exact question strings for precomputed vectors.
 
     Cases are (panel, question, support IDs, minimum shared token frequencies)
@@ -62,9 +89,9 @@ def replay(data, vectors, queries, cases):
     pointers = [Source(k, k, 0, len(data[k]), k) for k in keys]
     reader = JointReader(pin, pointers, data, vectors, phrase_links=True)
     lexical = BM25Index.build([data[k].decode() for k in keys])
-    x = _unit(np.stack([vectors[k] for k in keys]))
-    mean = x.mean(axis=0)
-    x = _unit(x-mean)
+    raw = _unit(np.stack([vectors[k] for k in keys]))
+    mean = raw.mean(axis=0)
+    x = _unit(raw-mean)
 
     def plans(question):
         q = queries[question]
@@ -72,8 +99,14 @@ def replay(data, vectors, queries, cases):
         yield "bm25", _pack(np.argsort(-scores, kind="stable"), pointers)
         dense = x @ _unit(_unit(q)-mean)
         yield "dense", _pack(np.argsort(-dense, kind="stable"), pointers)
-        yield "reader", reader.plan(pin, q)
+        baseline = reader.plan(pin, q)
+        yield "reader", baseline
         yield "follow", reader.plan(pin, q, follow=True)
+        if controls:
+            for arm, plan in _controls(reader, q, raw, dense):
+                if arm == "block_links_plan" and plan != baseline:
+                    raise RuntimeError("reconstructed reader plan differs")
+                yield arm, plan
 
     with TemporaryDirectory() as tmp:
         paths = {k: Path(tmp)/str(i) for i, k in enumerate(keys)}

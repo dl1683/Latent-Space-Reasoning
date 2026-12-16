@@ -47,3 +47,27 @@ def test_labels_only_change_scoring():
             assert r[arm+"_weak"] == r["weak"]
     with pytest.raises(ValueError, match="content-addressed"):
         list(replay({**data, keys[0]: b"other"}, vectors, queries, cases))
+
+
+def test_link_expansion_and_planning_are_separate():
+    rng = np.random.default_rng(32)
+    texts = [b"Festival\nRide the Maple Express today.", b"Maple Express\nDock 12."]
+    texts.extend(f"unrelated {i}".encode() for i in range(150))
+    data = {sha256(b).hexdigest(): b for b in texts}
+    lead, trip, *_ = data
+    vectors = {k: rng.normal(size=4096) for k in data}
+    q = vectors[lead]
+    vectors[trip] = -q
+    cases = [("demo", "Festival", {lead, trip}, {lead: 1, trip: 2})]
+    row, = replay(data, vectors, {"Festival": q}, cases, controls=True)
+    for codec in ("float", "block"):
+        for policy in ("plain", "links"):
+            for suffix in ("", "_plan"):
+                arm = codec+"_"+policy+suffix
+                assert row[arm+"_full"] == int(policy == "links" and suffix == "_plan")
+                assert row[arm+"_calls"] <= 8
+                assert row[arm+"_bytes"] <= 4096
+    assert row["reader_full"] == 1
+    assert row["center128_plan_full"] == row["raw128_plan_full"] == 0
+    assert row["center_links_plan_full"] == row["raw_links_plan_full"] == 1
+    assert row["center_links_full"] == row["raw_links_full"] == 0

@@ -400,3 +400,40 @@ Only seven source occurrences qualify at 1% and none at 5%.
 The reader's aggregate gain over dense is confined to 2Wiki. It uses a
 heading graph as well as compressed vectors, so this comparison alone
 cannot identify the cause. The disjoint 125 questions remain unscored.
+
+### Isolate heading links from vector compression
+
+Pass `controls=True` to the same replay. The default four arms are unchanged.
+These exploratory results use only the previous 560 prose questions.
+Every cell counts complete verified source sets at eight calls and 4,096
+bytes. All variants use a 128-source pool. Exact rows score all 6,606
+vectors first. Directory rows scan sign codes and refine up to 128 vectors.
+The uncentered variants use cosine similarity on unit rows.
+
+* Candidate links keep the first 96 proposals and prioritize neighbors
+  of the eight best refined leads for the last 32 positions.
+* Planning links use the directory's neighbor and seed votes to prioritize
+  reads within the pool. With planning off, take affordable reads in score order.
+* Both steps use the same symmetric heading graph. No phrase follow or
+  external search proposals are used in these controls.
+
+| Ranking | Neither | Candidate only | Planning only | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Exact centered | 369 | 369 | 401 | 433 |
+| Exact uncentered | 363 | 363 | 394 | 434 |
+| Directory with float refinement | 362 | 364 | 390 | 435 |
+| Directory with four-bit refinement | 361 | 363 | 389 | 431 |
+
+The final cell reproduced every default reader plan in order. Among the
+four four-bit variants, 47 questions succeeded only with both link steps.
+Ten failed with both but succeeded under at least one alternative.
+Holding both steps fixed, the four-bit reader gained one and lost five
+against float refinement, and gained 11 and lost 13 against exact centered
+retrieval. The latter completed 381/480 on 2Wiki and 52/80 on MuSiQue,
+using 4,328 calls and 1,710,091 bytes.
+
+Heading links suffice to reproduce the aggregate advantage over the
+original dense control. The compressed reader retains similar coverage
+with fewer full-width comparisons. This does not establish lower latency,
+statistical equivalence, or learned cross-source inference. Include an
+exact dense arm with the same links when assessing compression.
