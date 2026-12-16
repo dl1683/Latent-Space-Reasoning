@@ -76,6 +76,7 @@ def main() -> None:
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--num-threads", type=int, default=12)
     parser.add_argument("--cpu-cooldown-seconds", type=float, default=3.0)
+    parser.add_argument("--min-free-ram-gib", type=float, default=12.0)
     parser.add_argument(
         "--load-in-4bit", action=argparse.BooleanOptionalAction, default=True
     )
@@ -93,8 +94,9 @@ def main() -> None:
     model_path = str(args.model_path) if args.model_path else args.model_id
     psutil = None
     if args.device == "cpu":
-        if args.num_threads < 1 or args.cpu_cooldown_seconds < 0:
-            parser.error("CPU threads must be positive and cooldown must be nonnegative")
+        if (args.num_threads < 1 or args.cpu_cooldown_seconds < 0
+                or args.min_free_ram_gib <= 0):
+            parser.error("CPU threads/cooldown/free-RAM limits must be positive")
         torch.set_num_threads(args.num_threads)
         try:
             import psutil as psutil_module
@@ -183,6 +185,12 @@ def main() -> None:
                     gpu_bursts.append(gpu_metrics)
                 cpu_metrics = None
             else:
+                if psutil is not None and (
+                    psutil.virtual_memory().available < args.min_free_ram_gib * 2**30
+                ):
+                    raise RuntimeError(
+                        f"free RAM fell below the {args.min_free_ram_gib:.1f} GiB CPU-run floor"
+                    )
                 with torch.inference_mode():
                     generated = model.generate(
                         input_ids=input_ids,
@@ -277,6 +285,9 @@ def main() -> None:
                 "max_new_tokens": args.max_new_tokens,
                 "device": args.device,
                 "num_threads": args.num_threads if args.device == "cpu" else None,
+                "min_free_ram_gib": (
+                    args.min_free_ram_gib if args.device == "cpu" else None
+                ),
                 "mean_cpu_inference_seconds": (
                     sum(cpu_inference_seconds) / len(cpu_inference_seconds)
                     if cpu_inference_seconds
