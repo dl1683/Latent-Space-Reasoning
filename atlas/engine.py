@@ -375,6 +375,8 @@ def _match_follow_id(
 def _verify_manifest(state: _EnginePinState, r: _OpenedReceipt, positions: np.ndarray) -> list[Pointer]:
     """Check a trusted snapshot partition for consistency. Only the host can attest raw reads."""
     hashes = _parse_chunk_hashes(r.chunk_sha256s)
+    if len(hashes) == 1 and r.sha256 != hashes[0]:
+        raise ValueError("opened manifest exact-span digest mismatch")
     if len(hashes) == 1:
         # A receipt for one exact pointer remains valid when neighboring source
         # chunks overlap its byte range. Multi-pointer batches still require a

@@ -96,6 +96,9 @@ class TestCoreReceipts(unittest.TestCase):
         receipt, = session.core_opened
         self.assertEqual(receipt["byte_start"], selected.byte_start)
         self.assertEqual(receipt["byte_end"], selected.byte_end)
+        with self.assertRaisesRegex(ValueError, "exact-span digest mismatch"):
+            atlas.orient("overlapping source evidence", k=8, n_seeds=8, steps=0,
+                         opened=[dict(receipt, sha256="0" * 64)], follow_id=0)
         atlas.orient("overlapping source evidence", k=8, n_seeds=8, steps=0,
                      opened=session.core_opened, follow_id=0)
 
