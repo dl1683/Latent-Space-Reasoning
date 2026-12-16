@@ -1065,10 +1065,9 @@ class Track2BExtractorUnavailableTests(_CorpusCase):
         self.assertEqual({p.locator for p in _derived_ptrs(snap)}, {"pdf:page=0", "pdf:page=1"})
 
     def test_fitz_vanishing_after_the_unchanged_verdict_aborts_before_revocation(self):
-        """Genuine mid-sync loss: the PDF is ALREADY judged unchanged (skip map / streamed digest on the
-        --sync path, the full-identity verdict on the cli path) and only then does PyMuPDF vanish, while
-        another file's edit makes the transaction real. The commit-time re-check must abort it with the
-        prior manifest, the live pin and the Tier-1 revocation ledger byte-identical."""
+        """Genuine mid-sync loss: the PDF is ALREADY judged unchanged by each path's skip map and only
+        then does PyMuPDF vanish, while another file's edit makes the transaction real. The commit-time
+        re-check must abort with the prior manifest, live pin, and Tier-1 revocation ledger byte-identical."""
         self.write("notes.txt", b"plain text notes about orchards\n" * 4)
         self.write("doc.pdf", _pdf("Quarterly revenue grew strongly", "Second page text"))
         self.cli_maintain()
@@ -1079,26 +1078,26 @@ class Track2BExtractorUnavailableTests(_CorpusCase):
         pin_before = wave1c._compute_pin_digest(head_before.payload)
         edited = b"edited notes about orchards and pears\n" * 4
         self.write("notes.txt", edited)
-        real_scan, real_verdict = atlas_main.scan_directory_sources, cli.source_unchanged
+        real_main_scan = atlas_main.scan_directory_sources
+        real_cli_scan = cli.scan_directory_sources
 
-        def scan_then_vanish(*a, **k):
+        def scan_then_vanish(real_scan, *a, **k):
             scan = real_scan(*a, **k)
             self.assertIn("doc.pdf", scan.unchanged)  # skipped via the skip map: never re-read or re-judged
             sys.modules["fitz"] = None
             return scan
 
-        def verdict_then_vanish(snap, sid, *a, **k):
-            out = real_verdict(snap, sid, *a, **k)
-            if sid == "doc.pdf":
-                self.assertTrue(out)  # judged unchanged while the extractor was still present
-                sys.modules["fitz"] = None
-            return out
+        def main_scan_then_vanish(*a, **k):
+            return scan_then_vanish(real_main_scan, *a, **k)
+
+        def cli_scan_then_vanish(*a, **k):
+            return scan_then_vanish(real_cli_scan, *a, **k)
 
         for label, runner, hook in (
                 ("main --sync (skip map)", self.main_sync, mock.patch.object(atlas_main, "scan_directory_sources",
-                                                                           scan_then_vanish)),
-                ("cli maintain (full scan)", self.cli_maintain, mock.patch.object(cli, "source_unchanged",
-                                                                                verdict_then_vanish))):
+                                                                           side_effect=main_scan_then_vanish)),
+                ("cli maintain (skip map)", self.cli_maintain, mock.patch.object(cli, "scan_directory_sources",
+                                                                               side_effect=cli_scan_then_vanish))):
             with self.subTest(label):
                 with mock.patch.dict(sys.modules), hook, \
                         self.assertRaisesRegex(SystemExit, "became unavailable before commit.*nothing was changed"):

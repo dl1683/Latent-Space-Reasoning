@@ -22,8 +22,8 @@ import sys
 from typing import Any
 
 from .__main__ import (
-    _auto_encoder_name, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder,
-    _onnx_encoder, default_build_dim, manifest_dense_storage, verify_snapshot_encoder,
+    _auto_encoder_name, _census_skip_sha256, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir,
+    _make_encoder, _onnx_encoder, default_build_dim, manifest_dense_storage, verify_snapshot_encoder,
 )
 from .chunk import _IGNORE_DIRS, container_kind, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import (
@@ -308,19 +308,23 @@ def _load_bank(path: Path) -> SalientBank:
 
 def _scan_corpus(
     corpus: Path, exclude_dirs: tuple[Path, ...], *, scan_stats: dict[str, Any] | None = None,
-    include_containers: bool = False,
+    include_containers: bool = False, skip_unchanged_sha256: dict[str, str] | None = None,
+    unchanged_out: list[str] | None = None,
 ) -> tuple[list[tuple[str, bytes]], list[str], set[str], list[str]]:
     """`scan_directory_sources` with `exclude_dirs` pruned BEFORE any file bytes are read.
     Returns `(sources, empty_ids, excluded_ids, read_errors)`: bytes are actually read, so a
     0-byte file is observed (never inferred from `st_size`). Callers abort on any read error,
-    so every active source absent from both lists (deleted, oversized, binary, symlinked,
-    excluded) is retired. `scan_stats` is forwarded to the scanner (diagnostic counts only);
-    `include_containers` admits `.pdf` / `.docx` as container sources (the resolved policy)."""
+    so every active source absent from the read, empty, and unchanged lists (deleted, oversized,
+    binary, symlinked, excluded) is retired. `unchanged_out` receives sources whose manifest SHA
+    matched during a streaming scan; their bytes are not retained. `scan_stats` is forwarded to the scanner
+    (diagnostic counts only); `include_containers` admits `.pdf` / `.docx` as container sources."""
     scan = scan_directory_sources(
         str(corpus), max_file_bytes=_MAX_FILE_BYTES, ignore_dirs=_SKIP_DIRS,
         exclude_paths=tuple(str(p) for p in exclude_dirs), scan_stats=scan_stats,
-        include_containers=include_containers,
+        include_containers=include_containers, skip_unchanged_sha256=skip_unchanged_sha256,
     )
+    if unchanged_out is not None:
+        unchanged_out.extend(scan.unchanged)
     return scan.sources, scan.empty, set(scan.excluded), [f"{sid}: {msg}" for sid, msg in scan.errors]
 
 
@@ -378,8 +382,20 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         if policy and pinned_meta is not None and pinned_meta.get("tokenizer_version") != 3:
             raise SystemExit("maintain: --containers requires a tokenizer-v3 index (fail-closed)")
         scan_stats: dict[str, Any] = {}
+        unchanged_ids: list[str] = []
+        prior_container_policy = bool((pinned_meta or {}).get("include_containers", False))
+        policy_changed_before_scan = pinned_meta is not None and policy != prior_container_policy
+        # The pinned manifest is enough to stream-hash known unchanged files before loading dense
+        # snapshot columns. Keep full bytes when a salient bank may need them or when the source
+        # representation is changing; only byte-identical entries with the same extraction variant
+        # may be omitted from memory by the scanner.
+        skip_sha = (
+            None if (pinned_meta is None or policy_changed_before_scan or args.salient or existing_bank is not None)
+            else _census_skip_sha256(pinned_meta, include_containers=policy)
+        )
         sources, empty_ids, excluded_ids, read_errors = _scan_corpus(
             corpus, excludes, scan_stats=scan_stats, include_containers=policy,
+            skip_unchanged_sha256=skip_sha, unchanged_out=unchanged_ids,
         )
         try:
             sources = unique_sources(sources, what="corpus scan")
@@ -421,7 +437,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             if policy and any(container_kind(sid) for sid, _ in sources):
                 raise SystemExit("--salient / an existing salient bank cannot cover .pdf/.docx container "
                                  "sources; rerun with --no-containers (fail-closed, nothing changed)")
-        seen_ids = {sid for sid, _ in sources} | set(empty_ids)
+        seen_ids = {sid for sid, _ in sources} | set(empty_ids) | set(unchanged_ids)
         # Full identity (variant + whole-file digest + active extractor spec), never a truncated version.
         changed = [
             (sid, data) for sid, data in sources
@@ -467,7 +483,8 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             "index": str(index),
             "corpus": str(corpus),
             "encoder_id": enc.model_id,
-            "sources_seen": len(sources),
+            "sources_seen": len(sources) + len(unchanged_ids),
+            "sources_unchanged": len(unchanged_ids),
             "sources_empty": len(empty_ids),
             "sources_added_or_edited": len(changed),
             "sources_withdrawn": len(gone),

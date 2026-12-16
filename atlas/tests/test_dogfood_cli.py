@@ -324,6 +324,40 @@ class ErgonomicAtlasTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_maintain_streams_unchanged_census_files_before_loading_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
+            large = b"streamed unchanged source with verified lexical content\n" * 1800
+            _write(corpus, [("large.md", large), ("keep.md", b"small unchanged source\n")])
+            _cli("maintain", str(corpus), "--index", str(idx), "--encoder", "hashing")
+
+            order: list[str] = []
+            scan_rows: list[tuple[dict[str, str] | None, object]] = []
+            real_scan, real_load = cli_mod.scan_directory_sources, Atlas.load
+
+            def scan(root: str, **kwargs):
+                order.append("scan")
+                result = real_scan(root, **kwargs)
+                scan_rows.append((kwargs.get("skip_unchanged_sha256"), result))
+                return result
+
+            def load(*args, **kwargs):
+                order.append("load")
+                return real_load(*args, **kwargs)
+
+            with mock.patch("atlas.cli.scan_directory_sources", side_effect=scan), \
+                    mock.patch.object(cli_mod.Atlas, "load", side_effect=load):
+                rep = _cli("maintain", str(corpus), "--index", str(idx))
+
+            self.assertLess(order.index("scan"), order.index("load"))
+            self.assertEqual(len(scan_rows), 1)
+            skip, result = scan_rows[0]
+            self.assertEqual(skip["large.md"], hashlib.sha256(large).hexdigest())
+            self.assertEqual(set(result.unchanged), {"large.md", "keep.md"})
+            self.assertNotIn("large.md", dict(result.sources))
+            self.assertEqual((rep["sources_seen"], rep["sources_unchanged"],
+                              rep["sources_added_or_edited"], rep["saved"]), (2, 2, 0, False))
+
     def test_maintain_then_orient_without_corpus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
