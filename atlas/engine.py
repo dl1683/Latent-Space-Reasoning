@@ -375,6 +375,19 @@ def _match_follow_id(
 def _verify_manifest(state: _EnginePinState, r: _OpenedReceipt, positions: np.ndarray) -> list[Pointer]:
     """Check a trusted snapshot partition for consistency. Only the host can attest raw reads."""
     hashes = _parse_chunk_hashes(r.chunk_sha256s)
+    if len(hashes) == 1:
+        # A receipt for one exact pointer remains valid when neighboring source
+        # chunks overlap its byte range. Multi-pointer batches still require a
+        # contiguous, non-overlapping partition below.
+        exact = []
+        for pos in positions:
+            ptr = state.pointers[int(state.active_ids[pos])]
+            if (bool(state._pos_safe_mask[pos]) and ptr.source_id == r.source_id
+                    and ptr.byte_start == r.byte_start and ptr.byte_end == r.byte_end
+                    and ptr.sha256 == hashes[0]):
+                exact.append(ptr)
+        if exact:
+            return exact
     chunks = []
     for pos in positions:
         ptr = state.pointers[int(state.active_ids[pos])]

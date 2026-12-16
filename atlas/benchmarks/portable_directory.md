@@ -442,13 +442,14 @@ published matched8 source coverage, calls and bytes.
 
 ### Resume a partially opened source
 
-The [standard-library helper](portable_read_session.py) tracks a single
-serial session. Give it a host-pinned snapshot, a range callback and the
-complete partition of each source from the trusted manifest. It accepts
-span metadata with source_id, source_version, byte_start, byte_end and
-sha256. The host must authorize each range and enforce the snapshot and
-version during I/O. The helper does not open arbitrary paths or refresh
-permissions. Discard the session on a generation or permission change.
+The [standard-library helper](portable_read_session.py) tracks one serial
+session across partial and overlapping spans. Give it a host-pinned snapshot,
+a range callback and the spans currently offered by the trusted manifest. It
+accepts span metadata with source_id, source_version, byte_start, byte_end and
+sha256; later calls may add more spans for the same source pin. The host must
+authorize each range and enforce the snapshot and version during I/O. The
+helper does not open arbitrary paths or refresh permissions. Discard the
+session on a generation or permission change.
 
 ```python
 from atlas.benchmarks.portable_read_session import ReadSession
@@ -463,15 +464,21 @@ completed = session.opened
 ```
 
 Each read returns (start, bytes) or None when there is no affordable
-unseen run at that position. The default starts at the earliest gap.
-Use start for an explicit chunk boundary. Adjacent chunks can share
-one fetch. A previously verified chunk ends the run. A failed digest
-check charges the attempted call and returned bytes, and commits none
-of that fetch. The helper keeps verified bytes privately so it can
-check the assembled whole digest even after out-of-order reads.
-Only completed sources appear in opened. Use those receipts with
-Reader.orient and follow_id, and pass the remaining call and byte
-budgets. Resume a partial candidate directly within the same session.
+unseen run at that position. The default starts at the earliest unseen
+span. Use start for an explicit span boundary. Touching or overlapping
+spans can share one fetch; a gap or previously verified span ends the run.
+A failed digest check charges the attempted call and returned bytes, and
+commits none of that fetch. The helper keeps verified bytes privately so it
+can check the assembled whole digest once they cover the entire source,
+including after out-of-order reads. Only fully covered sources appear in
+opened. Resume a partial candidate or add newly offered spans in the same
+session; the call and byte budgets remain cumulative.
+
+For core receipts, construct with `core_pin=(epoch_id, data_version)` and
+pass spans carrying those generation fields. `core_opened` then emits one
+exact receipt per verified pointer span, even when neighboring spans overlap.
+The helper rejects spans from another generation and does not promote a
+partial source range to a whole-source receipt.
 
 Run the previous audit with ranges=True. All [560 fixed plans](portable_range_reads.csv)
 use the same 1,024-byte index units. Only the maximum physical range changes.
