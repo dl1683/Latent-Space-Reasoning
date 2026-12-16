@@ -57,3 +57,44 @@ def test_standalone_continuation_from_receipt(tmp_path):
     assert first["candidates"] == [receipt]
     assert "error" in bad
     assert last["candidates"] == [dict(id="d", bytes=2, sha256=sha256(b"ok").hexdigest())]
+
+
+def test_compact_title_route_protects_link_then_votes():
+    rows = np.eye(6, 4096, dtype=np.float32)
+    links = csr_matrix(([1, 1], ([0, 1], [4, 5])), shape=(6, 6))
+    blob, digest = portable.export(tuple("abcdef"), [b"aa"]*6, rows, links, runtime="test")
+    reader = portable.Reader(blob, digest=digest, runtime="test")
+    assert reader.neighbors is reader.weights is None
+    request = dict(vector=rows[0], policy="multi_title", max_bytes=7)
+    lead, = reader.plan(**request)
+    with pytest.raises(ValueError):
+        reader.plan(**request, followup=rows[1])
+    with pytest.raises(ValueError):
+        reader.plan(**request, verified=lead)
+    with pytest.raises(ValueError):
+        reader.plan(**request, verified=lead, followup=np.zeros(4096))
+    with pytest.raises(ValueError):
+        reader.plan(vector=rows[0], max_bytes=7, policy="joint")
+    request.update(verified=lead, followup=rows[1])
+    assert [x["id"] for x in reader.plan(**request)] == ["e", "f"]
+    assert [x["id"] for x in reader.plan(**request, limit=2)] == ["e"]
+    assert [x["id"] for x in reader.plan(**dict(request, policy="text"))] == ["b", "c"]
+
+
+def test_portable_replay_verifies_and_grades_unlinked_miss():
+    from atlas.benchmarks.portable_route_replay import audit_rows, replay
+
+    rows = np.eye(10, 4096, dtype=np.float32)
+    bank = [b"hello"]*10, rows, csr_matrix((10, 10)), rows[:1], [{0, 9}]
+    result, = replay(bank, ["Q"], lambda _: rows[1], {0: (8, 40)}, runtime="test")
+    assert result["unlinked_after_reads"] == result["missing"] == result["fits"] == 1
+    assert result["matched"] == dict(full=0, calls=8, spent=40, off_support=35)
+    baseline = {0: {"text_" + k: str(v) for k, v in result["text"].items()}}
+    routed = {0: {"multi_title_" + k: str(v) for k, v in result["matched"].items()}}
+    row, = audit_rows("fixture", [result], baseline, routed)
+    assert row["matched_unlinked"] == 1
+    with pytest.raises(ValueError, match="incomplete"):
+        list(audit_rows("fixture", [], baseline, routed))
+    routed[0]["multi_title_spent"] = "41"
+    with pytest.raises(ValueError, match="mismatch"):
+        list(audit_rows("fixture", [result], baseline, routed))
