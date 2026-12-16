@@ -187,6 +187,7 @@ def test_crossed_fit_replay_on_real_pointers_with_controlled_values(tmp_path, mo
     split = crossed_reads(path, *traces, live=live[::-1], split_center=True)
     assert len(split) == 64
     assert [dict(r, isolated_center=r["isolated_table"]) for r in rows] == split[:32]
+    _verify_private_handoff(path, tmp_path, traces, live, split)
     with pytest.raises(ValueError, match="missing live"):
         crossed_reads(path, *traces, live=live[:-1])
     with pytest.raises(ValueError, match="repeated live"):
@@ -204,6 +205,47 @@ def test_crossed_fit_replay_on_real_pointers_with_controlled_values(tmp_path, mo
     traces[1]["queries"][0, "off"] = traces[1]["queries"][1, "off"]
     with pytest.raises(ValueError, match="verified prompt"):
         crossed_reads(path, *traces)
+
+
+def _verify_private_handoff(path, tmp_path, traces, live, expected):
+    import subprocess
+    import sys
+    from atlas.benchmarks.native_fit_capture import write_capture, read_capture
+
+    inputs = []
+    for trace in traces:
+        isolated = trace["isolate"]
+        selected = [r for r in live[::-1] if r["isolate"] == isolated]
+        output = tmp_path / f"{isolated}.safetensors"
+        with pytest.raises(ValueError, match="incomplete"):
+            write_capture(output, trace, selected[1:])
+        pin = write_capture(output, trace, selected)
+        inputs.append((str(output), pin))
+        with pytest.raises(FileExistsError):
+            write_capture(output, trace, selected)
+        with pytest.raises(ValueError, match="visibility"):
+            read_capture(output, pin, isolate=not isolated)
+        with pytest.raises(ValueError, match="digest"):
+            read_capture(output, "0"*64, isolate=isolated)
+        restored, _ = read_capture(output, pin, isolate=isolated)
+        assert restored["pooled_ids"] == trace["pooled_ids"]
+        assert torch.equal(restored["table"].rows, trace["table"].rows)
+        assert torch.equal(restored["table"].center, trace["table"].center)
+        for key, (prompt, values) in trace["queries"].items():
+            digest, recovered = restored["queries"][key]
+            assert digest == prompt and torch.equal(recovered, values)
+
+    script = """
+import json, sys
+from pathlib import Path
+from atlas.benchmarks.native_fit_capture import replay_captures
+rows = replay_captures(Path(sys.argv[1]), *json.loads(sys.stdin.read()), split_center=True)
+print(json.dumps(rows, allow_nan=False))
+"""
+    child = subprocess.run([sys.executable, "-B", "-c", script, str(path)], check=True,
+                           input=json.dumps(inputs), text=True, capture_output=True,
+                           cwd=Path(__file__).resolve().parents[2], timeout=120)
+    assert json.loads(child.stdout) == expected
 
 
 @pytest.mark.skipif(not os.getenv("ATLAS_QWEN3_8B") or not os.getenv("ATLAS_MUSIQUE_TRAIN"),

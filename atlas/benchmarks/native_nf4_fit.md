@@ -493,6 +493,44 @@ also rejects a changed pooled source ID or margin. This demonstrates
 the distinction in the scoring implementation only. It supplies no
 measurement of an 8B model effect or new launch authorization.
 
+### Replay after both model processes exit
+
+Use [native_fit_capture.py](native_fit_capture.py) to hand off the private
+readout from each separately admitted process. After qualify returns,
+call the following once in that process with its own new private path.
+
+```python
+from atlas.benchmarks.native_fit_capture import write_capture
+
+pin = write_capture(private_path, readout_trace, results)
+```
+
+Keep the returned SHA-256 pin independently with the condition's run
+record. The file contains 40 normalized passage rows, the query center,
+eight pairs of private value vectors, pointer metadata, prompt hashes,
+bank digests and pooled read measurements. It omits model weights,
+attention caches, answer text and passage bodies. Retain the original
+qualification results separately for step diagnostics and losses.
+Treat the captures as sensitive model state. Keep them out of Git.
+
+After both processes exit, replay on CPU using the original pinned
+MuSiQue TRAIN file and the two independently recorded pins.
+
+```python
+from atlas.benchmarks.native_fit_capture import replay_captures
+
+primary = replay_captures(train_path, (joint_path, joint_pin),
+                          (isolated_path, isolated_pin))
+```
+
+The reader rejects changed file bytes or reversed visibility conditions.
+It restores already normalized rows without another normalization pass.
+The default compares all four table/query cells and checks the original
+pooled reads. Pass split_center=True for the optional eight-cell replay.
+The offline test wrote two controlled captures on the real 40-passage
+inventory and reproduced all 64 results exactly in a fresh Python
+process. This tests transport and scoring only. No donor was loaded.
+
 ### Independent review: qualification versus discovery
 
 Reviewed the exact/isolated prefill path at `93c5671a`, including
