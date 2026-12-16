@@ -764,6 +764,51 @@ already reachable by changing phrase anchors. Only mu80 #1 and #69
 remain unique to mixed joint against both other seed bounds. The
 strongest immediate test is selecting useful seeds without labels.
 
+#### Can the reader actually choose a useful anchor pair?
+
+Run `portable_pointer_expansion.audit(banks, seed_policy=True)` on the
+same ordered development panels. The [selector](portable_seed_policy.py)
+uses only the existing 128-source ranking, follow_pair plan, source
+sizes and pinned phrase table. It compares all twelve ordered pairs
+from the first four reads. Every proposal has the original delayed
+plan's actual per-question call and byte limits. Score the entire
+suffix after the protected reads. Break ties by prefix position, with
+the original pair first. No labels enter selection.
+
+Dense gives each destination reciprocal rank in the 8B pool, zero
+outside. Flow sums 1/(source rank × pointer rank) for incoming votes
+from that pool. Prefix limits voters to the first four reads in read
+order. Fused adds dense and flow. Reversed reverses the pool for votes
+only. These votes inspect up to 128 packed pointer lists in memory
+without gathering extra vectors or opening extra texts.
+
+| [560 questions](portable_seed_policy.csv) | Complete | Gains | Losses | Changed sets | Opens | Bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Original | 482 | 0 | 0 | 0 | 4,069 | 1,567,086 |
+| Dense | 478 | 6 | 10 | 261 | 4,057 | 1,526,292 |
+| Prefix | 478 | 0 | 4 | 168 | 4,035 | 1,540,384 |
+| Flow | 482 | 3 | 3 | 225 | 4,024 | 1,531,910 |
+| Fused | 483 | 3 | 2 | 203 | 4,044 | 1,534,709 |
+| Reversed | 472 | 5 | 15 | 362 | 4,050 | 1,508,769 |
+| Protected fused | 482 | 0 | 0 | 72 | 4,063 | 1,554,227 |
+| Protected dense | 475 | 0 | 7 | 101 | 4,065 | 1,553,097 |
+
+The selector is optional. Call `select(order, plan, sizes, table,
+preserve=False)` for fused. After observing a loss on mu80 #14,
+we also tested requiring every originally selected out-of-pool source
+to remain in the proposal (`preserve=True`). This removed both losses
+and all gains for fused. The pair field is the first zero-based
+permutation index producing the chosen order. Switch reproduces the
+prior 492-case union on every row.
+
+All three fused gains (fit400 #137 and #353, mu80 #11) have a wrong
+lead in hindsight. Dense also recovers all three. Among the 31 cases
+missing evidence from the pool, original gets 12, dense six and fused
+eleven. The observed improvement over dense is mostly in avoiding
+losses. The one net gain over the original reader comes from fit400
+and does not establish better performance on unseen questions. Leave
+the default reader unchanged.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original

@@ -55,18 +55,19 @@ def _anchor_controls(plan, sizes, graph, pool):
     return plans
 
 
-def audit(banks, *, anchor_controls=False, competition=False, neighbors=False):
+def audit(banks, *, anchor_controls=False, competition=False, neighbors=False, seed_policy=False):
+    if sum((anchor_controls, competition, neighbors, seed_policy)) > 1:
+        raise ValueError("choose one replay")
     directory, rows, positions, pointers, data, _ = _inventory(banks, "fixed")
     sizes = [p.byte_end for p in pointers]
     graph = PhraseRoute([data[p.source_id] for p in pointers])
     if competition or neighbors:
-        if anchor_controls or (competition and neighbors):
-            raise ValueError("choose one replay")
         from atlas.benchmarks.portable_competition import ceiling, compile_controls, propose
         from atlas.benchmarks.portable_neighbors import compile_neighbors, seed_bounds
         compiler = compile_neighbors if neighbors else compile_controls
         controls = compiler(graph, rows, directory, pointers)
-    if anchor_controls:
+    if anchor_controls or seed_policy:
+        from atlas.benchmarks.portable_seed_policy import policies
         blob, pin = build(graph, bank_digest=directory.bank_digest,
                           source_digests=[p.sha256 for p in pointers])
         compact = Pointers(blob, digest=pin, bank_digest=directory.bank_digest, count=len(rows))
@@ -89,7 +90,9 @@ def audit(banks, *, anchor_controls=False, competition=False, neighbors=False):
                 if len(calls) != min(128, len(rows)) or len(pool) != len(calls) or set(calls) != pool:
                     raise RuntimeError("wrong vector budget")
                 plan = follow_pair(directory, order, sizes, scores["partner_rank"])
-                if competition or neighbors:
+                if seed_policy:
+                    plans, options = policies(order, plan, sizes, compact)
+                elif competition or neighbors:
                     plans = propose(plan, sizes, controls)
                 elif anchor_controls:
                     plans = _anchor_controls(plan, sizes, graph, pool)
@@ -106,6 +109,11 @@ def audit(banks, *, anchor_controls=False, competition=False, neighbors=False):
                 result = dict(panel=panel, ordinal=ordinal, supports=len(target),
                               lead_hit=int(plan[0] in target) if plan else 0,
                               in_pool=int(target <= pool))
+                if seed_policy:
+                    result["switch"] = int(any(target.issubset(p) for p in options))
+                    for name, selected in plans.items():
+                        result[name+"_changed"] = int(set(selected) != set(plans["base"]))
+                        result[name+"_pair"] = options.index(selected)
                 if competition:
                     result["reachable"] = int(ceiling(plan, sizes, controls["raw"], plans["base"], target))
                     result["changed"] = int(plans["base"] != plans["joint"])
