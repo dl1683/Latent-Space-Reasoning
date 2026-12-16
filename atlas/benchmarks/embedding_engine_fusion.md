@@ -355,3 +355,48 @@ separately. Compare default JointReader, follow, centered dense retrieval
 and BM25 under the same fixed caps. Report calls and bytes. Keep the
 original 8B encoder and prompts fixed and report each dataset separately.
 This is a proposed evaluation. The screen did not encode the new inputs.
+
+### Four-way comparison and development rehearsal
+
+Use [joint_reader_comparison](joint_reader_comparison.py) with the
+screened additions and trusted span-pooled 8B rows. Mapping keys are
+whole-source SHA-256 hex digests and exact question strings. Use the same
+encoder and pooling as embedding_source_map.prepare. The screened additions
+have 1,733 distinct spans under the existing Atlas snapshot builder and
+125 questions. The largest support set needs four calls and the maximum
+total support size is 3,211 bytes.
+
+```python
+from atlas.benchmarks import joint_reader_screen, joint_reader_comparison
+
+_, additions, cases = joint_reader_screen.panel(wiki, mu, code_root)
+joint_reader_comparison.check_panel(additions, cases)
+bank = {**reference_by_digest, **additions}
+assert len(bank) == 8236
+results = list(joint_reader_comparison.replay(bank, document_rows, query_rows, cases))
+```
+
+For each arm sum its weak and strict hit columns against the corresponding
+weak and strict source counts. Sum full against the number of questions.
+Each plan gets a fresh OpenLedger with eight calls and 4,096 bytes. Only
+whole files passing SHA-256 verification count. BM25 uses joint_mteb_diffusion
+word tokens with k1=1.2 and b=0.75. Dense centers normalized rows and query
+on the mean document vector and renormalizes before exact cosine scoring.
+Both controls use stable digest order to break ties and skip unaffordable
+sources. Reader and follow have no external proposals. Search and index
+costs are excluded.
+
+Rehearsal only on the original 6,606 sources and 560 prose questions.
+Recompute frequencies with joint_reader_screen.overlap for each question.
+Only seven source occurrences qualify at 1% and none at 5%.
+
+| Arm | fit400 | sixth | MuSiQue | Complete /560 | Weak /7 | Calls | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BM25 | 232 | 44 | 16 | 292 | 3 | 4,413 | 1,663,423 |
+| Dense | 264 | 50 | 55 | 369 | 4 | 4,399 | 1,684,405 |
+| Reader | 312 | 66 | 53 | 431 | 4 | 4,365 | 1,654,445 |
+| Follow | 311 | 68 | 51 | 430 | 6 | 4,119 | 1,556,665 |
+
+The reader's aggregate gain over dense is confined to 2Wiki. It uses a
+heading graph as well as compressed vectors, so this comparison alone
+cannot identify the cause. The disjoint 125 questions remain unscored.
