@@ -19,7 +19,7 @@ from .engine import Atlas
 HELP = """Type a question to orient, or use /chat QUESTION (alias /c) for a local answer.
 Run `atlas index [DIR]` to build or update `.atlas` inside a folder.
 /open N prints a verified span. /follow N [QUESTION] follows that lead.
-/maintain updates the index. /clear forgets results and opened spans.
+/maintain updates the index. /clear forgets results, receipts and the read budget.
 /k N sets the pointer count. /model NAME sets the local reader.
 /help shows this list. /quit or /exit leaves the shell."""
 
@@ -233,8 +233,7 @@ class TransformersLocalChat:
             time.sleep(self.cooldown_seconds)
 
 
-def _verified_bytes(state, root, excludes, ptr):
-    sid = ptr.source_id
+def _verified_range(state, root, excludes, sid, source_version, start, end):
     if not isinstance(sid, str) or any(c in sid for c in ("\\", ":", "\x00")):
         raise ValueError("invalid source path")
     parts = sid.split("/")
@@ -243,6 +242,8 @@ def _verified_bytes(state, root, excludes, ptr):
     expected = state.source_obs.get(sid, {}).get("content_sha256")
     if not expected:
         raise ValueError("missing source digest")
+    if not isinstance(source_version, str) or source_version != expected[:16]:
+        raise ValueError("stale source version — run /maintain")
     path = root
     try:
         for part in parts:
@@ -258,10 +259,15 @@ def _verified_bytes(state, root, excludes, ptr):
         raise ValueError("cannot verify file — run /maintain") from exc
     if not isinstance(raw, bytes) or chunk.sha256_bytes(raw) != expected:
         raise ValueError("stale file — run /maintain")
-    start, end = ptr.byte_start, ptr.byte_end
     if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(raw):
         raise ValueError("invalid byte bounds")
-    span = raw[start:end]
+    return raw[start:end]
+
+
+def _verified_bytes(state, root, excludes, ptr):
+    span = _verified_range(
+        state, root, excludes, ptr.source_id, ptr.source_version, ptr.byte_start, ptr.byte_end
+    )
     if chunk.sha256_bytes(span) != ptr.sha256:
         raise ValueError("invalid span digest")
     return span
@@ -284,6 +290,7 @@ class Session:
         self.atlas = Atlas.load(args.index, encoder=self.enc)
         verify_snapshot_encoder(self.atlas.snapshot, self.enc)
         self._local_reader = None
+        self._reader = None
         self.invalid = self.pending_change = False
         self.clear()
 
@@ -293,6 +300,8 @@ class Session:
         self.last_read_receipts = []
         self.last_result = None
         self.question = ""
+        self._reader = None
+        self._read_cache = {}
 
     def corpus(self):
         if self._corpus_root is None:
@@ -306,6 +315,38 @@ class Session:
             return []
         if self.last_result is None:
             raise ValueError("orient before opening a pointer")
+        if self._reader is None:
+            self._new_reader(self.last_result)
+        texts = []
+        for pointer in pointers:
+            if self._reader is None:
+                raise ValueError("orient before opening a pointer")
+            key = self._receipt_key(pointer)
+            if key in self._read_cache:
+                texts.append(self._read_cache[key])
+                continue
+            opened = self._reader.read(pointer)
+            if opened is None:
+                texts.append(None)
+                continue
+            text = opened[1].decode("utf-8", errors="replace")
+            self._read_cache[key] = text
+            texts.append(text)
+        receipts = self._reader.core_opened
+        old_receipts = {self._receipt_key(row) for row in self.session_receipts}
+        self.last_read_receipts = [row for row in receipts if self._receipt_key(row) not in old_receipts]
+        for receipt in self.last_read_receipts:
+            self.session_receipts.append(receipt)
+        return texts
+
+    @staticmethod
+    def _receipt_key(receipt):
+        fields = ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")
+        if hasattr(receipt, "source_id"):
+            return tuple(getattr(receipt, field) for field in fields)
+        return tuple(receipt[field] for field in fields)
+
+    def _new_reader(self, result):
         state = self.atlas.head().payload
         index = Path(self.args.index).resolve()
         paths = (index, cli._default_kv_dir(index), cli._linked_kv_dir(index))
@@ -313,37 +354,15 @@ class Session:
         root = self.corpus()
 
         def fetch_range(source_id, source_version, start, end):
-            matches = [
-                pointer
-                for pointer in self.last_result.pointers
-                if pointer.source_id == source_id
-                and pointer.source_version == source_version
-                and pointer.byte_start == start
-                and pointer.byte_end == end
-            ]
-            if len(matches) != 1:
-                raise ValueError("range does not match one pointer from the active orientation")
-            return _verified_bytes(state, root, excludes, matches[0])
+            return _verified_range(state, root, excludes, source_id, source_version, start, end)
 
-        max_bytes = sum(int(pointer.byte_end) - int(pointer.byte_start) for pointer in pointers)
-        reader = CoreReadSession(
+        self._reader = CoreReadSession(
             self.atlas,
-            self.last_result,
+            result,
             fetch_range,
-            calls=len(pointers),
-            max_bytes=max_bytes,
+            calls=self.args.read_calls,
+            max_bytes=self.args.read_bytes,
         )
-        texts = []
-        for pointer in pointers:
-            opened = reader.read(pointer)
-            if opened is None:
-                raise ValueError("read budget does not cover selected pointers")
-            texts.append(opened[1].decode("utf-8", errors="replace"))
-        self.last_read_receipts = reader.core_opened
-        for receipt in self.last_read_receipts:
-            if self._receipt_index(receipt) is None:
-                self.session_receipts.append(receipt)
-        return texts
 
     def _receipt_index(self, pointer_or_receipt):
         fields = (
@@ -412,8 +431,14 @@ class Session:
         a = self.args
         extra = {} if a.fusion_mode == "rrf" else dict(
             evidence_set=True, hybrid_bm25=True, folder_diversity=True)
-        result = self.atlas.orient(q, k=a.k, n_seeds=max(8, a.k), fusion_mode=a.fusion_mode,
-                                   opened=self.session_receipts or None, follow_id=follow_id, **extra)
+        if self._reader is None:
+            result = self.atlas.orient(q, k=a.k, n_seeds=max(8, a.k), fusion_mode=a.fusion_mode,
+                                       opened=self.session_receipts or None, follow_id=follow_id, **extra)
+        else:
+            result = self._reader.orient(q, k=a.k, n_seeds=max(8, a.k), fusion_mode=a.fusion_mode,
+                                         follow_id=follow_id, **extra)
+        if self._reader is not None:
+            self.session_receipts = self._reader.core_opened
         self.question, self.last_pointers, self.last_result = q, result.pointers, result
         print(result.orientation_text)
         labels = []
@@ -425,7 +450,12 @@ class Session:
             if not labels:
                 raise ValueError("no evidence to open")
             spans = self.read(result.pointers)
-            evidence = "\n\n".join(f"{label}\n{text}" for label, text in zip(labels, spans))
+            evidence_rows = [
+                (label, span) for label, span in zip(labels, spans) if span is not None
+            ]
+            if not evidence_rows:
+                raise ValueError("no verified evidence remains within the session read budget")
+            evidence = "\n\n".join(f"{label}\n{text}" for label, text in evidence_rows)
             self.chat(q, evidence)
 
     def execute(self, line):
@@ -460,8 +490,12 @@ class Session:
             ptr = self.last_pointers[n - 1]
             text, = self.read([ptr])
             if cmd == "/open":
+                if text is None:
+                    raise ValueError("session read budget is exhausted")
                 print(text)
             else:
+                if text is None:
+                    raise ValueError("session read budget is exhausted")
                 receipt_index = self._receipt_index(ptr)
                 if receipt_index is None:
                     raise ValueError("verified pointer receipt is missing")
@@ -508,6 +542,8 @@ def main(argv=None):
     parser.add_argument("--min-free-ram-gib", type=float, default=12.0)
     parser.add_argument("--max-new-tokens", type=_positive, default=64)
     parser.add_argument("--cpu-cooldown-seconds", type=float, default=3.0)
+    parser.add_argument("--read-calls", type=_positive, default=8)
+    parser.add_argument("--read-bytes", type=_positive, default=65536)
     parser.add_argument("--chat", action="store_true")
     parser.add_argument("query", nargs="*")
     args = parser.parse_args(argv)

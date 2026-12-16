@@ -91,7 +91,7 @@ class ShellTest(unittest.TestCase):
 
     def test_repl_receipts(self):
         orient = shell.Atlas.orient
-        commands = ["orchard", "/open 2", "/open 2", "/follow 1 more fruit", "harvest", "/quit"]
+        commands = ["orchard", "/open 2", "/open 3", "/follow 1 more fruit", "harvest", "/quit"]
         with patch("builtins.input", side_effect=commands) as prompt, patch.object(
                 shell.Atlas, "orient", autospec=True, side_effect=orient) as spy:
             self.assertEqual(shell.main([]), 0)
@@ -99,13 +99,31 @@ class ShellTest(unittest.TestCase):
         self.assertEqual(self.err.getvalue(), "")
         first, follow, ordinary = spy.call_args_list
         receipts = follow.kwargs["opened"]
-        self.assertEqual(len(receipts), 2)
-        self.assertEqual(follow.kwargs["follow_id"], 1)
+        self.assertEqual(len(receipts), 3)
+        self.assertEqual(follow.kwargs["follow_id"], 2)
         self.assertEqual(follow.args[1], "more fruit")
         self.assertEqual(ordinary.kwargs["opened"], receipts)
         self.assertIsNone(ordinary.kwargs["follow_id"])
         self.assertIsNone(first.kwargs["opened"])
         self.assertIn("orchard harvest of " + receipts[0]["source_id"], self.out.getvalue())
+
+    def test_shell_reuses_one_read_budget_and_cached_bytes(self):
+        s = self.session()
+        s.args.read_calls = 1
+        s.execute("orchard")
+        first = s.last_pointers[0]
+        text, = s.read([first])
+        self.assertIsInstance(text, str)
+        self.assertEqual(s._reader.calls, 1)
+        self.assertEqual(s.read([first]), [text])
+        self.assertEqual(s._reader.calls, 1)
+
+        s.execute("/follow 1 orchard harvest")
+        self.assertEqual(s._reader.calls, 1)
+        unread = next(pointer for pointer in s.last_pointers if pointer.unit_id != first.unit_id)
+        self.assertEqual(s.read([unread]), [None])
+        self.assertEqual(s._reader.calls, 1)
+        self.assertEqual(len(s.session_receipts), 1)
 
     def test_chat(self):
         for args in (["--chat-backend", "ollama", "/chat orchard"],

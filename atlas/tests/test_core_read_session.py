@@ -92,6 +92,26 @@ class CoreReadSessionTests(unittest.TestCase):
             session.read(selected)
         self.assertEqual(session.core_opened, [])
 
+    def test_ordinary_orientation_preserves_read_budget(self):
+        query = "regional planning incident timeline"
+        initial = self.atlas.orient(query, k=4, n_seeds=8, steps=0)
+        selected = initial.pointers[0]
+        session = CoreReadSession(
+            self.atlas,
+            initial,
+            lambda source_id, source_version, start, end: (
+                self.raw if source_id == "src/a.txt" else b"unrelated notes " * 40
+            )[start:end],
+            calls=1,
+            max_bytes=1024,
+        )
+        self.assertIsNotNone(session.read(selected))
+        result = session.orient("unrelated notes", k=4, n_seeds=8, steps=0)
+        unread = next(pointer for pointer in result.pointers if pointer.unit_id != selected.unit_id)
+        self.assertIsNone(session.read(unread))
+        self.assertEqual(session.calls, 1)
+        self.assertEqual(len(session.core_opened), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

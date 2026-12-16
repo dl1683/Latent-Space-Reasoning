@@ -52,8 +52,6 @@ class CoreReadSession:
         self._read_units: set[int] = set()
 
         self._register_orientation(orientation)
-        if not self._pointers:
-            raise ValueError("orientation result contains no readable pointers")
 
     def _register_orientation(self, orientation: Any) -> None:
         """Validate a complete result before extending the session's offer set."""
@@ -146,6 +144,26 @@ class CoreReadSession:
         )
         return start, raw
 
+    def orient(
+        self,
+        query: str,
+        *,
+        follow_id: str | int | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Run another orientation on this pin and retain its offers and read budget."""
+        self._require_current()
+        if "opened" in kwargs or "follow_id" in kwargs:
+            raise ValueError("opened and follow_id are owned by this read session")
+        result = self._atlas.orient(
+            query,
+            opened=self.core_opened or None,
+            follow_id=follow_id,
+            **kwargs,
+        )
+        self._register_orientation(result)
+        return result
+
     def orient_after_read(
         self,
         query: str,
@@ -158,14 +176,5 @@ class CoreReadSession:
         if not self._opened:
             raise ValueError("no verified pointer ranges are available to follow")
         selected = len(self._opened) - 1 if follow_id is None else follow_id
-        if "opened" in kwargs or "follow_id" in kwargs:
-            raise ValueError("opened and follow_id are owned by this read session")
-        result = self._atlas.orient(
-            query,
-            opened=self.core_opened,
-            follow_id=selected,
-            **kwargs,
-        )
-        self._register_orientation(result)
-        return result
+        return self.orient(query, follow_id=selected, **kwargs)
 
