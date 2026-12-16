@@ -1,0 +1,192 @@
+{
+    "schema_version":  1,
+    "pack_id":  "airflow-loops-cross-version-dev-v1",
+    "status":  "draft_exact_writer_view_layout_source_bytes_verified",
+    "serialization":  {
+                          "encoding":  "UTF-8",
+                          "line_ending":  "LF in synthetic ASCII envelope; source body bytes preserved exactly",
+                          "prefix_template":  "[SOURCE]\\nsource_id={source_id}\\ntitle={title}\\nrelease={release}\\ncanonical_url={canonical_url}\\nbody_byte_count={body_byte_count}\\n[BODY]\\n",
+                          "suffix_template":  "\\n[/SOURCE]\\n",
+                          "source_order":  "Ascending source_id; entries are serialized in this exact map order.",
+                          "body_construction":  "For complete-file sources use exact source bytes [0, byte_count); for sliced sources use the declared exact source byte range. Do not decode and re-encode source bodies.",
+                          "body_evidence":  "Only writer_body_byte_range is citable. For body-relative [a,b), writer offsets are [prefix_byte_count+a, prefix_byte_count+b); map to parent source offsets by adding parent_source_byte_range[0].",
+                          "metadata":  "source_id is the stable corpus-manifest source label (the value used for Source.key by the harness); it is included in writer text because Atlas derives an opaque Source.source_id from key and does not tokenize key metadata separately. title, release, canonical_url, and body length are also writer context only, not citable evidence."
+                      },
+    "entries":  [
+                    {
+                        "source_id":  "airflow-3.4.0-loop-runtime",
+                        "title":  "Apache Airflow Task Loops runtime source code",
+                        "release":  "3.4.0",
+                        "canonical_url":  "https://raw.githubusercontent.com/apache/airflow/3.4.0/task-sdk/src/airflow/sdk/execution_time/loop.py",
+                        "parent_source_sha256":  "f33d940cf5075c13dc0d68ea4a2f3ec41a6a5d358504e4ea3ca5676c223a7d2c",
+                        "selected_body_sha256":  "f33d940cf5075c13dc0d68ea4a2f3ec41a6a5d358504e4ea3ca5676c223a7d2c",
+                        "parent_source_byte_range":  [
+                                                         0,
+                                                         5717
+                                                     ],
+                        "selected_body_byte_count":  5717,
+                        "writer_prefix_ascii":  "[SOURCE]\nsource_id=airflow-3.4.0-loop-runtime\ntitle=Apache Airflow Task Loops runtime source code\nrelease=3.4.0\ncanonical_url=https://raw.githubusercontent.com/apache/airflow/3.4.0/task-sdk/src/airflow/sdk/execution_time/loop.py\nbody_byte_count=5717\n[BODY]\n",
+                        "writer_prefix_byte_count":  257,
+                        "writer_body_byte_range":  [
+                                                       257,
+                                                       5974
+                                                   ],
+                        "writer_body_to_source_map":  "source_byte = 0 + (writer_byte - 257); end-exclusive; body only",
+                        "writer_suffix_ascii":  "\n[/SOURCE]\n",
+                        "writer_suffix_byte_count":  11,
+                        "writer_view_byte_count":  5985,
+                        "writer_view_sha256":  "0c7abddcc53f7d0312e6f26f45cc656de25da6087fa8bed16685ac4a8c196ef4",
+                        "evidence_policy":  "Only the writer-body interval is citable; map its body-relative spans to parent source bytes using parent_source_byte_range."
+                    },
+                    {
+                        "source_id":  "airflow-3.4.0-loop-runtime-test",
+                        "title":  "Apache Airflow Task Loops runtime tests",
+                        "release":  "3.4.0",
+                        "canonical_url":  "https://raw.githubusercontent.com/apache/airflow/3.4.0/task-sdk/tests/task_sdk/execution_time/test_loop.py",
+                        "parent_source_sha256":  "733ed0c432d74ee5830d741d3fc233a787bc9e105a0f8234a124b2d2ce75e324",
+                        "selected_body_sha256":  "733ed0c432d74ee5830d741d3fc233a787bc9e105a0f8234a124b2d2ce75e324",
+                        "parent_source_byte_range":  [
+                                                         0,
+                                                         13287
+                                                     ],
+                        "selected_body_byte_count":  13287,
+                        "writer_prefix_ascii":  "[SOURCE]\nsource_id=airflow-3.4.0-loop-runtime-test\ntitle=Apache Airflow Task Loops runtime tests\nrelease=3.4.0\ncanonical_url=https://raw.githubusercontent.com/apache/airflow/3.4.0/task-sdk/tests/task_sdk/execution_time/test_loop.py\nbody_byte_count=13287\n[BODY]\n",
+                        "writer_prefix_byte_count":  261,
+                        "writer_body_byte_range":  [
+                                                       261,
+                                                       13548
+                                                   ],
+                        "writer_body_to_source_map":  "source_byte = 0 + (writer_byte - 261); end-exclusive; body only",
+                        "writer_suffix_ascii":  "\n[/SOURCE]\n",
+                        "writer_suffix_byte_count":  11,
+                        "writer_view_byte_count":  13559,
+                        "writer_view_sha256":  "9aec7f23ab5101ecc5c0ed28dd59da3bc15d1439774dda4e37058fb80cf05545",
+                        "evidence_policy":  "Only the writer-body interval is citable; map its body-relative spans to parent source bytes using parent_source_byte_range."
+                    },
+                    {
+                        "source_id":  "airflow-3.4.0-loops-doc",
+                        "title":  "Apache Airflow Task Loops documentation",
+                        "release":  "3.4.0",
+                        "canonical_url":  "https://raw.githubusercontent.com/apache/airflow/3.4.0/airflow-core/docs/authoring-and-scheduling/loops.rst",
+                        "parent_source_sha256":  "9f52d9d64358011b52596401eeaa3deeb5b032bfb25f08037fe0cd7cba5dc97d",
+                        "selected_body_sha256":  "9f52d9d64358011b52596401eeaa3deeb5b032bfb25f08037fe0cd7cba5dc97d",
+                        "parent_source_byte_range":  [
+                                                         0,
+                                                         26970
+                                                     ],
+                        "selected_body_byte_count":  26970,
+                        "writer_prefix_ascii":  "[SOURCE]\nsource_id=airflow-3.4.0-loops-doc\ntitle=Apache Airflow Task Loops documentation\nrelease=3.4.0\ncanonical_url=https://raw.githubusercontent.com/apache/airflow/3.4.0/airflow-core/docs/authoring-and-scheduling/loops.rst\nbody_byte_count=26970\n[BODY]\n",
+                        "writer_prefix_byte_count":  254,
+                        "writer_body_byte_range":  [
+                                                       254,
+                                                       27224
+                                                   ],
+                        "writer_body_to_source_map":  "source_byte = 0 + (writer_byte - 254); end-exclusive; body only",
+                        "writer_suffix_ascii":  "\n[/SOURCE]\n",
+                        "writer_suffix_byte_count":  11,
+                        "writer_view_byte_count":  27235,
+                        "writer_view_sha256":  "eaaa60298adf458d8038e3e6c8923d6a1ede360580214b2b36458fbe506d2515",
+                        "evidence_policy":  "Only the writer-body interval is citable; map its body-relative spans to parent source bytes using parent_source_byte_range."
+                    },
+                    {
+                        "source_id":  "airflow-3.4.0-loops-mapped-doc",
+                        "title":  "Apache Airflow Loops and mapped tasks documentation",
+                        "release":  "3.4.0",
+                        "canonical_url":  "https://raw.githubusercontent.com/apache/airflow/3.4.0/airflow-core/docs/authoring-and-scheduling/loops-and-mapped-tasks.rst",
+                        "parent_source_sha256":  "9f035fe1d14699f024891aad27ddef83957356190cee4b0db9b7ade03f399d50",
+                        "selected_body_sha256":  "9f035fe1d14699f024891aad27ddef83957356190cee4b0db9b7ade03f399d50",
+                        "parent_source_byte_range":  [
+                                                         0,
+                                                         2679
+                                                     ],
+                        "selected_body_byte_count":  2679,
+                        "writer_prefix_ascii":  "[SOURCE]\nsource_id=airflow-3.4.0-loops-mapped-doc\ntitle=Apache Airflow Loops and mapped tasks documentation\nrelease=3.4.0\ncanonical_url=https://raw.githubusercontent.com/apache/airflow/3.4.0/airflow-core/docs/authoring-and-scheduling/loops-and-mapped-tasks.rst\nbody_byte_count=2679\n[BODY]\n",
+                        "writer_prefix_byte_count":  289,
+                        "writer_body_byte_range":  [
+                                                       289,
+                                                       2968
+                                                   ],
+                        "writer_body_to_source_map":  "source_byte = 0 + (writer_byte - 289); end-exclusive; body only",
+                        "writer_suffix_ascii":  "\n[/SOURCE]\n",
+                        "writer_suffix_byte_count":  11,
+                        "writer_view_byte_count":  2979,
+                        "writer_view_sha256":  "48586e82eeb3d0e343c34a1dfb37c741a5c608c6cbcb44eeba3e84e50bd48bb3",
+                        "evidence_policy":  "Only the writer-body interval is citable; map its body-relative spans to parent source bytes using parent_source_byte_range."
+                    },
+                    {
+                        "source_id":  "airflow-3.4.0-release-notes-task-loops-section",
+                        "title":  "Apache Airflow 3.4.0 Task Loops release notes section",
+                        "release":  "3.4.0",
+                        "canonical_url":  "https://raw.githubusercontent.com/apache/airflow/3.4.0/RELEASE_NOTES.rst",
+                        "parent_source_sha256":  "8ae7af1c6bc1d96e01b3f84d9796103287c9db7993f17f3a9e991ce2d9c95e8c",
+                        "selected_body_sha256":  "b035f7db9611207b42a5f3eeb486d6ba1804b94fd3c1c2f7a600ae3b7011120a",
+                        "parent_source_byte_range":  [
+                                                         1001,
+                                                         2942
+                                                     ],
+                        "selected_body_byte_count":  1941,
+                        "writer_prefix_ascii":  "[SOURCE]\nsource_id=airflow-3.4.0-release-notes-task-loops-section\ntitle=Apache Airflow 3.4.0 Task Loops release notes section\nrelease=3.4.0\ncanonical_url=https://raw.githubusercontent.com/apache/airflow/3.4.0/RELEASE_NOTES.rst\nbody_byte_count=1941\n[BODY]\n",
+                        "writer_prefix_byte_count":  255,
+                        "writer_body_byte_range":  [
+                                                       255,
+                                                       2196
+                                                   ],
+                        "writer_body_to_source_map":  "source_byte = 1001 + (writer_byte - 255); end-exclusive; body only",
+                        "writer_suffix_ascii":  "\n[/SOURCE]\n",
+                        "writer_suffix_byte_count":  11,
+                        "writer_view_byte_count":  2207,
+                        "writer_view_sha256":  "b0307aa13106c3aa219c4d9270131aa71748daaf296c30963d9dda896500abf2",
+                        "evidence_policy":  "Only the writer-body interval is citable; map its body-relative spans to parent source bytes using parent_source_byte_range."
+                    },
+                    {
+                        "source_id":  "airflow-3.4.1-loop-runtime",
+                        "title":  "Apache Airflow Task Loops runtime source code",
+                        "release":  "3.4.1",
+                        "canonical_url":  "https://raw.githubusercontent.com/apache/airflow/3.4.1/task-sdk/src/airflow/sdk/execution_time/loop.py",
+                        "parent_source_sha256":  "f33d940cf5075c13dc0d68ea4a2f3ec41a6a5d358504e4ea3ca5676c223a7d2c",
+                        "selected_body_sha256":  "f33d940cf5075c13dc0d68ea4a2f3ec41a6a5d358504e4ea3ca5676c223a7d2c",
+                        "parent_source_byte_range":  [
+                                                         0,
+                                                         5717
+                                                     ],
+                        "selected_body_byte_count":  5717,
+                        "writer_prefix_ascii":  "[SOURCE]\nsource_id=airflow-3.4.1-loop-runtime\ntitle=Apache Airflow Task Loops runtime source code\nrelease=3.4.1\ncanonical_url=https://raw.githubusercontent.com/apache/airflow/3.4.1/task-sdk/src/airflow/sdk/execution_time/loop.py\nbody_byte_count=5717\n[BODY]\n",
+                        "writer_prefix_byte_count":  257,
+                        "writer_body_byte_range":  [
+                                                       257,
+                                                       5974
+                                                   ],
+                        "writer_body_to_source_map":  "source_byte = 0 + (writer_byte - 257); end-exclusive; body only",
+                        "writer_suffix_ascii":  "\n[/SOURCE]\n",
+                        "writer_suffix_byte_count":  11,
+                        "writer_view_byte_count":  5985,
+                        "writer_view_sha256":  "17094516df75594689b28a801bb4d504c8125457c2c75352b882677e15caaf78",
+                        "evidence_policy":  "Only the writer-body interval is citable; map its body-relative spans to parent source bytes using parent_source_byte_range."
+                    },
+                    {
+                        "source_id":  "airflow-3.4.1-loops-doc",
+                        "title":  "Apache Airflow Task Loops documentation",
+                        "release":  "3.4.1",
+                        "canonical_url":  "https://raw.githubusercontent.com/apache/airflow/3.4.1/airflow-core/docs/authoring-and-scheduling/loops.rst",
+                        "parent_source_sha256":  "b085d425029b408983113250c3e2e448b398f2cd34b35285be2d37870c3ecd7f",
+                        "selected_body_sha256":  "b085d425029b408983113250c3e2e448b398f2cd34b35285be2d37870c3ecd7f",
+                        "parent_source_byte_range":  [
+                                                         0,
+                                                         26966
+                                                     ],
+                        "selected_body_byte_count":  26966,
+                        "writer_prefix_ascii":  "[SOURCE]\nsource_id=airflow-3.4.1-loops-doc\ntitle=Apache Airflow Task Loops documentation\nrelease=3.4.1\ncanonical_url=https://raw.githubusercontent.com/apache/airflow/3.4.1/airflow-core/docs/authoring-and-scheduling/loops.rst\nbody_byte_count=26966\n[BODY]\n",
+                        "writer_prefix_byte_count":  254,
+                        "writer_body_byte_range":  [
+                                                       254,
+                                                       27220
+                                                   ],
+                        "writer_body_to_source_map":  "source_byte = 0 + (writer_byte - 254); end-exclusive; body only",
+                        "writer_suffix_ascii":  "\n[/SOURCE]\n",
+                        "writer_suffix_byte_count":  11,
+                        "writer_view_byte_count":  27231,
+                        "writer_view_sha256":  "9e09ecb2db70a2518fe1cf873369f38d1e16742df78acd36c6c7a2e48ad365f7",
+                        "evidence_policy":  "Only the writer-body interval is citable; map its body-relative spans to parent source bytes using parent_source_byte_range."
+                    }
+                ]
+}

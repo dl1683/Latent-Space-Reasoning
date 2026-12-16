@@ -1,4 +1,6 @@
 # Keep ordinary source text portable. Historical hashes describe original bytes.
 * text=auto
+# The dev corpus manifest pins this map's raw bytes; keep its UTF-8/LF digest stable on every checkout.
+/atlas/benchmarks/public_joint_corpus_pack/airflow_dev/writer_view_map.json -text
 # Preserve the owner-authored README vision block byte for byte.
 /README.md -text whitespace=cr-at-eol
