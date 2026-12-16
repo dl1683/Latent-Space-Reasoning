@@ -301,3 +301,44 @@ buffers. Array views can share storage. This excludes host inputs,
 temporary workspace and the next version held during publication.
 Only the three artifacts (17,525,239 bytes after editing) travel to
 the reader. Source storage and the host manifest are separate.
+
+## Get the evidence earlier in the same plan
+
+For a harness consuming the fixed block4 route incrementally, try
+`directory.promote_second(ranking, sizes)`. This first constructs the
+ordinary plan with its heading neighbors and votes. It keeps the lead
+and moves the best remaining vector-ranked member of that plan to
+position two. All other members keep their relative order. This preserves
+the read set and total bytes for a completed plan. A prefix can cost more
+or less. Construct the full plan before consuming its prefix.
+
+Run `portable_prefix.replay(banks, code, {data[k] for k in changed})`
+with data, cases and changed from code_panel and the same mixed inputs
+as above. The [receipts](portable_prefix.csv) record the first verified
+prefix containing every required source (zero for failure), its byte cost,
+and full execution costs. Labels are used only to grade. Every arm
+gathers 128 distinct block4 vectors and executes up to eight verified
+reads within 4,096 bytes. Plain selects the initial 128. Linked uses the
+96+32 heading expansion. Dense reads in vector order subject to fit.
+
+| 560 multi-source development questions | Complete in pool | By read 2 | 3 | 4 | 8 | Within first 1,024 bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Plain, dense | 436 | 225 | 284 | 313 | 361 | 192 |
+| Linked, dense | 529 | 225 | 284 | 313 | 363 | 193 |
+| Plain, heading plan | 436 | 162 | 282 | 336 | 389 | 165 |
+| Linked, heading plan | 529 | 131 | 283 | 375 | 431 | 162 |
+| Linked, promote second | 529 | 226 | 310 | 375 | 431 | 198 |
+
+The larger evidence pool alone translated into just two additional
+complete dense plans. Heading planning used more of those candidates,
+but frequently delayed an obvious second source. Promotion gained 151
+and lost 56 against the linked plan by read two, then gained 29 and
+lost two by read three. Both spent 4,365 reads and 1,654,445 bytes in
+full. The eight-read advantage over plain dense came entirely from
+2Wiki (378 vs 308). MuSiQue tied at 53/80. On the separate 160 code
+queries all arms completed 154, counting two sanitized targets as misses.
+
+Promotion was designed after inspecting the original prefix results.
+It remains opt-in. The first complete prefix is known only to the
+evaluator. This replay cannot establish that a harness will recognize
+when to stop, save actual calls, or answer correctly.

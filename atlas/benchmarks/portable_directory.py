@@ -317,6 +317,16 @@ class Directory:
         values = np.r_[scores, score(tail)]
         return selected[np.lexsort((selected, -values))]
 
+    def promote_second(self, ranking, sizes, *, limit=8, max_bytes=4096):
+        """Open the highest-ranked remaining planned source second, preserving the read set."""
+        plan = self.plan(ranking, sizes, limit=limit, max_bytes=max_bytes)
+        if len(plan) > 2:
+            remaining = set(plan[1:])
+            second = next(int(i) for i in ranking if i in remaining)
+            plan.remove(second)
+            plan.insert(1, second)
+        return plan
+
     def plan(self, ranking, sizes, *, limit=8, max_bytes=4096, tail_policy="dense", search=()):
         """Keep the first read, lead neighbor and seed vote fixed across tail policies.
 
