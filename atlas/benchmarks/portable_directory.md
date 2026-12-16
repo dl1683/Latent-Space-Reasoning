@@ -145,6 +145,59 @@ half credit for ties). Other sources may also answer the question.
 These controls measure collection and label availability. They cannot
 establish answerability or justify a universal stopping threshold.
 
+### Choose a complementary second source
+
+For multi-source questions, try the following optional proposal before
+opening any text. Keep the fixed directory and the 128 gathered vectors.
+The query and candidate vectors are unit normalized. For lead similarity
+a, candidate similarity b, and lead-candidate cosine c, the additional
+squared query projection is (b - ca)² / (1 - c²). Choose the largest
+gain with positive coefficients for both sources, positive lead score
+and denominator above 1e-6. Fall back to rank two when none qualify.
+This is a query-time computation on independently embedded documents.
+
+```python
+from atlas.benchmarks.portable_pair_audit import orient, partner_first
+
+ranking, scores = orient(directory, query, gather)
+plan = partner_first(directory, ranking, sizes, scores["partner_rank"])
+```
+
+Verify the proposed reads against the manifest. The plan promotes the
+partner after the lead if both fit, then resumes the original plan within
+eight opens and 4,096 bytes. Dense promotes rank two the same way.
+Base uses the directory's usual link and vote policy. For matched two-read
+results, use the joint prefix only if it costs no more calls or bytes than
+the dense prefix on that question. Otherwise take the dense prefix.
+
+Run `portable_pair_audit.audit(banks)` on fit400, sixth and mu80 in that
+order. [Paired results](portable_pair_audit.csv) score all labeled sources
+within verified prefixes on the existing 6,094-source 8B development bank.
+Use missing=0 for the table. These counts include questions that require
+more than two sources and use the served-source convention.
+
+| Panel | Base 2 | Dense 2 | Joint 2 | Matched 2 | Base 4 | Joint 4 | Base 8 | Joint 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2Wiki first 400 | 97 | 169 | 224 | 184 | 277 | 308 | 316 | 326 |
+| 2Wiki next 80 | 22 | 36 | 42 | 38 | 58 | 62 | 66 | 66 |
+| MuSiQue 80 | 14 | 24 | 26 | 24 | 44 | 44 | 53 | 53 |
+| All 560 | 133 | 229 | 292 | 246 | 379 | 414 | 435 | 445 |
+
+Joint gained 82 and lost 19 versus dense at two reads, spending 494,502
+versus 480,805 bytes. Matching costs reduced this to 27 gains and 10
+losses at 440,119 bytes. On the last 160 the matched difference was
+only 6 gains and 4 losses. The eight-read improvement came entirely
+from the first 400. Keep this experimental.
+
+For missing=1, mask the least query-similar labeled row before routing.
+Use the existing graph with that position excluded from gathers and
+opens. This simulates unavailable evidence in a fixed index. Labels
+select the intervention and grade the results only. Lead cosine never
+changed. Projection gain fell on 304 questions and tied on 256.
+Across all intact versus masked pairs with half credit for ties, gain
+AUROC was .704, .697 and .571 by panel. A low score is insufficient
+grounds to stop searching. No answer generation or training was involved.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original
