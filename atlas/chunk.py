@@ -1126,6 +1126,7 @@ def subspan_texts(text: str, max_subspans: int = 4) -> list[str]:
 
 _IGNORE_DIRS = (
     ".git",
+    ".atlas",
     ".blackboard",
     ".benchmarks",
     "__pycache__",

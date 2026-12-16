@@ -1373,7 +1373,7 @@ class V3bFixPassTests(unittest.TestCase):
         with self.assertRaises(NotADirectoryError):
             scan_directory_sources(str(afile))
         root = Path(self.tmp.name) / "corpus"
-        for d in (".blackboard", ".benchmarks", ".git", "src"):
+        for d in (".atlas", ".blackboard", ".benchmarks", ".git", "src"):
             (root / d).mkdir(parents=True)
             (root / d / "f.md").write_bytes(b"hidden walrus\n")
         (root / "bin.dat").write_bytes(b"ab\x00cd")
@@ -1401,7 +1401,8 @@ class V3bFixPassTests(unittest.TestCase):
 
     def test_every_directory_entrypoint_uses_the_canonical_scanner(self) -> None:
         root = Path(self.tmp.name) / "corpus"
-        for rel, body in (("src/keep.md", b"walrus keep line\n"), (".git/hidden.md", b"walrus hidden\n"),
+        for rel, body in (("src/keep.md", b"walrus keep line\n"), (".atlas/manifest.json", b"atlas metadata"),
+                          (".git/hidden.md", b"walrus hidden\n"),
                           (".blackboard/b.md", b"walrus board\n"), ("bin.dat", b"walrus\x00bin"),
                           ("pkg/py.typed", b"")):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
