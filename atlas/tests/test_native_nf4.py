@@ -130,6 +130,54 @@ def test_never_shares_dense_bank_identity():
         _ = NativeNF4Reader.__new__(NativeNF4Reader).fingerprint
 
 
+@pytest.mark.skipif(not os.getenv("ATLAS_MUSIQUE_TRAIN"), reason="needs pinned public fit file")
+def test_crossed_fit_replay_on_real_pointers_with_controlled_values(tmp_path):
+    from atlas.benchmarks.native_nf4_fit import _bank, _capture_rank, crossed_reads, CUTOFF
+    from atlas.benchmarks.native_shared_lead import build_bank
+    from atlas.benchmarks.native_value_index import ValueIndex
+    from atlas.benchmarks.verified_opens import follow_prompt
+
+    path = Path(os.environ["ATLAS_MUSIQUE_TRAIN"])
+    data, cases = _bank(path)
+    _, _, _, pointers = build_bank(data, tmp_path)
+    keys = sorted(data)
+    traces = []
+    project = torch.nn.Identity()
+    for isolate in (False, True):
+        matrix = torch.eye(40, 1024)
+        a, b = (keys.index(case[2]) for case in cases)
+        if isolate:
+            matrix[[a, b]] = matrix[[b, a]]
+        table = ValueIndex(tuple(pointers[k] for k in keys), matrix)
+        queries = {}
+        for i, (question, lead, target, _) in enumerate(cases):
+            prompt = follow_prompt(question, data[lead])
+            values = torch.zeros(1, 8, 5, 128, dtype=torch.bfloat16)
+            values[0, 0, -2:, :40] = matrix[keys.index(target), :40]
+            values[0, 3, -1, 11] = .25
+
+            def rank(text):
+                rows = values.transpose(1, 2).reshape(1, 5, 1024)
+                project(rows[:, :3])
+                project(rows[:, 3:4])
+                project(rows[:, 4:])
+                order, scores = table.score({35: (None, values)}, 36, 5, 40)
+                return dict(pointers=order, pointer_scores=scores)
+
+            for arm in ("matched", "off", "pause", "off_pause"):
+                _capture_rank(project, rank, table, prompt, queries, (i, arm))
+                assert not project._forward_hooks
+        traces.append(dict(isolate=isolate, checkpoint=CUTOFF, table=table, queries=queries,
+                           stable="common", later=str(isolate)))
+    rows = crossed_reads(path, *traces)
+    assert len(rows) == 32
+    assert all(r["hit"] == int(r["isolated_query"] == r["isolated_table"]) for r in rows)
+    assert all(r["spent"] <= 4096 and r["hit"] == int(r["rank"] == 1) for r in rows)
+    traces[1]["queries"][0, "off"] = traces[1]["queries"][1, "off"]
+    with pytest.raises(ValueError, match="verified prompt"):
+        crossed_reads(path, *traces)
+
+
 @pytest.mark.skipif(not os.getenv("ATLAS_QWEN3_8B") or not os.getenv("ATLAS_MUSIQUE_TRAIN"),
                     reason="needs pinned tokenizer and public fit file")
 def test_ordinary_control_prompts_and_alias_grading(monkeypatch, tmp_path):

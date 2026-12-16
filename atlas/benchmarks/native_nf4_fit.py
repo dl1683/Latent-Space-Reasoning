@@ -419,12 +419,77 @@ def grade_answers(path, outputs):
     return results
 
 
-def qualify(fit, path, before, *, answer_log=None):
+def _capture_rank(project, rank, table, prompt, queries, key):
+    """Capture only the final two value rows and require exact self replay."""
+    steps = []
+
+    def observe(module, args, out):
+        if out.shape == (1, 1, 1024):
+            steps.append(out.detach().clone())
+
+    with project.register_forward_hook(observe):
+        result = rank(prompt)
+    if len(steps) != 2 or key in queries:
+        raise RuntimeError("expected two private value projections per condition")
+    values = torch.cat(steps, 1).reshape(1, 2, 8, 128).transpose(1, 2).contiguous()
+    pointers, scores = table.score({35: (None, values)}, 36, 2, len(table.pointers))
+    if pointers != result["pointers"] or scores != result["pointer_scores"]:
+        raise RuntimeError("private value replay differs from live ranking")
+    queries[key] = (sha256(prompt.encode()).hexdigest(), values)
+    return result
+
+
+def crossed_reads(path, joint, isolated):
+    """Hold the query fixed while replacing the whole pointer table, including its mean."""
+    arms = ("matched", "off", "pause", "off_pause")
+    keys = {(i, arm) for i in range(2) for arm in arms}
+    for expected, trace in enumerate((joint, isolated)):
+        if (trace["isolate"] is not bool(expected) or trace["checkpoint"] != CUTOFF
+                or trace["queries"].keys() != keys):
+            raise ValueError("incomplete or mismatched visibility trace")
+    if joint["stable"] != isolated["stable"] or joint["later"] == isolated["later"]:
+        raise ValueError("inconsistent prefill intervention")
+    data, cases = _bank(path)
+    rows = []
+    with TemporaryDirectory() as folder:
+        _, _, paths, pointers = build_bank(data, folder)
+        for source in (joint, isolated):
+            table = source["table"]
+            if (table.pointers != joint["table"].pointers or len(table.pointers) != len(data)
+                    or set(table.pointers) != set(pointers.values())):
+                raise ValueError("unaligned pointer inventory")
+            for query in (joint, isolated):
+                for i, (question, lead, target, negatives) in enumerate(cases):
+                    for arm in arms:
+                        pin, values = query["queries"][i, arm]
+                        ledger = OpenLedger(paths, 2, 4096)
+                        ranking = {}
+
+                        def follow(prompt):
+                            if sha256(prompt.encode()).hexdigest() != pin:
+                                raise ValueError("mismatched verified prompt")
+                            order, scores = table.score({35: (None, values)}, 36, 2, len(data))
+                            ranking.update(pointers=order, pointer_scores=scores)
+                            return order
+
+                        opened = read_ranked(ledger, question, lambda _: (pointers[lead],), follow=follow)
+                        if ledger.verified != 2 or len(opened) != 2:
+                            raise RuntimeError("incomplete crossed read")
+                        rows.append(dict(question=i, arm=arm, isolated_table=source["isolate"],
+                                         isolated_query=query["isolate"], spent=ledger.bytes_read,
+                                         hit=int(opened[1][0].source_id == target),
+                                         **competition(ranking, lead, target, negatives)))
+    return rows
+
+
+def qualify(fit, path, before, *, answer_log=None, readout_trace=None):
     """In-sample wiring check on the two training cases. Never select a checkpoint here."""
     from atlas.benchmarks.native_session import NativeSession
 
     data, cases = _bank(path)
     exact = isinstance(fit.reader, FitVisibilityReader)
+    if readout_trace is not None and (not exact or type(readout_trace) is not dict or readout_trace):
+        raise ValueError("readout capture requires exact prefill and a fresh private dictionary")
     if answer_log is not None and (not exact or type(answer_log) is not list or answer_log):
         raise ValueError("answer capture requires exact prefill and a fresh private list")
     if exact and getattr(fit.reader, "_restored", None) != (CUTOFF, _fit_versions(fit)):
@@ -436,7 +501,7 @@ def qualify(fit, path, before, *, answer_log=None):
             ("pause", True, True, None), ("off_pause", False, True, None)]
     if not exact:
         arms.insert(2, ("trained_off", False, False, fit.control))
-    rows, answers = [], []
+    rows, answers, queries = [], [], {}
     with TemporaryDirectory() as folder:
         atlas, directory, paths, pointers = build_bank(data, folder)
         try:
@@ -457,6 +522,11 @@ def qualify(fit, path, before, *, answer_log=None):
                                              pause=pause, trained_off=transition, details=True,
                                              step_diagnostics=True)
 
+                    if readout_trace is not None:
+                        from functools import partial
+                        table = session._worlds.head().payload.binding.value_index
+                        project = fit.reader.model.model.layers[35].self_attn.v_proj
+                        rank = partial(_capture_rank, project, rank, table, queries=queries, key=(i, arm))
                     row, views = _read_views(rank, question, pointers[lead], paths)
                     if exact and (row["memory_tokens"] != 2941 or row["writer_passes"] != 1
                                   or row["latent_steps"] != 2 or row["generated_tokens"]):
@@ -478,4 +548,6 @@ def qualify(fit, path, before, *, answer_log=None):
             session.invalidate()
     if answer_log is not None:
         answer_log.extend(answers)
+    if readout_trace is not None:
+        readout_trace.update(extra, table=table, queries=queries)
     return rows

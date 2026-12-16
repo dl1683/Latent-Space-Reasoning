@@ -420,3 +420,37 @@ order are 31, 109, 33 and 87. The longest answer path needs at most
 3,082 positions (2,941 + 109 + 32). Use `grade_answers(path, answer_log)`
 after collection. Only aggregate scores should leave the private run.
 No generated answer, quality result or model admission is implied.
+
+### Separating the passage table from the query
+
+Changing prefill visibility affects both sides of the final similarity
+score. The 40 passage vectors and their mean can change. The two query
+value rows can also change because the reader sees a different bank and,
+when enabled, different slots. A win from changing both together leaves
+the useful component ambiguous.
+
+For each separately admitted exact run, pass a fresh private dictionary
+as `readout_trace` to `qualify`. An observer on the final value projection
+captures the two private positions. Replaying them must reproduce the
+complete live ranking and scores exactly. This adds no donor forwards.
+The trace retains the centered table, mean, pointers and eight pairs of
+query rows. Keep those tensors private and discard after comparison.
+
+After releasing the readers, call `crossed_reads(path, joint, isolated)`
+with the two traces. For each question and each slot/feedback setting,
+score both queries against both tables. The table supplies its own mean
+for centering the unmodified query. Every combination uses a new ledger
+and verifies the same lead and one continuation within 4,096 bytes.
+The prompt hash must match the verified lead. Report all four cells.
+
+| Hold fixed | Vary | What the contrast tests |
+|---|---|---|
+| Final query values | Passage table and its mean | Whether contextualizing the stored index changes the selected evidence |
+| Passage table and its mean | Final query values | Whether the reader's response to context changes the selection |
+
+The two matched cells repeat existing observations. The two swaps are
+offline interventions. A change only when both sides move together
+could indicate compatibility between representations. Score verified
+hits separately from rank and margin. The controlled-value test uses
+the real 40 source files and deliberately exchanges two coordinates
+to test the four cells. It supplies no model quality estimate.
