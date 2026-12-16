@@ -6,8 +6,8 @@ explains the system from first principles: what is shipped, what has been measur
 and which research directions remain open.
 
 Status tags distinguish those claims explicitly. **[Shipped]** describes implemented behavior on branch `research-review`
-(core engine last updated in `c73aaa13`; earlier historical receipts pinned to `e4653aa9` remain explicitly labeled as
-historical). The shipped branch supports tokenizer-versioned columnar snapshots (`latent-atlas-v2`/`v3`/`v4`), dual-lane
+through `833e6a0b` (2026-12-16). Receipts pinned to `e4653aa9` are historical.
+The shipped branch supports tokenizer-versioned columnar snapshots (`latent-atlas-v2`/`v3`/`v4`), dual-lane
 literal-preserving tokenization (v2/v3), redacted line provenance (`line_hash_version = 2`), optional `FORMAT_V4` INT8 dense
 storage with an embedded ONNX residual CPU kernel, and content-addressed unit-vector reuse in `maintain()` (with an open
 ambient-precision guard caveat). **[Proposed]** / **[In-Flight]** describe unshipped proposals absent from the active
@@ -171,11 +171,18 @@ boundary that clears a minimum length, using a cascade that checks:
 5. Best-effort backup to a UTF-8 boundary (not an absolute guarantee; edge cases near `min_end` can still split a
    multibyte UTF-8 sequence)
 
-The FNV anchor tier makes boundaries **content-defined**, so an edit to a file rechunks that file; on the fixed CPU FP32
-encoder recipe (`c73aaa13`), `maintain()` reuses stored vectors for unchanged units by content address and re-encodes only
+The FNV anchor tier makes boundaries **content-defined**, so an edit to a file rechunks that file. On eligible CPU
+recipes, `maintain()` reuses stored vectors for unchanged units by content address and re-encodes only
 new or modified units (other recipes re-encode changed files in full). Every unit carries its span `sha256` (`sha256_bytes(span)`)
 and a source version derived from the first 16 hex characters of the file SHA-256; the full file digest is recorded in
 the source census. `subspan_texts` gives the encoder up to four subviews of a long unit.
+
+**Singleton ONNX reuse [Shipped]** (`a707b3c3`, `affdd8db`, `1ff6881d`). Dynamic INT8 scales can depend on batch neighbors.
+Alongside fixed CPU FP32 reuse (`c73aaa13`), `singleton_bs1` binds keys to the ONNX artifact and requires a deterministic
+batch-one probe. Changing batch settings during maintenance invalidates the transaction. Chunk settings persist across runs.
+`python -m atlas.cli maintain` with `--onnx-model` and `--fast-cpu` fixes the maximum at 1024 B, one subspan, FP32 storage,
+no moments and batch size one. Missing models and incompatible indexes fail before scanning. Omit the preset to preserve
+older segmentation or rebuild to adopt it.
 
 **Handle-bound custody.** Files are opened through `_open_handle_bound` (`O_NOFOLLOW`/`O_CLOEXEC`). Windows
 reparse-point-aware opening flags are scoped to directory validation. The kernel's final path for the open handle is
@@ -219,7 +226,7 @@ $$N' = N - |\mathcal{R}|, \qquad S_1' = S_1 - \sum_{i \in \mathcal{R}} x_i, \qqu
 Withdrawal also removes the unit from optional frozen-epoch moments. Serving `z_epoch` vectors do **not** re-center on
 every withdrawal: survivors are re-centered from stored `raw_x` only on epoch rotation, which `maintain --sync` can
 trigger. Surviving unchanged documents are not re-encoded during rotation; changed files are rechunked, with unchanged units reused
-by content address on the fixed CPU FP32 recipe (`c73aaa13`) and new or modified units encoded. Exact subtraction is scoped to $N$, $S_1$, and those optional moments. It does not imply immediate
+by content address on eligible CPU recipes and new or modified units encoded. Exact subtraction is scoped to $N$, $S_1$, and those optional moments. It does not imply immediate
 re-centering, lexical-lane erasure, or physical erasure of array rows.
 
 ### 3.3 On-disk columnar layout (`latent-atlas-v2` / `v3` / `v4`)
@@ -243,7 +250,7 @@ the entire snapshot out of the Python heap.
 | `tok_off`, `tok_tid` | CSR token-id postings per unit for the lexical lane; IDs, not text |
 | `sig_off`, `sig_tid`, `sig_w` | CSR rare-term signatures and weights per unit for 2-hop transport |
 | `line_hash_off`, `line_hashes` | Active-only redacted line hashes (`_redacted_line_hashes`, `line_hash_version = 2`); withheld secret-path units store no line digests |
-| `reuse_keys` (optional) | Content-addressable unit-vector reuse keys (`c73aaa13`) for skipping re-encoding of unchanged units on the fixed CPU FP32 recipe |
+| `reuse_keys` (optional) | Content-addressable unit-vector reuse keys for eligible CPU FP32 and singleton ONNX encoders |
 | Vocabulary and source/version tables | Cleartext vocabulary and relative source names with source-version metadata |
 
 The manifest records:
@@ -282,14 +289,19 @@ new one. Accepted serving on the refreshed generation therefore stops returning 
   saw **`0.0` ULP** parity against the uncached path, with `-5.4%` p50 / `-12.1%` p95 latency. That FP32 dense-cache
   receipt applies only to its measured path, not every BLAS, device, snapshot format or dense-storage mode.
 
-### 4.3 `tail_lift` hybrid fusion
+### 4.3 Hybrid fusion
 
-Relevant candidate-pool paths use `pool = max(4k, 40)`; this is not a universal pool size for every query path. Two
-fusion modes exist: `fusion_mode="rrf"` (the code default, reciprocal-rank fusion) and `fusion_mode="tail_lift"`
-(used in the document-oriented MCP preset in `README.md`; on code panels default routing outperformed that preset — see
-[`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md)).
+`rrf` remains the default. The two opt-in evidence-set modes use different signals.
 
-**Positive dense tail.** Compute the mean $\bar d$ and standard deviation $\sigma_d$ over **all active rows**, before
+**Bounded reciprocal ranks [Shipped]** (`cec60550`, `833e6a0b`). `bounded_rrf` groups identical SHA-256 spans before
+ranking. Dense and positive lexical ranks each vote `4.5/(8+r)` for one-based rank `r`. Body and path use ordinary
+RSJ IDF with zero coordination bonus. The original query chooses the dense representative across facets.
+Optional folder diversity reserves trailing slots for qualified unseen folders. If `max_per_source` leaves vacancies,
+backfill relaxes that cap while retaining SHA uniqueness. Follow votes can change order but cannot establish sufficiency.
+A missing best SHA group for a requested facet triggers `UNCOVERED_FACET`.
+
+**Positive dense tail (`tail_lift`).** Relevant candidate pools use `max(4k, 40)`.
+Compute the mean $\bar d$ and standard deviation $\sigma_d$ over **all active rows**, before
 safe-candidate filtering:
 
 $$z_{\text{dense},i} = \max\!\left(0,\ \frac{d_i - \bar d}{\max(\sigma_d,\ 10^{-6})}\right).$$
@@ -382,6 +394,26 @@ A proposed wire revision would attack repetition rather than information content
 `epoch_id`/`data_version` to result scope and moving compact per-pointer metadata out of band. This wire compaction is
 a **proposal**, not a measured saving or an adopted token budget. Any net token benefit requires end-to-end validation.
 
+### 4.7 Verified impact orientation [Shipped]
+
+After a read or edit, default and lean MCP accept `opened` and `follow_id`. The `atlas.cli orient` equivalents are
+`--opened-json` and `--follow-id` (`833e6a0b`). Each receipt binds `source_id`, `byte_start`, `byte_end`, `sha256`,
+`epoch_id` and `data_version` to the pinned snapshot. Only the host can attest that it read those bytes.
+
+- Match one indexed chunk or the complete source against its census digest. Supplying `chunk_sha256s` selects
+  **only** manifest verification. Ordered chunks must exactly tile the span at one version. For multiple chunks,
+  `sha256` hashes their NUL-separated ASCII hex digests. A mismatch fails without fallback.
+- Select one verified lead with `follow_id`. Rank its seeds against the query before suppressing opened spans.
+  Memoize witness checks, restrict follow contributions to other files after SHA grouping, then refill the result.
+
+### 4.8 Wave-1C edit impact [Shipped]
+
+[`atlas/wave1c.py`](atlas/wave1c.py) validates `sutra_lsr.source_delta_record.v1` locally with zero imports from the producer.
+An independent binding pins the edit to the snapshot. Arm-4 strips exact triggers before query or feature construction
+and forbids receipt, follow and provenance seeds. `build_delta_impact_query` keeps identifiers and numeric document IDs,
+avoids accidental facet splits and limits old prose to reduce false invalidation of historical references.
+`orient_wave1c_with_provenance` returns orientation and observed provenance separately for union in Arms 2 and 5.
+
 ## 5. Continuous Maintenance and Hard Custody (`maintain --sync`) **[Shipped]**
 
 ### 5.1 Generation-pinned attempts and final-CAS failure
@@ -398,7 +430,7 @@ overwrite a generation it did not see.
   resident copy). If the digest matches, the file is skipped (`scan.unchanged`) without being held in memory.
 - **Same-handle rewind.** When content has changed, the same verified handle is rewound and reread for chunking, then
   reverified. A path swap between hashing and reading cannot substitute another file. Changed files are rechunked, reusing
-  stored vectors for unchanged units by content address on the fixed CPU FP32 recipe (`c73aaa13`) and re-encoding only new
+  stored vectors for unchanged units by content address on eligible CPU recipes and re-encoding only new
   or modified units.
 - **Transient read errors are shielded on inferred `--sync` withdrawals.** A scan error shields regular sources at or
   under the error path from inferred withdrawal during a sync pass; previously indexed Atlas/KV artifacts in protected
@@ -522,6 +554,15 @@ The CLI default remains `--encoder hash`, a lexical and morphological fallback r
 `--encoder auto` uses a cached semantic backend when available and otherwise falls back to hashing. The historical
 `0.9389` offline-gate figure came from a different lexical path and must not be pooled with this comparison.
 
+### 6.5 Portable 8B reader [Benchmark-Proven, Candidate for Core Graduation]
+
+Under [`atlas/benchmarks/`](atlas/benchmarks/), `portable_directory.py` extends a fixed directory without refitting.
+`portable_residual.py` serves `block4` rows and updates them with `Refinement.revise`. `portable_phrase_revision.py`
+refreshes affected links, including surviving sources whose phrases cross a frequency cutoff. See the
+[revision replay](atlas/benchmarks/portable_subspace.md). `portable_read_session.py` resumes verified ranges under
+host budgets. In [selection replay](atlas/benchmarks/embedding_engine_fusion.md), `embedding_engine_selection.py`
+uses `replan` (Strict) to reorder a fixed pool within each baseline plan's calls and bytes. Live utility remains open.
+
 ## 7. Honest Failure Analysis, Active Upgrades, and the Long-Term Path
 
 ### 7.1 Why historical live answer quality lagged **[Diagnosis of shipped behavior]**
@@ -626,6 +667,7 @@ Recommended serving flags and per-harness MCP configuration are in [`README.md`]
 | `atlas/snapshot.py` | Columnar `latent-atlas-v2`/`v3`/`v4` layout, manifest, `reuse_keys`, additive moments, census, retirement ledger, writer lock, grace pruning |
 | `atlas/engine.py` | Generation pinning, fusion, evidence-set selection, residual and 2-hop probing, `hot_bands`, result schema |
 | `atlas/moments.py` | Epoch-pinned additive kernel routing moments |
+| `atlas/wave1c.py` | Source-delta validation, isolated edit queries and provenance separation |
 | `atlas/transport.py` | Bounded sparse 2-hop transport operator |
 | `atlas/custody.py` | Custody invariants shared across build, maintain, and serve |
 | `atlas/mcp_orient.py` | MCP server, warm TCP daemon, stdlib proxy, lean wire format, run receipts |
