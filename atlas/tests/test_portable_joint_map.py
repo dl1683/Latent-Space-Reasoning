@@ -67,3 +67,22 @@ def test_fast_reader_preserves_close_scores_ties_and_budget_order():
         for budget in (None, 0, 1, 3, 7):
             assert slow.plan(**request, max_bytes=budget) == fast.plan(**request, max_bytes=budget)
     assert [c["id"] for c in fast.plan(vector=v, max_bytes=4)["candidates"]] == ["c", "d", "b"]
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_continuation_excludes_only_matching_receipts_before_budget(fast):
+    bank = Sources.bind(("lead", "next", "photo"), (("abc", None), ("def", None), ("title", b"ghi")))
+    x, y = torch.eye(2, 4096)
+    index = SourceMap.build(bank, torch.stack([x, x+y, y]))
+    blob, digest = portable.export(index, runtime="test", view="test")
+    reader = portable.Reader(blob, digest=digest, runtime="test", fast=fast)
+    vector = x.tolist()
+    lead, second, photo = reader.plan(vector=vector)["candidates"]
+    assert reader.plan(vector=vector, opened=[lead], max_bytes=3, limit=1)["candidates"] == [second]
+    assert reader.plan(anchor="lead", opened=[second], max_bytes=3)["candidates"] == [photo]
+    assert reader.plan(vector=vector, opened=[lead, second, photo])["planned_bytes"] == 0
+    for invalid in (None, "lead", [None], [{}], [dict(lead, id="missing")],
+                    [dict(lead, bytes=True)], [dict(lead, bytes=2)], [dict(lead, sha256=second["sha256"])]):
+        with pytest.raises(ValueError):
+            reader.plan(vector=vector, opened=invalid)
+    assert reader.plan(vector=vector, limit=1)["candidates"] == [lead]

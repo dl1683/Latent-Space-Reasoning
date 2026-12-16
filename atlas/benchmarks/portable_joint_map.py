@@ -83,12 +83,31 @@ class Reader:
             yield from sorted(group, key=lambda p: (-p[0], p[1]))
             start = stop
 
-    def plan(self, *, vector=None, anchor=None, limit=8, kind="all", max_bytes=None):
-        """Rank a vector or explore neighbors of an existing source, excluding itself."""
+    def plan(self, *, vector=None, anchor=None, limit=8, kind="all", max_bytes=None, opened=()):
+        """Plan against the remaining budget, excluding prior whole-source reads.
+
+        The harness verifies actual opens and supplies id, bytes and sha256
+        for each. A matching receipt identifies a source in this map but does
+        not prove the caller opened it. Requests are independent.
+        """
         if ((anchor is None) == (vector is None) or type(limit) is not int or limit < 1
                 or kind not in ("all", "image", "nonimage")
                 or (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0))):
             raise ValueError("expected one query and valid limits")
+        if not isinstance(opened, (list, tuple)):
+            raise ValueError("expected a sequence of prior reads")
+        skip = set()
+        for receipt in opened:
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("id"), str):
+                raise ValueError("invalid prior read")
+            key = receipt["id"]
+            if key not in self.positions:
+                raise ValueError("unknown prior source")
+            record = self.records[self.positions[key]]
+            if (type(receipt.get("bytes")) is not int or receipt["bytes"] != record["size"]
+                    or receipt.get("sha256") != record["digest"]):
+                raise ValueError("prior read does not match this snapshot")
+            skip.add(key)
         if anchor is not None:
             if not isinstance(anchor, str) or anchor not in self.positions:
                 raise ValueError("unknown anchor")
@@ -101,7 +120,8 @@ class Reader:
             raise ValueError("invalid query norm")
         query = tuple(x/norm for x in vector)
         indices = [i for i, r in enumerate(self.records)
-                   if r["id"] != anchor and (kind == "all" or r["image"] == (kind == "image"))
+                   if r["id"] != anchor and r["id"] not in skip
+                   and (kind == "all" or r["image"] == (kind == "image"))
                    and (max_bytes is None or r["size"] <= max_bytes)]
         selected, used = [], 0
         if not indices:

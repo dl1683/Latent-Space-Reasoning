@@ -174,3 +174,66 @@ the reader after both passes. Cache usage was 435,879,936 bytes with
 field exactly. End-to-end time was 996 s, peak RSS 10,464,247,808 bytes.
 The cutoff artifact SHA-256 was
 `eff62513fe02e05d2ffaaf9c3df04a58047e8e3bade5a2859e966bf73340190b`.
+
+## Text re-encoding control and blind harness replay
+
+On the same two exploratory fit questions, a frozen independent text
+encoder found the correct first passage for both without any supplied
+lead. After reading it, re-encoding the question with that passage found
+both remaining targets. Reusing the question vector missed both. This
+establishes a useful control on these two examples. It cannot establish
+transfer, answer accuracy or a benefit from learned corpus memory.
+
+| Question | First rank of lead | Remaining rank, question | Remaining rank, refined | Refined margin | Total verified bytes, static / refined |
+|---|---:|---:|---:|---:|---:|
+| 0 | 1 | 4 | 1 | +0.06139 | 590 / 1,172 |
+| 1 | 1 | 3 | 1 | +0.05537 | 384 / 457 |
+
+Both refined rankings placed the already opened source above the target
+before exclusion. Each second request now passes the verified receipt
+in `opened`. The portable reader checks ID, size and digest against the
+map before spending the remaining budget. The harness owns real I/O and
+verification. A matching request alone cannot prove a read took place.
+
+Use [native_text_control.py](native_text_control.py) on the same local
+MuSiQue file. The CPU run loaded only the language trunk from
+Qwen3-VL-Embedding-8B revision `2c4565515e0f265c6511776e7193b22c0968ddc7`
+using double NF4, BF16 SDPA, left padding, checked untruncated chat frames
+and normalized terminal vectors. The three instructions follow
+embedding_2wiki. The initial evaluation used 40 documents, two questions
+and two verified follow-ups, taking 427.1 s including load and peaking
+at 7,131,095,040 bytes. The blind replay reused those exact embeddings
+by input text and role. No follow-up was used before the first open.
+The 663,191-byte private map contained no passage text. Both Python and
+NumPy readers agreed on the next choices. The blind replay used the
+dependency-free JSON-lines subprocess with Python -I -S.
+
+```python
+from atlas.benchmarks.native_text_control import text_encoder, export_text_map, read_two
+from atlas.benchmarks.portable_joint_map import Reader
+from atlas.benchmarks.verified_opens import OpenLedger
+
+encode = text_encoder(snapshot, admit_batch)  # receives batch size and padded width
+blob, digest = export_text_map(data, encode, runtime=runtime)
+reader = Reader(blob, digest=digest, runtime=runtime)
+opened = read_two(reader.plan, question, encode, OpenLedger(paths, 2, 4096))
+```
+
+Here data maps source IDs to UTF-8 bytes and paths maps the same IDs
+to local files. Bind runtime to the encoder revision, prompts and compute
+recipe. Pass refine=False for the static control. For an external harness
+send vector, opened, limit, kind and remaining max_bytes as one JSON line
+per call. Each prior receipt includes id, bytes and sha256.
+
+### Audit of the recurrent reader's misses
+
+For [the review request](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7754546234)
+audit_matched reconstructs the four top choices from the frozen public
+inventory. Subtracting the lead size from the pooled two-open receipt
+left exactly one possible passage each time. Reject ambiguity. On the
+Ankara question, the prior matched model selected a Missouri district
+(603 bytes) and the cutoff model a South Carolina election (558 bytes).
+Both were unjudged and neither supports the question. On question 1 the
+choices were United States Congress (641 bytes) and the Missouri district,
+both judged distractors. This audit says nothing about the unrecorded
+identities of lower-ranked unjudged passages.
