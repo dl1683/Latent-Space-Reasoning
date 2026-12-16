@@ -3447,17 +3447,24 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
                 self.assertEqual({n: safe[n] for n, _ in extra}, {n: n != secret for n, _ in extra})
                 yield style, desc["description"]
 
+        for style, desc in listed([]):  # raw-only: no derived wording at all
+            with self.subTest(raw_only=style):
+                self.assertIn("2 files", desc)
+                self.assertIn("exact line/byte spans", desc)
+                for absent in ("PDF/DOCX", "locator", "0-indexed", "add 1 for 1-indexed PDF page tools"):
+                    self.assertNotIn(absent, desc)
         for style, desc in listed([(secret, docx("Confidential revenue paragraph for the vault."))]):
             with self.subTest(private=style):
                 self.assertIn("2 files", desc)  # the private container is withheld from custody counts too
                 self.assertIn("exact line/byte spans", desc)
-                for leak in ("PDF/DOCX", "locator", "UTF-8", "raw files", "sk-live", "vault", "private_"):
+                for leak in ("PDF/DOCX", "locator", "UTF-8", "raw files", "0-indexed",
+                             "add 1 for 1-indexed PDF page tools", "sk-live", "vault", "private_"):
                     self.assertNotIn(leak, desc)
         for style, desc in listed([("reports/memo.docx", docx("Public revenue paragraph in the memo."))]):
             with self.subTest(public=style):
                 self.assertIn("3 files", desc)
-                self.assertIn("exact line/byte spans for raw files, page/paragraph locators with UTF-8 spans for "
-                              "PDF/DOCX", desc)
+                self.assertIn("exact line/byte spans for raw files, 0-indexed page/paragraph locators (add 1 for "
+                              "1-indexed PDF page tools) with UTF-8 spans for PDF/DOCX", desc)
                 self.assertIn("one compact call returns ranked candidate files and spans.", desc)
                 self.assertNotIn("pinpoints", desc)
                 self.assertEqual("Hot bands, indexed line extents and edited_lines apply to raw files only." in desc,

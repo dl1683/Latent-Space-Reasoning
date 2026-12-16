@@ -1421,8 +1421,8 @@ class OrientServer:
                         # Only PUBLIC derived containers may shape the text (a private one never leaks its kind).
                         if any(safe and (head_state.source_obs.get(name) or {}).get("kind") == "derived"
                                for name, safe in zip(head_state._src_names, head_state._src_safe_mask)):
-                            spans = ("exact line/byte spans for raw files, page/paragraph locators with "
-                                     "UTF-8 spans for PDF/DOCX")
+                            spans = ("exact line/byte spans for raw files, 0-indexed page/paragraph locators "
+                                     "(add 1 for 1-indexed PDF page tools) with UTF-8 spans for PDF/DOCX")
                             if self.output_style != "pointers_only":
                                 line_note = " Hot bands, indexed line extents and edited_lines apply to raw files only."
                     if self.output_style == "pointers_only":
