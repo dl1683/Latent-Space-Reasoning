@@ -117,6 +117,7 @@ DESCRIPTION = (
     "with offset=max(1, line_start-10) and limit=line_end-line_start+60 (one read per pointer; extend "
     "once if a table, list, or clause continues); otherwise use the byte span with a byte-aware tool. "
     "A pointer with a locator (pdf:page=N / docx:para=N) names extracted document text, not raw bytes: "
+    "pdf:page=N is zero-based (pdf:page=0 is the first page); add 1 when selecting it in a 1-based PDF viewer. "
     "read that page or paragraph with a PDF/DOCX-aware tool (utf8_start/utf8_end index its extracted UTF-8 text). "
     "Preserve pointer order and roles, call atlas_orient again with new terms from "
     "opened files, and reserve Grep for facets not covered by the returned pointers and notes."
