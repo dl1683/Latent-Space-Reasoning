@@ -92,8 +92,10 @@ def score_menu(menu, table, values):
     return scores
 
 
-def audit(banks, *, packets=False):
+def audit(banks, *, packets=False, schedules=False, residual=False):
     """Offline inventory and ceiling check only. No native model or scoring."""
+    if sum((packets, schedules, residual)) > 1:
+        raise ValueError("choose a single diagnostic")
     from atlas.benchmarks.embedding_phrase_route import PhraseRoute
     from atlas.benchmarks.portable_corpus_basis import follow_pair
     from atlas.benchmarks.portable_directory_replay import _inventory
@@ -118,8 +120,17 @@ def audit(banks, *, packets=False):
                         or sum(sizes[i] for i in p) > budget):
                     raise ValueError("illegal menu plan")
             target = {int(positions[offset+i]) for i in gold}
-            if packets:
-                from atlas.benchmarks.native_plan_packet import measure
+            if residual:
+                from atlas.benchmarks.native_plan_residual import measure
+                metrics = measure(menu, plan, sizes, table, target, rows=rows, order=order,
+                                  query=query, data=data, pin=directory.bank_digest)
+                yield dict(panel=panel, ordinal=ordinal, **metrics)
+                continue
+            if packets or schedules:
+                if schedules:
+                    from atlas.benchmarks.native_plan_schedule import measure
+                else:
+                    from atlas.benchmarks.native_plan_packet import measure
                 yield dict(panel=panel, ordinal=ordinal, **measure(menu, plan, sizes, table, target))
                 continue
             yield dict(panel=panel, ordinal=ordinal, plans=len(menu.plans), pairs=len(compact.plans),
