@@ -55,7 +55,7 @@ def expand(order, links):
     return list(dict.fromkeys(order[:4]+sorted(votes, key=votes.get, reverse=True)[:2]+order[4:]))
 
 
-def replay(banks, questions, changed_bodies):
+def replay(banks, questions, changed_bodies, *, matched=False):
     if any(not isinstance(b, bytes) for b in changed_bodies):
         raise ValueError("expected changed code bytes")
     docs, queries = {}, {}
@@ -81,6 +81,9 @@ def replay(banks, questions, changed_bodies):
     if len(pointers) != len(data) or any(p.byte_start or p.sha256 != p.source_id for p in pointers):
         raise ValueError("expected whole-source pointers")
     links = compile_mentions(pointers, data)
+    if matched:
+        from atlas.benchmarks.embedding_engine_matched import comparison
+        compare = comparison(pointers, data, docs, links)
     with TemporaryDirectory() as tmp:
         paths = {k: Path(tmp)/str(i) for i, k in enumerate(data)}
         for k, raw in data.items():
@@ -90,16 +93,22 @@ def replay(banks, questions, changed_bodies):
                 target = {positions[sha256(sources[i]).hexdigest()] for i in gold}
                 altered = panel == "cosqa" and any(sources[i] in changed_bodies for i in gold)
                 row = dict(panel=panel, ordinal=j, changed_target=int(altered))
+                orders = {}
                 for mode in ("rrf", "bounded_rrf"):
                     result = engine.orient(q.strip(), k=16, evidence_set=True, hybrid_bm25=True,
                                            subqueries=[q.strip()], fusion_mode=mode, diversify_cad21=False)
                     order = [positions[p.source_id] for p in result.pointers]
                     if len(order) != 16 or len(set(order)) != 16:
                         raise RuntimeError("unexpected proposal count")
+                    orders[mode] = order
+                    if matched:
+                        continue
                     calls, cost = 8, 4096
                     for arm, plan in ((mode, order), (mode+"_links", expand(order, links))):
                         reads, calls, cost = _read(plan, pointers, paths, calls, cost)
                         row[arm+"_pool"] = int(not altered and target.issubset(plan))
                         row[arm+"_full"] = int(not altered and target.issubset(reads))
                         row[arm+"_calls"], row[arm+"_bytes"] = calls, cost
+                if matched:
+                    row.update(compare(queries[q.strip()], orders, paths, target, altered))
                 yield row

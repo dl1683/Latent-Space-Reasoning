@@ -52,3 +52,41 @@ zero on code. The engine comparison illustrates different failure modes
 for candidate selection and ordering. Heading links are explicit corpus
 structure. Their success here cannot establish native attention gains,
 answer quality or transfer to unanchored repository questions.
+
+## Match every method to the original rrf spend
+
+Pass `matched=True` to the same replay. Each arm gets a fresh ledger
+capped at the calls and bytes actually spent by rrf on that question.
+The [comparison](embedding_engine_matched.py) preserves the two engine
+rankings and the heading expansion above. Reorder uses Directory.plan
+on just the 16 bounded proposals. Index uses the fixed sign directory
+and block4 store on the same frozen document rows. Hybrid interleaves
+the 16 bounded positions with the index proposals before linked
+refinement. Index and hybrid each fetch 128 distinct compressed rows,
+then use Directory.plan. The hybrid additionally runs the engine.
+These are source-read comparisons. Vector traffic, CPU time and index
+sizes differ. A deployment would supply its own read caps.
+
+| [Matched replay](embedding_engine_matched.csv) | Complete pool | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Verified /720 | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| rrf | 501 | 227 | 28 | 104 | 359 | 5,739 | 1,643,710 |
+| rrf with links | 564 | 257 | 32 | 104 | 393 | 5,652 | 1,621,440 |
+| Bounded | 560 | 280 | 39 | 148 | 467 | 5,268 | 1,551,025 |
+| Bounded with links | 657 | 334 | 44 | 148 | 526 | 5,231 | 1,557,023 |
+| Reorder | 560 | 287 | 42 | 148 | 477 | 5,170 | 1,558,547 |
+| Index | 684 | 323 | 47 | 153 | 523 | 4,936 | 1,571,362 |
+| Hybrid | 690 | 325 | 47 | 154 | 526 | 4,948 | 1,571,562 |
+
+Relative to rrf, bounded gained 127 and lost 19. The net gain shrank
+from 132 to 108 at matched caps. Adding heading links to bounded gained
+62 and lost three. Fifty of those 62 gains needed a source outside the
+bounded top 16. Adding engine proposals to the index gained five and
+lost two against the index alone.
+
+Hybrid and bounded with links tied in aggregate. Each won 53 cases
+against the other. On all 53 hybrid losses its pool already contained
+all labeled evidence. On 51 of the 53 losses by bounded with links its
+pool was also complete. These 104 cases had a feasible set under the
+common caps because the other method actually opened it. The union
+of 579 successes uses hindsight. It is an opportunity for testing
+selection policies on fixed candidates, not an executable result.
