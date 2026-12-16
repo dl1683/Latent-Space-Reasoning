@@ -1,4 +1,7 @@
 from hashlib import sha256
+import json
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -55,3 +58,77 @@ def test_small_identical_bank_stable_ties_and_budget_skips():
     assert index.plan(ranked, [6, 2, 8, 3], max_bytes=5) == [1, 3]
     with pytest.raises(ValueError):
         index.order(np.zeros(4096))
+
+
+def test_tail_policies_preserve_pool_and_spend():
+    rows = np.eye(10, 4096, dtype=np.float32)
+    graph = csr_matrix(([1, 1, 1], ([0, 1, 6], [6, 7, 8])), shape=(10, 10))
+    blob, digest = build(rows, graph, bank_digest="b"*64)
+    directory = Directory(blob, digest=digest, bank_digest="b"*64)
+    pool = np.arange(9)
+    sizes = [2]*10
+    args = dict(limit=4, max_bytes=8)
+    assert directory.plan(pool, sizes, **args) == [0, 6, 7, 1]
+    assert directory.plan(pool, sizes, tail_policy="paired", **args) == [0, 6, 7, 8]
+    assert directory.plan(pool, sizes, tail_policy="fusion", search=[9, 5, 5], **args) == [0, 6, 7, 5]
+    sizes[8] = 3
+    assert directory.plan(pool, sizes, tail_policy="paired", **args) == [0, 6, 7, 1]
+    with pytest.raises(ValueError, match="tail policy"):
+        directory.plan(pool, sizes, tail_policy="other")
+
+
+@pytest.mark.parametrize("codec", ["float32", "block4", "corpus4"])
+def test_orientation_excludes_receipts_before_gather(codec):
+    from atlas.benchmarks.portable_remaining import Reader, export
+
+    rows = np.eye(6, 4096, dtype=np.float32)
+    graph = csr_matrix((6, 6))
+    bank, pin = export(list("abcdef"), [b"body"]*6, rows, graph, runtime="test", codec=codec)
+    reader = Reader(bank, digest=pin, runtime="test")
+    blob, digest = build(rows, graph, bank_digest=pin)
+    index = Directory(blob, digest=digest, bank_digest=pin)
+    request = dict(vector=rows[0], search=["a", "b"], max_bytes=8)
+    first = reader.orient(index, **request)
+    assert [r["id"] for r in first] == ["a", "b"]
+    seen = []
+    gather = reader.gather
+
+    def watch(ids):
+        seen.extend(ids)
+        return gather(ids)
+
+    reader.gather = watch
+    more = reader.orient(index, opened=first, **request)
+    assert sorted(seen) == [2, 3, 4, 5]
+    assert [r["id"] for r in more] == ["c", "d"]
+    last = reader.orient(index, opened=first + more, **request)
+    assert reader.orient(index, opened=first + more + last, **request) == []
+    with pytest.raises(ValueError, match="stale"):
+        reader.orient(index, opened=[dict(first[0], sha256="bad")], **request)
+    with pytest.raises(ValueError, match="unknown source"):
+        reader.orient(index, vector=rows[0], search=["absent"])
+    other, other_digest = build(rows, graph, bank_digest="a"*64)
+    with pytest.raises(ValueError, match="mismatch"):
+        reader.orient(Directory(other, digest=other_digest, bank_digest="a"*64), **request)
+
+
+def test_isolated_directory_cli(tmp_path):
+    from atlas.benchmarks import portable_remaining as portable
+
+    rows = np.eye(3, 4096, dtype=np.float32)
+    graph = csr_matrix((3, 3))
+    bank, pin = portable.export(["a", "b", "c"], [b"a", b"b", b"c"], rows, graph, runtime="r")
+    blob, digest = build(rows, graph, bank_digest=pin)
+    bank_file, directory_file = tmp_path / "bank", tmp_path / "directory"
+    bank_file.write_bytes(bank)
+    directory_file.write_bytes(blob)
+    receipt = dict(id="a", bytes=1, sha256=sha256(b"a").hexdigest())
+    req = dict(vector=rows[0].tolist(), search=["a"], limit=1)
+    requests = [req, dict(req, opened=[dict(receipt, bytes=2)]), dict(req, opened=[receipt])]
+    proc = subprocess.run([sys.executable, "-I", portable.__file__, str(bank_file),
+                           "--runtime", "r", "--digest", pin, "--directory", str(directory_file),
+                           "--directory-digest", digest], input="\n".join(map(json.dumps, requests)),
+                          text=True, capture_output=True, check=True)
+    first, error, second = map(json.loads, proc.stdout.splitlines())
+    assert first["candidates"] == [receipt] and "error" in error
+    assert second["candidates"][0]["id"] == "b"

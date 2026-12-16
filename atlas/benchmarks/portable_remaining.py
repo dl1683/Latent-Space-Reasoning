@@ -80,6 +80,7 @@ class Reader:
     def __init__(self, blob, *, digest, runtime, pair_table=False):
         if sha256(blob).hexdigest() != digest:
             raise ValueError("map digest mismatch")
+        self.digest = digest
         with np.load(BytesIO(blob), allow_pickle=False) as data:
             if data["runtime"].item() != runtime:
                 raise ValueError("wrong encoder runtime")
@@ -92,6 +93,7 @@ class Reader:
         if self.codec not in ("float32", "corpus4", "block4"):
             raise ValueError("unknown row codec")
         self.indptr = np.r_[0, np.bincount(self.a, minlength=len(self.ids)).cumsum()]
+        self.positions = {str(key): i for i, key in enumerate(self.ids)}
         self.pairs = None
         octets = np.arange(256, dtype=np.uint8)
         if self.codec == "block4":
@@ -107,7 +109,13 @@ class Reader:
             self.offsets = np.arange(2048, dtype=np.int32) * 256
 
     def _decode(self, start, stop):
-        packed = self.packed[start:stop]
+        return self.gather(slice(start, stop))
+
+    def gather(self, positions):
+        """Return requested rows only, in caller order, including packed maps."""
+        if self.rows is not None:
+            return self.rows[positions]
+        packed = self.packed[positions]
         if self.pairs is None:
             codes = np.empty((len(packed), 4096), dtype=np.uint8)
             codes[:, ::2] = packed & 15
@@ -118,7 +126,7 @@ class Reader:
             rows = np.take(self.pairs, indices, mode="clip").view(np.float32)
         if self.codec == "block4":
             blocks = rows.reshape(len(packed), 64, 64)
-            blocks *= self.scales[start:stop, :, None]
+            blocks *= self.scales[positions, :, None]
         norm = np.linalg.norm(rows, axis=1)
         if np.any(norm == 0) or not np.isfinite(norm).all():
             raise ValueError("invalid decoded row")
@@ -142,6 +150,31 @@ class Reader:
 
     def _candidate(self, i):
         return dict(id=str(self.ids[i]), bytes=int(self.sizes[i]), sha256=str(self.digests[i]))
+
+    def orient(self, directory, *, vector, search=(), opened=(), limit=8, max_bytes=4096):
+        """Return receipt proposals for a remaining budget. No source I/O or session state."""
+        if directory.bank_digest != self.digest or directory.count != len(self.ids):
+            raise ValueError("directory and map mismatch")
+        if (type(limit) is not int or limit < 1 or type(max_bytes) is not int or max_bytes < 0
+                or not isinstance(search, (tuple, list)) or not isinstance(opened, (tuple, list))):
+            raise ValueError("invalid orientation request")
+
+        def position(key):
+            if not isinstance(key, str) or key not in self.positions:
+                raise ValueError("unknown source")
+            return self.positions[key]
+
+        skip = set()
+        for receipt in opened:
+            if not isinstance(receipt, dict) or type(receipt.get("bytes")) is not int:
+                raise ValueError("invalid receipt")
+            i = position(receipt.get("id"))
+            if receipt != self._candidate(i):
+                raise ValueError("stale receipt")
+            skip.add(i)
+        ranking = directory.route(vector, self.gather, search=map(position, search), exclude=skip)
+        return [self._candidate(i) for i in directory.plan(ranking, self.sizes, limit=limit,
+                                                           max_bytes=max_bytes)]
 
     def _links(self, i):
         return self.b[self.indptr[i]:self.indptr[i+1]]
@@ -241,12 +274,29 @@ def main():
     parser.add_argument("--runtime", required=True)
     parser.add_argument("--pair-table", action="store_true",
                         help="use 4 MiB of extra lookup tables for corpus4")
+    parser.add_argument("--directory", type=Path)
+    parser.add_argument("--directory-digest")
     args = parser.parse_args()
     reader = Reader(args.map.read_bytes(), digest=args.digest, runtime=args.runtime,
                     pair_table=args.pair_table)
+    directory = None
+    if (args.directory is None) != (args.directory_digest is None):
+        parser.error("provide both directory and directory digest")
+    if args.directory is not None:
+        # Load only the installed sibling module, including under python -I.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "portable_directory", Path(__file__).with_name("portable_directory.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        directory = module.Directory(args.directory.read_bytes(), digest=args.directory_digest,
+                                     bank_digest=reader.digest)
     for line in sys.stdin:
         try:
-            answer = dict(candidates=reader.plan(**json.loads(line)))
+            request = json.loads(line)
+            candidates = (reader.plan(**request) if directory is None
+                          else reader.orient(directory, **request))
+            answer = dict(candidates=candidates)
         except (TypeError, ValueError, OverflowError, RecursionError):
             answer = dict(error="invalid request")
         print(json.dumps(answer), flush=True)

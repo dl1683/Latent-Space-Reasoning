@@ -139,3 +139,84 @@ outcomes by panel and ordinal. The lexical columns are the BM25 proposal
 control with 8B reranking. Hybrid uses title expansion. Postings counts
 the BM25 work per query. Pool always evaluates the first 128, even
 though the full scan can plan reads beyond that cutoff.
+
+## Multi-turn orientation from an external harness
+
+The [portable reader](portable_remaining.py) accepts a pinned directory
+alongside a pinned vector map. Build both against the same ordered
+manifest. Use the digest of the actual portable map as bank_digest.
+
+```python
+from pathlib import Path
+from atlas.benchmarks.portable_remaining import export
+from atlas.benchmarks.portable_directory import build
+
+bank, pin = export(ids, bodies, rows, links, runtime=runtime)
+directory, directory_pin = build(rows, links, bank_digest=pin)
+Path("bank.npz").write_bytes(bank)
+Path("directory.npz").write_bytes(directory)
+```
+
+Keep both files private and retain both digests independently. Run the
+reader with its sibling portable_directory.py present and NumPy installed.
+
+```sh
+python -I atlas/benchmarks/portable_remaining.py bank.npz --digest "$PIN" --runtime "$RUNTIME" --directory directory.npz --directory-digest "$DIRECTORY_PIN"
+```
+
+In directory mode send one JSON object per line. Each request contains
+the current 4096-wide query vector and optionally ranked search **IDs**
+from this snapshot, prior whole-source receipts, limit and max_bytes.
+The two limits apply to **new** reads. The host tracks the overall
+budget. Example host logic using a JSON-lines send function and a
+verified_open function that validates the ID, byte count and SHA-256.
+
+```python
+opened = []
+for vector, hits, remaining_calls, remaining_bytes in turns:
+    if remaining_calls <= 0 or remaining_bytes <= 0:
+        break
+    reply = send(dict(vector=vector.tolist(), search=hits, opened=opened,
+                      limit=remaining_calls, max_bytes=remaining_bytes))
+    for receipt in reply["candidates"]:
+        body = verified_open(receipt)
+        opened.append(receipt)
+```
+
+The reader excludes validated receipts before gathering up to 128 rows.
+It stores no conversation state. It cannot prove that the caller performed
+an open. Packed maps decode selected rows only. Their approximate scores
+can differ from float32. Without the directory flags the original two-stage
+protocol remains available.
+
+The isolated float32 CLI reproduced the hybrid full-hit decisions, call
+counts and verified byte counts on all 560 rows. Reissuing the same query
+and search hits with the verified receipts and a separate two-call,
+1,024-byte allowance produced 1,117 verified reads with no source repeated
+from the first request. This tests continuation mechanics only.
+
+## Read choice on frozen pools
+
+Run the search replay with compare_reads=True to reuse the exact 128
+positions for each policy. Keep the original lead, neighbor and seed vote.
+Paired gives each selected source in order one additional chance to
+propose its highest-ranked affordable unseen neighbor. Resume dense order
+when caught up. Fusion orders the remaining positions by summed reciprocal
+ranks (offset eight) from the dense shortlist and first 128 positive BM25
+hits. Each missing external hit contributes zero. The default remains dense.
+
+| Pool | Tail | Fixed full | Matched full | Matched gains/losses | Matched bytes |
+|---|---|---:|---:|---:|---:|
+| Hybrid | Dense | 435 | 435 | — | 1660039 |
+| Hybrid | Paired | 436 | 433 | 14/16 | 1633762 |
+| Hybrid | Fusion | 430 | 425 | 10/20 | 1564702 |
+| BM25 | Dense | 439 | 439 | — | 1684160 |
+| BM25 | Paired | 443 | 443 | 16/12 | 1657854 |
+| BM25 | Fusion | 429 | 421 | 6/24 | 1581815 |
+
+Fixed allows eight calls and 4,096 bytes. Matched further caps calls and
+bytes at each pool's actual dense plan cost per question. The small gain
+on BM25 did not transfer to the hybrid. [Paired rows](portable_directory_reads.csv)
+use the same panel and ordinal keys. Changed means a different set of
+verified sources. The earlier candidate and read metrics reproduced on
+every row. These are development comparisons, without answer grading.

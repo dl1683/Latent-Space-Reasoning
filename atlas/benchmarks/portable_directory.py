@@ -55,6 +55,7 @@ class Directory:
         with np.load(BytesIO(blob), allow_pickle=False) as data:
             if data["bank_digest"].item() != bank_digest:
                 raise ValueError("wrong bank")
+            self.bank_digest = bank_digest
             self.codes, self.tables = data["codes"], data["tables"]
             self.indptr, self.indices = data["indptr"], data["indices"]
         self.count = self.codes.shape[1]
@@ -70,7 +71,7 @@ class Directory:
             score += values[codes]
         return np.argsort(-score, kind="stable")
 
-    def route(self, query, gather, *, policy="links", search=()):
+    def route(self, query, gather, *, policy="links", search=(), exclude=()):
         """Interleave up to 128 external results with approximate positions.
 
         The external ranker must share the pinned manifest. Duplicates are
@@ -89,9 +90,9 @@ class Directory:
             front = np.fromiter(prefix, dtype=np.intp)
             tail = order[len(other):]
             order = np.r_[front, tail[~np.isin(tail, front)]]
-        return self.rerank(query, gather, order, policy=policy)
+        return self.rerank(query, gather, order, policy=policy, exclude=exclude)
 
-    def rerank(self, query, gather, order, *, policy="links"):
+    def rerank(self, query, gather, order, *, policy="links", exclude=()):
         """Score a full proposal permutation using at most 128 exact vectors."""
         if policy not in ("links", "plain", "shuffled"):
             raise ValueError("unknown policy")
@@ -100,6 +101,9 @@ class Directory:
                 or order.min() < 0 or order.max() >= self.count or len(np.unique(order)) != self.count):
             raise ValueError("expected a permutation of the source positions")
         q = _unit(query)
+        exclude = list(exclude)
+        if exclude:
+            order = order[~np.isin(order, exclude)]
         head = order[:96]
 
         def score(ids):
@@ -128,8 +132,14 @@ class Directory:
         values = np.r_[scores, score(tail)]
         return selected[np.lexsort((selected, -values))]
 
-    def plan(self, ranking, sizes, *, limit=8, max_bytes=4096):
-        """Promote a lead neighbor and a vote from eight seeds within the shortlist."""
+    def plan(self, ranking, sizes, *, limit=8, max_bytes=4096, tail_policy="dense", search=()):
+        """Keep the first read, lead neighbor and seed vote fixed across tail policies.
+
+        paired offers each selected source one neighbor before resuming dense
+        order. fusion uses reciprocal ranks from the supplied external hits.
+        """
+        if tail_policy not in ("dense", "paired", "fusion"):
+            raise ValueError("unknown tail policy")
         if len(sizes) != self.count or limit < 1 or max_bytes < 0:
             raise ValueError("invalid sizes or budget")
         if any(i < 0 or i >= self.count or sizes[i] <= 0 for i in ranking):
@@ -161,9 +171,27 @@ class Directory:
             for i in dest:
                 votes[i] = votes.get(i, 0.) + (1. / rank) / len(dest)
         take(sorted(ranking, key=lambda i: -votes.get(i, 0.)))
-        tail = iter(ranking)
+        if tail_policy == "fusion":
+            # Keep the original rank of each external hit, including gaps
+            # for hits outside this candidate set. Absent hits get no vote.
+            from itertools import islice
+            scores = {i: 1 / (8 + rank) for rank, i in enumerate(ranking, 1)}
+            seen = set()
+            for rank, i in enumerate(islice(search, 128), 1):
+                if i in scores and i not in seen:
+                    scores[i] += 1 / (8 + rank)
+                    seen.add(i)
+            tail = iter(sorted(ranking, key=lambda i: -scores[i]))
+        else:
+            tail = iter(ranking)
+        cursor = 0
         while len(selected) < limit and remaining:
             before = len(selected)
+            if tail_policy == "paired" and cursor < before:
+                related = set(neighbors(selected[cursor]))
+                cursor += 1
+                take(i for i in ranking if i in related)
+                continue
             take(tail)
             if len(selected) == before:
                 break

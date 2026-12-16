@@ -12,7 +12,9 @@ from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.snapshot import Pointer
 
 
-def replay(banks, *, questions=None):
+def replay(banks, *, questions=None, compare_reads=False):
+    if compare_reads and questions is None:
+        raise ValueError("read comparison needs the external search ranking")
     bodies = [body for bank in banks.values() for body in bank[0]]
     ids = [sha256(body).hexdigest() for body in bodies]
     if len(set(ids)) != len(ids):
@@ -39,11 +41,12 @@ def replay(banks, *, questions=None):
         if questions is not None:
             from atlas.benchmarks.joint_mteb_diffusion import BM25Index
             search = BM25Index.build([data[p.source_id].decode() for p in pointers])
-        results = _evaluate(banks, directory, rows, positions, paths, pointers, questions, search)
+        results = _evaluate(banks, directory, rows, positions, paths, pointers, questions, search,
+                            compare_reads)
     return stats, results
 
 
-def _evaluate(banks, directory, rows, positions, paths, pointers, questions, search):
+def _evaluate(banks, directory, rows, positions, paths, pointers, questions, search, compare_reads):
     results = []
     sizes = [p.byte_end for p in pointers]
     offset = 0
@@ -95,6 +98,33 @@ def _evaluate(banks, directory, rows, positions, paths, pointers, questions, sea
                 result[name + "_calls"] = ledger.calls
                 result[name + "_bytes"] = ledger.bytes_read
                 result[name + "_off"] = sum(sizes[i] for i in set(selected) - target)
+                if compare_reads and name in ("lexical", "hybrid"):
+                    _compare_reads(result, name, directory, ranking, positive, sizes, paths,
+                                   pointers, target, selected)
             results.append(result)
         offset += len(sources)
     return results
+
+
+def _compare_reads(result, name, directory, ranking, positive, sizes, paths, pointers, target, base):
+    """Each variant sees the same 128 positions and the original first choices."""
+    for policy in ("paired", "fusion"):
+        for matched in (False, True):
+            calls = len(base) if matched else 8
+            budget = sum(sizes[i] for i in base) if matched else 4096
+            ledger = OpenLedger(paths, calls, budget)
+            selected = directory.plan(ranking, sizes, limit=calls, max_bytes=budget,
+                                      tail_policy=policy, search=positive) if calls else []
+            if not set(selected).issubset(ranking) or len(selected) != len(set(selected)):
+                raise ValueError("invalid shortlist read")
+            if selected[:1] != base[:1]:
+                raise ValueError("first source changed")
+            for i in selected:
+                if ledger.open(i, 0, sizes[i], pointers[i].sha256) is None:
+                    raise ValueError("unverified tail")
+            key = name + "_" + policy + ("_matched" if matched else "")
+            result[key + "_full"] = int(target.issubset(selected))
+            result[key + "_calls"] = ledger.calls
+            result[key + "_bytes"] = ledger.bytes_read
+            result[key + "_off"] = sum(sizes[i] for i in set(selected) - target)
+            result[key + "_changed"] = int(set(selected) != set(base))
