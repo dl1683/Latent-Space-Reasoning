@@ -272,6 +272,74 @@ costs and two-read outcomes. Shrinkage changed 120 partner ranks for
 projection and test explicit relations for further reads. These tests
 measure evidence coverage on cached 8B vectors, without answer grading.
 
+### Reach evidence outside the vector pool
+
+Use the existing PhraseRoute graph on the same authorized, immutable
+source order as the directory. Its weighted edges come from uncommon
+shared token sequences. A pointer can propose a source whose vector
+was never fetched. Verify all actual reads against that snapshot.
+Rebuild the graph when the inventory changes. The graph and backing
+vectors are additional to the sign directory.
+
+```python
+from atlas.benchmarks.portable_pointer_expansion import expand
+
+# Start with the unrestricted follow_pair plan and its actual costs.
+plan = follow_pair(directory, order, sizes, scores["partner_rank"])
+proposal = expand(plan, sizes, graph.links, policy="delayed", matched=True)
+```
+
+Keep four reads. From each of the first two sources, try the strongest
+affordable unselected outgoing phrase pointer. Resume the rest of the
+original plan in order while it fits. Matched caps both bytes and calls
+at that question's original plan cost, without a label or extra vector
+gather. All proposals are computed before opening text. Delaying was
+chosen after inspecting the early losses below.
+
+Run `portable_pointer_expansion.audit(banks)` in the same order as the
+previous 560-question test. [Verified results](portable_pointer_prose.csv)
+use the same 128 candidates and natural lead. Inside limits phrase
+destinations to those candidates. Outside allows arbitrary graph
+destinations. Random permutes destinations with seed 27. Lead tries
+three neighbors from the first source alone before resuming the plan.
+
+| Policy | Four reads | Eight reads | Last 160 at eight | 3–4 required at eight /103 |
+|---|---:|---:|---:|---:|
+| Base two-anchor links | 425 | 457 | 120 | 46 |
+| Inside after two | 420 | 470 | 126 | 57 |
+| Outside after two | 417 | 476 | 131 | 61 |
+| Random after two | 292 | 431 | 116 | 41 |
+| Lead alone first | 94 | 460 | 123 | 52 |
+| Delayed | 425 | 489 | 131 | 70 |
+| Delayed matched | 425 | 482 | 130 | 68 |
+
+**Full-budget discovery audit.** Following [the independent review](native_nf4_fit.md),
+pass the prose CSV and portable_pair_audit.csv as DictReader rows to
+`discoveries`. At eight reads matched gained 32 and lost seven versus
+base, including 12 gains and two losses on the last 160. It used 4,069
+calls and 1,567,086 bytes versus 4,312 and 1,660,749. Twelve gains had
+at least one required source outside the vector pool. All 32 gains were
+missed by each of the prior dense, directory, complementary pair and
+two-anchor policies at eight. The union of those controls also recovered
+ten cases missed by matched. This union is a retrospective diagnostic.
+The new lead-only phrase control recovered 15 of the 32. With an
+unlabeled first read (43 cases), matched completed 24, gaining one and
+losing one against base. No evidence of early acceleration is claimed
+for a policy preserving the first four reads.
+
+**Separate synthetic edit check.** Run `switches(load)` with the cached
+8B document and query loader (roles d and q) on embedding_switch.panel
+for default assignments and seeds 17, 43, 91. Rebuild before and after
+each edit. Both competing notices remain searchable. The [768 rows](portable_pointer_switch.csv)
+reuse 96 questions. On 256 changed assignment pairs, both versions
+completed at eight reads on 0 base, 17 inside, 164 outside, 200 lead
+and 201 delayed matched. At four reads lead alone already completed
+648/768 individual rows versus zero base. The generated format rewards
+phrase matching. It supplies no convincing advantage over a single
+anchor there. These are development comparisons on existing 8B vectors.
+They measure verified source coverage and do not establish a learned
+joint-state contribution or answer accuracy.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original
