@@ -15,6 +15,7 @@ from .__main__ import verify_snapshot_encoder
 from .engine import Atlas
 
 HELP = """Type a question to orient, or use /chat QUESTION (alias /c) for a local answer.
+Run `atlas index [DIR]` to build or update `.atlas` inside a folder.
 /open N prints a verified span. /follow N [QUESTION] follows that lead.
 /maintain updates the index. /clear forgets results and opened spans.
 /k N sets the pointer count. /model NAME sets the local reader.
@@ -259,10 +260,24 @@ class Session:
             self.orient(line.strip(), chat=self.args.chat)
 
 
+def _run_index(corpus_dir, index_dir, args):
+    if not os.path.isdir(corpus_dir):
+        raise ValueError(f"expected a corpus directory: {corpus_dir}")
+    argv = ["maintain", str(corpus_dir), "--index", str(index_dir), "--encoder", args.encoder]
+    if args.onnx_model:
+        argv.extend(["--onnx-model", str(args.onnx_model)])
+    if args.fast_cpu:
+        argv.append("--fast-cpu")
+    rc = cli.main(argv)
+    if rc:
+        raise ValueError("indexing failed")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=HELP)
-    parser.add_argument("--index", type=Path, default=os.getenv("ATLAS_INDEX"))
-    parser.add_argument("--corpus", default=os.getenv("ATLAS_CORPUS"))
+    parser.add_argument("--index", type=Path, default=None)
+    parser.add_argument("-d", "--dir", "--corpus", dest="corpus", default=None)
     parser.add_argument("--k", type=_positive, default=8)
     parser.add_argument("--encoder", choices=("auto", *cli._ENCODERS), default="auto")
     parser.add_argument("--onnx-model", type=Path)
@@ -273,11 +288,25 @@ def main(argv=None):
     parser.add_argument("--chat", action="store_true")
     parser.add_argument("query", nargs="*")
     args = parser.parse_args(argv)
-    if not args.index:
-        parser.error("set --index or ATLAS_INDEX")
     if args.fast_cpu and not args.onnx_model:
         parser.error("--fast-cpu requires --onnx-model")
+    explicit_corpus = args.corpus is not None
+    explicit_index = args.index is not None
+    env_corpus = os.getenv("ATLAS_CORPUS")
+    env_index = os.getenv("ATLAS_INDEX")
     try:
+        if not args.chat and args.query and args.query[0] == "index" and len(args.query) <= 2:
+            target_dir = args.query[1] if len(args.query) == 2 else (args.corpus or env_corpus or os.getcwd())
+            target_index = args.index if explicit_index else (
+                Path(env_index) if (env_index and len(args.query) == 1 and not explicit_corpus)
+                else Path(target_dir) / ".atlas"
+            )
+            return _run_index(target_dir, target_index, args)
+        args.corpus = args.corpus if explicit_corpus else (env_corpus or os.getcwd())
+        if not explicit_index:
+            args.index = Path(args.corpus) / ".atlas" if explicit_corpus or not env_index else Path(env_index)
+        if not (Path(args.index) / "manifest.json").is_file():
+            raise ValueError(f"no Atlas index at {args.index} — run `atlas index` first")
         session = Session(args)
         if args.query:
             query = " ".join(args.query)

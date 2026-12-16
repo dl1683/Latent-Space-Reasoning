@@ -268,3 +268,18 @@ class ShellTest(unittest.TestCase):
             self.assertNotEqual(shell.main(["--encoder", "hashing", "--onnx-model", "bad.onnx", "q"]), 0)
             load.assert_not_called()
         self.assertIn("BGE only", self.err.getvalue())
+
+    def test_index_in_place_dot_atlas(self):
+        proj = self.root.parent / "in_place_proj"
+        proj.mkdir()
+        (proj / "note.txt").write_bytes(b"in-place dot atlas orchard check")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ATLAS_INDEX", None)
+            os.environ.pop("ATLAS_CORPUS", None)
+            self.assertEqual(shell.main(["--encoder", "hashing", "index", str(proj)]), 0, self.err.getvalue())
+            self.assertTrue((proj / ".atlas" / "manifest.json").is_file())
+            self.out.seek(0)
+            self.out.truncate()
+            self.assertEqual(shell.main(["-d", str(proj), "orchard"]), 0, self.err.getvalue())
+            self.assertIn("note.txt", self.out.getvalue())
+            self.assertNotIn(".atlas/", self.out.getvalue())
