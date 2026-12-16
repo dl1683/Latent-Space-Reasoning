@@ -394,6 +394,52 @@ The advantage depends on the corpus. These controls isolate which
 already-selected source supplies a pointer. They do not test how the
 second source was selected or establish a learned joint representation.
 
+### How much does one open per chunk cost?
+
+The core preset changed from 2,048 to 1,024 bytes at affdd8db. To
+isolate read costs, freeze the 560 cached 8B prose rankings, source
+lengths and matched delayed plans above. Keep the same 4,096-byte
+ceiling. Repartition each planned source using chunk_bytes with
+min_bytes=300 and zero overlap. Verify every returned byte range.
+Serial finishes each source before the next. Breadth opens the first
+chunk of each source, then the second of each, and so on. Whole uses
+one verified open per planned source, regardless of index boundaries.
+
+| Read units | Evidence by 4 | Evidence by 8 | Whole supports by 8 | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|
+| Whole | 424 | 481 | 482 | 4,069 | 1,567,086 |
+| 2,048 serial | 423 | 481 | 482 | 4,098 | 1,565,617 |
+| 1,024 serial | 407 | 481 | 482 | 4,232 | 1,545,520 |
+| 1,024 breadth | 414 | 479 | 445 | 4,232 | 1,541,623 |
+
+Evidence requires the complete annotated 2Wiki sentence intervals or
+whole MuSiQue supports. Four questions with altered supports count as
+misses. Whole supports uses the prior served-source convention for
+comparability. Costs are at eight reads. Each prefix uses the same
+byte cap. The final read may spend less when the call cap binds.
+
+At 1,024 bytes, 327 of 6,094 sources split. Of 129 questions with a
+split support, only 12 had an annotation crossing a boundary (six
+2Wiki and six MuSiQue). Earlier non-support chunks can still delay
+later evidence. Of 481 cases complete under both serial policies,
+430 needed the same number of opens, 47 needed one more and four
+needed two more at 1,024 bytes. Of the 16 that lost four-read coverage,
+15 recovered at five and one at six. These are observed prefixes,
+not an oracle reordering.
+
+For a host that permits whole-source reads, keep the indexing limit
+independent of the read unit. Verify the authorized source range and
+version and charge the full bytes. For a chunk-only API report calls
+to completion as well as final recall. This test does not re-embed
+chunks or measure changes in ranking, token truncation or CLI latency.
+
+Reproduce [paired rows](portable_read_boundaries.csv) using
+`portable_read_boundaries.audit(banks, evidence(wiki, musique))` with
+the three prose banks in fit400, sixth and mu80 order. The old columns
+use 2,048 bytes. Needed is the earliest sequential completion count,
+or −1 for an absent or changed support. Every whole plan matches the
+published matched8 source coverage, calls and bytes.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original
