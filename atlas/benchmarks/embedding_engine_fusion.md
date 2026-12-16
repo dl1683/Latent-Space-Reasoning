@@ -90,3 +90,52 @@ pool was also complete. These 104 cases had a feasible set under the
 common caps because the other method actually opened it. The union
 of 579 successes uses hindsight. It is an opportunity for testing
 selection policies on fixed candidates, not an executable result.
+
+## Choose reads on the same 128 candidates
+
+Run `replay(..., matched=True, selection=True)` and retain the five
+[selection arms](embedding_engine_selection.csv). The replay checks
+every verified read against the same rrf caps as above. It reproduced
+the matched replay's seven earlier arms on all 720 questions.
+
+A harness can also call [select](embedding_engine_selection.py) with
+two ranked lists of source positions and a shared array of byte sizes.
+Pass compare=True to return all five plans, or omit it for Steep alone.
+The first list defines the candidate pool. The second contributes
+ordering information only. Remove positions outside the first list
+before assigning ranks. No query text, vectors or labels enter select.
+
+```python
+from atlas.benchmarks.embedding_engine_selection import select
+
+plan = select(primary, secondary, sizes, calls=8, budget=4096)
+```
+
+Here primary is the complete hybrid ordering after heading planning,
+before applying byte and call caps. Secondary is the linked bounded
+order. Weave alternates lists, primary first, skipping duplicates.
+Fusion sums reciprocal ranks with offset eight. Steep sums inverse
+squared ranks starting at rank one, with zero for a missing position.
+All three greedily skip unaffordable reads. Packed maximizes the same
+steep utility over subsets satisfying both caps. Single uses the same
+optimizer on the primary order alone. Optimization uses dynamic
+programming over calls and bytes. It optimizes the ranking proxy only.
+
+| [Same hybrid pool](embedding_engine_selection.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Verified /720 | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Original hybrid | 325 | 47 | 154 | 526 | 4,948 | 1,571,562 |
+| Weave | 345 | 49 | 153 | 547 | 5,111 | 1,571,570 |
+| Fusion | 338 | 51 | 155 | 544 | 5,168 | 1,576,998 |
+| Steep | 347 | 49 | 153 | 549 | 5,146 | 1,577,676 |
+| Packed | 338 | 49 | 153 | 540 | 5,326 | 1,572,247 |
+| Single | 318 | 46 | 154 | 518 | 5,115 | 1,563,422 |
+
+Steep gained 36 and lost 13 against hybrid, and gained 42 and lost 19
+against bounded with links. It retained all 473 shared successes,
+recovered 74 of the 106 disagreements and added two cases neither
+earlier plan solved. The common caps still allowed 198 more calls and
+6,114 more bytes than hybrid in aggregate. CoSQA lost one net case.
+Packed gained three and lost 12 vs Steep. Optimizing rank utility
+did not improve evidence recovery. Steep was selected after examining
+these familiar panels and only led Weave by two. Keep this optional
+until tested on independent questions. No engine defaults changed.

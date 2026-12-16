@@ -55,7 +55,9 @@ def expand(order, links):
     return list(dict.fromkeys(order[:4]+sorted(votes, key=votes.get, reverse=True)[:2]+order[4:]))
 
 
-def replay(banks, questions, changed_bodies, *, matched=False):
+def replay(banks, questions, changed_bodies, *, matched=False, selection=False):
+    if selection and not matched:
+        raise ValueError("selection requires matched caps")
     if any(not isinstance(b, bytes) for b in changed_bodies):
         raise ValueError("expected changed code bytes")
     docs, queries = {}, {}
@@ -83,7 +85,7 @@ def replay(banks, questions, changed_bodies, *, matched=False):
     links = compile_mentions(pointers, data)
     if matched:
         from atlas.benchmarks.embedding_engine_matched import comparison
-        compare = comparison(pointers, data, docs, links)
+        compare = comparison(pointers, data, docs, links, selection=selection)
     with TemporaryDirectory() as tmp:
         paths = {k: Path(tmp)/str(i) for i, k in enumerate(data)}
         for k, raw in data.items():

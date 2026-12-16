@@ -25,7 +25,7 @@ def routes(directory, store, query, bounded, sizes, calls, cost):
         yield arm, order, directory.plan(order, sizes, **caps)
 
 
-def comparison(pointers, data, docs, links):
+def comparison(pointers, data, docs, links, *, selection=False):
     keys = [p.source_id for p in pointers]
     sizes = [p.byte_end for p in pointers]
     rows = np.stack([docs[data[k].decode()] for k in keys])
@@ -58,6 +58,18 @@ def comparison(pointers, data, docs, links):
             if opened != plan:
                 raise RuntimeError("planner and verified ledger disagree")
             record(arm, pool, opened, spent, total)
+            if selection and arm == "hybrid":
+                from atlas.benchmarks.embedding_engine_selection import select
+                primary = directory.plan(pool, sizes, limit=len(pool), max_bytes=sum(sizes[i] for i in pool))
+                if set(primary) != set(pool):
+                    raise RuntimeError("incomplete primary ranking")
+                variants = select(primary, expand(bounded, links), sizes, calls=calls, budget=cost,
+                                  compare=True)
+                for name, selected in variants.items():
+                    reads = _read(selected, pointers, paths, calls, cost)
+                    if reads[0] != selected:
+                        raise RuntimeError("unverified selection")
+                    record(name, pool, *reads)
         return row
 
     return compare
