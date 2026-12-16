@@ -656,6 +656,44 @@ existing reader. A useful joint representation needs to distinguish
 which additional sources complete the evidence even when those sources
 score poorly against the question in isolation.
 
+### How much can reordering the stored pointers fix?
+
+Run `portable_pointer_expansion.audit(banks, competition=True)` on the
+same three development panels. [Build-time scoring](portable_competition.py)
+leaves the existing sparse edges intact. Local multiplies each phrase
+weight by one plus the cosine of its centered unit 8B endpoints (factor
+floored at 1e-6). Joint then divides by the geometric mean of total
+outgoing weight at the origin and total incoming weight at the destination.
+Graph applies that division to phrase weights alone. Shuffled uses a fixed
+permutation of source embeddings before joint scoring.
+
+Each variant packs only the resulting order into the same 32-slot
+pointer format. No additional vector fetches at query time. Keep four
+reads, insert at most one pointer from each of the first two anchors,
+then resume the original follow_pair tail. Limit each variant to the
+actual calls and bytes of the delayed phrase plan on that question.
+Repacking unmodified edges and applying these limits reproduces the
+original coverage and costs on every row.
+
+| [Verified replay](portable_competition.csv) | Complete /560 | Gains | Losses | Opens | Bytes |
+|---|---:|---:|---:|---:|---:|
+| Original | 482 | 0 | 0 | 4,069 | 1,567,086 |
+| Local | 481 | 0 | 1 | 4,028 | 1,551,184 |
+| Graph | 481 | 1 | 2 | 3,995 | 1,529,523 |
+| Joint | 482 | 1 | 1 | 3,982 | 1,530,641 |
+| Shuffled | 481 | 1 | 2 | 4,001 | 1,531,860 |
+
+Joint changes 249 ordered plans. Its one gain and one loss both occur
+on mu80. Every variant completes 12 of the 31 cases missing evidence
+from the original 128-vector pool. Keep the default unchanged.
+
+The hindsight bound enumerates one choice per anchor, including
+abstention, at the same costs and with the same tail. It admits 509
+complete sets (368 fit400, 76 sixth, 65 mu80), including 18 of the 31
+outside-pool cases. Even perfect selection here leaves 51 of 78 failures.
+This bound is specific to the protected prefix, candidate edges, tail
+order and budgets. It does not bound a reader that changes those choices.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original

@@ -55,10 +55,15 @@ def _anchor_controls(plan, sizes, graph, pool):
     return plans
 
 
-def audit(banks, *, anchor_controls=False):
+def audit(banks, *, anchor_controls=False, competition=False):
     directory, rows, positions, pointers, data, _ = _inventory(banks, "fixed")
     sizes = [p.byte_end for p in pointers]
     graph = PhraseRoute([data[p.source_id] for p in pointers])
+    if competition:
+        if anchor_controls:
+            raise ValueError("choose one replay")
+        from atlas.benchmarks.portable_competition import ceiling, compile_controls, propose
+        controls = compile_controls(graph, rows, directory, pointers)
     if anchor_controls:
         blob, pin = build(graph, bank_digest=directory.bank_digest,
                           source_digests=[p.sha256 for p in pointers])
@@ -82,7 +87,9 @@ def audit(banks, *, anchor_controls=False):
                 if len(calls) != min(128, len(rows)) or len(pool) != len(calls) or set(calls) != pool:
                     raise RuntimeError("wrong vector budget")
                 plan = follow_pair(directory, order, sizes, scores["partner_rank"])
-                if anchor_controls:
+                if competition:
+                    plans = propose(plan, sizes, controls)
+                elif anchor_controls:
                     plans = _anchor_controls(plan, sizes, graph, pool)
                     if compact.extend(plan, sizes) != plans["ab"]:
                         raise RuntimeError("packed pointers changed read order")
@@ -97,6 +104,9 @@ def audit(banks, *, anchor_controls=False):
                 result = dict(panel=panel, ordinal=ordinal, supports=len(target),
                               lead_hit=int(plan[0] in target) if plan else 0,
                               in_pool=int(target <= pool))
+                if competition:
+                    result["reachable"] = int(ceiling(plan, sizes, controls["raw"], plans["base"], target))
+                    result["changed"] = int(plans["base"] != plans["joint"])
                 for name, selected in plans.items():
                     ledger = OpenLedger(paths, 8, 4096)
                     for i in selected:
