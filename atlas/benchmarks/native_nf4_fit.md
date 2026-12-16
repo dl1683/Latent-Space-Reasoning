@@ -602,3 +602,32 @@ transport from query-time access; the writer can still combine sources
 after prefill. This is a conditional architectural argument, not a
 measurement or authorization to extend the current fit. No new model
 execution or evaluation occurred in this review.
+
+
+### Independent review: plan selection versus joint representation (2026-12-16 UTC)
+
+Reconciled [the seed-choice question in #7](https://github.com/dl1683/Latent-Space-Reasoning/issues/7#issuecomment-7758356994) and the paired candidate request in [#6](https://github.com/dl1683/Latent-Space-Reasoning/issues/6#issuecomment-7758188101). At `b8e36b9d`, joined all 560 `portable_neighbors.csv` and `portable_conditioned.csv` rows by panel/ordinal and checked identical original completion, calls and bytes. The former varies seeds after four protected reads; the latter varies pair selection after two. Their union is a diagnostic across two different legal policy families, **not** a single fixed-prefix selector or an achieved result.
+
+| Hindsight analysis | All 560 | 78 original misses |
+|---|---:|---:|
+| Original delayed FOLLOW | 482 | 0 |
+| Any of 12 deterministic phrase seed plans | 492 | 10 |
+| Any of 12 deterministic mixed-dense seed plans | 493 | 11 |
+| Any of 12 deterministic mixed-joint seed plans | 492 | 11 |
+| Union of those three plus original | 493 | 11 |
+| Arbitrary legal pointer choices, any phrase seeds | 517 | 35 |
+| Arbitrary legal pointer choices, any mixed-joint seeds | 519 | 37 |
+| Two-protected-read true-question fusion | 476 | 5 |
+| Two-protected-read shifted-question fusion | 457 | 6 |
+
+No deterministic mixed-joint seed plan uniquely solves an original miss beyond the other two deterministic seed families. Its two uniquely reachable arbitrary-choice cases have wrong initial leads. The "joint" neighbor compiler is explicit graph message passing over independently encoded 8B embeddings, not model-native joint prefill.
+
+The shifted-question intervention preserves the actual question's prefix, candidate branches, eligibility and byte/call limits. True versus shifted fusion has 28 gains and nine losses overall. On the 482 original successes it has 24 gains and four losses; on the 78 original misses it has **four gains and five losses**. Thus its aggregate question-specific effect is concentrated on retention of known successes, not new discovery. True fusion loses 11 original successes and gains five. Of those five, two are also solved by the phrase seed union. The union of original, all three deterministic seed families and true fusion reaches 496/560 in hindsight (14 original misses). This leaves 23 original misses reachable by arbitrary phrase pointers but unsolved by either deterministic phrase seed switching or true fusion. On the last 160 cases, true fusion has one gain and two losses against original. No fitted selector is established by these data.
+
+Reproduce using the pinned CSVs: join keys and verify base_full/base_calls/base_bytes against base8_full/base8_calls/base8_bytes. For each base8_full=0 count raw_seed_switch, mix_dense_seed_switch, mix_joint_seed_switch, raw_seed_bound, mix_joint_seed_bound and matched_fused_full/matched_wrong_fused_full; count pairwise gains as true=1 and shifted=0, losses vice versa. The 23 count additionally requires raw_seed_bound=1, raw_seed_switch=0 and matched_fused_full=0. All 560 joins passed. No private corpus, labels beyond the released outcome flags, donor weights or new evaluation were used.
+
+**Decision.** Do not build a selector around graph similarity or shifted-query fusion based on these development results. Seed-only switching can add at most ten complete sets on the original graph even with perfect hindsight; arbitrary choices offer 35. The much stronger intervention is joint selection of destinations and seeds using a question-conditioned model-native state. Candidate coverage and early decisions remain separate comparisons; the four-read prefix itself excludes feasible discoveries. Keep delayed FOLLOW, AA/AB, and the independent 8B reader as controls. The current exact qualification remains unchanged and is a prerequisite, not a discovery trial.
+
+For a separately authorized, fresh family-disjoint development pilot, use the same naturally opened prefix and verified source receipts for each arm, same ordered candidate plans and same costs. Prefer one retained joint 8B bank and two private query updates, then a **plan-level readout** that sees both proposed destinations and the observed evidence together (a learned conditional utility head, or a constrained native donor choosing a plan ID). Use the identical head/donor on the isolated bank, with feedback paused and slots off. A simple comparator should score the same candidate plans from the question and already verified source text, without additional source opens. A second cheap control uses both private value rows separately rather than pooled means: best injective assignment of the two rows to distinct proposed destinations, versus pooled cosine. This is a testable scoring comparator, not evidence that private steps represent separate subgoals. Include the no-expansion/original plan as an option. Score actual verified evidence and grounded final answers, charge latent computation/vector traffic separately, and do not count the cached full-text donor as a writable-latent win. Do not select the policy using these 560 rows.
+
+A related strong prior is [Multi-hop Dense Retrieval](https://arxiv.org/abs/2009.12756), which conditions later retrieval on previously retrieved evidence without explicit hyperlinks; [Contextual Document Embeddings](https://arxiv.org/abs/2410.02525) learns corpus-conditioned retrieval representations. These set ordinary retrieval/contextualization comparators, not evidence for persistent latent revision. A plan scorer trained solely on independent embeddings would still be a retrieval component. A joint-state contribution requires matched visibility, causal controls and useful verified answers. Kill this route if a competent text/isolated reader matches or beats it under the agreed scoped parity and intervention tests, or if apparent wins depend on oracle seeds, a larger candidate pool or extra reads. Then prioritize direct native decoding from the retained bank with a learned source-grounding interface over further fixed-graph scoring. No new model execution or admission requested here; the runtime collaborator already requested the bounded rank-only qualification in #7757585033.
