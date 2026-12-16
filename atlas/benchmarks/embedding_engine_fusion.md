@@ -277,3 +277,42 @@ the 720 public development questions, counting altered code targets as
 misses. Coverage changed from 585 to 583 (20 gained, 22 lost). By panel,
 fit400 moved 312 to 311, sixth 66 to 68, MuSiQue 53 to 50 and CoSQA
 remained 154. Keep this switch optional.
+
+### Does recovery require going beyond shared wording?
+
+Run [joint_reader_overlap.replay](joint_reader_overlap.py) on the same
+6,606-source bank, supplying aligned question text for fit400, sixth and
+MuSiQue only. Count each required source once per question. Atlas generic
+tokens present in at most 330 sources qualify as uncommon. Shared means
+at least one such token also occurs in another required source. Direct
+means at least one occurs in the question. These indicators measure possible
+lexical cues, including incidental ones. Neither tells us which cue was used.
+
+| Shared | Direct | Sources at 5% | In default plan at 5% | Sources at 1% |
+| --- | --- | ---: | ---: | ---: |
+| No | No | 0 | 0 | 7 |
+| No | Yes | 257 | 247 | 490 |
+| Yes | No | 155 | 97 | 237 |
+| Yes | Yes | 903 | 822 | 581 |
+
+At 1% (66 sources) the reader recovered four of seven with neither cue.
+This is too little coverage to establish performance without lexical cues.
+Select independent questions with neither cue before comparing systems.
+
+For diagnosis, take the actual first planned source, then retain cases
+where it was required and score each other required source. Center unit
+8B vectors on the corpus mean and normalize again. Rank the entire bank
+excluding the lead. Count a hit in the top seven. Sum adds the lead to
+the query, the control substitutes the previous question's lead in the
+same panel with wraparound, and residual projects out the actual lead.
+
+| Shared at 5% | Direct at 5% | Targets | Query | Lead | Sum | Control | Residual |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| No | Yes | 126 | 117 | 0 | 32 | 74 | 126 |
+| Yes | No | 143 | 21 | 49 | 35 | 9 | 9 |
+| Yes | Yes | 432 | 332 | 75 | 223 | 207 | 308 |
+
+The residual recovered all 126 targets in one group but lost ground on
+the other groups. Labels define these groups after ranking and cannot
+select a policy at query time. These full-bank diagnostics ignore byte
+limits and cost more than the reader. They do not warrant a default change.
