@@ -74,3 +74,73 @@ and loses 24 verified sets. In 59 of its 60 losses against exhaustive
 it still matched the first choice. Keep the existing default. The
 result concerns compression of independent embeddings and does not
 demonstrate native cross-document reasoning or answer quality.
+
+## Use the vector budget for broader evidence coverage
+
+In 46 of the 60 losses above the mixed top 128 omitted required
+evidence. Reranking all 128 in float32 fixes 13 of the remaining 14.
+Instead ranking 96, then using heading links from the best eight to
+prioritize the next 32, fixes 57 of the 60 overall, including 43 of
+those 46 omissions. This uses the existing Directory.rerank policy.
+
+The [four-bit refinement store](portable_residual.py) supports both
+the fixed directory alone and a shared subspace. Use independently
+trusted bank and artifact pins, and the same source order throughout.
+
+```python
+from atlas.benchmarks.portable_residual import Refinement, export
+
+# Build once with a pinned Directory and 4096-wide source embeddings.
+blob, digest = export(directory, rows, bank_digest=pin, residual=False)
+store = Refinement(directory, blob, digest=digest)
+ranking = directory.route(query, store.gather)
+plan = directory.plan(ranking, sizes)
+```
+
+The fixed path needs no shared projection or original vectors at query
+time. For the mixed residual arm, fit the subspace above and use
+
+```python
+blob, digest = export(reader, rows, bank_digest=pin, residual=True)
+store = Refinement(reader, blob, digest=digest)
+ranking = directory.rerank(query, store.gather, reader.order(query))
+plan = directory.plan(ranking, sizes)
+```
+
+The block arm uses the existing symmetric block4 quantizer on normalized
+vectors. Residual subtracts the corpus mean and the reconstruction from
+the quantized basis and coefficients before applying the same quantizer.
+Restore both terms before normalizing the gathered rows. The residual
+artifact requires the exact subspace digest. Plain block rows are
+portable across projections of the same pinned vector bank. Plans are
+proposals. Verify every selected source against the trusted manifest.
+
+Run `portable_residual_replay.replay(banks, code, changed_bodies)` with
+the same inputs as above. Each arm gathers 128 unique positions and
+uses its own eight-call, 4,096-byte ledger. Plain keeps the original
+mixed top 128 fixed. Linked arms select the second batch adaptively.
+All arms retain the same heading-aware read planner. Same first compares
+each compressed arm with float32 for that router and candidate policy.
+
+| [720 questions](portable_residual.csv) | Same first | Complete pool | Verified prose | Verified code | Total verified |
+|---|---:|---:|---:|---:|---:|
+| Plain float | 720 | 608 | 392 | 154 | 546 |
+| Plain block | 712 | 608 | 390 | 154 | 544 |
+| Plain residual | 717 | 608 | 390 | 154 | 544 |
+| Mixed linked float | 720 | 687 | 433 | 154 | 587 |
+| Mixed linked block | 712 | 687 | 429 | 154 | 583 |
+| Mixed linked residual | 717 | 687 | 431 | 154 | 585 |
+| Fixed linked float | 720 | 684 | 435 | 154 | 589 |
+| Fixed linked block | 712 | 684 | 431 | 154 | 585 |
+
+Mixed residual gains 44 and loses three against plain residual.
+Against fixed linked block it gains five and loses five. The latter
+uses only the 460,898-byte directory and 15,238,377-byte block store
+plus the host manifest. Mixed residual adds the 2,768,652-byte
+subspace. Each four-bit row costs 2,048 code bytes and 256 scale bytes.
+Gathering 128 rows accesses 294,912 payload bytes versus 524,288 for
+32 float32 rows. This excludes index scans, reconstruction work,
+metadata and source text. The replay uses in-memory arrays and measures
+neither network traffic nor latency. The gains here support broader
+linked proposals on this development set. They do not isolate a benefit
+from residual coding or learned joint reasoning.

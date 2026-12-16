@@ -42,6 +42,7 @@ class Subspace:
     def __init__(self, blob, *, digest, bank_digest):
         if sha256(blob).hexdigest() != digest:
             raise ValueError("snapshot digest mismatch")
+        self.digest, self.bank_digest = digest, bank_digest
         with np.load(BytesIO(blob), allow_pickle=False) as f:
             if f["bank"].item() != bank_digest:
                 raise ValueError("wrong vector bank")
