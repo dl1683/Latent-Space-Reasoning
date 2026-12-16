@@ -389,3 +389,49 @@ stopping is small in this exploratory comparison. A closed heading
 neighborhood gives no guarantee that the question is resolved. A
 future harness can compare its own decisions after reading the text
 against these receipts at equal read cost.
+
+## What does the index add to external search?
+
+Use [portable_search_value.replay](portable_search_value.py) with the
+same mixed inputs as portable_prefix plus a questions mapping from
+panel name to original question strings in bank order. Verify each
+bank's source bytes and target positions against the TRAIN panels.
+Fit BM25Index on the same globally ordered 6,606 whole documents.
+Use the original question tokens and stable row order for score ties.
+The search control needs no embeddings to rank or plan. It runs
+Directory.plan on the first 128 BM25 results with the same heading
+graph as every other arm. Give each alternative only the calls and
+bytes actually used by that control on that question (at most eight
+verified whole reads and 4,096 bytes). Each alternative gathers 128
+distinct block4 rows. Use the standard plan without promotion.
+
+| [Development replay](portable_search_value.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Total /720 | Gains / losses vs search | Calls | Bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Search + heading plan | 301 | 18 | 100 | 419 | — | 5,633 | 2,089,940 |
+| Rerank same search pool | 315 | 46 | 131 | 492 | 92 / 19 | 5,380 | 1,848,028 |
+| Expand search pool | 368 | 52 | 131 | 551 | 154 / 22 | 5,339 | 1,848,198 |
+| Index | 362 | 54 | 154 | 570 | 183 / 32 | 5,323 | 1,822,547 |
+| Hybrid | 362 | 54 | 155 | 571 | 182 / 30 | 5,329 | 1,826,006 |
+
+Rerank uses 8B cosine on the unchanged 128. Expand uses BM25 for the
+initial 96 and prioritizes heading destinations from the top eight
+reranked seeds for the final 32. Index applies this same rule starting
+from the sign codes without using search results. Hybrid interleaves
+sign codes with positive search results before expansion. Search still
+defines the experimental caps for Index. They would be unknown to a
+standalone client. Two changed code targets always count as misses.
+
+Expanding the search pool gained 65 and lost six against reranking,
+all on prose. Replacing search proposals with the index then gained
+11 and lost 15 on prose, gained 24 and lost one on code. On 27 code
+questions with fewer than 128 positive BM25 hits, the remaining search
+positions were zero-score ties. Even on the other 133 code questions,
+Index completed 128 vs 108 for Expand. These domains and support counts
+differ, so this does not identify a general routing rule.
+
+Hybrid changed only three final outcomes against Index (two wins and
+one loss). The search pass touched 8,390,315 postings across the panel.
+The table matches source-read caps only. Embedding, storage, postings
+and latency costs differ. The result supports testing the compressed
+route as an independent proposal source. It does not establish that
+search is redundant or isolate learned cross-document reasoning.
