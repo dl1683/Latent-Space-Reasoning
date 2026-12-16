@@ -31,7 +31,18 @@ def _key_digest(keys):
     return sha256(b"\0".join(k.encode() for k in keys)).hexdigest()
 
 
-def build(rows, links, *, bank_digest, row_keys=None):
+def _assign(blocks, tables, active):
+    codes = np.empty((64, len(blocks)), np.uint8)
+    for i, table in enumerate(tables):
+        # Fixed contraction order makes assignment independent of batch size.
+        centers = table[:active[i]]
+        scores = 2 * np.einsum("ij,kj->ik", np.ascontiguousarray(blocks[:, i]), centers)
+        scores -= np.sum(centers * centers, axis=1)
+        codes[i] = scores.argmax(axis=1)
+    return codes
+
+
+def build(rows, links, *, bank_digest, row_keys=None, replayable=False):
     """Fit 64 subspaces of 64 coordinates using only document vectors."""
     from atlas.benchmarks.joint_mteb_router import _spherical_kmeans
 
@@ -54,6 +65,11 @@ def build(rows, links, *, bank_digest, row_keys=None):
         np.add.at(tables[i], labels, block)
         tables[i] /= np.maximum(1, np.bincount(labels, minlength=64))[:, None]
     state = {} if row_keys is None else dict(key_digest=_key_digest(_manifest(row_keys, n)), mean=mean)
+    if replayable:
+        if row_keys is None:
+            raise ValueError("replayable builds require row keys")
+        state["active"] = codes.max(axis=1) + 1
+        codes = _assign(centered, tables, state["active"])
     return _snapshot(bank_digest, codes, tables, links, **state)
 
 
@@ -79,6 +95,7 @@ class Directory:
             self.indptr, self.indices = data["indptr"], data["indices"]
             self.key_digest = data["key_digest"].item() if "key_digest" in data else None
             self.mean = data.get("mean")
+            self._active = data.get("active")
         self.count = self.codes.shape[1]
 
     def extend(self, added, links, *, prior_keys, row_keys, bank_digest):
@@ -86,6 +103,15 @@ class Directory:
 
         The host binds immutable row keys to source version and encoder, supplies
         the complete updated graph, and authenticates both backing banks.
+        """
+        return self.revise(added, links, removed=(), prior_keys=prior_keys,
+                           row_keys=row_keys, bank_digest=bank_digest)
+
+    def revise(self, added, links, *, removed, prior_keys, row_keys, bank_digest):
+        """Retire explicit versions and add replacements. Shared fit statistics persist.
+
+        This removes routing references only. Refit to exclude contributions
+        to the original mean and reconstruction tables.
         """
         if self.key_digest is None or self.mean is None:
             raise ValueError("build with row_keys before extending")
@@ -95,27 +121,37 @@ class Directory:
         if (bank_digest == self.bank_digest or len(bank_digest) != 64
                 or len(bytes.fromhex(bank_digest)) != 32):
             raise ValueError("expected new bank SHA-256")
-        n = self.count + len(added)
+        if isinstance(removed, (str, bytes)):
+            raise ValueError("expected explicit retired keys")
+        removed = tuple(removed)
+        retired = set(_manifest(removed, len(removed)))
+        prior = set(prior_keys)
+        if not retired <= prior or prior.intersection(added):
+            raise ValueError("expected unchanged prior keys and explicit retired versions")
+        n = self.count + len(added) - len(retired)
         keys = _manifest(row_keys, n)
-        if (not added or links.shape != (n, n)
-                or set(keys).difference(prior_keys) != set(added)):
+        if (not n or not (added or retired) or links.shape != (n, n)
+                or set(keys) != (prior - retired).union(added)):
             raise ValueError("expected unchanged prior keys and aligned additions")
         positions = {k: i for i, k in enumerate(keys)}
+        keep = [i for i, k in enumerate(prior_keys) if k not in retired]
+        codes = np.empty((64, n), np.uint8)
+        codes[:, [positions[prior_keys[i]] for i in keep]] = self.codes[:, keep]
+        # Deleting the last occupant must not make a centroid unavailable to
+        # future inserts. Pre-revision snapshots used contiguous cluster IDs.
+        active = self._active if self._active is not None else self.codes.max(axis=1) + 1
+        state = dict(key_digest=_key_digest(keys), mean=self.mean)
+        if retired or self._active is not None:
+            state["active"] = active
+        if not added:
+            return _snapshot(bank_digest, codes, self.tables, links, **state)
         dest = [positions[k] for k in added]
         rows = _unit(list(added.values()))
         if rows.shape != (len(added), 4096):
             raise ValueError("expected 4096-wide additions")
         blocks = (rows - self.mean).reshape(len(added), 64, 64)
-        codes = np.empty((64, n), np.uint8)
-        codes[:, [positions[k] for k in prior_keys]] = self.codes
-        for i, table in enumerate(self.tables):
-            # Nearest stored reconstruction. Omit the common squared input norm.
-            used = np.unique(self.codes[i])
-            centers = table[used]
-            scores = 2 * (np.ascontiguousarray(blocks[:, i]) @ centers.T)
-            scores -= np.sum(centers * centers, axis=1)
-            codes[i, dest] = used[scores.argmax(axis=1)]
-        return _snapshot(bank_digest, codes, self.tables, links, key_digest=_key_digest(keys), mean=self.mean)
+        codes[:, dest] = _assign(blocks, self.tables, active)
+        return _snapshot(bank_digest, codes, self.tables, links, **state)
 
     def order(self, query):
         """Omit the query's dot product with the common mean from all scores."""

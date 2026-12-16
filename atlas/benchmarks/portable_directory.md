@@ -54,8 +54,74 @@ original mean and choose the nearest stored reconstruction in each
 64-coordinate block by squared Euclidean distance. Only previously
 occupied codes compete. The original spherical fit and these assignments
 are different procedures. Rewriting the directory still costs work
-proportional to its size. This interface supports additions only.
+proportional to its size. Extend supports additions only.
 Older snapshots remain readable and require a keyed build before growing.
+
+### Replace or retire a version
+
+Call `revise` with an explicit list of keys to remove. For an edit,
+retire the old immutable version key and add a fresh one. The display ID
+in the host may stay the same. Supply the complete new graph and bank
+digest, including on a pure removal. A prior receipt for the same ID
+with changed bytes is stale. An unchanged receipt can still guide reads.
+
+```python
+blob, pin = build(rows, links, bank_digest=bank_pin, row_keys=keys, replayable=True)
+directory = Directory(blob, digest=pin, bank_digest=bank_pin)
+new_blob, new_pin = directory.revise(
+    {new_version: new_vector}, current_links, removed=[old_version],
+    prior_keys=keys, row_keys=current_keys, bank_digest=current_bank_pin)
+```
+
+This withdraws sources from routing. **The original mean and learned
+tables still reflect the initial fit.** Rebuild from retained vectors
+when their contents must exclude retired data. Hosts must separately
+retire old versions of files, banks and snapshots. Revision requires
+at least one live source.
+
+Initial spherical assignments can differ from the nearest reconstruction
+used by extension. For reproducible reinsertion, choose `replayable=True`
+when building. This fits the same tables, then assigns every initial
+row with the update rule. The snapshot preserves the original count
+of valid centroids per block even after their last occupant disappears.
+This option concerns repeated use of the same fitted tables, identical
+vectors and numerical environment. A new fit can still change codes.
+
+### Withdrawal and reinsertion on cached 8B vectors
+
+Start with the 6,094-source sorted union below. Run the ordinary keyed
+build and replayable build separately. Withdraw all 4,000 fit400 keys
+with an empty additions dictionary. Recompile mentions from the remaining
+2,094 bodies and export a new bank. Compare with a new ordinary keyed
+fit on exactly these bodies. Run the same single-search directory follow
+policy as the growth replay. Only the sixth and mu80 questions retain
+their inventories in this phase. All 4,000 old candidate receipts from
+the ordinary full bank were rejected by the reduced reader. Surviving
+codes matched by key and the new graph matched the fresh build.
+
+Reinsert the original 4,000 vectors with extend, restoring the initial
+key order, links and bank. In the ordinary build 9,053 code bytes changed
+across 3,300 reintroduced sources. In the replayable build all codes,
+tables, means, centroid counts and graph arrays matched its own initial
+snapshot. Its initial assignments differed from the ordinary build in
+14,200 bytes. The new fixed-order distance calculation also reproduced
+all previous growth assignments on the 800 and 1,294 added rows.
+
+| State | Complete sets | Support hits | Off-target bytes |
+|---|---:|---:|---:|
+| Withdrawn, ordinary | 126/160 | 316 | 354,061 |
+| Withdrawn, replayable | 126/160 | 316 | 353,590 |
+| Retained sources refitted | 127/160 | 317 | 352,569 |
+| Initial ordinary fit | 435/560 | 1,172 | 1,079,687 |
+| Reinserted, ordinary | 434/560 | 1,170 | 1,085,384 |
+| Reinserted, replayable | 434/560 | 1,169 | 1,084,858 |
+
+The [paired rows](portable_retire.csv) reuse the original refit outcomes
+from portable_growth.csv for initial. Canonical denotes replayable.
+Blank withdrawn columns mark retired inventories. Both reduced indexes
+lost one complete set and gained zero against the fresh reduced fit.
+Reproducibility comes with a small observed coverage cost on these
+familiar TRAIN cases. The default build remains unchanged.
 
 ### Paired growth replay
 
