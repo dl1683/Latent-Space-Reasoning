@@ -1121,6 +1121,12 @@ def load_pretrained_atlas(
     if quantization_config is not None:
         model_kwargs["quantization_config"] = quantization_config
     backbone = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
+    resolved_revision = getattr(backbone.config, "_commit_hash", None)
+    if model_revision and resolved_revision and model_revision != resolved_revision:
+        raise ValueError(
+            f"requested model revision {model_revision} does not match loaded checkpoint "
+            f"revision {resolved_revision}"
+        )
     return ICAEAtlas(
         backbone,
         tokenizer,

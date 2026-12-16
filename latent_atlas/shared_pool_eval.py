@@ -23,6 +23,7 @@ from typing import Any, Sequence
 import pyarrow.parquet as pq
 import torch
 
+from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
 from latent_atlas.atlas import (
     AtlasSnapshot,
     DetailRef,
@@ -117,7 +118,14 @@ def build_shared_pool(
 
 
 def select_rows_from_baseline(
-    data_path: Path, baseline_path: Path, count: int
+    data_path: Path,
+    baseline_path: Path,
+    count: int,
+    *,
+    model_id: str,
+    model_revision: str,
+    load_in_4bit: bool,
+    dataset_sha256: str,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     if count < 1:
         raise ValueError("query count must be positive")
@@ -125,7 +133,16 @@ def select_rows_from_baseline(
     with baseline_path.open("r", encoding="utf-8") as stream:
         for line in stream:
             if line.strip():
-                baseline_ids.append(str(json.loads(line)["row_id"]))
+                item = json.loads(line)
+                if item.get("model_id") != model_id:
+                    raise ValueError("baseline model_id does not match evaluation model")
+                if item.get("model_revision") != model_revision:
+                    raise ValueError("baseline model revision does not match evaluation model")
+                if item.get("load_in_4bit") is not load_in_4bit:
+                    raise ValueError("baseline quantization does not match evaluation model")
+                if item.get("dataset_sha256") != dataset_sha256:
+                    raise ValueError("baseline was generated from a different dataset file")
+                baseline_ids.append(str(item["row_id"]))
                 if len(baseline_ids) == count:
                     break
     if len(baseline_ids) != count:
@@ -275,6 +292,30 @@ class ThermalPacer:
         self.resume_temperature_c = resume_temperature_c
         self.deadline = time.monotonic() + deadline_seconds
         self.samples: list[int] = []
+        self.guard_bursts: list[dict[str, Any]] = []
+
+    def run_burst(self, label: str, operation):
+        if time.monotonic() > self.deadline:
+            raise TimeoutError(f"shared-pool evaluation exceeded time budget at {label}")
+        with GpuThermalGuard(
+            gpu_index=resolve_nvidia_smi_index(0),
+            max_temp_c=float(self.max_temperature_c),
+            soft_temp_c=67.0,
+            resume_temp_c=float(self.resume_temperature_c),
+            max_burst_seconds=120.0,
+            require_ac=True,
+        ) as guard:
+            result = operation()
+            torch.cuda.synchronize()
+            guard.pace(
+                soft_temp_c=67.0,
+                sleep_s=2.0,
+                max_wait_s=max(2.0, min(120.0, self.deadline - time.monotonic())),
+            )
+            metrics = guard.burst_summary()
+        self.guard_bursts.append({"label": label, **metrics})
+        self(label)
+        return result
 
     def _temperature(self) -> int | None:
         try:
@@ -343,7 +384,13 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
         args.max_run_seconds,
     )
     selected_rows, selected_row_ids = select_rows_from_baseline(
-        args.data, args.baseline_jsonl, args.queries
+        args.data,
+        args.baseline_jsonl,
+        args.queries,
+        model_id=args.model_id,
+        model_revision=args.model_revision,
+        load_in_4bit=args.load_in_4bit,
+        dataset_sha256=_sha256_file(args.data),
     )
     sources, queries = build_shared_pool(selected_rows)
     if len(queries) != len(selected_row_ids):
@@ -354,6 +401,16 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
     pin_dir = output_dir / "pins"
     pin_dir.mkdir()
 
+    quantization_config = None
+    if args.load_in_4bit:
+        from transformers import BitsAndBytesConfig
+
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_use_double_quant=True,
+        )
     atlas = load_pretrained_atlas(
         args.model_id,
         pretrained_path=args.model_path,
@@ -363,6 +420,8 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
         dtype=torch.bfloat16,
         device_map="cuda:0",
         local_files_only=True,
+        quantization_config=quantization_config,
+        projection_rank=args.projection_rank,
     )
     atlas.load_adapter(args.adapter)
     atlas.eval()
@@ -391,13 +450,18 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
         pacer(f"before_build_{order_name}")
         order_started = time.perf_counter()
         joint_build_started = time.perf_counter()
-        with torch.inference_mode():
-            joint_unpersisted = atlas.encode_corpus(
-                ordered_sources,
-                mode="joint",
-                source_batch_size=args.source_batch_size,
-                pace_fn=pacer,
-            )
+        def build_joint():
+            with torch.inference_mode():
+                return atlas.encode_corpus(
+                    ordered_sources,
+                    mode="joint",
+                    source_batch_size=args.source_batch_size,
+                    pace_fn=pacer,
+                )
+
+        joint_unpersisted = pacer.run_burst(
+            f"joint_encode_{order_name}", build_joint
+        )
         joint_build_seconds = time.perf_counter() - joint_build_started
         joint_path = pin_dir / order_name / "joint"
         joint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -407,13 +471,18 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("joint pin changed during save/load round trip")
 
         independent_started = time.perf_counter()
-        with torch.inference_mode():
-            independent_unpersisted = atlas.encode_corpus(
-                ordered_sources,
-                mode="independent_position_matched",
-                source_batch_size=args.source_batch_size,
-                pace_fn=pacer,
-            )
+        def build_independent():
+            with torch.inference_mode():
+                return atlas.encode_corpus(
+                    ordered_sources,
+                    mode="independent_position_matched",
+                    source_batch_size=args.source_batch_size,
+                    pace_fn=pacer,
+                )
+
+        independent_unpersisted = pacer.run_burst(
+            f"independent_encode_{order_name}", build_independent
+        )
         independent_build_seconds = time.perf_counter() - independent_started
         independent_path = pin_dir / order_name / "independent_position_matched"
         independent_unpersisted.save(independent_path)
@@ -462,10 +531,15 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
                 pacer(f"before_reader_{order_name}_{arm}")
                 _synchronize_if_cuda(atlas)
                 t0 = time.perf_counter()
-                with torch.inference_mode():
-                    output = atlas.reader_forward(
-                        query.question, snapshot, **reader_kwargs
-                    )
+                def run_reader():
+                    with torch.inference_mode():
+                        return atlas.reader_forward(
+                            query.question, snapshot, **reader_kwargs
+                        )
+
+                output = pacer.run_burst(
+                    f"reader_{order_name}_{query.row_hash}_{arm}", run_reader
+                )
                 _synchronize_if_cuda(atlas)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 scores = (
@@ -613,6 +687,9 @@ def run_shared_pool(args: argparse.Namespace) -> dict[str, Any]:
         "adapter_sha256": _sha256_file(args.adapter),
         "model_id": args.model_id,
         "model_revision": args.model_revision,
+        "projection_rank": args.projection_rank,
+        "load_in_4bit": args.load_in_4bit,
+        "gpu_guard_bursts": pacer.guard_bursts,
         "selected_query_count": len(queries),
         "selected_row_hashes": [query.row_hash for query in queries],
         "fixed_open_budget": args.open_budget,
@@ -674,9 +751,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline-jsonl", type=Path, required=True)
     parser.add_argument("--adapter", type=Path, required=True)
     parser.add_argument("--model-path", type=Path, required=True)
-    parser.add_argument("--model-id", default="Qwen/Qwen3-1.7B")
+    parser.add_argument("--model-id", default="Qwen/Qwen3-8B")
     parser.add_argument(
-        "--model-revision", default="70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+        "--model-revision", default="b968826d9c46dd6066d109eabc6255188de91218"
     )
     parser.add_argument(
         "--dataset-revision", default="73ef86d097d97c56bf2fc96db34d5abfc6156cef"
@@ -687,6 +764,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--memory-tokens", type=int, default=128)
     parser.add_argument("--detail-tokens", type=int, default=16)
     parser.add_argument("--source-batch-size", type=int, default=2)
+    parser.add_argument(
+        "--load-in-4bit", action=argparse.BooleanOptionalAction, default=True
+    )
+    parser.add_argument("--projection-rank", type=int, default=16)
     parser.add_argument("--seed", type=int, default=20261202)
     parser.add_argument("--orders", default="canonical,permuted")
     parser.add_argument("--max-temperature-c", type=int, default=74)

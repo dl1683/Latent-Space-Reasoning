@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import re
@@ -13,6 +14,16 @@ from typing import Any
 import pyarrow.parquet as pq
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _chat_prompt(tokenizer: Any, question: str, source_texts: list[tuple[str, str]]) -> str:
@@ -59,25 +70,42 @@ def _read_rows(path: Path, n: int, seed: int, max_prompt_tokens: int):
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--model-id", default="Qwen/Qwen3-0.6B")
+    parser.add_argument("--model-id", default="Qwen/Qwen3-8B")
     parser.add_argument("--model-path", type=Path)
+    parser.add_argument(
+        "--load-in-4bit", action=argparse.BooleanOptionalAction, default=True
+    )
     parser.add_argument("--n", type=int, default=64)
     parser.add_argument("--seed", type=int, default=20261201)
     parser.add_argument("--max-prompt-tokens", type=int, default=8192)
     parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--max-temperature-c", type=int, default=74)
+    parser.add_argument("--resume-temperature-c", type=int, default=63)
+    parser.add_argument("--max-gpu-burst-seconds", type=float, default=120.0)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
     model_path = str(args.model_path) if args.model_path else args.model_id
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, use_fast=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        dtype=torch.bfloat16,
-        local_files_only=True,
-        device_map="cuda:0",
-    )
+    model_kwargs = {
+        "dtype": torch.bfloat16,
+        "local_files_only": True,
+        "device_map": "cuda:0",
+    }
+    if args.load_in_4bit:
+        from transformers import BitsAndBytesConfig
+
+        model_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_use_double_quant=True,
+        )
+    model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
     model.eval()
+    model_revision = getattr(model.config, "_commit_hash", None) or "local"
+    dataset_sha256 = _sha256_file(args.data)
     rows, indices, _, _ = _read_rows(args.data, args.n, args.seed, args.max_prompt_tokens)
 
     selected = []
@@ -107,19 +135,34 @@ def main() -> None:
         "reciprocal_rank": 0.0,
         "exact_set": 0,
     }
+    gpu_bursts = []
     with args.output.open("w", encoding="utf-8") as output:
         for ordinal, (row, sources, support, input_ids) in enumerate(selected):
             device = model.get_input_embeddings().weight.device
             input_ids = input_ids.to(device)
-            with torch.inference_mode():
-                generated = model.generate(
-                    input_ids=input_ids,
-                    attention_mask=torch.ones_like(input_ids),
-                    max_new_tokens=args.max_new_tokens,
-                    do_sample=False,
-                    pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-                    eos_token_id=tokenizer.eos_token_id,
+            with GpuThermalGuard(
+                gpu_index=resolve_nvidia_smi_index(0),
+                max_temp_c=float(args.max_temperature_c),
+                soft_temp_c=67.0,
+                resume_temp_c=float(args.resume_temperature_c),
+                max_burst_seconds=args.max_gpu_burst_seconds,
+                require_ac=True,
+            ) as gpu_guard:
+                with torch.inference_mode():
+                    generated = model.generate(
+                        input_ids=input_ids,
+                        attention_mask=torch.ones_like(input_ids),
+                        max_new_tokens=args.max_new_tokens,
+                        do_sample=False,
+                        pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                        eos_token_id=tokenizer.eos_token_id,
+                    )
+                torch.cuda.synchronize(device)
+                gpu_guard.pace(
+                    soft_temp_c=67.0, sleep_s=2.0, max_wait_s=120.0
                 )
+                gpu_metrics = gpu_guard.burst_summary()
+                gpu_bursts.append(gpu_metrics)
             continuation = generated[0, input_ids.shape[1] :]
             answer = tokenizer.decode(continuation, skip_special_tokens=True).strip()
             ids = []
@@ -148,6 +191,11 @@ def main() -> None:
                 json.dumps(
                     {
                         "ordinal": ordinal,
+                        "model_id": args.model_id,
+                        "model_revision": model_revision,
+                        "load_in_4bit": args.load_in_4bit,
+                        "dataset_sha256": dataset_sha256,
+                        "gpu_guard": gpu_metrics,
                         "row_id": row["id"],
                         "question": row["question"],
                         "gold_titles": sorted(support),
@@ -172,6 +220,10 @@ def main() -> None:
         json.dumps(
             {
                 "model_id": args.model_id,
+                "model_revision": model_revision,
+                "load_in_4bit": args.load_in_4bit,
+                "dataset_sha256": dataset_sha256,
+                "gpu_bursts": gpu_bursts,
                 "model_path": model_path,
                 "rows": count,
                 "seed": args.seed,

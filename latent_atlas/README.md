@@ -100,6 +100,47 @@ atlas = load_pretrained_atlas(
 )
 ```
 
+The task runners use the same Qwen3-8B NF4 and rank-16 settings by default.
+This sequence creates a matched 8B full-text baseline, trains the joint reader,
+then evaluates one reused shared corpus pin. Keep the dataset, checkpoint,
+adapter and run outputs outside the repository. A baseline and adapter must use
+the same checkpoint revision and tokenizer.
+
+```powershell
+python -m latent_atlas.preflight_2wiki `
+  --data <validation.parquet> `
+  --model-id Qwen/Qwen3-8B `
+  --model-path <local-qwen3-8b-checkpoint> `
+  --n 64 --seed 20261201 --max-prompt-tokens 8192 --top-k 5 `
+  --output <run-dir>/fulltext_8b.jsonl
+
+python -m latent_atlas.train_2wiki `
+  --train-data <train.parquet> `
+  --validation-data <validation.parquet> `
+  --heldout-baseline <run-dir>/fulltext_8b.jsonl `
+  --model-id Qwen/Qwen3-8B `
+  --model-path <local-qwen3-8b-checkpoint> `
+  --model-revision b968826d9c46dd6066d109eabc6255188de91218 `
+  --output-dir <run-dir>/joint_8b_rank16 `
+  --train-n 64 --eval-limit 64 --epochs 1 --encoder-mode joint `
+  --projection-rank 16 --load-in-4bit --max-temperature-c 74 `
+  --resume-temperature-c 63
+
+python -m latent_atlas.shared_pool_eval `
+  --data <validation.parquet> `
+  --baseline-jsonl <run-dir>/fulltext_8b.jsonl `
+  --adapter <run-dir>/joint_8b_rank16/atlas_adapter.safetensors `
+  --model-id Qwen/Qwen3-8B `
+  --model-path <local-qwen3-8b-checkpoint> `
+  --model-revision b968826d9c46dd6066d109eabc6255188de91218 `
+  --output-dir <run-dir>/shared_pool_8b_rank16 `
+  --queries 6 --orders canonical,permuted `
+  --projection-rank 16 --load-in-4bit
+```
+
+This is the intended model scale for new runs. The existing smaller-checkpoint
+tables below are historical pilot results and do not validate the 8B path.
+
 ## First 64-question pilot
 
 The pilot used a fixed 64-question validation sample from a public multi-hop dataset and 64 disjoint training episodes. Joint and independent arms used separate readers with the same initialization, architecture, examples, seed, 128 global slots, 16-token detail windows, optimizer and five-source output budget.

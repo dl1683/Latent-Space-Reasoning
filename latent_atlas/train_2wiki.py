@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 import torch
 from transformers import AutoTokenizer
 
+from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
 from latent_atlas.atlas import (
     AtlasSnapshot,
     ICAEAtlas,
@@ -123,12 +124,28 @@ def _episode(row: dict[str, Any]) -> Episode | None:
     )
 
 
-def _read_jsonl_ids(path: Path) -> set[str]:
+def _read_jsonl_ids(
+    path: Path,
+    *,
+    model_id: str,
+    model_revision: str,
+    load_in_4bit: bool,
+    dataset_sha256: str,
+) -> set[str]:
     ids = set()
     with path.open("r", encoding="utf-8") as stream:
         for line in stream:
             if line.strip():
-                ids.add(str(json.loads(line)["row_id"]))
+                item = json.loads(line)
+                if item.get("model_id") != model_id:
+                    raise ValueError("held-out baseline model_id does not match training model")
+                if item.get("model_revision") != model_revision:
+                    raise ValueError("held-out baseline model revision does not match training model")
+                if item.get("load_in_4bit") is not load_in_4bit:
+                    raise ValueError("held-out baseline quantization does not match training model")
+                if item.get("dataset_sha256") != dataset_sha256:
+                    raise ValueError("held-out baseline was generated from a different dataset file")
+                ids.add(str(item["row_id"]))
     return ids
 
 
@@ -343,7 +360,7 @@ def main() -> None:
     parser.add_argument("--train-data", type=Path, required=True)
     parser.add_argument("--validation-data", type=Path, required=True)
     parser.add_argument("--heldout-baseline", type=Path, required=True)
-    parser.add_argument("--model-id", default="Qwen/Qwen3-1.7B")
+    parser.add_argument("--model-id", default="Qwen/Qwen3-8B")
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--model-revision", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -353,8 +370,13 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument("--pointer-weight", type=float, default=1.0)
     parser.add_argument("--max-corpus-tokens", type=int, default=8192)
-    parser.add_argument("--max-temperature-c", type=int, default=80)
-    parser.add_argument("--resume-temperature-c", type=int, default=72)
+    parser.add_argument("--max-temperature-c", type=int, default=74)
+    parser.add_argument("--resume-temperature-c", type=int, default=63)
+    parser.add_argument("--max-gpu-burst-seconds", type=float, default=120.0)
+    parser.add_argument(
+        "--load-in-4bit", action=argparse.BooleanOptionalAction, default=True
+    )
+    parser.add_argument("--projection-rank", type=int, default=16)
     parser.add_argument("--memory-tokens", type=int, default=128)
     parser.add_argument("--detail-tokens", type=int, default=16)
     parser.add_argument("--encoder-mode", choices=("joint", "independent"), default="joint")
@@ -371,7 +393,13 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(
         str(args.model_path), local_files_only=True, use_fast=True
     )
-    heldout_ids = _read_jsonl_ids(args.heldout_baseline)
+    heldout_ids = _read_jsonl_ids(
+        args.heldout_baseline,
+        model_id=args.model_id,
+        model_revision=args.model_revision,
+        load_in_4bit=args.load_in_4bit,
+        dataset_sha256=_sha256_file(args.validation_data),
+    )
     validation_rows = pq.read_table(args.validation_data).to_pylist()
     validation_episodes = []
     heldout_titles: set[str] = set()
@@ -396,6 +424,16 @@ def main() -> None:
         seed=args.seed,
         max_corpus_tokens=args.max_corpus_tokens,
     )
+    quantization_config = None
+    if args.load_in_4bit:
+        from transformers import BitsAndBytesConfig
+
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_use_double_quant=True,
+        )
     atlas = load_pretrained_atlas(
         args.model_id,
         pretrained_path=args.model_path,
@@ -405,6 +443,8 @@ def main() -> None:
         dtype=torch.bfloat16,
         device_map="cuda:0",
         local_files_only=True,
+        quantization_config=quantization_config,
+        projection_rank=args.projection_rank,
     )
     atlas.train()
     checkpointing = False
@@ -429,28 +469,40 @@ def main() -> None:
             order = list(range(len(training)))
             random.Random(args.seed + epoch).shuffle(order)
             for episode_index in order:
-                _wait_if_hot(args.max_temperature_c, args.resume_temperature_c)
                 episode = training[episode_index]
-                optimizer.zero_grad(set_to_none=True)
-                snapshot = atlas.encode_corpus(
-                    episode.sources, with_grad=True, mode=args.encoder_mode
-                )
-                positive_indices = _support_ref_indices(atlas, episode, snapshot)
-                result = atlas.reader_forward(
-                    episode.question,
-                    snapshot,
-                    target_text=episode.target_text,
-                    support_source_ids=episode.support_source_ids,
-                    support_ref_indices=positive_indices,
-                )
-                lm_loss = result["loss"]
-                pointer_loss = result["pointer_loss"]
-                if lm_loss is None or pointer_loss is None:
-                    raise RuntimeError("reader did not return both training losses")
-                loss = lm_loss + args.pointer_weight * pointer_loss
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
-                optimizer.step()
+                with GpuThermalGuard(
+                    gpu_index=resolve_nvidia_smi_index(0),
+                    max_temp_c=float(args.max_temperature_c),
+                    soft_temp_c=67.0,
+                    resume_temp_c=float(args.resume_temperature_c),
+                    max_burst_seconds=args.max_gpu_burst_seconds,
+                    require_ac=True,
+                ) as gpu_guard:
+                    optimizer.zero_grad(set_to_none=True)
+                    snapshot = atlas.encode_corpus(
+                        episode.sources, with_grad=True, mode=args.encoder_mode
+                    )
+                    positive_indices = _support_ref_indices(atlas, episode, snapshot)
+                    result = atlas.reader_forward(
+                        episode.question,
+                        snapshot,
+                        target_text=episode.target_text,
+                        support_source_ids=episode.support_source_ids,
+                        support_ref_indices=positive_indices,
+                    )
+                    lm_loss = result["loss"]
+                    pointer_loss = result["pointer_loss"]
+                    if lm_loss is None or pointer_loss is None:
+                        raise RuntimeError("reader did not return both training losses")
+                    loss = lm_loss + args.pointer_weight * pointer_loss
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
+                    optimizer.step()
+                    torch.cuda.synchronize(atlas.device)
+                    gpu_guard.pace(
+                        soft_temp_c=67.0, sleep_s=2.0, max_wait_s=120.0
+                    )
+                    gpu_metrics = gpu_guard.burst_summary()
                 step += 1
                 loss_item = float(loss.detach().cpu())
                 lm_item = float(lm_loss.detach().cpu())
@@ -471,6 +523,7 @@ def main() -> None:
                     ),
                     "gpu_temperature_c": _thermal_state(),
                     "gpu_memory_allocated_bytes": torch.cuda.memory_allocated(atlas.device),
+                    "gpu_guard": gpu_metrics,
                 }
                 records.write(json.dumps(record) + "\n")
                 records.flush()
@@ -491,16 +544,28 @@ def main() -> None:
     controls = []
     with torch.inference_mode(), evaluation_path.open("w", encoding="utf-8") as stream:
         for index, episode in enumerate(validation_episodes):
-            _wait_if_hot(args.max_temperature_c, args.resume_temperature_c)
             pin_directory = args.output_dir / "first_heldout_pin" if index == 0 else None
-            record, control_rows = _evaluate_episode(
-                atlas,
-                episode,
-                encoder_mode=args.encoder_mode,
-                pin_directory=pin_directory,
-                max_temperature_c=args.max_temperature_c,
-                resume_temperature_c=args.resume_temperature_c,
-            )
+            with GpuThermalGuard(
+                gpu_index=resolve_nvidia_smi_index(0),
+                max_temp_c=float(args.max_temperature_c),
+                soft_temp_c=67.0,
+                resume_temp_c=float(args.resume_temperature_c),
+                max_burst_seconds=args.max_gpu_burst_seconds,
+                require_ac=True,
+            ) as gpu_guard:
+                record, control_rows = _evaluate_episode(
+                    atlas,
+                    episode,
+                    encoder_mode=args.encoder_mode,
+                    pin_directory=pin_directory,
+                    max_temperature_c=args.max_temperature_c,
+                    resume_temperature_c=args.resume_temperature_c,
+                )
+                torch.cuda.synchronize(atlas.device)
+                gpu_guard.pace(
+                    soft_temp_c=67.0, sleep_s=2.0, max_wait_s=120.0
+                )
+                record["gpu_guard"] = gpu_guard.burst_summary()
             evaluation.append(record)
             controls.extend(control_rows)
             stream.write(json.dumps(record, ensure_ascii=True) + "\n")
@@ -558,10 +623,13 @@ def main() -> None:
         "training_examples_skipped_for_heldout_title_overlap": skipped_overlap,
         "memory_tokens": args.memory_tokens,
         "detail_tokens": args.detail_tokens,
+        "projection_rank": args.projection_rank,
+        "load_in_4bit": args.load_in_4bit,
         "learning_rate": args.learning_rate,
         "pointer_weight": args.pointer_weight,
         "gradient_checkpointing": checkpointing,
         "max_temperature_c": args.max_temperature_c,
+        "max_gpu_burst_seconds": args.max_gpu_burst_seconds,
         "mean_training_loss": sum(losses) / max(1, len(losses)),
         "atlas_recall_at_5": atlas_recall,
         "atlas_precision_at_5": atlas_precision,
