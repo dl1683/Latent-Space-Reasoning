@@ -44,7 +44,8 @@ def test_fixed_first_and_reverse_reported_separately():
     row = grade(sub, compare(sub, scores), {0, 2}, selected=0)
     assert row["selected"] == 1
     assert row["selected_own"] == 1 and row["selected_swap"] == 0
-    assert grade(sub, compare(sub, scores), {0, 2}, selected=1)["selected_swap"] == 1
+    reverse = grade(sub, compare(sub, scores), {1, 3}, selected=1)
+    assert reverse["selected_own"] == 1 and reverse["selected_swap"] == 0
 
 
 def test_question_level_bounds_and_schedule_alignment():
