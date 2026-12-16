@@ -198,6 +198,80 @@ Across all intact versus masked pairs with half credit for ties, gain
 AUROC was .704, .697 and .571 by panel. A low score is insufficient
 grounds to stop searching. No answer generation or training was involved.
 
+### Follow both members of the pair
+
+An optional harness policy keeps the complementary pair and takes one
+affordable outgoing heading neighbor per member, in pool rank order.
+Skip duplicates, stay inside the same 128 positions and resume the
+previous plan. All decisions precede source opens. The harness must
+still verify the returned positions against its pinned manifest.
+
+```python
+from atlas.benchmarks.portable_pair_audit import orient
+from atlas.benchmarks.portable_corpus_basis import follow_pair
+
+order, scores = orient(directory, query, gather)
+plan = follow_pair(directory, order, sizes, scores["partner_rank"], match_at=8)
+```
+
+Omit match_at for the common eight-open, 4,096-byte cap. Setting it
+to four or eight compares that prefix with the original partner-first
+prefix, falling back if either calls or bytes would increase. Request
+each prefix separately. A matched four-read plan can differ from the
+first four reads of a matched eight-read plan.
+
+Run `portable_corpus_basis.audit(banks, follow=True)` on the same three
+development panels above. [Verified prefixes](portable_follow_pair.csv)
+include the original partner-first plan, the proposed linked plan and a
+control permuting follow-up destinations only (seed 27). All three use
+the original linked candidate pool. Matched results select the verified
+prefix using the recorded call and byte costs without labels.
+
+| Panel | Original 4 | Linked 4 | Matched 4 | Original 8 | Linked 8 | Matched 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| 2Wiki first 400 | 308 | 318 | 312 | 326 | 337 | 330 |
+| 2Wiki next 80 | 62 | 64 | 63 | 66 | 67 | 66 |
+| MuSiQue 80 | 44 | 43 | 44 | 53 | 53 | 53 |
+| All 560 | 414 | 425 | 419 | 445 | 457 | 449 |
+| Subset requiring 3–4 sources (103) | 26 | 36 | 30 | 35 | 46 | 39 |
+
+At eight reads linked gained 12 and lost zero, spending 1,660,749
+versus 1,655,330 bytes. Permuted recovered 445. All four matched gains
+came from the first 400. The follow-up was designed after inspecting
+the projection failures below. This is an exploratory heading-specific
+result, with no evidence of a matched gain on the last 160.
+
+### Does shared corpus geometry improve the pair?
+
+Run `portable_corpus_basis.audit(banks)` for the [projection controls](portable_corpus_basis.csv).
+Hold the lead and pool fixed. Fit a 64-direction basis to centered unit
+source rows only, using two covariance iterations from a seed-27 Gaussian
+matrix. Shrink each projected coordinate by sqrt(ridge/(ridge+energy))
+where ridge is average centered energy per embedding dimension. Apply
+the same transform to the query and candidates and renormalize. Shuffled
+permutes the coordinates of the basis with the same scales. Local
+subtracts the candidate mean and centered subtracts the corpus mean.
+
+After the first pair, try up to two more sources greedily by additional
+squared projection, requiring all fitted coefficients to stay positive.
+Stop on a poorly conditioned Gram matrix or no positive extension, then
+resume the old plan. Unsuffixed fields measure two reads.
+
+| Geometry | Complete at 2 | At 4 | At 8 |
+|---|---:|---:|---:|
+| Independent | 292 | 327 | 427 |
+| Centered | 294 | 326 | 431 |
+| Local | 295 | 334 | 433 |
+| Shuffled | 294 | 326 | 429 |
+| Shrunk | 286 | 329 | 435 |
+
+The independent pair reproduced all 560 prior partner ranks, prefix
+costs and two-read outcomes. Shrinkage changed 120 partner ranks for
+9 gains and 15 losses. Greedy independent projection completed zero of
+103 longer questions at four reads. Keep the original two-source
+projection and test explicit relations for further reads. These tests
+measure evidence coverage on cached 8B vectors, without answer grading.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original

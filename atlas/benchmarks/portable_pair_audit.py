@@ -22,7 +22,18 @@ def orient(directory, query, gather, *, exclude=()):
     if len(ranking) < 2:
         raise ValueError("need two candidates")
     vectors = _unit(np.stack([cache[i] for i in ranking]))
-    scores = vectors @ _unit(query)
+    partner, scores, gain = complement(vectors, _unit(query))
+    neighbors = directory.indices[directory.indptr[ranking[0]]:directory.indptr[ranking[0]+1]]
+    linked = np.flatnonzero(np.isin(ranking[1:], neighbors))
+    return ranking, dict(lead=float(scores[0]), second=float(scores[1]), gain=gain,
+                         pair=float(max(0., scores[0])**2 + gain),
+                         linked=float(scores[linked[0]+1]) if linked.size else -1.,
+                         partner_rank=partner+1)
+
+
+def complement(vectors, query):
+    """Choose a zero-based partner position given unit vectors with the lead first."""
+    scores = vectors @ query
     # Improvement in explained query energy from adding one source to the lead.
     # Only interior projections with both coefficients positive can add value.
     corr = np.clip(vectors[1:] @ vectors[0], -1., 1.)
@@ -32,12 +43,7 @@ def orient(directory, query, gather, *, exclude=()):
     valid = (a > 0) & (a > corr*b) & (residual > 0) & (denom > 1e-6)
     gains = np.divide(residual**2, denom, out=np.zeros_like(residual), where=valid)
     partner = int(np.argmax(gains)) + 1 if gains.max() > 0 else 1
-    neighbors = directory.indices[directory.indptr[ranking[0]]:directory.indptr[ranking[0]+1]]
-    linked = np.flatnonzero(np.isin(ranking[1:], neighbors))
-    return ranking, dict(lead=float(a), second=float(b[0]), gain=float(gains.max()),
-                         pair=float(max(0., a)**2 + gains.max()),
-                         linked=float(b[linked[0]]) if linked.size else -1.,
-                         partner_rank=partner+1)
+    return partner, scores, float(gains.max())
 
 
 def partner_first(directory, ranking, sizes, partner_rank):
