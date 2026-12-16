@@ -490,6 +490,79 @@ and unrestricted policies reproduced the previous serial and whole
 outcomes and costs on every question. This replay covers physical reads
 only. A host that charges per indexed unit must keep charging each unit.
 
+### Can incoming context find a missing source?
+
+Keep the matched delayed phrase plan as the reference. For each destination,
+sum the unit 8B rows of sources pointing to it, weighted by their outgoing
+PhraseRoute scores. Normalize that sum or retain the destination row if
+empty. Encode the result with the same fixed sign planes in a separate
+416,682-byte directory with no stored edges. Shuffle permutes the source
+rows before propagation (seed 27). Independent reuses the original codes.
+No additional full vectors are gathered at query time.
+
+Run [audit](portable_incoming.py) with protect=2 or 6 on the same three
+development banks. Keep the prefix, offer one affordable alternative
+from the full code ranking and resume the remaining plan, subject to
+its actual call and byte costs. Explicit ranks destinations by summed
+outgoing phrase weights from the prefix. Far excludes all direct phrase
+neighbors of the prefix in either direction for the new proposal only.
+Full means all served support sources verified, as in portable_pointer_prose.
+
+| Policy | [Keep two](portable_incoming_pair.csv) | Gains/losses | [Keep six](portable_incoming.csv) | Gains/losses |
+|---|---:|---:|---:|---:|
+| Original | 482 | 0/0 | 482 | 0/0 |
+| Explicit | 477 | 2/7 | 482 | 1/1 |
+| Independent | 472 | 4/14 | 481 | 1/2 |
+| Incoming | 479 | 8/11 | 481 | 4/5 |
+| Shuffled | 459 | 0/23 | 477 | 0/5 |
+| Independent far | 454 | 0/28 | 478 | 0/4 |
+| Incoming far | 454 | 1/29 | 476 | 0/6 |
+| Shuffled far | 459 | 0/23 | 477 | 0/5 |
+
+Keep this diagnostic out of the default reader. The one incoming far
+gain (fit400 ordinal 258) was outside the 128 gathered rows. The target
+had no direct edge to the first two reads, but one of its 28 incoming
+sources was the other labeled support, already planned at position
+three or four. That source contributed 21.96% of the incoming weight.
+In a post-hoc check, replace only the target's row before rebuilding
+the fixed codes, keeping all other rows and the eligible set fixed.
+Ranks below are one-based among affordable non-neighbors outside the
+prefix. Exact uses full cosine for every row as an offline check.
+
+| Target row | Code rank | Exact rank |
+|---|---:|---:|
+| All incoming sources | 1 | 1 |
+| Only the planned contributor | 14 | 1 |
+| Other 27 contributors | 230 | 20 |
+| Own embedding | 3,474 | 2,885 |
+
+This example exposes a route through an existing explicit relationship.
+It cannot establish transfer to genuinely unlinked evidence.
+
+#### Where does the read budget rule out recovery?
+
+The p0 through p6 fields measure hindsight feasibility. Keep the
+indicated number of original reads, then charge exactly one open and
+all bytes of each missing support with perfect knowledge. Ignore ranking
+and pool membership. These upper bounds permit replacing the entire
+suffix, whereas the experiment above proposes just one alternative.
+
+| Prefix | Already complete /560 | Recoverable original misses /78, actual spend | Recoverable misses, 8 calls and 4,096 bytes |
+|---|---:|---:|---:|
+| 0 | 0 | 62 | 70 |
+| 1 | 0 | 61 | 69 |
+| 2 | 292 | 56 | 67 |
+| 3 | 376 | 50 | 64 |
+| 4 | 425 | 42 | 61 |
+| 5 | 449 | 26 | 51 |
+| 6 | 472 | 15 | 44 |
+
+After six reads, 32 misses exceeded the original byte spend alone
+and 31 exceeded both original costs. Only two of the 15 feasible misses
+needed any target beyond the prefix's direct phrase neighborhood. An
+evaluation of implicit relations needs earlier decisions and separate
+reporting of the common budget and actual spend.
+
 ## Add sources without refitting the directory
 
 Supply ordered immutable row keys at initial build to retain the original
