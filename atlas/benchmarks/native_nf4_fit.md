@@ -237,3 +237,60 @@ Both were unjudged and neither supports the question. On question 1 the
 choices were United States Congress (641 bytes) and the Missouri district,
 both judged distractors. This audit says nothing about the unrecorded
 identities of lower-ranked unjudged passages.
+
+### Paired interpretation: positive interaction is not a recovered read
+
+Independent audit of the 20 rows in [native_nf4_cutoff.csv](native_nf4_cutoff.csv).
+For each objective and question compare the same fitted memory reader's
+feedback and pause arms with their respective slots-off arms. Define the
+slot effect as on minus off, and the interaction as feedback slot effect
+minus pause slot effect. The separately trained off reader is not part of
+this factorial contrast.
+
+| Objective | Question | Feedback margin effect | Pause margin effect | Margin interaction | Complete-set interaction |
+|---|---:|---:|---:|---:|---:|
+| Judged | 0 | +0.008313 | +0.007629 | +0.000685 | 0 |
+| Judged | 1 | +0.013231 | -0.002113 | +0.015344 | +1 |
+| Cutoff | 0 | +0.022385 | +0.006809 | +0.015576 | 0 |
+| Cutoff | 1 | +0.011252 | -0.002124 | +0.013376 | +1 |
+
+Both apparent positive complete-set interactions are entirely due to
+losing the one correct off-pause read when slots are enabled; none of
+the feedback arms succeeds. They are not two independent observations
+of a recurrent benefit: the same two training cases are reused.
+The positive margin interactions do not cross the one-open boundary.
+The independent 8B text re-encoder already completes both cases.
+
+The fit uses six position-reset writer windows and eight 1,024-wide
+slots, not a single retained exact joint corpus prefill. The per-source
+value table pools frozen within-window values. The slot-only result
+cannot distinguish compression loss, reader/readout failure and
+insufficient training. Before longer fitting, an independently admitted
+development diagnostic could use the existing exact-bank NativeSession
+(default, without slot_only_max_corpus_tokens), with the same donor,
+source bytes, frozen checkpoint and query budget. Compare exact C with
+slots off/on and feedback/pause; score ordinary same-donor full-context
+answers as well as actual verified continuation choices. If correct
+answers are available but pointers are not, repair the readout rather
+than training a larger writer. If the exact reader also cannot answer,
+do not attribute the result to compression alone. Exact-prefix reuse
+is a comparator, not evidence of writable memory. Reuse the current
+guarded CPU recipe; no request to reopen a closed line or use the
+39-bank panel. The recorded 435,879,936 bytes across six windows
+correspond to 2,956 BF16 KV positions (147,456 bytes per position).
+A single exact bank should need no more positions than that sum, but
+its peak process memory is not bounded by its KV payload; preflight
+actual framing and independently admit the longer forward.
+
+For the broader [280-question text frontier](embedding_verified_frontier.md),
+the next meaningful target is an early proposal beyond text plus title
+links. Of the 74 original text misses, 66 were affordable after the
+fixed lead, and early title promotion repaired eight with no losses.
+Therefore 58 remaining misses are budget-feasible in hindsight under
+the ORIGINAL text call/byte caps (45 of 53 in 2Wiki, 13 of 13 in MuSiQue).
+This is an optimistic ceiling, not attainable recall or evidence that
+a latent reader can identify those cases. The lead, corpus and original
+caps must remain fixed, and the 214 title-assisted successes must
+remain in the denominator to measure regressions. The number without
+direct title shortcuts is not reported and cannot be inferred from
+these aggregates. Do not tune on the cached evaluation subset.
