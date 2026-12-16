@@ -14,8 +14,69 @@ from atlas.chunk import tokenize_generic
 PIN = "10e5cd1d1ecc2a4d151c11eadfbe76d28e943e3928e2c256c83f519fd59c7529"
 
 
+def collisions(data, added):
+    """Cross-bank title, body and bidirectional word 5-gram containment audit."""
+    from collections import defaultdict
+
+    def fields(raw):
+        title, sep, body = raw.decode().partition("\n")
+        if not sep:
+            raise ValueError("expected heading and body")
+        tokens = tuple(_tokens(_normalize(body)))
+        grams = {tokens[i:i+5] for i in range(len(tokens)-4)}
+        return _normalize(title), _normalize(body), tokens, grams
+
+    titles, bodies, short, postings = (defaultdict(list) for _ in range(4))
+    sizes = {}
+    for key, raw in data.items():
+        title, body, tokens, grams = fields(raw)
+        titles[title].append(key)
+        bodies[body].append(key)
+        sizes[key] = len(grams)
+        if not grams:
+            short[tokens].append(key)
+        for gram in grams:
+            postings[gram].append(key)
+    for other, raw in added.items():
+        title, body, tokens, grams = fields(raw)
+        common = Counter(k for g in grams for k in postings.get(g, ()))
+        near = {k for k, count in common.items()
+                if 100 * count >= 85 * min(sizes[k], len(grams))}
+        if not grams:
+            near.update(short.get(tokens, ()))
+        same_title, same_body = titles.get(title, ()), bodies.get(body, ())
+        for k in sorted(near.union(same_title, same_body)):
+            yield k, other, k in same_title, k in same_body, k in near
+
+
 def _order(record):
     return sha256(record["id"].encode()).digest()
+
+
+def verified_leads(data, questions):
+    """Yield one natural BM25 receipt, live ledger and FOLLOW input per question."""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from atlas.benchmarks.joint_mteb_diffusion import BM25Index
+    from atlas.benchmarks.verified_opens import OpenLedger, follow_prompt
+
+    keys = sorted(data)
+    index = BM25Index.build([data[k].decode() for k in keys])
+    with TemporaryDirectory() as tmp:
+        paths = {k: Path(tmp)/str(i) for i, k in enumerate(keys)}
+        for k in keys:
+            paths[k].write_bytes(data[k])
+        for question in questions:
+            scores, _ = index.score(_tokens(question))
+            ledger = OpenLedger(paths, 8, 4096)
+            key = next(keys[i] for i in (-scores).argsort(kind="stable")
+                       if len(data[keys[i]]) <= ledger.max_bytes)
+            size = len(data[key])
+            digest = sha256(data[key]).hexdigest()
+            raw = ledger.open(key, 0, size, digest)
+            if raw is None:
+                raise ValueError("invalid lead")
+            yield dict(id=key, bytes=size, sha256=digest), ledger, follow_prompt(question, raw)
 
 
 def _mentions(title, body):

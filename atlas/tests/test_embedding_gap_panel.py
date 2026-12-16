@@ -58,3 +58,27 @@ def test_shared_feedback_skips_terms_confined_to_the_lead():
     assert row["feedback_positive"] == 0
     assert row["shared_positive"] == row["passage_positive"] == row["passage"] == 1
     assert row["passage_opens"] == 8
+
+
+def test_containment_in_either_direction_and_short_exact_match():
+    from atlas.benchmarks.embedding_unlinked_panel import collisions
+
+    base = {"a": b"A\none two three four five", "b": b"B\nshort phrase"}
+    added = {"x": b"X\nzero one two three four five six",
+             "y": b" b \nSHORT phrase!", "z": b"Z\nshort phrase extended"}
+    assert list(collisions(base, added)) == [
+        ("a", "x", False, False, True), ("b", "y", True, False, True)]
+    assert list(collisions(added, base)) == [
+        ("x", "a", False, False, True), ("y", "b", True, False, True)]
+
+
+def test_follow_input_and_budget_use_verified_natural_lead():
+    from atlas.benchmarks.embedding_unlinked_panel import verified_leads
+    from atlas.benchmarks.verified_opens import follow_prompt
+
+    data = {"b": b"apple", "a": b"apple", "c": b"winter"}
+    for receipt, ledger, prompt in verified_leads(data, ["apple", "apple"]):
+        assert receipt["id"] == "a" and receipt["bytes"] == 5
+        assert ledger.verified == ledger.calls == 1 and ledger.bytes_read == 5
+        assert prompt == follow_prompt("apple", data["a"])
+        assert ledger.open("b", 0, 5, receipt["sha256"]) == b"apple"

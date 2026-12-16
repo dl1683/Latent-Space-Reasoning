@@ -186,3 +186,59 @@ No new model inference, source corpus replay, training, or frozen
 evaluation was performed for this review. The full-context qualification
 on the earlier fit cases remains a separate prerequisite, not a new
 requirement to expand that closed evaluation.
+
+## Cross-inventory audit and frozen follow-up control
+
+Following the review at b1282383, checked every source key against the
+served bytes, verified the mixed key pin, and ran
+`list(collisions(data, previous))` on 229 × 6,094 cross-bank pairs.
+Zero normalized title matches, zero normalized body matches and zero
+near matches, including all 70 supports. Split on the first newline,
+case-fold and collapse whitespace. For H1-lite style containment use
+BM25 word tokens and the intersection of distinct body word 5-grams
+divided by the smaller set size, threshold 0.85 inclusive. Below five
+tokens require equal token sequences. This screen cannot detect every
+alternative witness or paraphrase. No exclusions or relabeling.
+
+For the fixed-lead comparison, pin both sets of verified receipts and
+actual follow-up strings in panel order. The ledger is live during
+iteration only. Replay the generator afresh for each policy.
+
+```python
+groups = [[[r, prompt] for r, _, prompt in verified_leads(bank, [q for q, _ in cases])]
+          for bank in (data, {**previous, **data})]
+assert sha256(json.dumps([REVISION, FOLLOW, groups]).encode()).hexdigest() == (
+    "81c6be8da15b4fde788c6a9e564bfd499ad769a3d830b08b5424b7aa6425dc51")
+```
+
+Use REVISION and FOLLOW from native_text_control, the same pinned
+Qwen3-VL-Embedding-8B template and its untruncated batch rule. Only
+26/31 leads agree across banks. A paired comparison must fix the lead
+**within** each bank. No embeddings were generated in this preflight.
+
+| Sources | Verified lead bytes | Gold leads | FOLLOW tokens | Longest | Batches | Padded tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| 229 | 15,777 | 26 | 5,712 | 647 | 7 | 6,272 |
+| 6,323 | 13,350 | 23 | 5,053 | 647 | 6 | 5,662 |
+
+For a separately authorized run, freeze the following before looking
+at outcomes. Encode every document with the same DOCUMENT template,
+including the older distractors. Do not mix span sums and whole passages.
+
+* Bridge only. Start every arm from the same natural BM25 receipt and
+  ledger. Rank all remaining sources by original question BM25,
+  one-hop linked scores, passage BM25, independent QUESTION cosine or
+  FOLLOW cosine. Break ties in sorted key order. Record the one-based
+  gap rank and coverage of remaining supports in each top 128. Take
+  the first affordable candidate in the full order (positive only
+  for passage), then resume original BM25, skipping prior reads.
+* End to end. Keep existing passage and linked policies. For independent
+  dense retrieval use QUESTION cosine for the first affordable read,
+  then either the same order or FOLLOW cosine from that actual receipt
+  for all remaining reads. Separately compare graph and directory via
+  the one-search reuse policy, each with its own first read. Keep the
+  original lead fixed via follow_id. Different leads require new prompts.
+* Keep all 31 cases and 8 calls / 4,096 bytes including the lead. Report
+  gap and full hits, paired changes, verified calls, total and off-target
+  bytes. Keep answer grading separate. No tuning, joint-state attribution
+  or model launch follows from this preflight.
