@@ -17,16 +17,48 @@ same sparse graph. Neither supports the optional learned neighbor bank.
 
 Both pack two coordinates per byte, even position first in the low four
 bits, for 2,048 bytes per source plus tables. The reader decodes up to
-128 rows per batch, normalizes and scores them, retaining no dense bank.
+32 rows per batch, normalizes and scores them, retaining no dense bank.
 
-## Size and first-call latency
+## Faster packed scans
+
+For corpus4, pass `--pair-table` to the standalone reader or
+`pair_table=True` to Reader to spend an additional 4 MiB plus 8 KiB of
+offsets per process. The table maps a coordinate pair and one packed byte
+to two float32 values. On small corpora the table can be larger than the
+snapshot itself. It is off by default. Block4 always uses a 2 KiB lookup
+because its unscaled values are shared across coordinates. The file format,
+digest and request protocol are unchanged. Both packed readers score the
+original query and follow-up together during continuation, using independent
+dot products over the same decoded rows. No request state is cached.
+
+Same-run first-call medians in milliseconds under concurrent load, using
+the procedure below. The final column times a separate continuation call
+across all available verified prompts with the pair table enabled. Its
+workload and timing window differ from the first-call sample.
+
+| Panel | Format | Previous | Current default | With pair table | Continuation |
+|---|---|---:|---:|---:|---:|
+| 2Wiki | block4 | 83.74 | 37.86 | 37.09 | 39.76 |
+| 2Wiki | corpus4 | 104.65 | 76.74 | 49.68 | 40.45 |
+| MuSiQue | block4 | 29.67 | 6.58 | 6.65 | 7.20 |
+| MuSiQue | corpus4 | 35.23 | 23.36 | 15.90 | 10.49 |
+
+Compared with the reader in f74b757e using identical blobs, both current
+decoders reproduced every normalized float32 row exactly. With the table
+enabled, all 960 first proposals (480 per codec) and all 559 available
+ordered continuation lists matched the previous reader, including IDs,
+sizes and digests. The replay used fresh eight-call, 4,096-byte ledgers.
+Only the old reference reader memoized decoded blocks during parity checks,
+after timing. Exact agreement here is specific to these inputs and runtime.
+
+## Original size and first-call latency at f74b757e
 
 Complete NPZ sizes include graph, IDs, digests, sizes and runtime. IDs
 here are decimal row positions. Actual metadata costs vary. Timings are
 local observations under concurrent load, with one CPU thread and GPU
 hidden. Median of 25 first-stage multi_title plan calls on consecutive
 queries after two warm-ups, excluding encoder, loading, IPC and I/O.
-A continuation performs two scans. Timings are illustrative.
+The original continuation performed two scans. Timings are illustrative.
 
 | Storage | 4,000 sources, bytes | First call, ms | 1,294 sources, bytes | First call, ms |
 |---|---:|---:|---:|---:|

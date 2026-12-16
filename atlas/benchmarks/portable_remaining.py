@@ -77,7 +77,7 @@ def _unit(vector):
 
 
 class Reader:
-    def __init__(self, blob, *, digest, runtime):
+    def __init__(self, blob, *, digest, runtime, pair_table=False):
         if sha256(blob).hexdigest() != digest:
             raise ValueError("map digest mismatch")
         with np.load(BytesIO(blob), allow_pickle=False) as data:
@@ -92,31 +92,53 @@ class Reader:
         if self.codec not in ("float32", "corpus4", "block4"):
             raise ValueError("unknown row codec")
         self.indptr = np.r_[0, np.bincount(self.a, minlength=len(self.ids)).cumsum()]
+        self.pairs = None
+        octets = np.arange(256, dtype=np.uint8)
+        if self.codec == "block4":
+            table = np.stack([octets & 15, octets >> 4], axis=1).astype(np.float32) - 7
+            self.pairs = table.view(np.uint64).ravel()
+        elif self.codec == "corpus4" and pair_table:
+            # Optional 4 MiB table. Each uint64 is a bitwise copy of two
+            # adjacent float32 values, never a numerical conversion.
+            table = np.empty((2048, 256, 2), dtype=np.float32)
+            table[:, :, 0] = self.centers[::2, octets & 15]
+            table[:, :, 1] = self.centers[1::2, octets >> 4]
+            self.pairs = table.view(np.uint64).ravel()
+            self.offsets = np.arange(2048, dtype=np.int32) * 256
 
     def _decode(self, start, stop):
         packed = self.packed[start:stop]
-        codes = np.empty((len(packed), 4096), dtype=np.uint8)
-        codes[:, ::2] = packed & 15
-        codes[:, 1::2] = packed >> 4
-        if self.codec == "corpus4":
+        if self.pairs is None:
+            codes = np.empty((len(packed), 4096), dtype=np.uint8)
+            codes[:, ::2] = packed & 15
+            codes[:, 1::2] = packed >> 4
             rows = self.centers[np.arange(4096), codes]
         else:
-            rows = codes.astype(np.float32) - 7
+            indices = packed if self.codec == "block4" else packed + self.offsets
+            rows = np.take(self.pairs, indices, mode="clip").view(np.float32)
+        if self.codec == "block4":
             blocks = rows.reshape(len(packed), 64, 64)
             blocks *= self.scales[start:stop, :, None]
         norm = np.linalg.norm(rows, axis=1)
         if np.any(norm == 0) or not np.isfinite(norm).all():
             raise ValueError("invalid decoded row")
-        return rows / norm[:, None]
+        rows /= norm[:, None]
+        return rows
 
     def scores(self, query):
         """Scan a unit query without retaining a reconstructed dense map."""
         if self.codec == "float32":
             return self.rows @ query
-        out = np.empty(len(self.ids), dtype=np.float32)
-        for start in range(0, len(out), 128):
-            out[start:start+128] = self._decode(start, start+128) @ query
-        return out
+        return self._scan(query)[0]
+
+    def _scan(self, *queries):
+        """Keep separate dot products to preserve rounding and tie order."""
+        results = [np.empty(len(self.ids), dtype=np.float32) for _ in queries]
+        for start in range(0, len(self.ids), 32):
+            rows = self._decode(start, start+32)
+            for out, query in zip(results, queries):
+                out[start:start+32] = rows @ query
+        return results
 
     def _candidate(self, i):
         return dict(id=str(self.ids[i]), bytes=int(self.sizes[i]), sha256=str(self.digests[i]))
@@ -159,7 +181,11 @@ class Reader:
         if followup is not None and (verified is None or policy not in ("multi_title", "text")):
             raise ValueError("followup requires a verified text or multi_title continuation")
         q = _unit(vector)
-        scores = self.scores(q)
+        follow_scores = None
+        if self.packed is not None and followup is not None and limit > 1:
+            scores, follow_scores = self._scan(q, _unit(followup))
+        else:
+            scores = self.scores(q)
         order = np.argsort(-scores, kind="stable")
         first = next((int(i) for i in order if self.sizes[i] <= max_bytes), None)
         if verified is None:
@@ -193,7 +219,9 @@ class Reader:
         if policy in ("multi_title", "text"):
             if followup is None:
                 raise ValueError("expected a followup vector")
-            combined = scores + self.scores(_unit(followup))
+            if follow_scores is None:
+                follow_scores = self.scores(_unit(followup))
+            combined = scores + follow_scores
             order = (self._multi_title(combined, first, remaining) if policy == "multi_title"
                      else np.argsort(-combined, kind="stable"))
         result = []
@@ -211,8 +239,11 @@ def main():
     parser.add_argument("map", type=Path)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--runtime", required=True)
+    parser.add_argument("--pair-table", action="store_true",
+                        help="use 4 MiB of extra lookup tables for corpus4")
     args = parser.parse_args()
-    reader = Reader(args.map.read_bytes(), digest=args.digest, runtime=args.runtime)
+    reader = Reader(args.map.read_bytes(), digest=args.digest, runtime=args.runtime,
+                    pair_table=args.pair_table)
     for line in sys.stdin:
         try:
             answer = dict(candidates=reader.plan(**json.loads(line)))

@@ -113,6 +113,22 @@ def test_nibble_snapshot_and_standalone_receipts(codec, tmp_path):
     reader = portable.Reader(blob, digest=digest, runtime="r")
     assert reader.rows is None and reader.packed.nbytes == 130 * 2048
     decoded = reader._decode(0, 130)
+    fast = portable.Reader(blob, digest=digest, runtime="r", pair_table=True)
+    # Independent reference decoder from the original packed format.
+    codes = np.empty((130, 4096), dtype=np.uint8)
+    codes[:, ::2] = reader.packed & 15
+    codes[:, 1::2] = reader.packed >> 4
+    if codec == "corpus4":
+        reference = reader.centers[np.arange(4096), codes]
+        assert reader.pairs is None and fast.pairs.nbytes == 4194304
+    else:
+        reference = codes.astype(np.float32) - 7
+        blocks = reference.reshape(130, 64, 64)
+        blocks *= reader.scales[:, :, None]
+        assert fast.pairs.nbytes == 2048
+    reference /= np.linalg.norm(reference, axis=1)[:, None]
+    np.testing.assert_array_equal(decoded, reference)
+    np.testing.assert_array_equal(fast._decode(0, 130), reference)
     assert np.isfinite(decoded).all() and not decoded[:, :64].any()
     assert decoded[0, 64] > 0 and decoded[0, 65] < 0
     assert (np.sum(decoded * portable._unit(rows[0]), axis=1).argmax() == 0)
@@ -122,11 +138,24 @@ def test_nibble_snapshot_and_standalone_receipts(codec, tmp_path):
     assert first["id"] == "0"
     path = tmp_path / "packed.npz"
     path.write_bytes(blob)
-    proc = subprocess.run([sys.executable, "-I", portable.__file__, str(path),
+    proc = subprocess.run([sys.executable, "-I", portable.__file__, str(path), "--pair-table",
                            "--digest", digest, "--runtime", "r"],
                           input=json.dumps(dict(req, verified=first, followup=rows[1].tolist())),
                           text=True, capture_output=True, check=True)
     assert json.loads(proc.stdout)["candidates"][0]["id"] == "129"
+    count = []
+    decode = fast._decode
+
+    def watched(start, stop):
+        count.append(start)
+        return decode(start, stop)
+
+    fast._decode = watched
+    continuation = dict(req, verified=first, followup=rows[1].tolist())
+    assert fast.plan(**continuation) == reader.plan(**continuation)
+    assert count == [0, 32, 64, 96, 128]
+    with pytest.raises(ValueError, match="receipt"):
+        fast.plan(**dict(continuation, verified=dict(first, sha256="bad")))
 
 
 def test_codec_constraints():
