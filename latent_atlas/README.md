@@ -33,7 +33,7 @@ python -m latent_atlas.preflight_2wiki `
   --output <run-dir>/fulltext.jsonl
 
 python -m latent_atlas.train_2wiki `
-  --train-data <train.parquet> `
+  --train-data <directory-containing-train-parquet-shards> `
   --validation-data <validation.parquet> `
   --heldout-baseline <run-dir>/fulltext.jsonl `
   --model-id <checkpoint-id> `
@@ -111,7 +111,8 @@ python -m latent_atlas.preflight_2wiki `
   --data <validation.parquet> `
   --model-id Qwen/Qwen3-8B `
   --model-path <local-qwen3-8b-checkpoint> `
-  --n 64 --seed 20261201 --max-prompt-tokens 8192 --top-k 5 `
+  --n 64 --seed 20261201 --max-prompt-tokens 8192 `
+  --max-new-tokens 16 --top-k 5 `
   --output <run-dir>/fulltext_8b.jsonl
 
 python -m latent_atlas.train_2wiki `

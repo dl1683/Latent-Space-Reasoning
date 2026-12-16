@@ -78,7 +78,7 @@ def main() -> None:
     parser.add_argument("--n", type=int, default=64)
     parser.add_argument("--seed", type=int, default=20261201)
     parser.add_argument("--max-prompt-tokens", type=int, default=8192)
-    parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--max-new-tokens", type=int, default=16)
     parser.add_argument("--max-temperature-c", type=int, default=74)
     parser.add_argument("--resume-temperature-c", type=int, default=63)
     parser.add_argument("--max-gpu-burst-seconds", type=float, default=120.0)
@@ -195,6 +195,7 @@ def main() -> None:
                         "model_revision": model_revision,
                         "load_in_4bit": args.load_in_4bit,
                         "dataset_sha256": dataset_sha256,
+                        "max_new_tokens": args.max_new_tokens,
                         "gpu_guard": gpu_metrics,
                         "row_id": row["id"],
                         "question": row["question"],
@@ -223,6 +224,7 @@ def main() -> None:
                 "model_revision": model_revision,
                 "load_in_4bit": args.load_in_4bit,
                 "dataset_sha256": dataset_sha256,
+                "max_new_tokens": args.max_new_tokens,
                 "gpu_bursts": gpu_bursts,
                 "model_path": model_path,
                 "rows": count,
