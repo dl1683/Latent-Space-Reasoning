@@ -331,6 +331,8 @@ class TestBoundedRrfParityAndGuards(unittest.TestCase):
             dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", dense_weight=1.0),
             dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", dense_weight=0.5),
             dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", dense_weight=0.0),
+            dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", dedup_revisions=True),
+            dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", tail_sources=2),
             dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", sig_2hop=True),
             dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", tail_sources=2, csr_tail=True),
         ):
@@ -343,6 +345,10 @@ class TestBoundedRrfParityAndGuards(unittest.TestCase):
             dict(hybrid_bm25=True, lexical_only=True, sig_2hop=False, dense_weight=None, csr_tail=False),
             dict(hybrid_bm25=True, lexical_only=False, sig_2hop=True, dense_weight=None, csr_tail=False),
             dict(hybrid_bm25=True, lexical_only=False, sig_2hop=False, dense_weight=1.0, csr_tail=False),
+            dict(hybrid_bm25=True, lexical_only=False, sig_2hop=False, dense_weight=None, csr_tail=False,
+                 dedup_revisions=True),
+            dict(hybrid_bm25=True, lexical_only=False, sig_2hop=False, dense_weight=None, csr_tail=False,
+                 tail_sources=2),
             dict(hybrid_bm25=True, lexical_only=False, sig_2hop=False, dense_weight=None, csr_tail=True),
         ):
             with self.subTest(evidence_once=bad_ev), self.assertRaises(ValueError):
@@ -391,9 +397,17 @@ class TestBoundedRrfParityAndGuards(unittest.TestCase):
             dict(evidence_set=True, hybrid_bm25=False, fusion_mode="bounded_rrf"),
             dict(evidence_set=True, hybrid_bm25=True, lexical_only=True, fusion_mode="bounded_rrf"),
             dict(evidence_set=True, hybrid_bm25=True, sig_2hop=True, fusion_mode="bounded_rrf"),
+            dict(evidence_set=True, hybrid_bm25=True, dedup_revisions=True, fusion_mode="bounded_rrf"),
+            dict(evidence_set=True, hybrid_bm25=True, tail_sources=2, fusion_mode="bounded_rrf"),
         ):
             with self.subTest(mcp_bad=bad_mcp), self.assertRaises(ValueError):
                 mcp_orient.OrientServer(atlas, **bad_mcp)
+
+        for bad_custom in (dict(dedup_revisions=True), dict(tail_sources=1)):
+            with self.subTest(custom_backend=bad_custom), self.assertRaises(ValueError):
+                mcp_orient.OrientServer(
+                    atlas, backend=object(), fusion_mode="bounded_rrf", **bad_custom,
+                )
 
         for bad_mcp_cli in (
             ["--index", "unused", "--bounded-rrf", "--fusion-mode", "rrf"],
@@ -402,6 +416,8 @@ class TestBoundedRrfParityAndGuards(unittest.TestCase):
             ["--index", "unused", "--fusion-mode", "rrf", "--fusion-mode", "tail_lift"],
             ["--index", "unused", "--bounded-rrf", "--bm25-only"],
             ["--index", "unused", "--bounded-rrf", "--sig-2hop"],
+            ["--index", "unused", "--bounded-rrf", "--dedup-revisions"],
+            ["--index", "unused", "--bounded-rrf", "--tail-sources", "2"],
             ["--index", "unused", "--fusion-mode", "bounded_rrf", "--evidence-set"],
         ):
             with self.subTest(mcp_cli=bad_mcp_cli), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -433,6 +449,30 @@ class TestBoundedRrfParityAndGuards(unittest.TestCase):
             legacy_out["structuredContent"]["pointer_roles"],
             ["rrf"] * len(legacy_out["structuredContent"]["pointers"]),
         )
+
+    def test_tail_lift_without_revision_dedup_skips_revision_match_facts(self) -> None:
+        atlas = self._build_atlas()
+        kw = dict(
+            k=4, evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", dedup_revisions=False,
+        )
+        expected = atlas.orient("enforce_rate_limit token bucket", **kw)
+        bm25 = atlas._bm25_for(atlas.head().payload)
+        original = bm25.query_match_facts
+
+        def final_facts_only(*args, **call_kw):
+            if not call_kw.get("safe_only", False):
+                raise AssertionError("revision prep called query_match_facts with dedup_revisions=False")
+            return original(*args, **call_kw)
+
+        with mock.patch.object(bm25, "query_match_facts", side_effect=final_facts_only):
+            actual = atlas.orient("enforce_rate_limit token bucket", **kw)
+
+        def stable(result):
+            return dataclasses.replace(
+                result, encode_ms=0.0, funnel=dataclasses.replace(result.funnel, route_ms=0.0),
+            )
+
+        self.assertEqual(stable(actual), stable(expected))
 
 
 class TestImpactApiOpenedAndFollow(unittest.TestCase):

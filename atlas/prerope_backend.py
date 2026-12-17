@@ -450,27 +450,33 @@ class PreRopeBackend:
                max_per_source: int, n_blocks: int, pos_offset: int, pad_len: int) -> OrientationResult:
         """Append novel active Tier-1 pointers into trailing slots; Tier-0 order is kept, total never exceeds k."""
         snap = self.atlas.snapshot
+        free = max(0, k - len(base.pointers))
+        max_take = max(free, min(hop2_quota, 3, max(0, k - 1)))
         seen = {int(p.unit_id) for p in base.pointers}
         novel: list[tuple[Any, str, float]] = []
-        for uid, sc in attr.items():
-            if len([n for n in novel if n[1] == "kv_attn_boost"]) >= 2:
-                break
-            if int(uid) not in seen and snap._is_active(int(uid)) and math.isfinite(float(sc)):
-                novel.append((snap.pointers[int(uid)], "kv_attn_boost", round(float(sc), 6)))
-                seen.add(int(uid))
-        bridge = _bridge_query(notes)
-        if bridge:
-            extra = self.atlas.orient(bridge, k=12, sig_2hop=False, hop2_quota=0, max_per_source=max_per_source)
-            n_bridge = 0
-            for p in extra.pointers:
-                if n_bridge >= min(2, hop2_quota):
+        if max_take > 0:
+            for uid, sc in attr.items():
+                if len(novel) >= min(2, max_take):
                     break
-                if int(p.unit_id) not in seen and snap._is_active(int(p.unit_id)):
-                    novel.append((p, "kv_bridge_hop2", 0.01))
-                    seen.add(int(p.unit_id))
-                    n_bridge += 1
-        free = k - len(base.pointers)
-        take = min(len(novel), max(free, min(hop2_quota, 3, k - 1)))
+                if int(uid) not in seen and snap._is_active(int(uid)) and math.isfinite(float(sc)):
+                    novel.append((snap.pointers[int(uid)], "kv_attn_boost", round(float(sc), 6)))
+                    seen.add(int(uid))
+            if hop2_quota > 0 and len(novel) < max_take:
+                bridge = _bridge_query(notes)
+                if bridge:
+                    extra = self.atlas.orient(
+                        bridge, k=12, sig_2hop=False, hop2_quota=0, max_per_source=max_per_source,
+                    )
+                    n_bridge = 0
+                    bridge_take = min(2, hop2_quota, max_take - len(novel))
+                    for p in extra.pointers:
+                        if n_bridge >= bridge_take:
+                            break
+                        if int(p.unit_id) not in seen and snap._is_active(int(p.unit_id)):
+                            novel.append((p, "kv_bridge_hop2", 0.01))
+                            seen.add(int(p.unit_id))
+                            n_bridge += 1
+        take = min(len(novel), max_take)
         keep = min(len(base.pointers), k - take)
         novel = novel[:take]
         text = base.orientation_text
@@ -478,11 +484,19 @@ class PreRopeBackend:
         if note:
             text += (f"\n\nTier-1 Persistent Latent KV Notes ({n_blocks} compressed Pre-RoPE blocks, {pos_offset} raw tokens "
                      f"-> {pad_len} live KV slots, zero raw disk reads):\n{note}")
+        clear_provenance = {
+            name: () for name in (
+                "pointer_terms", "pointer_dup_counts", "sibling_sources", "pointer_matched_terms",
+                "pointer_other_spans", "pointer_hot_bands", "pointer_indexed_lines", "pointer_lanes",
+                "pointer_q_overlap", "pointer_obs", "pointer_edited_lines", "pointer_delta_status", "pointer_adds",
+            )
+        } if take > 0 or keep < len(base.pointers) else {}
         return dataclasses.replace(
             base, orientation_text=text,
             pointers=tuple(base.pointers[:keep]) + tuple(n[0] for n in novel),
             pointer_roles=tuple(base.pointer_roles[:keep]) + tuple(n[1] for n in novel),
             pointer_scores=tuple(base.pointer_scores[:keep]) + tuple(n[2] for n in novel),
+            **clear_provenance,
         )
 
 

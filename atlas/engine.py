@@ -6166,6 +6166,10 @@ class Atlas:
                 raise ValueError("dense_weight is not supported with fusion_mode='bounded_rrf'")
             if sig_2hop:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
+            if dedup_revisions:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True")
+            if tail_sources > 0:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
             if csr_tail:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
             return self._bounded_rrf_once(
@@ -6605,35 +6609,36 @@ class Atlas:
                 return True
             return token_overlap(u1, u2) >= 0.50
 
-        if tail_lift:
-            # Revision equivalence compares the matched terms of EVERY requested facet text.
-            _, _cand_q_matches = bm25.query_match_facts(
-                " ".join(texts) if len(texts) >= 2 else query,
-                [int(state.id_to_pos[u]) for u in cand], max_matched_per_pos=None,
+        revision_vetoed = False
+        _cand_q_set: dict[int, frozenset[str]] = {}
+        if dedup_revisions:
+            # tail_lift vetoes collapse only for comparisons / multi-period requests; any other query word
+            # (FY2022, v2, eu-west-2, mtls) splits a pair whose members disagree on it (below).
+            revision_vetoed = (
+                _tail_lift_revision_veto(query, subqueries) if tail_lift else _revision_veto(query, subqueries)
             )
-            # A requested period word (a query word with a digit: FY2022, q3, 2024, v2) in a source_id
-            # piece also counts: v1/v2 path tokens keep `FY2022_results` / `FY2025_Q3_results` whole, so a
-            # period named only in the filename would otherwise look shared and collapse away. Digit-free
-            # words keep the pin's own path matching (no v2 behavior change for `final`, `draft`, ...).
-            q_match_text = _scrub_secret_spans(
-                " ".join(texts) if len(texts) >= 2 else query, version=bm25.tokenizer_version,
-            )
-            q_words = {
-                t for t in tokenize_generic(q_match_text, version=bm25.tokenizer_version)
-                if any(ch.isdigit() for ch in t) and _keep_query_term(t, bm25.tokenizer_version)
-                and not _secret_like(t, version=bm25.tokenizer_version)
-            }
-            _cand_q_set: dict[int, frozenset[str]] = {
-                u: frozenset(m).union(q_words.intersection(_SOURCE_PIECE_SPLIT.split(srcs[u].lower())))
-                for u, m in zip(cand, _cand_q_matches)
-            }
-        else:
-            _cand_q_set = {}
-        # tail_lift vetoes collapse only for comparisons / multi-period requests; any other query word
-        # (FY2022, v2, eu-west-2, mtls) splits a pair whose members disagree on it (below).
-        revision_vetoed = (
-            _tail_lift_revision_veto(query, subqueries) if tail_lift else _revision_veto(query, subqueries)
-        )
+            if tail_lift and not revision_vetoed:
+                # Revision equivalence compares the matched terms of EVERY requested facet text.
+                _, _cand_q_matches = bm25.query_match_facts(
+                    " ".join(texts) if len(texts) >= 2 else query,
+                    [int(state.id_to_pos[u]) for u in cand], max_matched_per_pos=None,
+                )
+                # A requested period word (a query word with a digit: FY2022, q3, 2024, v2) in a source_id
+                # piece also counts: v1/v2 path tokens keep `FY2022_results` / `FY2025_Q3_results` whole, so a
+                # period named only in the filename would otherwise look shared and collapse away. Digit-free
+                # words keep the pin's own path matching (no v2 behavior change for `final`, `draft`, ...).
+                q_match_text = _scrub_secret_spans(
+                    " ".join(texts) if len(texts) >= 2 else query, version=bm25.tokenizer_version,
+                )
+                q_words = {
+                    t for t in tokenize_generic(q_match_text, version=bm25.tokenizer_version)
+                    if any(ch.isdigit() for ch in t) and _keep_query_term(t, bm25.tokenizer_version)
+                    and not _secret_like(t, version=bm25.tokenizer_version)
+                }
+                _cand_q_set = {
+                    u: frozenset(m).union(q_words.intersection(_SOURCE_PIECE_SPLIT.split(srcs[u].lower())))
+                    for u, m in zip(cand, _cand_q_matches)
+                }
         if dedup_revisions and not revision_vetoed:
             buckets: dict[str, list[int]] = {}
             for u in cand:
@@ -8072,6 +8077,10 @@ class Atlas:
                 raise ValueError("dense_weight is not supported with fusion_mode='bounded_rrf'")
             if sig_2hop:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
+            if dedup_revisions:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True")
+            if tail_sources > 0:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
             if deep:
                 raise ValueError("orient: evidence_set/subqueries cannot combine with deep")
             if csr_tail:

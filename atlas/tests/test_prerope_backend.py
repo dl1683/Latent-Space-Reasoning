@@ -1,6 +1,7 @@
 """CPU checks for atlas.prerope_backend through the real MCP server, with the raw corpus deleted before serving."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -74,6 +75,64 @@ class PreRopeBackendTests(unittest.TestCase):
     def _backend(self, **kw) -> PreRopeBackend:
         return PreRopeBackend(self.atlas, self.bank_dir, device=kw.pop("device", "cpu"), top_blocks=2, max_new_tokens=8,
                               _reader_factory=kw.pop("factory", lambda: self.reader), **kw)
+
+    @staticmethod
+    def _with_ordinal_provenance(base):
+        n = len(base.pointers)
+        return dataclasses.replace(
+            base,
+            pointer_terms=(("old-term",),) * n,
+            pointer_dup_counts=(1,) * n,
+            sibling_sources=(("old-sibling",),) * n,
+            pointer_matched_terms=(("old-match",),) * n,
+            pointer_other_spans=(((1, 2),),) * n,
+            pointer_hot_bands=(((3, 4),),) * n,
+            pointer_indexed_lines=(7,) * n,
+            pointer_lanes=("dense",) * n,
+            pointer_q_overlap=(1,) * n,
+            pointer_obs=((1, 2),) * n,
+            pointer_edited_lines=(((5, 6),),) * n,
+            pointer_delta_status=("exact",) * n,
+            pointer_adds=(("old-add",),) * n,
+        )
+
+    def test_merge_skips_bridge_without_quota_or_remaining_capacity(self) -> None:
+        backend = self._backend()
+        base = self.atlas.orient("refund", k=1)
+        other_uid = next(int(u) for u in self.atlas.snapshot.active_ids if u != base.pointers[0].unit_id)
+        notes = "BRIDGE_QUERY: zephyrlink gateway"
+        full = dataclasses.replace(
+            base, pointers=base.pointers * 2,
+            pointer_roles=base.pointer_roles * 2, pointer_scores=base.pointer_scores * 2,
+        )
+        with mock.patch.object(self.atlas, "orient", wraps=self.atlas.orient) as extra:
+            unchanged = backend._merge("refund", base, notes, {}, 2, 0, 2, 1, 10, 8)
+            promoted = backend._merge("refund", full, notes, {other_uid: 1.0}, 2, 1, 2, 1, 10, 8)
+            extra.assert_not_called()
+        self.assertEqual(unchanged.pointers, base.pointers)
+        self.assertEqual(promoted.pointers[-1].unit_id, other_uid)
+
+    def test_merge_clears_ordinal_provenance_on_promotion_or_truncation(self) -> None:
+        backend = self._backend()
+        base = self._with_ordinal_provenance(self.atlas.orient("refund", k=1))
+        other_uid = next(int(u) for u in self.atlas.snapshot.active_ids if u != base.pointers[0].unit_id)
+        fields = (
+            "pointer_terms", "pointer_dup_counts", "sibling_sources", "pointer_matched_terms",
+            "pointer_other_spans", "pointer_hot_bands", "pointer_indexed_lines", "pointer_lanes",
+            "pointer_q_overlap", "pointer_obs", "pointer_edited_lines", "pointer_delta_status", "pointer_adds",
+        )
+        promoted = backend._merge("refund", base, "", {other_uid: 1.0}, 2, 0, 2, 1, 10, 8)
+        self.assertEqual(len(promoted.pointers), 2)
+        for field in fields:
+            self.assertEqual(getattr(promoted, field), (), field)
+        unchanged = backend._merge("refund", base, "", {}, 2, 0, 2, 1, 10, 8)
+        for field in fields:
+            self.assertEqual(getattr(unchanged, field), getattr(base, field), field)
+        two = self._with_ordinal_provenance(self.atlas.orient("refund", k=2))
+        truncated = backend._merge("refund", two, "", {}, 1, 0, 2, 1, 10, 8)
+        self.assertEqual(len(truncated.pointers), 1)
+        for field in fields:
+            self.assertEqual(getattr(truncated, field), (), field)
 
     def test_two_calls_zero_raw_reads_and_receipts(self) -> None:
         receipts = self.tmp / "receipts.jsonl"

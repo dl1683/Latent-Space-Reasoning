@@ -326,6 +326,10 @@ class AtlasBackend:
                 raise ValueError("fusion_mode='bounded_rrf' requires hybrid_bm25=True")
             if self.sig_2hop:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
+            if self.dedup_revisions:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True")
+            if self.tail_sources > 0:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
             if self.csr_tail:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
             self.diversify_cad21 = False
@@ -451,6 +455,11 @@ class OrientServer:
         include_structured_content: bool | None = None,
         diversify_cad21: bool = True,
     ) -> None:
+        if fusion_mode == "bounded_rrf":
+            if dedup_revisions:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True")
+            if tail_sources > 0:
+                raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
         self.atlas, self.default_k, self.sig_2hop = atlas, default_k, sig_2hop
         self.max_per_source = int(max_per_source)  # soft per-source pointer cap (0 = uncapped)
         self.compact = bool(compact)
@@ -1855,6 +1864,10 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--fusion-mode bounded_rrf requires --hybrid-bm25")
         if args.sig_2hop:
             ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --sig-2hop")
+        if args.dedup_revisions:
+            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --dedup-revisions")
+        if args.tail_sources > 0:
+            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --tail-sources > 0")
         if args.csr_tail:
             ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --csr-tail")
         if args.backend_factory:
