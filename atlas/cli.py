@@ -32,7 +32,7 @@ from .embed import (
 )
 from .extract import ExtractorUnavailableError
 from .core_read_session import is_derived_receipt_mapping, normalize_json_opened_receipts
-from .engine import Atlas
+from .engine import Atlas, _normalize_orient_options
 from .kv_reader import KvBankStore
 from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
 from .snapshot import (
@@ -206,7 +206,7 @@ def _encoder(
                 raise ValueError("manifest missing required 'dim'")
             onnx_kw = {} if onnx_model is None else {"onnx_model": Path(onnx_model)}
             enc = _infer_encoder_from_manifest(
-                index, None if name == "auto" else _ENCODERS[name], device="cpu", meta=meta, **onnx_kw,
+                index, None if name == "auto" else _ENCODERS.get(name, name), device="cpu", meta=meta, **onnx_kw,
             )
             want_id = str(meta.get("encoder_id", ""))
             if want_id:
@@ -227,7 +227,7 @@ def _encoder(
             return _onnx_encoder(Path(onnx_model), default_build_dim("onnx") if dim is None else int(dim), None)
         except OSError as exc:
             raise SystemExit(f"--onnx-model: {exc} (fail-closed)") from exc
-    resolved = _auto_encoder_name() if name == "auto" else _ENCODERS[name]
+    resolved = _auto_encoder_name() if name == "auto" else _ENCODERS.get(name, name)
     if resolved == "harrier" and dim is None:  # pinned to its native width; never the 256-d default
         return _make_encoder(resolved, dim=HARRIER_NATIVE_DIM, device="cpu")
     return _make_encoder(resolved, dim=default_build_dim(resolved) if dim is None else int(dim), device="cpu")
@@ -606,48 +606,23 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     cap = int(args.max_per_source) or None
     if args.sig_2hop and args.salient:
         raise SystemExit("Cannot combine --sig-2hop and --salient")
-    evidence, hybrid, folder = (bool(getattr(args, k, False)) for k in ("evidence_set", "hybrid_bm25", "folder_diversity"))
-    tail = bool(getattr(args, "tail_lift", False))
-    bounded = bool(getattr(args, "bounded_rrf", False))
+    flags = {k: bool(getattr(args, k, False))
+             for k in ("evidence_set", "hybrid_bm25", "folder_diversity", "tail_lift", "bounded_rrf")}
     raw_fusion = getattr(args, "fusion_mode", None)
-    if isinstance(raw_fusion, list):
-        if len(raw_fusion) > 1:
-            raise SystemExit(
-                f"Repeated/conflicting --fusion-mode declarations {raw_fusion!r} are forbidden (fail-closed)"
-            )
-        fusion = raw_fusion[0] if raw_fusion else None
-    else:
-        fusion = raw_fusion
-    if args.salient and (evidence or hybrid or folder or tail or bounded or fusion is not None):
+    if args.salient and (any(flags.values()) or raw_fusion):
         raise SystemExit("--evidence-set / --hybrid-bm25 / --folder-diversity / --fusion-mode / --tail-lift / "
                          "--bounded-rrf cannot combine with --salient (fail-closed)")
-    if bounded and tail:
-        raise SystemExit("--bounded-rrf conflicts with --tail-lift (fail-closed)")
-    if bounded:
-        if fusion in ("rrf", "tail_lift"):
-            raise SystemExit(f"--bounded-rrf conflicts with --fusion-mode {fusion} (fail-closed)")
-        evidence = hybrid = folder = True
-        fusion = "bounded_rrf"
-    if tail:  # the mcp_orient tail_lift recipe: evidence set + BM25F hybrid + folder diversity
-        if fusion in ("rrf", "bounded_rrf"):
-            raise SystemExit(f"--tail-lift conflicts with --fusion-mode {fusion} (fail-closed)")
-        evidence = hybrid = folder = True
-        fusion = "tail_lift"
-    fusion = fusion or "rrf"
-    if fusion == "tail_lift" and not (evidence and hybrid):
-        raise SystemExit("--fusion-mode tail_lift requires --evidence-set and --hybrid-bm25 (or --tail-lift) "
-                         "(fail-closed)")
-    if fusion == "bounded_rrf":
-        if not (evidence and hybrid):
-            raise SystemExit("--fusion-mode bounded_rrf requires --evidence-set and --hybrid-bm25 (or --bounded-rrf) "
-                             "(fail-closed)")
-        if args.sig_2hop:
-            raise SystemExit("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --sig-2hop (fail-closed)")
+    try:
+        enc_name, fusion, evidence, hybrid, folder = _normalize_orient_options(
+            encoder=args.encoder, fusion_mode=raw_fusion, sig_2hop=bool(args.sig_2hop), **flags,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"{exc} (fail-closed)") from None
     index = Path(args.index)
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}; run `maintain <corpus_dir> --index {index}` first")
     salient_path = index / SALIENT_FILE
-    enc = _encoder(index, args.encoder, getattr(args, "onnx_model", None))
+    enc = _encoder(index, enc_name, getattr(args, "onnx_model", None))
     if args.salient and _is_qwen(enc):
         raise SystemExit("Qwen atlases do not support --salient (fail-closed).")
     if args.salient and not salient_path.exists():

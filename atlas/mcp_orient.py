@@ -136,8 +136,6 @@ BUSY_TEXT = "atlas_orient busy: inference queue timeout; retry shortly"
 # Standard MCP tool annotations: the tool reads one pinned local snapshot and never writes.
 TOOL_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 MAX_CENSUS_SHOWN = 8
-# Fail closed: a dense tail_lift lane without BM25F would silently drop the lexical lane.
-_TAIL_LIFT_NEEDS_BM25F = "fusion_mode='tail_lift' with a dense lane requires hybrid_bm25=True (or lexical_only=True)"
 # Hard cap on one committed receipt row (newline included): enforced before every append AND on
 # every replayed line, so a writer can never commit a row that restart/replay would reject.
 _MAX_RECEIPT_LINE_BYTES = 1_048_576
@@ -280,19 +278,15 @@ class AtlasBackend:
         self.sig_2hop = sig_2hop
         self.hybrid_bm25 = hybrid_bm25
         self.folder_diversity = folder_diversity
+        from .engine import _TAIL_LIFT_NEEDS_BM25F, _validate_bounded_rrf_options  # lazy: proxy stays stdlib-only
+
         if self.fusion_mode == "bounded_rrf":
             if not self.evidence_set:
                 raise ValueError("fusion_mode='bounded_rrf' requires evidence_set=True")
-            if self.lexical_only:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with lexical_only=True")
-            if not self.hybrid_bm25:
-                raise ValueError("fusion_mode='bounded_rrf' requires hybrid_bm25=True")
-            if self.sig_2hop:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
-            if self.dedup_revisions:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True")
-            if self.tail_sources > 0:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
+            _validate_bounded_rrf_options(
+                lexical_only=self.lexical_only, hybrid_bm25=self.hybrid_bm25, dense_weight=None,
+                sig_2hop=self.sig_2hop, dedup_revisions=self.dedup_revisions, tail_sources=self.tail_sources,
+            )
             if self.csr_tail:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
             self.diversify_cad21 = False
@@ -1620,9 +1614,10 @@ def _warmup_server(server: OrientServer, atlas: Any, enc: Any, args: Any) -> dic
     if not args.bm25_only:
         enc.encode_queries(["warmup"])  # pre-warm the encoder
     head_state = atlas.head().payload
-    if args.hybrid_bm25 or args.evidence_set:
+    b = server.backend  # warmup only for built-in AtlasBackend (never probe attributes on custom Tier-1 backends)
+    if isinstance(b, AtlasBackend) and (b.hybrid_bm25 or b.evidence_set):
         bm25_warm = atlas._bm25_for(head_state)  # pre-build binary BM25 once
-        if args.fusion_mode in ("tail_lift", "bounded_rrf"):
+        if b.fusion_mode in ("tail_lift", "bounded_rrf"):
             bm25_warm._ensure_path_index(head_state)  # prewarm path index before ready announcement
     snap = atlas.snapshot
     return {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
@@ -1801,58 +1796,26 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--default-k must be in [1, {MAX_K}]")
     if args.max_per_source < 0:
         ap.error("--max-per-source must be >= 0 (0 = uncapped)")
-    if args.tail_sources < 0:
-        ap.error("--tail-sources must be >= 0")
-    if isinstance(args.fusion_mode, list):
-        if len(args.fusion_mode) > 1:
-            ap.error(f"repeated/conflicting --fusion-mode declarations are forbidden: {args.fusion_mode!r}")
-        args.fusion_mode = args.fusion_mode[0] if args.fusion_mode else None
-    if args.bounded_rrf:
-        if args.fusion_mode in ("rrf", "tail_lift"):
-            ap.error(f"--bounded-rrf conflicts with --fusion-mode {args.fusion_mode}")
-        if args.backend_factory:
-            ap.error("--bounded-rrf applies to the built-in Tier-0 backend only")
-        args.evidence_set = True
-        args.hybrid_bm25 = True
-        args.folder_diversity = True
-        args.fusion_mode = "bounded_rrf"
-        args.no_diversify_cad21 = True
-    args.fusion_mode = args.fusion_mode or "rrf"
-    if args.fusion_mode == "bounded_rrf":
-        if not args.evidence_set:
-            ap.error("--fusion-mode bounded_rrf requires --evidence-set")
-        if args.bm25_only:
-            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --bm25-only")
-        if not args.hybrid_bm25:
-            ap.error("--fusion-mode bounded_rrf requires --hybrid-bm25")
-        if args.sig_2hop:
-            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --sig-2hop")
-        if args.dedup_revisions:
-            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --dedup-revisions")
-        if args.tail_sources > 0:
-            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --tail-sources > 0")
-        if args.csr_tail:
-            ap.error("--fusion-mode bounded_rrf / --bounded-rrf is incompatible with --csr-tail")
-        if args.backend_factory:
-            ap.error("--fusion-mode bounded_rrf applies to the built-in Tier-0 backend only")
-    if args.fusion_mode == "tail_lift" and not args.evidence_set:
-        ap.error("--fusion-mode tail_lift requires --evidence-set")
-    if args.bm25_only and not args.evidence_set:
-        ap.error("--bm25-only requires --evidence-set")
-    if args.fusion_mode == "tail_lift" and not args.bm25_only and not args.hybrid_bm25:
-        ap.error("--fusion-mode tail_lift with a dense lane requires --hybrid-bm25 (or --bm25-only)")
+    from .engine import Atlas, _normalize_orient_options  # after the proxy branch: the proxy stays stdlib-only
+
+    try:
+        encoder, fusion, evidence, hybrid, folder = _normalize_orient_options(
+            encoder=args.encoder, fusion_mode=args.fusion_mode, bounded_rrf=args.bounded_rrf,
+            evidence_set=args.evidence_set, hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
+            lexical_only=args.bm25_only, sig_2hop=args.sig_2hop, dedup_revisions=args.dedup_revisions,
+            tail_sources=args.tail_sources, csr_tail=args.csr_tail,
+        )
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.onnx_model and (args.bm25_only or args.encoder not in ("auto", "bge")):
         ap.error("--onnx-model serves the BGE dense lane only; cannot combine with --bm25-only or a non-BGE --encoder")
-    if args.bm25_only and ((args.sig_2hop and args.fusion_mode != "tail_lift") or args.csr_tail or args.backend_factory):
-        ap.error("--bm25-only cannot combine with --csr-tail or --backend-factory, "
-                 "nor with --sig-2hop outside --fusion-mode tail_lift")
-    if args.dedup_revisions and not args.evidence_set:
-        ap.error("--dedup-revisions requires --evidence-set")
-    if args.csr_tail and (not args.evidence_set or args.tail_sources <= 0 or args.backend_factory is not None):
+    if args.bm25_only and (args.csr_tail or args.backend_factory):
+        ap.error("--bm25-only cannot combine with --csr-tail or --backend-factory")
+    if args.csr_tail and (not evidence or args.tail_sources <= 0 or args.backend_factory is not None):
         ap.error("--csr-tail requires --evidence-set and --tail-sources > 0 without --backend-factory")
     if args.backend_factory and args.sig_2hop:
         ap.error("--backend-factory and --sig-2hop select different startup backends")
-    if args.backend_factory and (args.hybrid_bm25 or args.folder_diversity or args.evidence_set or args.dedup_revisions):
+    if args.backend_factory and (hybrid or folder or evidence or args.dedup_revisions):
         ap.error("--hybrid-bm25/--folder-diversity/--evidence-set/--dedup-revisions apply to the built-in Tier-0 backend only")
     if bool(args.receipt_log) != bool(args.run_id):
         ap.error("--receipt-log and --run-id must be supplied together")
@@ -1862,8 +1825,6 @@ def main(argv: list[str] | None = None) -> int:
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     out = os.fdopen(proto_fd, "w", encoding="utf-8", newline="\n")
-    from .engine import Atlas
-
     index = Path(args.index).resolve()
     if not (index / "manifest.json").exists():
         raise SystemExit(f"No atlas at {index}")
@@ -1875,8 +1836,7 @@ def main(argv: list[str] | None = None) -> int:
         from .__main__ import verify_snapshot_encoder
         from .cli import _encoder
 
-        enc = _encoder(index, "hashing" if args.encoder == "hash" else args.encoder,
-                       Path(args.onnx_model) if args.onnx_model else None)
+        enc = _encoder(index, encoder, Path(args.onnx_model) if args.onnx_model else None)
         atlas = Atlas.load(index, enc, mmap=bool(args.serve_tcp))
         try:
             verify_snapshot_encoder(atlas.snapshot, enc)
@@ -1896,13 +1856,12 @@ def main(argv: list[str] | None = None) -> int:
     server = OrientServer(
         atlas, args.default_k, args.sig_2hop, max_per_source=args.max_per_source, backend=backend,
         receipt_path=receipt_path, run_id=args.run_id,
-        hybrid_bm25=args.hybrid_bm25, folder_diversity=args.folder_diversity,
-        evidence_set=args.evidence_set, tail_sources=args.tail_sources,
+        hybrid_bm25=hybrid, folder_diversity=folder, evidence_set=evidence, tail_sources=args.tail_sources,
         dedup_revisions=args.dedup_revisions, compact=args.compact, csr_tail=args.csr_tail,
-        lexical_only=args.bm25_only, fusion_mode=args.fusion_mode,
+        lexical_only=args.bm25_only, fusion_mode=fusion,
         lean_mcp=args.lean_mcp, output_style=args.output_style,
         include_structured_content=True if args.structured_content else None,
-        diversify_cad21=not args.no_diversify_cad21,
+        diversify_cad21=not (args.no_diversify_cad21 or args.bounded_rrf),
     )
     if args.serve_tcp:
         ident = _warmup_server(server, atlas, enc, args)

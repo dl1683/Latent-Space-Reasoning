@@ -2749,6 +2749,64 @@ def _validate_bounded_rrf_options(
         raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
 
 
+_TAIL_LIFT_NEEDS_BM25F = "fusion_mode='tail_lift' with a dense lane requires hybrid_bm25=True (or lexical_only=True)"
+
+
+def _normalize_orient_options(
+    *, encoder: str | None, fusion_mode: str | list[str] | None, bounded_rrf: bool = False,
+    tail_lift: bool = False, evidence_set: bool = False, hybrid_bm25: bool = False,
+    folder_diversity: bool = False, lexical_only: bool = False, sig_2hop: bool = False,
+    dedup_revisions: bool = False, tail_sources: int = 0, csr_tail: bool = False,
+) -> tuple[str | None, str, bool, bool, bool]:
+    """`(encoder, fusion_mode, evidence_set, hybrid_bm25, folder_diversity)` of one startup-parser
+    declaration (CLI / dogfood CLI / MCP), or ValueError; each entry point maps the error itself."""
+    if encoder is not None and type(encoder) is not str:
+        raise ValueError(f"Unsupported encoder={encoder!r}; expected str or None")
+    if isinstance(fusion_mode, list):
+        if len(fusion_mode) > 1:
+            raise ValueError(f"repeated/conflicting --fusion-mode declarations are forbidden: {fusion_mode!r}")
+        if fusion_mode:
+            fusion_mode = fusion_mode[0]
+            if type(fusion_mode) is not str:
+                raise ValueError(f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'")
+        else:
+            fusion_mode = None
+    elif fusion_mode is not None and type(fusion_mode) is not str:
+        raise ValueError(f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'")
+    if fusion_mode not in (None, "rrf", "tail_lift", "bounded_rrf"):
+        raise ValueError(f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'")
+    if bounded_rrf and tail_lift:
+        raise ValueError("--bounded-rrf conflicts with --tail-lift")
+    for on, mode in ((bounded_rrf, "bounded_rrf"), (tail_lift, "tail_lift")):
+        if on:  # shorthand = --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode <mode>
+            if fusion_mode not in (None, mode):
+                raise ValueError(f"--{mode.replace('_', '-')} conflicts with --fusion-mode {fusion_mode}")
+            fusion_mode, evidence_set, hybrid_bm25, folder_diversity = mode, True, True, True
+    fusion_mode = fusion_mode or "rrf"
+    if tail_sources < 0:
+        raise ValueError("tail_sources (--tail-sources) must be >= 0")
+    if fusion_mode == "bounded_rrf":
+        if not evidence_set:
+            raise ValueError("fusion_mode='bounded_rrf' requires evidence_set=True")
+        _validate_bounded_rrf_options(
+            lexical_only=lexical_only, hybrid_bm25=hybrid_bm25, dense_weight=None, sig_2hop=sig_2hop,
+            dedup_revisions=dedup_revisions, tail_sources=tail_sources,
+        )
+        if csr_tail:
+            raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
+    if fusion_mode == "tail_lift" and not evidence_set:
+        raise ValueError("fusion_mode='tail_lift' requires evidence_set=True")
+    if fusion_mode == "tail_lift" and not lexical_only and not hybrid_bm25:
+        raise ValueError(_TAIL_LIFT_NEEDS_BM25F)
+    if lexical_only and not evidence_set:
+        raise ValueError("lexical_only=True (--bm25-only) requires evidence_set=True")
+    if lexical_only and sig_2hop and fusion_mode != "tail_lift":
+        raise ValueError("lexical_only=True (--bm25-only) cannot combine with sig_2hop outside fusion_mode='tail_lift'")
+    if dedup_revisions and not evidence_set:
+        raise ValueError("dedup_revisions=True requires evidence_set=True")
+    return ("hash" if encoder == "hashing" else encoder), fusion_mode, evidence_set, hybrid_bm25, folder_diversity
+
+
 def _manifest_identity(atlas_dir: str | Path) -> tuple[int, int, str, str, str, int]:
     """(epoch_id, data_version, encoder_id, manifest token, lineage_id, tokenizer_version) from ONE
     manifest read; the format/tokenizer pair is validated fail-closed (ValueError)."""

@@ -21,6 +21,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 import tempfile
@@ -558,6 +559,173 @@ class TestBoundedRrfParityAndGuards(unittest.TestCase):
             legacy_out["structuredContent"]["pointer_roles"],
             ["rrf"] * len(legacy_out["structuredContent"]["pointers"]),
         )
+
+    def test_shared_option_normalizer_and_cross_entry_point_parity(self) -> None:
+        norm = engine_mod._normalize_orient_options
+        ev = dict(evidence_set=True, hybrid_bm25=True)
+        for kw, want in (
+            (dict(encoder="hashing", fusion_mode=None), ("hash", "rrf", False, False, False)),
+            (dict(encoder=None, fusion_mode=[]), (None, "rrf", False, False, False)),
+            (dict(encoder="auto", fusion_mode="rrf"), ("auto", "rrf", False, False, False)),
+            (dict(encoder=None, fusion_mode=["tail_lift"], **ev), (None, "tail_lift", True, True, False)),
+            (dict(encoder=None, fusion_mode=None, bounded_rrf=True), (None, "bounded_rrf", True, True, True)),
+            (dict(encoder=None, fusion_mode=["bounded_rrf"], bounded_rrf=True), (None, "bounded_rrf", True, True, True)),
+            (dict(encoder=None, fusion_mode="tail_lift", tail_lift=True), (None, "tail_lift", True, True, True)),
+            (dict(encoder=None, fusion_mode="tail_lift", evidence_set=True, lexical_only=True, sig_2hop=True),
+             (None, "tail_lift", True, False, False)),
+        ):
+            with self.subTest(accept=kw):
+                self.assertEqual(norm(**kw), want)
+        from collections import UserString
+        import types
+        import numpy as np
+        for kw in (
+            dict(fusion_mode=["rrf", "rrf"]), dict(fusion_mode="bogus"),
+            dict(fusion_mode=[None]), dict(fusion_mode=[None], bounded_rrf=True),
+            dict(fusion_mode=UserString("rrf")), dict(fusion_mode=np.array(["rrf"])),
+            dict(fusion_mode=None, bounded_rrf=True, tail_lift=True),
+            dict(fusion_mode="rrf", bounded_rrf=True), dict(fusion_mode=["bounded_rrf"], tail_lift=True),
+            dict(fusion_mode="bounded_rrf"), dict(fusion_mode="bounded_rrf", hybrid_bm25=True),  # never self-enables
+            dict(fusion_mode="tail_lift", hybrid_bm25=True), dict(fusion_mode="tail_lift", evidence_set=True),
+            *(dict(fusion_mode=None, bounded_rrf=True, **bad) for bad in (
+                dict(lexical_only=True), dict(sig_2hop=True), dict(dedup_revisions=True),
+                dict(tail_sources=1), dict(csr_tail=True))),
+            dict(fusion_mode=None, lexical_only=True),
+            dict(fusion_mode=None, evidence_set=True, lexical_only=True, sig_2hop=True),
+            dict(fusion_mode=None, dedup_revisions=True), dict(fusion_mode=None, evidence_set=True, tail_sources=-1),
+        ):
+            with self.subTest(reject=kw), self.assertRaises(ValueError):
+                norm(encoder=None, **kw)
+        with self.assertRaises(ValueError):
+            norm(encoder=UserString("hash"), fusion_mode=None)
+
+        # Direct MCP backend construction keeps its broader safeguards (dedup without evidence still builds).
+        atlas = self._build_atlas()
+        with self.assertRaisesRegex(ValueError, "^" + engine_mod._TAIL_LIFT_NEEDS_BM25F.replace("(", r"\(").replace(")", r"\)") + "$"):
+            mcp_orient.AtlasBackend(atlas, evidence_set=True, fusion_mode="tail_lift")
+        mcp_orient.AtlasBackend(atlas, evidence_set=True, fusion_mode="tail_lift", lexical_only=True)
+        mcp_orient.OrientServer(atlas, dedup_revisions=True)
+        # Custom Tier-1 backend with an `evidence_set=True` attr must not trigger built-in BM25 warmup.
+        custom_srv = mcp_orient.OrientServer(atlas, backend=types.SimpleNamespace(name="custom", evidence_set=True))
+        with mock.patch.object(atlas, "_bm25_for", side_effect=AssertionError("unexpected BM25 warmup")):
+            mcp_orient._warmup_server(custom_srv, atlas, atlas.encoder, types.SimpleNamespace(bm25_only=True))
+
+        from atlas import __main__ as std_cli
+
+        real_orient = Atlas.orient
+        calls: list[dict] = []
+
+        def spy(self_, query, **kw):
+            calls.append(kw)
+            return real_orient(self_, query, **kw)
+
+        q = "enforce_rate_limit token bucket"
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = str(Path(tmp) / "idx")
+            atlas.save(idx)
+            long_form = ["--evidence-set", "--hybrid-bm25", "--folder-diversity", "--fusion-mode"]
+            for mode, short in (("bounded_rrf", "--bounded-rrf"), ("tail_lift", "--tail-lift")):
+                seen = []
+                for decl in ([short], [short, "--fusion-mode", mode], [*long_form, mode]):
+                    calls.clear()
+                    buf = io.StringIO()
+                    with mock.patch.object(Atlas, "orient", spy), contextlib.redirect_stdout(buf):
+                        self.assertEqual(cli.main(["orient", q, "--index", idx, "--encoder", "hashing", *decl, "--json"]), 0)
+                    out = json.loads(buf.getvalue())
+                    seen.append((calls[0], out["pointers"], out["pointer_roles"]))
+                with self.subTest(dogfood=mode):
+                    self.assertEqual(seen[0][0]["fusion_mode"], mode)
+                    self.assertTrue(seen[0][0]["evidence_set"] and seen[0][0]["hybrid_bm25"] and seen[0][0]["folder_diversity"])
+                    self.assertTrue(seen[0][1])
+                    self.assertTrue(all(s == seen[0] for s in seen), seen)
+
+            def mcp_server(argv: list[str]) -> mcp_orient.OrientServer:
+                got: list = []
+                saved_fd1 = os.dup(1)  # main() moves fd 1 to stderr for the protocol: restore it after
+                try:
+                    with mock.patch.object(sys, "stdout", sys.stdout), \
+                            mock.patch.object(mcp_orient, "serve", side_effect=lambda *a: got.extend(a)):
+                        self.assertEqual(mcp_orient.main(["--index", idx, *argv]), 0)
+                finally:
+                    os.dup2(saved_fd1, 1)
+                    os.close(saved_fd1)
+                    if len(got) == 3:
+                        got[2].close()  # the private protocol dup
+                return got[0]
+
+            seen = []
+            for decl in (["--bounded-rrf"], ["--bounded-rrf", "--fusion-mode", "bounded_rrf"],
+                         [*long_form, "bounded_rrf"]):
+                for enc_name in ("hash", "hashing"):
+                    b = mcp_server(["--encoder", enc_name, *decl]).backend
+                    calls.clear()
+                    with mock.patch.object(Atlas, "orient", spy):
+                        res, _ = b.orient(q, k=4, hop2_quota=3, max_per_source=1)
+                    seen.append((b.name, b.fusion_mode, b.evidence_set, b.hybrid_bm25, b.folder_diversity,
+                                 b.diversify_cad21, calls[0], res.pointers))
+            self.assertEqual(seen[0][:6], ("tier0_bounded_rrf", "bounded_rrf", True, True, True, False))
+            self.assertEqual(
+                (seen[0][6]["k"], seen[0][6]["max_per_source"], seen[0][6]["fusion_mode"],
+                 seen[0][6]["evidence_set"], seen[0][6]["hybrid_bm25"], seen[0][6]["folder_diversity"]),
+                (4, 1, "bounded_rrf", True, True, True),
+            )
+            self.assertTrue(seen[0][7])
+            self.assertTrue(all(s == seen[0] for s in seen))
+
+            # Cross-entry-point success parity (std CLI, dogfood CLI, MCP) at matched budget (k=4, max_per_source=1).
+            def ptr_id(p):
+                return (p["source_id"], p["byte_start"], p["byte_end"], p["sha256"]) if isinstance(p, dict) else (p.source_id, p.byte_start, p.byte_end, p.sha256)
+
+            tl_flags = ["--evidence-set", "--hybrid-bm25", "--fusion-mode", "tail_lift"]
+            calls.clear(); buf_std = io.StringIO()
+            with mock.patch.object(Atlas, "orient", spy), contextlib.redirect_stdout(buf_std):
+                self.assertEqual(std_cli.main(["orient", idx, q, "--k", "4", "--max-per-source", "1", *tl_flags, "--json"]), 0)
+            std_kw, std_ptrs = calls[0], [ptr_id(p) for p in json.loads(buf_std.getvalue())["pointers"]]
+            calls.clear(); buf_df = io.StringIO()
+            with mock.patch.object(Atlas, "orient", spy), contextlib.redirect_stdout(buf_df):
+                self.assertEqual(cli.main(["orient", q, "--index", idx, "--encoder", "hashing", "--k", "4", "--max-per-source", "1", *tl_flags, "--json"]), 0)
+            df_kw, df_ptrs = calls[0], [ptr_id(p) for p in json.loads(buf_df.getvalue())["pointers"]]
+            b_tl = mcp_server(["--encoder", "hash", *tl_flags]).backend
+            calls.clear()
+            with mock.patch.object(Atlas, "orient", spy):
+                mcp_res, _ = b_tl.orient(q, k=4, hop2_quota=0, max_per_source=1)
+            mcp_kw, mcp_ptrs = calls[0], [ptr_id(p) for p in mcp_res.pointers]
+            self.assertTrue(std_ptrs)
+            self.assertEqual(std_ptrs, df_ptrs)
+            self.assertEqual(std_ptrs, mcp_ptrs)
+            for kw in (std_kw, df_kw, mcp_kw):
+                self.assertEqual(
+                    (kw["k"], kw["max_per_source"], kw["fusion_mode"], kw["evidence_set"],
+                     kw["hybrid_bm25"], kw.get("folder_diversity", False)),
+                    (4, 1, "tail_lift", True, True, False),
+                )
+
+            # One rejection grammar at all three startup parsers, asserting exact diagnostic text and exit code.
+            for bad, exact_msg in (
+                (["--fusion-mode", "tail_lift"], "fusion_mode='tail_lift' requires evidence_set=True"),
+                (["--evidence-set", "--fusion-mode", "tail_lift"], engine_mod._TAIL_LIFT_NEEDS_BM25F),
+                (["--bm25-only"], "lexical_only=True (--bm25-only) requires evidence_set=True"),
+                (["--bm25-only", "--evidence-set", "--sig-2hop"],
+                 "lexical_only=True (--bm25-only) cannot combine with sig_2hop outside fusion_mode='tail_lift'"),
+                (["--dedup-revisions"], "dedup_revisions=True requires evidence_set=True"),
+            ):
+                for name, run in (
+                    ("std", lambda a: std_cli.main(["orient", idx, q, *a])),
+                    ("mcp", lambda a: mcp_orient.main(["--index", idx, *a])),
+                    ("dogfood", lambda a: cli.main(["orient", q, "--index", idx, *a])),
+                ):
+                    if name == "dogfood" and ("--bm25-only" in bad or "--dedup-revisions" in bad):
+                        continue  # not in the dogfood grammar
+                    err_buf = io.StringIO()
+                    with self.subTest(entry=name, argv=bad), contextlib.redirect_stderr(err_buf), \
+                            self.assertRaises(SystemExit) as cm:
+                        run(bad)
+                    if name == "dogfood":
+                        self.assertEqual(cm.exception.code, f"{exact_msg} (fail-closed)")
+                        self.assertEqual(err_buf.getvalue(), "")
+                    else:
+                        self.assertEqual(cm.exception.code, 2)
+                        self.assertEqual(err_buf.getvalue().splitlines()[-1].partition(": error: ")[2], exact_msg)
 
     def test_tail_lift_without_revision_dedup_skips_revision_match_facts(self) -> None:
         atlas = self._build_atlas()

@@ -50,7 +50,7 @@ from .embed import (
     validate_bge_dim,
     validate_encoder_for_snapshot,
 )
-from .engine import Atlas, reject_derived_tier1, revoke_tier1, sync_tier1
+from .engine import Atlas, _normalize_orient_options, reject_derived_tier1, revoke_tier1, sync_tier1
 from .extract import MAX_CONTAINER_BYTES, ExtractorUnavailableError
 from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fingerprint
 from .snapshot import (
@@ -712,18 +712,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "orient":
         if args.deep and args.evidence_set:
             parser.error("--evidence-set cannot combine with --deep")
-        if args.fusion_mode == "tail_lift" and not args.evidence_set:
-            parser.error("--fusion-mode tail_lift requires --evidence-set")
-        if args.bm25_only and not args.evidence_set:
-            parser.error("--bm25-only requires --evidence-set")
         if args.bm25_only and args.onnx_model is not None:
             parser.error("--bm25-only cannot be combined with --onnx-model (dense lane is disabled)")
-        if args.fusion_mode == "tail_lift" and args.evidence_set and not (args.bm25_only or args.hybrid_bm25):
-            parser.error("--fusion-mode tail_lift with a dense lane requires --hybrid-bm25 (or --bm25-only)")
-        if args.bm25_only and args.sig_2hop and args.fusion_mode != "tail_lift":
-            parser.error("--bm25-only --sig-2hop requires --fusion-mode tail_lift")
-        if args.dedup_revisions and not args.evidence_set:
-            parser.error("--dedup-revisions requires --evidence-set")
+        try:  # no shorthands in this grammar: the normalized values equal the parsed ones
+            _normalize_orient_options(
+                encoder=args.encoder, fusion_mode=args.fusion_mode, evidence_set=args.evidence_set,
+                hybrid_bm25=args.hybrid_bm25, lexical_only=args.bm25_only, sig_2hop=args.sig_2hop,
+                dedup_revisions=args.dedup_revisions,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
         if args.max_per_source is not None and not args.evidence_set:
             parser.error("--max-per-source requires --evidence-set")
         if args.max_per_source is not None and args.max_per_source < 0:
