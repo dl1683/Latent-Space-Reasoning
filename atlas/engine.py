@@ -2710,6 +2710,26 @@ def _hop2_tail_lift_gate(
     return clean_clue(" ".join(kept))
 
 
+def _validate_bounded_rrf_options(
+    *, lexical_only: bool, hybrid_bm25: bool, dense_weight: float | None, sig_2hop: bool,
+    dedup_revisions: bool, tail_sources: int,
+) -> None:
+    """Fail closed on options `fusion_mode="bounded_rrf"` does not support (shared by `orient` and
+    `_evidence_once`; entry-point-specific checks stay at their boundaries)."""
+    if lexical_only:
+        raise ValueError("fusion_mode='bounded_rrf' is incompatible with lexical_only=True")
+    if not hybrid_bm25:
+        raise ValueError("fusion_mode='bounded_rrf' requires hybrid_bm25=True")
+    if dense_weight is not None:
+        raise ValueError("dense_weight is not supported with fusion_mode='bounded_rrf'")
+    if sig_2hop:
+        raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
+    if dedup_revisions:
+        raise ValueError("fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True")
+    if tail_sources > 0:
+        raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
+
+
 def _manifest_identity(atlas_dir: str | Path) -> tuple[int, int, str, str, str, int]:
     """(epoch_id, data_version, encoder_id, manifest token, lineage_id, tokenizer_version) from ONE
     manifest read; the format/tokenizer pair is validated fail-closed (ValueError)."""
@@ -6169,18 +6189,10 @@ class Atlas:
         ):
             raise ValueError("dense_weight must be a finite number >= 0")
         if fusion_mode == "bounded_rrf":
-            if lexical_only:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with lexical_only=True")
-            if not hybrid_bm25:
-                raise ValueError("fusion_mode='bounded_rrf' requires hybrid_bm25=True")
-            if dense_weight is not None:
-                raise ValueError("dense_weight is not supported with fusion_mode='bounded_rrf'")
-            if sig_2hop:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
-            if dedup_revisions:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True")
-            if tail_sources > 0:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
+            _validate_bounded_rrf_options(
+                lexical_only=lexical_only, hybrid_bm25=hybrid_bm25, dense_weight=dense_weight,
+                sig_2hop=sig_2hop, dedup_revisions=dedup_revisions, tail_sources=tail_sources,
+            )
             if csr_tail:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
             return self._bounded_rrf_once(
@@ -8080,18 +8092,10 @@ class Atlas:
         if bounded_rrf:
             if not evidence_set:
                 raise ValueError("fusion_mode='bounded_rrf' requires evidence_set=True")
-            if lexical_only:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with lexical_only=True")
-            if not hybrid_bm25:
-                raise ValueError("fusion_mode='bounded_rrf' requires hybrid_bm25=True")
-            if dense_weight is not None:
-                raise ValueError("dense_weight is not supported with fusion_mode='bounded_rrf'")
-            if sig_2hop:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with sig_2hop=True")
-            if dedup_revisions:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True")
-            if tail_sources > 0:
-                raise ValueError("fusion_mode='bounded_rrf' is incompatible with tail_sources > 0")
+            _validate_bounded_rrf_options(
+                lexical_only=lexical_only, hybrid_bm25=hybrid_bm25, dense_weight=dense_weight,
+                sig_2hop=sig_2hop, dedup_revisions=dedup_revisions, tail_sources=tail_sources,
+            )
             if deep:
                 raise ValueError("orient: evidence_set/subqueries cannot combine with deep")
             if csr_tail:

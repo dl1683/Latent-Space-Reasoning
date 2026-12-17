@@ -436,6 +436,37 @@ class TestBoundedRrfParityAndGuards(unittest.TestCase):
                     fusion_mode="bounded_rrf", **bad_ev,
                 )
 
+        # orient() and _evidence_once() share one validator: identical fail-closed messages.
+        base_ev = dict(hybrid_bm25=True, lexical_only=False, sig_2hop=False, dense_weight=None, csr_tail=False)
+        for bad, msg in (
+            (dict(lexical_only=True), "fusion_mode='bounded_rrf' is incompatible with lexical_only=True"),
+            (dict(hybrid_bm25=False), "fusion_mode='bounded_rrf' requires hybrid_bm25=True"),
+            (dict(dense_weight=1.0), "dense_weight is not supported with fusion_mode='bounded_rrf'"),
+            (dict(sig_2hop=True), "fusion_mode='bounded_rrf' is incompatible with sig_2hop=True"),
+            (dict(dedup_revisions=True), "fusion_mode='bounded_rrf' is incompatible with dedup_revisions=True"),
+            (dict(tail_sources=2), "fusion_mode='bounded_rrf' is incompatible with tail_sources > 0"),
+        ):
+            with self.subTest(parity=bad):
+                with self.assertRaises(ValueError) as via_orient:
+                    atlas.orient("enforce_rate_limit", k=4, evidence_set=True, fusion_mode="bounded_rrf",
+                                 **{"hybrid_bm25": True, **bad})
+                with self.assertRaises(ValueError) as via_once:
+                    atlas._evidence_once(
+                        "enforce_rate_limit", [], vecs, state, k=4, folder_diversity=True,
+                        max_per_source=2, residual=True, orient_kw=orient_kw,
+                        fusion_mode="bounded_rrf", **{**base_ev, **bad},
+                    )
+                self.assertEqual(str(via_orient.exception), msg)
+                self.assertEqual(str(via_once.exception), msg)
+
+        # Precedence preserved: deep beats csr_tail even when NaN tail_sources bypasses numeric comparisons.
+        with self.assertRaises(ValueError) as nan_deep:
+            atlas.orient(
+                "enforce_rate_limit", k=4, evidence_set=True, hybrid_bm25=True,
+                fusion_mode="bounded_rrf", tail_sources=float("nan"), deep=True, csr_tail=True,
+            )
+        self.assertEqual(str(nan_deep.exception), "orient: evidence_set/subqueries cannot combine with deep")
+
         # CLI conflict rejections (incl. P1-02 repeated --fusion-mode bypass probes)
         with tempfile.TemporaryDirectory() as tmp:
             idx_dir = Path(tmp) / "idx"
