@@ -1813,7 +1813,7 @@ class CartographerV2Tests(unittest.TestCase):
         self.assertLess(d_weak, 0.75 * float(d2.max()))
 
         def lane_entry(**okw):
-            b = atlas2._orient_once(query, vq, state2, k=40, max_per_source=None, sha_group=bm2.sha_group,
+            b = atlas2._orient_once(query, vq, state2, k=40, max_per_source=None, sha_index=bm2,
                                     **{**self._orient_kw(), **okw})
             return next((r, s_ / max(b.pointer_scores)) for p, r, s_ in zip(b.pointers, b.pointer_roles,
                                                                            b.pointer_scores)

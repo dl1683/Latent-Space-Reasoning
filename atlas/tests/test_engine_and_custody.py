@@ -1476,7 +1476,7 @@ class TestSourceCappedSeeding(unittest.TestCase):
                    empty_seed_floor=0.05, drop_warn_threshold=0.35)
         with patch.object(engine, "_source_capped_dense_positions", side_effect=spy):
             res = atlas._orient_once(q, enc.encode_queries([q])[0], st, k=8, n_seeds=8, max_per_source=1,
-                                     sha_group=bm25.sha_group, **okw)
+                                     sha_index=bm25, **okw)
         self.assertEqual(res.funnel.n_seeds, 8)  # the 12 exact copies collapse to one seed, others refill
         groups = [int(bm25.sha_group[int(p)]) for p in picks[0]]
         self.assertEqual(len(groups), len(set(groups)))  # capped picks are already sha-distinct
@@ -1537,6 +1537,101 @@ class TestSourceCappedSeeding(unittest.TestCase):
 
         fallback = engine._BinaryBM25(replace(state, p_src=None, src_names=()))
         np.testing.assert_array_equal(fallback.sha_canonical_pos, expected)
+
+    def _sha_twin_pin(self, twin: str):
+        enc = HashingEncoder(dim=32, seed=23)
+        same = b"identical refund policy evidence"
+        atlas = Atlas(AtlasSnapshot.build_from_sources([
+            ("a/copy.txt", same), (twin, same), ("m/other.txt", b"different routing evidence"),
+        ], enc), enc)
+        state = atlas.head().payload
+        pos = {state.pointers[int(u)].source_id: i for i, u in enumerate(state.active_ids)}
+        q = "identical refund policy evidence"
+        okw = dict(k=3, n_seeds=3, steps=0, alpha=0.45, frontier_cap=512, edge_budget=16384, transport_quota=0,
+                   empty_seed_floor=0.0, drop_warn_threshold=0.35)
+        return atlas, state, atlas._bm25_for(state), pos, q, enc.encode_queries([q])[0], okw
+
+    def test_grouped_capped_seeds_charge_permitted_public_twin_over_withheld_twin(self) -> None:
+        import atlas.engine as engine
+
+        hid = "sk_live_abcdefgh/copy.txt"  # sorts after the public twin: greatest-source alone picks it
+        atlas, state, bm25, pos, q, vec, okw = self._sha_twin_pin(hid)
+        self.assertTrue(engine._is_public_secret_path(hid, state.tokenizer_version))
+        self.assertEqual(bm25.sha_group[pos[hid]], bm25.sha_group[pos["a/copy.txt"]])
+        self.assertEqual(int(bm25.sha_canonical_pos[pos[hid]]), pos["a/copy.txt"])
+        calls: list[tuple] = []
+        real = engine._source_capped_dense_positions
+        with patch.object(engine, "_source_capped_dense_positions",
+                          side_effect=lambda *a, **kw: calls.append(a) or real(*a, **kw)):
+            res = atlas._orient_once(q, vec, state, max_per_source=1, sha_index=bm25, **okw)
+        src_pos, _ = engine._active_source_index(state)
+        self.assertEqual(int(calls[0][1][pos[hid]]), int(src_pos[pos["a/copy.txt"]]))
+        self.assertNotIn(hid, [p.source_id for p in res.pointers])
+
+    def test_orient_once_rejects_sha_index_from_another_pin_before_ranking(self) -> None:
+        import types
+        import atlas.engine as engine
+
+        atlas, state, bm25, _, q, vec, okw = self._sha_twin_pin("z/copy.txt")
+        other = replace(state)
+        impostor = types.SimpleNamespace(
+            _state_ref=lambda: state, sha_group=bm25.sha_group, sha_canonical_pos=bm25.sha_canonical_pos,
+        )
+        dead_bm25 = engine._BinaryBM25(replace(state))
+        dead_bm25._state_ref = lambda: None  # simulates garbage-collected pin
+        with patch.object(engine, "_ensure_cartography", side_effect=AssertionError("ranked")):
+            for bad_state, bad_idx in ((other, bm25), (state, impostor), (state, dead_bm25)):
+                for cap in (None, 1):
+                    with self.subTest(idx=type(bad_idx).__name__, cap=cap), \
+                            self.assertRaisesRegex(ValueError, "Invalid SHA index or index from another pin"):
+                        atlas._orient_once(q, vec, bad_state, max_per_source=cap, sha_index=bad_idx, **okw)
+
+    def test_grouped_capped_matches_uncapped_when_canonical_twin_is_request_suppressed(self) -> None:
+        import atlas.engine as engine
+
+        enc = HashingEncoder(dim=32, seed=23)
+        same = b"identical refund policy evidence " * 14 + b"\n\n"  # exact byte-identical chunk 0 in both files
+        other_z = b"z secondary refund policy clause " * 14
+        atlas = Atlas(AtlasSnapshot.build_from_sources([
+            ("a/copy.txt", same),
+            ("z/copy.txt", same + other_z),
+            ("m/other.txt", b"different routing evidence"),
+        ], enc, max_bytes=520, min_bytes=200), enc)
+        state = atlas.head().payload
+        bm25 = atlas._bm25_for(state)
+        a_pos = next(i for i, u in enumerate(state.active_ids) if state.pointers[int(u)].source_id == "a/copy.txt")
+        z_positions = [i for i, u in enumerate(state.active_ids) if state.pointers[int(u)].source_id == "z/copy.txt"]
+        self.assertGreaterEqual(len(z_positions), 2)
+        canon = int(bm25.sha_canonical_pos[a_pos])
+        self.assertIn(canon, z_positions)
+        z_other = next(i for i in z_positions if i != canon)
+        self.assertNotEqual(int(bm25.sha_group[z_other]), int(bm25.sha_group[a_pos]))
+        q = "identical refund policy evidence"
+        vec = enc.encode_queries([q])[0]
+        okw = dict(k=2, n_seeds=2, steps=0, alpha=0.45, frontier_cap=512, edge_budget=16384, transport_quota=0,
+                   empty_seed_floor=0.0, drop_warn_threshold=0.35)
+        engine._ensure_cartography(state)
+        eligible = state._pos_safe_mask.copy()
+        eligible[canon] = False
+        # Direct _orient_once (binding cap k=2, n_seeds=2): z_other outranks m/other.txt uncapped, but under
+        # max_per_source=1 surviving twin a/copy.txt charges canonical source z/copy.txt, displacing z_other!
+        uncapped = atlas._orient_once(q, vec, state, max_per_source=None, sha_index=bm25,
+                                      exclude_units={int(state.active_ids[canon])}, eligible_mask=eligible, **okw)
+        capped = atlas._orient_once(q, vec, state, max_per_source=1, sha_index=bm25,
+                                    exclude_units={int(state.active_ids[canon])}, eligible_mask=eligible, **okw)
+        self.assertEqual([p.source_id for p in uncapped.pointers], ["a/copy.txt", "z/copy.txt"])
+        self.assertEqual([p.source_id for p in capped.pointers], ["a/copy.txt", "m/other.txt"])
+        # Full evidence-set route (exercises group_rep): opening canonical z/copy.txt under an occurrence-sensitive
+        # version comparison keeps the unopened a/copy.txt twin visible via group_rep and still enforces the cap.
+        canon_ptr = state.pointers[int(state.active_ids[canon])]
+        receipt = {
+            "source_id": canon_ptr.source_id, "byte_start": canon_ptr.byte_start, "byte_end": canon_ptr.byte_end,
+            "sha256": canon_ptr.sha256, "epoch_id": state.epoch_id, "data_version": state.data_version,
+        }
+        ev = atlas.orient("compare versions identical refund policy evidence", k=2, evidence_set=True,
+                          hybrid_bm25=True, max_per_source=1, opened=[receipt])
+        self.assertIn("a/copy.txt", [p.source_id for p in ev.pointers])
+        self.assertNotIn(int(state.active_ids[canon]), [p.unit_id for p in ev.pointers])
 
     def test_candidate_tail_preserves_top_k_excludes_sha_groups_and_reserves_dense_slots(self) -> None:
         import atlas.engine as engine

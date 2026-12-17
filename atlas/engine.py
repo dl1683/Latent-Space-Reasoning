@@ -2926,20 +2926,6 @@ def _source_capped_dense_positions(
     return cand[np.lexsort((cand, -dense[cand]))].astype(np.int64)
 
 
-def _canonical_sha_positions(state: _EnginePinState, sha_group: np.ndarray) -> np.ndarray:
-    """Map every active position to its exact-SHA group's canonical position (greatest source, lowest uid)."""
-    members: dict[int, list[int]] = {}
-    for pos, group in enumerate(sha_group):
-        members.setdefault(int(group), []).append(pos)
-    canonical = np.arange(state.n_active, dtype=np.int64)
-    for group_pos in members.values():
-        rep = max(group_pos, key=lambda p: (
-            state.pointers[int(state.active_ids[p])].source_id, -int(state.active_ids[p])
-        ))
-        canonical[group_pos] = rep
-    return canonical
-
-
 def _active_source_index(state: _EnginePinState) -> tuple[np.ndarray, int]:
     """Lazily cache the per-active-position source index on the pin; uncapped queries never allocate it."""
     if state.src_pos is None:
@@ -4849,8 +4835,7 @@ class Atlas:
         empty_seed_floor: float,
         drop_warn_threshold: float,
         max_per_source: int | None = None,
-        sha_group: np.ndarray | None = None,
-        sha_canonical_pos: np.ndarray | None = None,
+        sha_index: _BinaryBM25 | None = None,
         center_multivec: bool = False,
         exclude_units: set[int] | None = None,
         rank_score_sink: dict[int, np.ndarray] | None = None,
@@ -4863,16 +4848,24 @@ class Atlas:
         `precomputed_dense` (evidence-set only) is the caller's exact `state.z_matrix @
         state.center_vector(q_raw)` column for THIS pin; it is copied before any seed masking.
 
-        `sha_group` (per active position, evidence-set only) collapses exact-sha256 copies BEFORE the
+        `sha_index` (THIS pin's `_BinaryBM25`, evidence-set only) collapses exact-sha256 copies BEFORE the
         dense seed window is truncated and keeps one seed per group, so copies cannot fill the seeds.
 
         With `max_per_source`, the dense window is unioned with the source-capped window
         (`_source_capped_dense_positions`: best `max_per_source` positive positions per active source,
-        over exact-sha group representatives when `sha_group` is set), so one flooding source cannot
-        crowd every other source out of the seeds. Uncapped calls skip it entirely.
+        over exact-sha group representatives charged to `sha_index.sha_canonical_pos` when grouped), so
+        one flooding source cannot crowd every other source out of the seeds. Uncapped calls skip it.
 
         `center_multivec` applies the pinned epoch transform (`center_rows` / `center_vector`) to both
         sides of the frontier multivector MaxSim instead of scoring raw multivectors against the raw query."""
+        if sha_index is not None and (
+            not isinstance(sha_index, _BinaryBM25) or sha_index._state_ref() is not state
+        ):
+            raise ValueError("Invalid SHA index or index from another pin")
+        sha_group = None if sha_index is None else sha_index.sha_group
+        sha_canonical_pos = (
+            sha_index.sha_canonical_pos if sha_index is not None and max_per_source is not None else None
+        )
         t0 = time.perf_counter()
         _ensure_cartography(state)
         pinned_epoch = state.epoch_id
@@ -4950,8 +4943,6 @@ class Atlas:
             capped_scores = dense_scores
             capped_src_pos = src_pos
             if sha_group is not None:  # only each exact-sha group's representative may be a diversity pick
-                if sha_canonical_pos is None:
-                    sha_canonical_pos = _canonical_sha_positions(state, sha_group)
                 capped_src_pos = src_pos[sha_canonical_pos]
                 capped_scores = np.zeros_like(dense_scores)
                 capped_scores[sha_reps] = dense_scores[sha_reps]
@@ -6465,8 +6456,6 @@ class Atlas:
                 dense_cache[key] = col
             return col
 
-        # Share the pin-cached canonical map between every seed pass and the final collapse.
-        sha_canonical_pos = bm25.sha_canonical_pos if max_per_source is not None else None
         bases: list[OrientationResult] = []
         lanes: list[tuple[int | None, dict[int, float]]] = []  # (facet text index | None=residual, scores)
         # Per-pointer admission origins (pointer_lanes): which retrieval lane actually admitted a unit.
@@ -6531,8 +6520,7 @@ class Atlas:
             # bit-cliff, invariant to how many docs match common query words.
             if dense_on:
                 bases = [
-                    self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source,
-                                      sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos,
+                    self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_index=bm25,
                                       exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
                                       precomputed_dense=dense_scores(vecs[i]), **orient_kw)
                     for i, t in enumerate(texts[:requested_count])
@@ -6582,8 +6570,7 @@ class Atlas:
                     bases.append(lexical_base(texts[i], list(lane), fused_all))
         else:
             bases = [
-                self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source,
-                                  sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos,
+                self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_index=bm25,
                                   exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
                                   precomputed_dense=dense_scores(vecs[i]), **orient_kw)
                 for i, t in enumerate(texts)
@@ -7482,8 +7469,7 @@ class Atlas:
                         collapsed_all_units = set()
                     hop2_excl = collapsed_all_units | suppressed_uids
                     hop2 = self._orient_once(text2, text2_vec, state,
-                                             max_per_source=max_per_source, sha_group=bm25.sha_group,
-                                             sha_canonical_pos=sha_canonical_pos,
+                                             max_per_source=max_per_source, sha_index=bm25,
                                              exclude_units=hop2_excl, **lookup2)
                     for p in hop2.pointers:
                         c = group_rep(p.unit_id)
