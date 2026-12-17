@@ -1088,7 +1088,6 @@ class _EnginePinState:
     p_sha: np.ndarray | None = None  # per-unit-id sha256 column (S64), read-only
     p_src: np.ndarray | None = None  # per-unit-id interned source index, read-only
     src_names: Sequence[str] = ()  # interned source names (indexed by p_src)
-    src_pos: np.ndarray | None = None  # lazy per-ACTIVE-position source index, cached read-only on first capped call
     raw_x: np.ndarray | _DeferredRawRows | None = _LazyRawX()
     n_active_sources: int = 0  # pin-consistent distinct active source count, computed once at publish
     # Read-only view of the frozen active-only source census (entries are never mutated in place).
@@ -1391,7 +1390,6 @@ class _BinaryBM25:
         self.n_distinct_sources: int = max(int(state.n_active_sources), 1)
         self.path_dl: np.ndarray = np.zeros(0, dtype=np.float64)
         self.path_avgdl: float = 1.0
-        self._pos_source_ids: list[str] = []
         # Exact-sha256 groups over ACTIVE positions: group id per position + full group sizes. RANKING /
         # CONTENT-GROUPING ONLY: p_sha holds the raw span digest or a derived unit's derived_span_sha256
         # (identical text on two PDF pages groups together); never receipt equivalence or custody.
@@ -1435,14 +1433,12 @@ class _BinaryBM25:
             path_post: dict[str, list[int]] = defaultdict(list)
             path_dl = np.zeros(self.n, dtype=np.float64)
             use_interned_sources = st.p_src is not None and bool(st.src_names)
-            pos_sids: list[str] = []
             tok_cache: dict[str, tuple[str, ...]] = {}
             src_seen: set[str] = set()
             src_df: dict[str, int] = defaultdict(int)
             for pos_i in range(self.n):
                 uid_i = int(act[pos_i])
                 sid = str(st.src_names[int(st.p_src[uid_i])]) if use_interned_sources else st.pointers[uid_i].source_id
-                pos_sids.append(sid)
                 ptoks = tok_cache.get(sid)
                 if ptoks is None:
                     ptoks = tuple(dict.fromkeys(tokenize_path(sid, version=self.tokenizer_version)))
@@ -1459,7 +1455,6 @@ class _BinaryBM25:
             self.n_distinct_sources = max(len(src_seen), 1)
             self.path_dl = path_dl
             self.path_avgdl = float(path_dl.mean()) if self.n else 1.0
-            self._pos_source_ids = pos_sids
             _ensure_cartography(st)
             self._path_ready = True
 
@@ -2893,7 +2888,7 @@ def _source_capped_dense_positions(
     pos = np.flatnonzero(dense > 0)
     if not pos.size:
         return pos.astype(np.int64)
-    src = np.asarray(src_pos, dtype=np.int64)[pos]
+    src = np.asarray(src_pos)[pos].astype(np.int64, copy=False)  # gather sparse positives before widening
     scores = dense[pos].astype(np.float64)
     best = np.full(max(int(n_src), int(src.max()) + 1), -np.inf, dtype=np.float64)
     np.maximum.at(best, src, scores)
@@ -2924,23 +2919,6 @@ def _source_capped_dense_positions(
         cand = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int64)
     cand = top_by_score_position(cand, dense[cand].astype(np.float64), top_m)
     return cand[np.lexsort((cand, -dense[cand]))].astype(np.int64)
-
-
-def _active_source_index(state: _EnginePinState) -> tuple[np.ndarray, int]:
-    """Lazily cache the per-active-position source index on the pin; uncapped queries never allocate it."""
-    if state.src_pos is None:
-        if state.p_src is not None:
-            idx = np.asarray(state.p_src[state.active_ids], dtype=np.int64)  # owned fancy-index copy
-        else:  # hand-built pins without interned source columns
-            lookup: dict[str, int] = {}
-            idx = np.fromiter(
-                (lookup.setdefault(state.pointers[int(u)].source_id, len(lookup)) for u in state.active_ids),
-                dtype=np.int64, count=state.n_active,
-            )
-            object.__setattr__(state, "src_names", tuple(lookup))
-        idx.setflags(write=False)
-        object.__setattr__(state, "src_pos", idx)
-    return state.src_pos, len(state.src_names)
 
 
 def _ensure_cartography(state: _EnginePinState) -> None:
@@ -4939,7 +4917,7 @@ class Atlas:
         else:
             d_idx = np.arange(n_act)
         if max_per_source is not None:
-            src_pos, n_src = _active_source_index(state)
+            src_pos, n_src = state._pos_src_idx, len(state._src_names)
             capped_scores = dense_scores
             capped_src_pos = src_pos
             if sha_group is not None:  # only each exact-sha group's representative may be a diversity pick
@@ -7726,7 +7704,7 @@ class Atlas:
             def src_max_64() -> np.ndarray:
                 nonlocal dense_tail
                 if dense_tail is None:
-                    src_pos, n_src = _active_source_index(state)
+                    src_pos, n_src = state._pos_src_idx, len(state._src_names)
                     positions = _source_capped_dense_positions(dense_masked(), src_pos, n_src, 64, 1)
                     dense_tail = state.active_ids[positions]
                 return dense_tail
@@ -7753,7 +7731,7 @@ class Atlas:
                     and (inc_quota < tail_sources or len(inc_tail) < tail_sources)
                     and state.tok_tid is not None and state.tok_off is not None
                     and bm25.sha_size.size > 0):
-                src_pos, n_src = _active_source_index(state)
+                src_pos, n_src = state._pos_src_idx, len(state._src_names)
                 masked_groups = excluded_groups | collapsed_groups
                 csr_elig = ~np.isin(
                     bm25.sha_group,
@@ -7761,7 +7739,7 @@ class Atlas:
                 )
                 csr_elig &= eligible_mask
                 excluded_src_pos = np.fromiter(
-                    (i for i, name in enumerate(state.src_names) if name in excluded_sources),
+                    (i for i, name in enumerate(state._src_names) if name in excluded_sources),
                     dtype=np.int64,
                 )
                 if excluded_src_pos.size:
@@ -7826,7 +7804,7 @@ class Atlas:
                         if best_p is None:
                             continue
                         score = float(csr_dense[best_p]) + 0.06 * len(anchors)
-                        ranked_sources.append((score, str(state.src_names[src_idx]), best_p))
+                        ranked_sources.append((score, str(state._src_names[src_idx]), best_p))
                     ranked_sources.sort(key=lambda item: (-item[0], item[1]))
                     csr_seen_sources: set[str] = set()
                     csr_seen_groups: set[int] = set()

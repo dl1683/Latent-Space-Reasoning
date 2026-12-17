@@ -1342,26 +1342,55 @@ class TestSourceCappedSeeding(unittest.TestCase):
                 self.assertLessEqual(max(lexsort_sizes), top_m)
                 self.assertLess(elapsed, 5.0, f"{name} took {elapsed:.3f}s")
 
-    def test_pin_src_pos_is_lazy_and_tracks_active_sources_after_retirement(self) -> None:
+    def test_capped_dense_gathers_sparse_positives_before_widening_source_index(self) -> None:
+        import tracemalloc
+        from atlas.engine import _source_capped_dense_positions as capped
+
+        n = 2_000_000
+        src = (np.arange(n) % 4).astype(np.int32)
+        dense = np.zeros(n, dtype=np.float32)
+        dense[[4, 1_000_001, n - 2]] = (0.5, 0.9, 0.7)  # sources 0, 1, 2
+        was_tracing = tracemalloc.is_tracing()
+        if was_tracing:
+            base, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+        else:
+            base = 0
+            tracemalloc.start()
+        try:
+            got = capped(dense, src, 4, 8, 1)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+        self.assertEqual(got.tolist(), [1_000_001, n - 2, 4])
+        self.assertLess(peak - base, 4 * n)  # an int64 copy of the full index alone would be 8 * n bytes
+
+    def test_capped_orient_uses_compact_cartography_after_retirement(self) -> None:
+        import atlas.engine as engine
+
         enc = HashingEncoder(dim=64, seed=11)
         atlas = Atlas(encoder=enc)
         files = {f"d{i}/f{i}.txt": f"ledger vault routing record {i} {_WORDS[i]}\n".encode() for i in range(8)}
         atlas.maintain(add_or_edit_sources=sorted(files.items()), withdraw_sources=[], rotate_epoch=True)
         atlas.maintain(add_or_edit_sources=[], withdraw_sources=["d3/f3.txt", "d5/f5.txt"])
         st = atlas.head().payload
-        self.assertIsNone(st.src_pos)  # capture itself must not allocate p_src[active_ids]
-        atlas.orient("ledger vault routing record", k=8, n_seeds=8, steps=0)
-        self.assertIsNone(st.src_pos)  # uncapped queries keep it unallocated
-        atlas.orient("ledger vault routing record", k=8, n_seeds=8, steps=0, max_per_source=1)
-        src_pos = st.src_pos
-        self.assertIsNotNone(src_pos)
+        self.assertIsNone(st._pos_src_idx)  # capture itself must not allocate per-position source columns
+        calls: list[tuple] = []
+        real = engine._source_capped_dense_positions
+        with patch.object(engine, "_source_capped_dense_positions",
+                          side_effect=lambda *a, **kw: calls.append(a) or real(*a, **kw)):
+            atlas.orient("ledger vault routing record", k=8, n_seeds=8, steps=0, max_per_source=1)
+        src_pos = st._pos_src_idx
+        self.assertIs(calls[0][1], src_pos)  # the capped pass reads the compact column, never a copy
+        self.assertEqual(calls[0][2], len(st._src_names))
         self.assertFalse(src_pos.flags.writeable)
         self.assertEqual(len(src_pos), st.n_active)
         for i, uid in enumerate(st.active_ids):
-            self.assertEqual(st.src_names[int(src_pos[i])], st.pointers[int(uid)].source_id)
+            self.assertEqual(st._src_names[int(src_pos[i])], st.pointers[int(uid)].source_id)
         for steps in (0, 3):
             res = atlas.orient("ledger vault routing record", k=8, n_seeds=8, steps=steps, max_per_source=1)
-            self.assertIs(st.src_pos, src_pos)  # later capped calls reuse the cached array
+            self.assertIs(st._pos_src_idx, src_pos)  # later capped calls reuse the cached array
             srcs = [p.source_id for p in res.pointers]
             self.assertEqual(len(srcs), 6)
             self.assertEqual(len(set(srcs)), 6)
@@ -1564,8 +1593,7 @@ class TestSourceCappedSeeding(unittest.TestCase):
         with patch.object(engine, "_source_capped_dense_positions",
                           side_effect=lambda *a, **kw: calls.append(a) or real(*a, **kw)):
             res = atlas._orient_once(q, vec, state, max_per_source=1, sha_index=bm25, **okw)
-        src_pos, _ = engine._active_source_index(state)
-        self.assertEqual(int(calls[0][1][pos[hid]]), int(src_pos[pos["a/copy.txt"]]))
+        self.assertEqual(int(calls[0][1][pos[hid]]), int(state._pos_src_idx[pos["a/copy.txt"]]))
         self.assertNotIn(hid, [p.source_id for p in res.pointers])
 
     def test_orient_once_rejects_sha_index_from_another_pin_before_ranking(self) -> None:
@@ -2553,6 +2581,46 @@ class CsrTailTests(unittest.TestCase):
             "u00.txt": b"seed bridge_token", "u01.txt": b"bridge_token overlap",
         }), 4)
         self.assertEqual(underfilled.candidate_tail, ("u01.txt",))
+
+    def test_interior_withdrawal_resolves_compact_source_coordinates(self) -> None:
+        import atlas.engine as engine
+
+        contents = {
+            "alpha.txt": b"bridge_token alpha_only", "beta.txt": b"bridge_token beta_only",
+            "gamma.txt": b"seed bridge_token", "delta.txt": b"bridge_token delta_only",
+            **{f"u{i:02d}.txt": f"background_{i}".encode() for i in range(4, 20)},
+        }
+        scores = {"gamma.txt": 1.0, **{name: 0.1 for name in ("alpha.txt", "beta.txt", "delta.txt")},
+                  **{f"u{i:02d}.txt": 0.5 for i in range(4, 20)}}
+        atlas = self._controlled(contents, scores=scores)
+        atlas.maintain(withdraw_sources=["beta.txt"])
+        state = atlas.head().payload
+        engine._ensure_cartography(state)
+        # Premise: compact source 1 is gamma while interned source 1 is still the withdrawn beta.
+        self.assertEqual(list(state.src_names[:4]), ["alpha.txt", "beta.txt", "gamma.txt", "delta.txt"])
+        self.assertEqual(state._src_names[:3], ("alpha.txt", "gamma.txt", "delta.txt"))
+        for i, uid in enumerate(state.active_ids):
+            self.assertEqual(state._src_names[int(state._pos_src_idx[i])], state.pointers[int(uid)].source_id)
+
+        result = self._orient(atlas)
+        self.assertEqual([p.source_id for p in result.pointers], ["gamma.txt"])  # gamma is the excluded source
+        self.assertEqual(atlas.orient("anchor query", **self._kw()).candidate_tail,
+                         ("u04.txt", "u05.txt", "u06.txt", "u07.txt"))  # only CSR can surface alpha/delta
+        self.assertEqual(result.candidate_tail, ("u04.txt", "u05.txt", "alpha.txt", "delta.txt"))
+        rebuilt = self._controlled({k: v for k, v in contents.items() if k != "beta.txt"}, scores=scores)
+        self.assertEqual(self._orient(rebuilt).candidate_tail, result.candidate_tail)
+
+        capped = atlas.orient("anchor query", k=4, n_seeds=8, steps=0, max_per_source=1, empty_seed_floor=0.0)
+        capped_sources = [p.source_id for p in capped.pointers]
+        self.assertEqual(len(capped_sources), len(set(capped_sources)))
+        self.assertNotIn("beta.txt", capped_sources)
+
+        bm25 = atlas._bm25_for(state)
+        bm25._ensure_path_index(state)
+        for token, name in (("gamma", "gamma.txt"), ("delta", "delta.txt")):
+            expected = [i for i, u in enumerate(state.active_ids) if state.pointers[int(u)].source_id == name]
+            self.assertEqual(bm25.path_postings[token].tolist(), expected)
+        self.assertNotIn("beta", bm25.path_postings)
 
     def test_sha_df_cutoff_and_withdraw_rebuild_parity(self) -> None:
         contents = {
@@ -5145,7 +5213,8 @@ class V4aCommit1c1HotfixTests(unittest.TestCase):
                 state = atlas.head().payload
                 bm25 = atlas._bm25_for(state)
                 bm25._ensure_path_index(state)
-                sec_pos = {i for i, s in enumerate(bm25._pos_source_ids) if s == _C14_SEC_PATH}
+                sec_pos = {i for i, u in enumerate(state.active_ids)
+                           if state.pointers[int(u)].source_id == _C14_SEC_PATH}
                 self.assertTrue(sec_pos)
                 self.assertTrue(sec_pos <= set(bm25.path_postings["2024"].tolist()))
                 self.assertEqual([f for f in _C14_SECRET_FRAGMENTS if any(f in t for t in bm25.path_postings)], [])
