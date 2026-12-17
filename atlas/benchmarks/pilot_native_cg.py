@@ -25,9 +25,14 @@ from pathlib import Path
 import random
 import re
 import struct
+import sys
 import time
 from typing import Any, Callable, Sequence
 
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, serialize_exact_prefix_units
 from atlas.native_generate import generate_from_bank
 
@@ -553,17 +558,18 @@ def main() -> int:
     ap.add_argument("--smoke", action="store_true", help="2 worlds (donor swap still well-defined)")
     ap.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
     ap.add_argument("--mask-c", action="store_true", help="Mask corpus tokens [sink:c_len] on suffix arms (G-only compressed readout)")
-    ap.add_argument("--output", type=Path, default=ROOT / "atlas/benchmarks/results/pilot_native_cg_qwen3_4b.json")
+    ap.add_argument("--output", type=Path, required=True,
+                    help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
     args = ap.parse_args()
     n_worlds = 2 if args.smoke else args.n_worlds
     if not 2 <= n_worlds <= N_WORLDS:
         raise SystemExit(f"--n-worlds must be in [2, {N_WORLDS}]")
+    args.output = fresh_untracked_output_path(args.output)
     res = run(args.model, n_worlds=n_worlds, n_steps=args.n_steps, top_k=args.top_k,
               temperature=args.temperature, max_total_tokens=args.max_total_tokens,
               device=args.device, mask_c=args.mask_c)
     blob = json.dumps(res, separators=(",", ":"))
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(blob, encoding="utf-8")
+    write_text_exclusive(args.output, blob)
     if res["status"] != "ok":
         print(f"LAUNCH GATES FAILED -> {args.output}")
         print(json.dumps(res["gates"], indent=1))

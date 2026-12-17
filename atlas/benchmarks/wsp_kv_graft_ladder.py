@@ -23,6 +23,7 @@ import gc
 import json
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -30,6 +31,11 @@ import numpy as np
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 
 ROOT = Path(__file__).resolve().parents[2]
 QWEN4B_SNAP = (
@@ -358,9 +364,11 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=ROOT / "atlas/benchmarks/results/wsp1_kv_graft_ladder_receipt.json",
+        required=True,
+        help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)",
     )
     args = parser.parse_args()
+    args.output = fresh_untracked_output_path(args.output)
 
     t0 = time.perf_counter()
     import torch
@@ -509,8 +517,7 @@ def main() -> int:
         "rung2d_prerope_6slot_int8_multi": r2d_multi,
         "wall_seconds": round(time.perf_counter() - t0, 2),
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    write_text_exclusive(args.output, json.dumps(receipt, indent=2))
     print("\n=== PRE-ROPE + ATTENTION-SINK KV MEMORY GRAFT RECEIPT ===")
     print(json.dumps(receipt, indent=2), flush=True)
     return 0

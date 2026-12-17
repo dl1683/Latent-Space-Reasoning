@@ -42,12 +42,17 @@ from pathlib import Path
 import random
 import shutil
 import tempfile
+import sys
 import time
 import traceback
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas.benchmarks.gate4a_code_panel import (
     ROOT,
     TASKS_CODE_DIR,
@@ -928,7 +933,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kv-dir", type=Path, default=None,
                    help="Tier-1 bank (default data_local/kv_banks/tasks_code_{model}_l{l0}); built once, reused")
     p.add_argument("--encoder", choices=("hash", "bge", "nomic"), default="bge", help="Tier-0 encoder (CPU)")
-    p.add_argument("--out", type=Path, default=None, help="Compact JSON receipt (<100 KB)")
+    p.add_argument("--out", type=Path, default=None,
+                   help="REQUIRED by main(): fresh compact JSON receipt path (<100 KB; must not exist; never under "
+                        "tracked atlas/benchmarks/results/)")
     return p
 
 
@@ -937,14 +944,16 @@ def _write_receipt(res: dict[str, Any], out: Path) -> int:
     if len(blob.encode("utf-8")) >= RECEIPT_LIMIT:
         res = {**res, "examples": {}, "bursts": res["bursts"][:: max(1, len(res["bursts"]) // 20)]}
         blob = json.dumps(res, separators=(",", ":"))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(blob, encoding="utf-8")
+    write_text_exclusive(out, blob)
     return len(blob.encode("utf-8"))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.out is None:
+        parser.error("--out is required (fresh receipt path outside tracked atlas/benchmarks/results/)")
+    out = fresh_untracked_output_path(args.out)
     sel = [a.strip() for a in args.arms.split(",") if a.strip()] or None
     res = run_panel(
         split=args.split, model=args.model, l0=args.l0, max_length=args.max_length, open_budget=args.open_budget,
@@ -953,8 +962,6 @@ def main(argv: list[str] | None = None) -> int:
         smoke_subset=args.smoke_subset, kv_dir=args.kv_dir,
         encoder=args.encoder,
     )
-    tag = f"_smoke{args.max_tasks}" if args.max_tasks else ""
-    out = args.out or ROOT / f"atlas/benchmarks/results/gate4b_latent_2hop_{args.model}_{args.split}{tag}.json"
     size = _write_receipt(res, out)
     print(f"=== GATE 4B LATENT 2-HOP ({args.model}, K={args.open_budget}, N={res['n_tasks']} {args.split}) ===")
     for arm, d in res["results"].items():

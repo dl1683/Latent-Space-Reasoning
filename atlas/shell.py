@@ -379,10 +379,6 @@ def _verified_bytes(state, root, excludes, ptr):
     return span
 
 
-def _verified(state, root, excludes, ptr):
-    return _verified_bytes(state, root, excludes, ptr).decode("utf-8", errors="replace")
-
-
 class Session:
     def __init__(self, args):
         self.args = args

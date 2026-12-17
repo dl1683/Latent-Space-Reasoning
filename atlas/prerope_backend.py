@@ -259,8 +259,7 @@ class PreRopeBackend:
         if not self.device.startswith("cuda"):
             yield None
             return
-        from atlas.benchmarks.train_gist_memory import GPU_LOCK, _exclusive_gpu_lock
-        from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+        from atlas.gpu_guard import GPU_LOCK, GpuThermalGuard, _exclusive_gpu_lock, resolve_nvidia_smi_index
 
         with _exclusive_gpu_lock(GPU_LOCK):
             idx = resolve_nvidia_smi_index(torch.device(self.device).index or 0)  # only once the lock is held

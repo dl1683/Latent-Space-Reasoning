@@ -15,12 +15,17 @@ import gc
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import traceback
 from typing import Any, Sequence
 
 import numpy as np
 
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas.benchmarks.wsp_kv_graft_ladder import (
     DISTRACTOR,
     MULTI_UNIT_COMPOSITION,
@@ -312,13 +317,12 @@ def main() -> int:
     parser.add_argument("--max-burst-s", type=float, default=150.0)
     parser.add_argument("--cooldown-s", type=float, default=4.0, help="Thermal duty-cycle pause between arms")
     parser.add_argument("--arms", type=str, default="", help="Optional comma-separated subset of arms")
-    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--output", type=Path, required=True,
+                        help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
     args = parser.parse_args()
+    out_path = fresh_untracked_output_path(args.output)
 
     sel_arms = [a.strip() for a in args.arms.split(",") if a.strip()] or None
-    out_path = args.output or (
-        ROOT / f"atlas/benchmarks/results/compact_kv_{args.model}{'_scoreonly' if args.score_only else ''}_receipt.json"
-    )
     res = run_compact_model(
         args.model,
         generate=not args.score_only,
@@ -328,8 +332,7 @@ def main() -> int:
         arm_cooldown_s=args.cooldown_s,
         selected_arms=sel_arms,
     )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    write_text_exclusive(out_path, json.dumps(res, indent=2))
 
     print(f"\n=== COMPACT PACKED-INT8 KV RECEIPT: {args.model} ({res['wall_seconds']}s) ===")
     print(f"Parity gate: {res['parity_gate']}")

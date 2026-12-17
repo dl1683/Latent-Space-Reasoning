@@ -1,13 +1,13 @@
 # Latent Atlas V0
 
-**Status: separate research prototype.** It tests saved latent pins and optional memory on a text reader. The larger Atlas goal is not demonstrated. The frozen corpus-navigation engine under `atlas/` is a separate implementation.
+**Status: separate research prototype.** It tests saved latent pins and optional memory on a text reader. The larger Atlas goal is not demonstrated. The corpus-navigation engine under `atlas/` is a separate implementation.
 
 ## Implemented boundary
 
 - `ICAEAtlas.encode_corpus(..., mode="joint")` appends 128 learned memory tokens after the full input corpus in one causal pass and pools token states into 16-token detail windows. The base checkpoint is frozen; learned memory queries, reader adapter and pointer heads train in float32.
 - The optional reader consumes a saved pin plus a question, or runs with `snapshot=None`. Its text is a hypothesis. Ranked opaque source IDs and span handles are returned separately.
 - A pin stores float16 latent vectors, source content hashes, checkpoint metadata and byte-span references. Its content ID covers the ordered source manifest, ordered detail references and latent bytes. Loading checks the corpus digest, vector/reference counts, shapes and pointer handles. It stores no source text or source key.
-- **Source edits require a new pin.** Experimental refresh can propose new global slots for an unchanged source manifest, with external validation before save; it is not incremental source maintenance.
+- **Source edits require a new pin.** The speculative ICAE recurrence modules were archived at git commit `f2fadca3`; the prototype does not provide incremental source maintenance.
 - `open_pointer` is a harness-side byte verifier. The harness resolves the expected source ID and supplies current raw bytes; the helper verifies source identity and SHA-256 before returning the referenced byte span.
 - `mode="independent"` is a control: documents are encoded separately in a padded batch, then their same-budget global slots are averaged. Local detail vectors remain source-addressed. Reader, training data, optimizer, slot count and detail width match the joint arm.
 - The public multi-hop runner trains source ranking and supporting-sentence selection from human-provided evidence labels. Its generation target names expected supporting sources and uses no remote teacher.

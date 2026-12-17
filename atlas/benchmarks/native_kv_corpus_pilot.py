@@ -32,11 +32,16 @@ import json
 from pathlib import Path
 import random
 import tempfile
+import sys
 import time
 import traceback
 from typing import Any, Iterator, Sequence
 
-from atlas.benchmarks.compact_arch_bakeoff import MODEL_SNAPSHOTS, ROOT
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
+from atlas.benchmarks.compact_arch_bakeoff import MODEL_SNAPSHOTS
 from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
 from atlas.kv_reader import KvBankStore, NativeKvReader, PackedUnitKV
 
@@ -458,12 +463,13 @@ def main() -> int:
     parser.add_argument("--arms-per-burst", type=int, default=4)
     parser.add_argument("--cooldown-s", type=float, default=20.0, help="Rest between thermal bursts")
     parser.add_argument("--bank-dir", type=Path, default=None, help="Persist the bank here (default: temp dir)")
-    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--output", type=Path, required=True,
+                        help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
     args = parser.parse_args()
+    out = fresh_untracked_output_path(args.output)
 
     modes = ("score-only", "free-gen") if args.mode == "both" else (args.mode,)
     scopes = ("corpus", "oracle") if args.scope == "both" else (args.scope,)
-    out = args.output or ROOT / f"atlas/benchmarks/results/native_kv_corpus_pilot_{args.model}_{args.mode}.json"
     res = run_pilot(
         args.model,
         modes=modes,
@@ -474,8 +480,7 @@ def main() -> int:
         cooldown_s=args.cooldown_s,
         bank_dir=args.bank_dir,
     )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    write_text_exclusive(out, json.dumps(res, indent=2))
     print(f"\n=== NATIVE KV CORPUS PILOT: {args.model} ({res['wall_seconds']}s) -> {out}")
     for name, a in res["arms"].items():
         print(

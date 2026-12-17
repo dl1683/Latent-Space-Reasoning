@@ -38,11 +38,16 @@ import math
 from pathlib import Path
 import random
 import tempfile
+import sys
 import time
 import traceback
 from typing import Any, Sequence
 
-from atlas.benchmarks.compact_arch_bakeoff import MODEL_SNAPSHOTS, ROOT
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
+from atlas.benchmarks.compact_arch_bakeoff import MODEL_SNAPSHOTS
 from atlas.benchmarks.native_kv_audit import audit_arm, audit_withdrawn, normalize
 from atlas.benchmarks.native_kv_corpus_pilot import CASES, DISTRACTORS, _burst, _variant_y
 from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
@@ -614,19 +619,19 @@ def main() -> int:
     parser.add_argument("--max-burst-s", type=float, default=150.0)
     parser.add_argument("--cooldown-s", type=float, default=20.0, help="Rest between thermal bursts")
     parser.add_argument("--bank-dir", type=Path, default=None, help="Persist the bank here (default: temp dir)")
-    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--output", type=Path, required=True,
+                        help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
     args = parser.parse_args()
     if args.extra_cases < 0:
         parser.error("--extra-cases must be >= 0")
+    out = fresh_untracked_output_path(args.output)
     scopes = ("oracle", "corpus") if args.scope == "both" else (args.scope,)
     sel_arms = [a.strip() for a in args.arms.split(",") if a.strip()] or None
     res = run_pilot(args.model, scopes=scopes, extra_cases=args.extra_cases, max_burst_s=args.max_burst_s,
                     cooldown_s=args.cooldown_s, arms_per_burst=max(1, args.arms_per_burst),
                     selected_arms=sel_arms, bank_dir=args.bank_dir)
     blob = json.dumps(res, separators=(",", ":"))
-    out = args.output or ROOT / f"atlas/benchmarks/results/wsp_retrieval_head_pilot_{args.model}_{args.scope}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(blob, encoding="utf-8")
+    write_text_exclusive(out, blob)
     print(blob)
     print(f"\n# receipt {len(blob.encode('utf-8'))} bytes -> {out}")
     if len(blob.encode("utf-8")) >= 200_000:

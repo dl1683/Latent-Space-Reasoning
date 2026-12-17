@@ -47,12 +47,17 @@ import json
 from pathlib import Path
 import re
 import tempfile
+import sys
 import time
 import traceback
 from typing import Any, Sequence
 import unicodedata
 
-from atlas.benchmarks.compact_arch_bakeoff import HF_HUB, MODEL_SNAPSHOTS, ROOT
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
+from atlas.benchmarks.compact_arch_bakeoff import HF_HUB, MODEL_SNAPSHOTS
 from atlas.benchmarks.native_kv_audit import audit_arm, audit_withdrawn, normalize
 from atlas.benchmarks.wsp_retrieval_head_pilot import (
     CAL_SEED,
@@ -554,21 +559,20 @@ def main() -> int:
     parser.add_argument("--max-burst-s", type=float, default=480.0)
     parser.add_argument("--cooldown-s", type=float, default=5.0, help="Rest between thermal bursts")
     parser.add_argument("--max-temp-c", type=float, default=74.0, help="Hard abort temperature (capped at 74C)")
-    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--out", type=Path, required=True,
+                        help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
     args = parser.parse_args()
     if args.l0 < 1:
         parser.error("--l0 must be >= 1")
     if args.arms_per_burst != 1:
         parser.error("--arms-per-burst must be 1 for thermal safety")
+    out = fresh_untracked_output_path(args.out)
     sel = [a.strip() for a in args.arms.split(",") if a.strip()] or None
     res = run_pilot(args.model, scope=args.scope, dataset=args.dataset, l0=args.l0, arms=sel,
                     arms_per_burst=args.arms_per_burst, max_burst_s=args.max_burst_s, cooldown_s=args.cooldown_s,
                     max_temp_c=args.max_temp_c)
     blob = json.dumps(res, separators=(",", ":"))
-    tag = "" if args.dataset == "cases" else f"_{args.dataset}"
-    out = args.out or ROOT / f"atlas/benchmarks/results/wsp_checkpoint_joint_pilot_{args.model}_{args.scope}{tag}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(blob, encoding="utf-8")
+    write_text_exclusive(out, blob)
     print(blob)
     print(f"\n# receipt {len(blob.encode('utf-8'))} bytes -> {out}")
     if len(blob.encode("utf-8")) >= RECEIPT_LIMIT:

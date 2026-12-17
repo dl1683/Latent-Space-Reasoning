@@ -6,17 +6,23 @@ Enforces the local consumer GPU safety policy (fail-closed):
   - Queries nvidia-smi for the target GPU index and rejects non-finite or missing temp.
   - Requires AC online (True) and temp < max_temp_c at admission AND every checkpoint.
   - Tracks board power (W), peak temp (C), peak VRAM (MiB), and estimated GPU joules.
+  - Owns the cross-process exclusive GPU job lock (`GPU_LOCK`, `_exclusive_gpu_lock`).
 """
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 import ctypes
 from dataclasses import dataclass
 import math
+import os
+from pathlib import Path
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
+
+GPU_LOCK = Path(__file__).resolve().parents[1] / "data_local" / ".gpu_job.lock"
 
 
 class _SYSTEM_POWER_STATUS(ctypes.Structure):
@@ -367,35 +373,6 @@ class GpuThermalGuard:
                 f"GPU failed to cool to <= {self.resume_temp_c:.1f}C after {waited:.1f}s (still {t.temp_c:.1f}C; fail-closed)."
             )
 
-    def _summarize_samples(self, samples: list[GpuTelemetry], cooldown_pauses: int) -> dict[str, Any]:
-        if not samples:
-            return {"samples": 0}
-        temps = [s.temp_c for s in samples]
-        valid_watts = [s.power_w for s in samples if not s.power_missing]
-        missing_power = len(samples) - len(valid_watts)
-        vram = [s.vram_used_mib for s in samples]
-        joules = 0.0
-        for a, b in zip(samples, samples[1:]):
-            if a.power_missing or b.power_missing:
-                continue
-            dt = max(0.0, b.timestamp - a.timestamp)
-            joules += 0.5 * (a.power_w + b.power_w) * dt
-        return {
-            "gpu_index": self.gpu_index,
-            "gpu_name": samples[0].name,
-            "samples": len(samples),
-            "start_temp_c": round(temps[0], 1),
-            "peak_temp_c": round(max(temps), 1),
-            "end_temp_c": round(temps[-1], 1),
-            "mean_power_w": round(sum(valid_watts) / len(valid_watts), 1) if valid_watts else None,
-            "peak_power_w": round(max(valid_watts), 1) if valid_watts else None,
-            "est_gpu_joules": round(joules, 1) if len(samples) >= 2 and missing_power == 0 else None,
-            "power_missing_samples": missing_power,
-            "peak_vram_mib": round(max(vram), 1),
-            "cooldown_pauses": cooldown_pauses,
-            "ac_online": all(s.ac_online is True for s in samples),
-        }
-
     def _summarize_agg(self, agg: dict[str, Any], cooldown_pauses: int) -> dict[str, Any]:
         n = int(agg["count"])
         if n == 0:
@@ -435,3 +412,31 @@ class GpuThermalGuard:
             agg = dict(self._life_agg)
             pauses = self.cooldown_pauses
         return self._summarize_agg(agg, pauses)
+
+
+@contextlib.contextmanager
+def _exclusive_gpu_lock(path: Path) -> Iterator[None]:
+    """Cross-process, non-blocking exclusive lock on `path`; fails closed if another job holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as fh:
+        fd = fh.fileno()
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"Another GPU job already holds {path} (fail-closed)") from exc
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)

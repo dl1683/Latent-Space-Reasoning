@@ -35,10 +35,15 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import sys
 import time
 import traceback
 from typing import Any, Sequence
 
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas.benchmarks.pilot_native_cg import (
     COOLDOWN_S,
     DUTY_REST_FRAC,
@@ -563,7 +568,8 @@ def main() -> int:
                     help="most-recent corpus tokens kept inside the keep budget (capped at keep_slots // 4)")
     ap.add_argument("--max-total-tokens", type=int, default=3072)
     ap.add_argument("--smoke", action="store_true", help="2 worlds (donor swap still well-defined)")
-    ap.add_argument("--output", type=Path, default=None)
+    ap.add_argument("--output", type=Path, required=True,
+                    help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
     args = ap.parse_args()
     n_worlds = 2 if args.smoke else args.n_worlds
     if not 2 <= n_worlds <= N_WORLDS:
@@ -572,12 +578,11 @@ def main() -> int:
         raise SystemExit("--keep-slots must be positive")
     if args.recent_slots < 0:
         raise SystemExit("--recent-slots must be >= 0")
-    out = args.output or ROOT / f"atlas/benchmarks/results/pilot_kv_prune_{args.model}.json"
+    out = fresh_untracked_output_path(args.output)
     res = run(args.model, n_worlds=n_worlds, keep_slots=args.keep_slots, max_total_tokens=args.max_total_tokens,
               device=args.device, recent_slots=args.recent_slots)
     blob = json.dumps(res, separators=(",", ":"))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(blob, encoding="utf-8")
+    write_text_exclusive(out, blob)
     print(f"=== KV PRUNE PILOT {args.model} keep={args.keep_slots} ({res['wall_seconds']}s, {len(blob) / 1024:.1f} KB) -> {out}")
     for arm, row in res["arms"].items():
         print(f"  {arm:22s} " + " ".join(f"{k}={v:.3f}" for k, v in row.items()))

@@ -26,11 +26,16 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import sys
 import time
 from typing import Any
 
 import numpy as np
 
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas import Atlas, AtlasSnapshot, RawUnit, mean_multivector_value, tokenize_generic
 from atlas.embed import discover_default_nomic_snapshot
 from atlas.moments import MomentForest
@@ -965,10 +970,11 @@ def main() -> int:
         action="store_true",
         help="Run MuSiQue + Code with centered vs OAS-whitened epoch geometry.",
     )
-    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--output", type=Path, required=True,
+                        help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
     args = parser.parse_args()
+    out = fresh_untracked_output_path(args.output)
 
-    results_dir = ROOT / "atlas/benchmarks/results"
     try:
         from threadpoolctl import threadpool_limits
 
@@ -985,7 +991,6 @@ def main() -> int:
                 "threads": args.threads,
                 "runs": [],
             }
-            out = args.output or results_dir / "gate1_scale_bench_receipt.json"
             for sc in scales:
                 print(f"=== Scale gate: {sc} spans ===", flush=True)
                 res = run_scale_bench(
@@ -1000,7 +1005,6 @@ def main() -> int:
                 "musique": {},
                 "code_lsr_experiments": {},
             }
-            out = args.output or results_dir / "gate1_whiten_compare_receipt.json"
             for arm, w in (("centered", False), ("oas_whitened", True)):
                 print(f"=== MuSiQue ({arm}) ===", flush=True)
                 m_res = run_musique_gate1(args.n_questions, args.pool_size, args.dim, whiten=w)
@@ -1011,7 +1015,6 @@ def main() -> int:
                 receipt["code_lsr_experiments"][arm] = c_res
                 print(json.dumps(c_res["atlas_bridge_at_16"]), flush=True)
         else:
-            out = args.output or results_dir / "gate1_gate2_receipt.json"
             print("=== Running Gate 1 (MuSiQue multi-hop) ===", flush=True)
             m_res = run_musique_gate1(args.n_questions, args.pool_size, args.dim)
             print(json.dumps(m_res, indent=2), flush=True)
@@ -1033,8 +1036,7 @@ def main() -> int:
                 "code_lsr_experiments": c_res,
                 "dolphin_alex": d_res,
             }
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    write_text_exclusive(out, json.dumps(receipt, indent=2))
     print(f"\nSaved receipt -> {out}", flush=True)
     return 0
 

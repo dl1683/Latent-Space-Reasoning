@@ -27,10 +27,10 @@ All original sources were reported `sources_unchanged` on the no-op sync (50/50,
 
 These deterministic synthetic fixtures measure container extraction, indexing, persistence, scanning, and in-memory orientation overhead. They do **not** measure semantic retrieval or answer quality: no neural encoder or reader was loaded. This is one run per size on one Windows 11 host (Python 3.13.14, 24 logical CPUs) with the CPU thread limit set to one; OS file-cache state was not controlled. Treat the numbers as an initial engineering baseline, not a general performance claim. No controlled before/after speed claim is made. The warm `orient()` numbers exclude snapshot load and subprocess startup. The index sizes include manifests and persisted index files, not the source corpus. Peak resident memory was not measured; the unchanged counts confirm the streaming path was exercised, but do not quantify its RAM savings.
 
-Reproduce from the repository root with:
+Reproduce from the repository root with an explicit fresh or empty private work directory:
 
 ```powershell
-python atlas/benchmarks/maintain_container_scaling.py --sizes 50 250 1000 --orient-reps 25 --warmups 5
+python -m atlas.benchmarks.maintain_container_scaling --work-dir data_local/_tmp/maintain_container_scaling --sizes 50 250 1000 --orient-reps 25 --warmups 5
 ```
 
-The script writes deterministic fixtures, indexes, and `results.json` under a new temporary directory. It requires the repository's normal NumPy/SciPy dependencies and PyMuPDF for PDF extraction.
+If `--work-dir` is omitted, the script writes deterministic fixtures, indexes, and `results.json` under a new system temporary directory. It requires the repository's normal NumPy/SciPy dependencies and PyMuPDF for PDF extraction.

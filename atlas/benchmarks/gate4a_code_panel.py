@@ -27,11 +27,16 @@ import json
 import math
 from pathlib import Path
 import tempfile
+import sys
 import time
 from typing import Any
 
 import numpy as np
 
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.chunk import tokenize_generic
 from atlas.embed import (
@@ -545,12 +550,11 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=None,
+        required=True,
+        help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)",
     )
     args = parser.parse_args()
-    out_path = args.output or (
-        ROOT / f"atlas/benchmarks/results/gate4a_code_{args.encoder}_{args.split}_openledger_receipt.json"
-    )
+    out_path = fresh_untracked_output_path(args.output)
 
     res = run_code_panel(
         encoder_kind=args.encoder,
@@ -560,8 +564,7 @@ def main() -> int:
         whiten=args.whiten,
         device=args.device,
     )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    write_text_exclusive(out_path, json.dumps(res, indent=2))
 
     print(f"\n=== GATE 4A CODE PANEL ({args.encoder}, K={args.k}, N={res['n_tasks']} {args.split} tasks, {res['wall_seconds']}s) ===")
     for a, d in res["arms"].items():

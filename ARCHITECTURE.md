@@ -6,11 +6,12 @@ explains the system from first principles: what is shipped, what has been measur
 and which research directions remain open.
 
 Status tags distinguish those claims explicitly. **[Shipped]** describes implemented behavior on branch `research-review`
-through `833e6a0b` (2026-12-16). Receipts pinned to `e4653aa9` are historical.
+through `99d9131e` (2026-12-17). Receipts pinned to `e4653aa9` or `833e6a0b` are historical checkpoints.
 The shipped branch supports tokenizer-versioned columnar snapshots (`latent-atlas-v2`/`v3`/`v4`), dual-lane
 literal-preserving tokenization (v2/v3), redacted line provenance (`line_hash_version = 2`), optional `FORMAT_V4` INT8 dense
-storage with an embedded ONNX residual CPU kernel, and content-addressed unit-vector reuse in `maintain()` (with an open
-ambient-precision guard caveat). **[Proposed]** / **[In-Flight]** describe unshipped proposals absent from the active
+storage with an embedded ONNX residual CPU kernel, container extraction (PDF/DOCX derived spans with extractor-spec pinning),
+`CoreReadSession` verified range reading, and content-addressed unit-vector reuse in `maintain()` (with the ambient reduced-precision
+guard implemented in `atlas/embed.py`). **[Proposed]** / **[In-Flight]** describe unshipped proposals absent from the active
 serving path. **[Research]** describes longer-term work from [`GOAL.md`](GOAL.md), not implemented capability. Historical
 measurements retain their scope and do not describe every storage mode or the current branch uniformly. Current experiments
 are catalogued in [`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md).
@@ -48,9 +49,10 @@ over hybrid on one prose panel. See [`experiments/EXPERIMENTS.md`](experiments/E
 Atlas therefore exposes exactly **two primitives**:
 
 1. **`orient(question)`** reads only the pinned local snapshot: zero raw file reads and zero cloud calls. It returns
-   ranked **dumb verified pointers** `(source_id, line/byte span, sha256, epoch_id, data_version)` and optional index
-   facts, with multi-section `hot_bands` and coverage diagnostics emitted when available and permitted by the output
-   style. The recommended MCP output style is `compact_facts`; `free_form` adds a brief templated summary.
+   ranked **dumb verified pointers** — tagged either as raw byte-range pointers `(source_id, byte_start, byte_end, sha256, epoch_id, data_version)`
+   or derived container pointers (which carry extracted locators + file/extractor/derived digests and explicitly reject raw `.sha256`/`.byte_start`/`.byte_end` access) —
+   plus optional index facts, multi-section `hot_bands`, and coverage diagnostics when permitted by the output style.
+   The recommended MCP output style is `compact_facts`; `free_form` adds a brief templated summary.
 2. **`maintain()`** grows, updates, enriches, and prunes the snapshot as the corpus changes, including withdrawal
    from accepted live serving and exact subtraction from live statistics and optional frozen-epoch moments.
 
@@ -94,9 +96,10 @@ Three distinctions matter most.
 retrieved chunk is billed, boilerplate accumulates, and stale records can enter the prompt. Atlas returns addresses;
 the frontier model reads only the exact line ranges it judges relevant.
 
-**The pointer is the contract.** Each pointer carries a `sha256` and the `epoch_id`/`data_version` under which it was
-minted. When the caller hashes the opened byte range, the span digest verifies that indexed range. Epoch and version
-identify the indexed observation; they do not guarantee that the live file still exists or is unchanged.
+**The pointer is the contract.** Each raw pointer carries a span `sha256` and the `epoch_id`/`data_version` under which it was
+minted (derived PDF/DOCX pointers carry their extracted locator, derived UTF-8 offsets, file digest, and pinned extractor digest,
+rejecting raw `.sha256`/`.byte_start`/`.byte_end` attributes in `atlas/snapshot.py`). When the caller hashes the opened span, the
+digest verifies that indexed observation; epoch and version do not guarantee that the live file still exists or is unchanged.
 
 **The representation is whole-corpus and persistent.** It is maintained incrementally rather than rebuilt for each
 query. That persistent substrate, not any single ranking heuristic, is the foothold for the long-term research goal in
@@ -125,9 +128,12 @@ flowchart TD
 The serving paths share the same snapshot and custody model:
 
 - **`python -m atlas build <corpus> --out <atlas_dir>`** indexes eligible files, records verified empty files, encodes
-  units, and writes a columnar snapshot. The CLI default is `--encoder hash`; `--encoder auto` selects a cached semantic
-  backend when available and otherwise uses lexical hashing. The README recommends keeping output outside the corpus.
-  The scanner prunes protected Atlas/KV subtrees and rejects a corpus rooted inside one.
+  units, and writes a columnar snapshot. The standard CLI defaults to `--encoder hash` (fusion modes `rrf` and `tail_lift`,
+  maximum 4 subspans per unit, and additive moments enabled), whereas `python -m atlas.cli` defaults to `--encoder auto`
+  (with `--encoder hashing` as the explicit lexical option, `--bounded-rrf`, and fresh-index defaults of 1 subspan and moments
+  disabled; existing indexes inherit persisted manifest settings). `--encoder auto` selects a cached semantic backend when
+  available and otherwise uses lexical hashing. Keep output outside the corpus; the scanner prunes protected Atlas/KV subtrees
+  and rejects a corpus rooted inside one.
 - **`python -m atlas maintain <atlas_dir> --sync <corpus>`** reconciles the snapshot with the corpus incrementally
   (Section 5). `--withdraw <path>` removes a source explicitly.
 - **`python -m atlas.mcp_orient`** serves `atlas_orient` over MCP stdio. Each launch loads the snapshot and initializes
@@ -173,9 +179,11 @@ boundary that clears a minimum length, using a cascade that checks:
 
 The FNV anchor tier makes boundaries **content-defined**, so an edit to a file rechunks that file. On eligible CPU
 recipes, `maintain()` reuses stored vectors for unchanged units by content address and re-encodes only
-new or modified units (other recipes re-encode changed files in full). Every unit carries its span `sha256` (`sha256_bytes(span)`)
-and a source version derived from the first 16 hex characters of the file SHA-256; the full file digest is recorded in
-the source census. `subspan_texts` gives the encoder up to four subviews of a long unit.
+new or modified units (other recipes re-encode changed files in full). Every raw unit carries its span `sha256` (`sha256_bytes(span)`)
+and a source version derived from the first 16 hex characters of the file SHA-256 (internal derived staging `RawUnit` records reuse
+`.byte_start`/`.byte_end`/`.sha256` during extraction, while public `DerivedPointer` objects store derived UTF-8 offsets, derived
+digest, file digest, and extractor digest and explicitly reject `.sha256`/`.byte_start`/`.byte_end`); the full file digest is recorded
+in the source census. `subspan_texts` gives the encoder up to four subviews of a long unit.
 
 **Singleton ONNX reuse [Shipped]** (`a707b3c3`, `affdd8db`, `1ff6881d`). Dynamic INT8 scales can depend on batch neighbors.
 Alongside fixed CPU FP32 reuse (`c73aaa13`), `singleton_bs1` binds keys to the ONNX artifact and requires a deterministic
@@ -397,8 +405,11 @@ a **proposal**, not a measured saving or an adopted token budget. Any net token 
 ### 4.7 Verified impact orientation [Shipped]
 
 After a read or edit, default and lean MCP accept `opened` and `follow_id`. The `atlas.cli orient` equivalents are
-`--opened-json` and `--follow-id` (`833e6a0b`). Each receipt binds `source_id`, `byte_start`, `byte_end`, `sha256`,
-`epoch_id` and `data_version` to the pinned snapshot. Only the host can attest that it read those bytes.
+`--opened-json` and `--follow-id` (`833e6a0b`). Each receipt binds its identity to the pinned snapshot `(epoch_id, data_version)`:
+raw receipts bind `(source_id, byte_start, byte_end, sha256)`, while derived container receipts bind `pdf:page=N` or
+`docx:para=N` locators (DOCX extracted via ZIP/XML without separate table coordinates), derived UTF-8 offsets, file digest,
+derived span digest, and pinned extractor digest. Repeated digests reject ambiguous string selectors fail-closed, while exact
+identities and receipt indexes remain usable. Only the host can attest that it read those bytes.
 
 - Match one indexed chunk or the complete source against its census digest. Supplying `chunk_sha256s` selects
   **only** manifest verification. Ordered chunks must exactly tile the span at one version. For multiple chunks,
@@ -554,14 +565,16 @@ The CLI default remains `--encoder hash`, a lexical and morphological fallback r
 `--encoder auto` uses a cached semantic backend when available and otherwise falls back to hashing. The historical
 `0.9389` offline-gate figure came from a different lexical path and must not be pooled with this comparison.
 
-### 6.5 Portable 8B reader [Benchmark-Proven, Candidate for Core Graduation]
+### 6.5 Portable 8B reader & production read sessions [Benchmark vs. Shipped]
 
-Under [`atlas/benchmarks/`](atlas/benchmarks/), `portable_directory.py` extends a fixed directory without refitting.
-`portable_residual.py` serves `block4` rows and updates them with `Refinement.revise`. `portable_phrase_revision.py`
-refreshes affected links, including surviving sources whose phrases cross a frequency cutoff. See the
-[revision replay](atlas/benchmarks/portable_subspace.md). `portable_read_session.py` resumes verified ranges under
-host budgets. In [selection replay](atlas/benchmarks/embedding_engine_fusion.md), `embedding_engine_selection.py`
-uses `replan` (Strict) to reorder a fixed pool within each baseline plan's calls and bytes. Live utility remains open.
+Production harnesses use **`atlas/core_read_session.py` (`CoreReadSession`)**, which enforces exact returned-pointer
+range verification bound to one immutable generation and rejects stale generations or partial-range mismatches.
+Separately under [`atlas/benchmarks/`](atlas/benchmarks/), `portable_directory.py` extends a fixed directory without refitting,
+`portable_residual.py` serves `block4` rows and updates them with `Refinement.revise`, `portable_phrase_revision.py`
+refreshes affected links across frequency-cutoff crossings (see [revision replay](atlas/benchmarks/portable_subspace.md)),
+and `portable_read_session.py` models benchmark partial-range sessions under host budgets. In
+[selection replay](atlas/benchmarks/embedding_engine_fusion.md), `embedding_engine_selection.py` uses `replan` (Strict)
+to reorder a fixed pool within each baseline plan's calls and bytes. Live utility remains open.
 
 ## 7. Honest Failure Analysis, Active Upgrades, and the Long-Term Path
 
@@ -636,7 +649,7 @@ corpus**, with memory as an optional parameter of the same call.
 ```mermaid
 flowchart LR
     T["Today: local persistent latent perception + verified pointers; frontier model reads text"] --> N["Next: richer local reader - topology, coverage, and stable latent representations"]
-    N --> L["Later: a small local reader co-evolved with the latent state, answering free-form"]
+    N --> L["Later: a capable 8B+ local reader co-evolved with selective latent state, answering free-form"]
     L --> G["Goal: one model reasoning natively inside a persistent latent space over a changing corpus; memory optional in the same forward pass"]
 ```
 
@@ -657,20 +670,24 @@ target.
 
 ## Appendix. Module map
 
-Recommended serving flags and per-harness MCP configuration are in [`README.md`](README.md).
+Recommended CLI and MCP serving flags are in [`README.md`](README.md).
 
 | Module | Responsibility |
 |---|---|
 | `atlas/chunk.py` | Content-defined chunking, hashing, handle-bound custody, streaming scan |
+| `atlas/extract.py` | Derived container extraction (PDF via PyMuPDF `pdf:page=N`, DOCX via ZIP/XML `docx:para=N`) and pinned extractor specs |
 | `atlas/embed.py` | Lexical hashing, local transformer, and torch-free ONNX CPU backends; query/unit encoding and reuse fingerprinting |
 | `atlas/quant.py` | Dual-channel unit-norm INT8 quantization and embedded ONNX `MatMulInteger` 2-col residual CPU scoring kernel |
 | `atlas/snapshot.py` | Columnar `latent-atlas-v2`/`v3`/`v4` layout, manifest, `reuse_keys`, additive moments, census, retirement ledger, writer lock, grace pruning |
-| `atlas/engine.py` | Generation pinning, fusion, evidence-set selection, residual and 2-hop probing, `hot_bands`, result schema |
+| `atlas/engine.py` | Generation pinning, fusion (`rrf`, `tail_lift`, `bounded_rrf`), evidence-set selection, residual and 2-hop probing, `hot_bands`, result schema |
+| `atlas/core_read_session.py` | Production generation-pinned exact-pointer range verification and read-budget tracking (`CoreReadSession`) |
 | `atlas/moments.py` | Epoch-pinned additive kernel routing moments |
 | `atlas/wave1c.py` | Source-delta validation, isolated edit queries and provenance separation |
 | `atlas/transport.py` | Bounded sparse 2-hop transport operator |
 | `atlas/custody.py` | Custody invariants shared across build, maintain, and serve |
+| `atlas/gpu_guard.py` | Hardware thermal/RAM supervision and exclusive GPU lock utilities |
 | `atlas/mcp_orient.py` | MCP server, warm TCP daemon, stdlib proxy, lean wire format, run receipts |
-| `atlas/kv_reader.py`, `atlas/gated_reader.py`, `atlas/native_generate.py`, `atlas/wsp.py` | Opt-in packed-INT8 pre-RoPE KV bank, gated latent reader, native generation, and weight-space utilities (research path) |
-| `atlas/__main__.py`, `atlas/cli.py` | CLI: `build`, `maintain`, `info`, `orient` |
+| `atlas/shell.py` | Interactive local terminal shell and optional local NF4/Ollama chat over verified reads |
+| `atlas/kv_reader.py`, `atlas/prerope_backend.py`, `atlas/gated_reader.py`, `atlas/native_generate.py`, `atlas/wsp.py` | Opt-in packed-INT8 pre-RoPE KV bank, PreRoPE backend, gated latent reader, native generation, and weight-space utilities (research path) |
+| `atlas/__main__.py`, `atlas/cli.py` | Standard CLI (`python -m atlas`) and dogfood CLI (`python -m atlas.cli`) |
 | `atlas/tests/` | Unit, custody, provenance, quantization, KV, and MCP tests |

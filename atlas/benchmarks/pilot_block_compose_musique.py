@@ -40,10 +40,15 @@ from pathlib import Path
 import re
 import string
 import subprocess
+import sys
 import time
 import traceback
 from typing import Any, Callable, Sequence
 
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas.benchmarks.pilot_native_cg import COOLDOWN_S, DUTY_REST_FRAC, PACE_EVERY_LAYERS, SEED, SNAPSHOTS, \
     _bootstrap, exact_suffix
 from atlas.kv_reader import CHAT_SINK_PREFIX, serialize_exact_prefix_units
@@ -633,12 +638,14 @@ def main() -> int:
     ap.add_argument("--max-per-head", type=int, default=DEFAULT_CFG["max_per_head"])
     ap.add_argument("--max-joint-tokens", type=int, default=DEFAULT_CFG["max_joint_tokens"])
     ap.add_argument("--skip-am", action="store_true", help="skip the attention-matching pack and its answer arm")
-    ap.add_argument("--output", type=Path, default=None)
+    ap.add_argument("--output", type=Path, required=True,
+                    help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
     args = ap.parse_args()
     n = 4 if args.smoke else args.n_examples
     if n < 2 or args.mean_keep < 1 or args.max_per_head < 1 or not 1 <= args.max_joint_tokens <= MAX_JOINT_TOKENS_CAP:
         raise SystemExit(f"need --n-examples >= 2, --mean-keep >= 1, --max-per-head >= 1, "
                          f"1 <= --max-joint-tokens <= {MAX_JOINT_TOKENS_CAP}")
+    out = fresh_untracked_output_path(args.output)
     cfg = {**DEFAULT_CFG, "mean_keep": args.mean_keep, "max_per_head": args.max_per_head,
            "max_joint_tokens": args.max_joint_tokens}
     records, source = load_records(args.input)
@@ -651,10 +658,8 @@ def main() -> int:
                                     max_block_tokens=cfg["max_block_tokens"], answer_tokens=answer)
     res = run(args.model, recs, cfg, device=args.device, skip_am=args.skip_am)
     res["data"] = {**source, "selection_skipped": skipped}
-    out = args.output or ROOT / f"atlas/benchmarks/results/pilot_block_compose_musique_{args.model}.json"
     blob = json.dumps(res, separators=(",", ":"))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(blob, encoding="utf-8")
+    write_text_exclusive(out, blob)
     print(f"=== BLOCK COMPOSE MUSIQUE {args.model} n={n} ({res['wall_seconds']}s) -> {out}")
     for arm, row in res["arms"].items():
         print(f"  {arm:32s} F1={row['f1']:.3f} EM={row['em']:.3f}")

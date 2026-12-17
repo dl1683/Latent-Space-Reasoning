@@ -45,17 +45,21 @@ import gc
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import random
 import re
+import sys
 import time
 import traceback
 from typing import Any, Callable, Iterator, Sequence
 
+if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from atlas.gpu_guard import GPU_LOCK, _exclusive_gpu_lock  # re-exported: owned by atlas.gpu_guard
+
 ROOT = Path(__file__).resolve().parents[2]
 RUNS_DIR = ROOT / "data_local" / "gist_runs"
-GPU_LOCK = ROOT / "data_local" / ".gpu_job.lock"
 MODELS = ("qwen3_4b", "qwen3_1.7b")
 M_CHOICES = (8, 16, 32, 64)
 N_UNITS = 8
@@ -752,34 +756,6 @@ def load_checkpoint(stem: Path, params: dict[str, Any], opt: Any, *,
 
 
 # --------------------------------------------------------------------------- GPU runtime
-
-
-@contextlib.contextmanager
-def _exclusive_gpu_lock(path: Path) -> Iterator[None]:
-    """Cross-process, non-blocking exclusive lock on `path`; fails closed if another job holds it."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+b") as fh:
-        fd = fh.fileno()
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                fh.seek(0)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise RuntimeError(f"Another GPU job already holds {path} (fail-closed)") from exc
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                fh.seek(0)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _gpu_job_lock(device: Any) -> contextlib.AbstractContextManager[None]:

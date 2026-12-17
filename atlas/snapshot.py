@@ -1845,12 +1845,6 @@ class AtlasSnapshot:
             return self._Zb[uid]
         return dequantize_unit_int8(self._Zb[uid], self._Zb_inv[uid])
 
-    def _z_rows(self) -> Any:
-        """Row-indexable centered column: the FP32 array, or a decoding INT8 view."""
-        if not self._is_q8:
-            return self._Zb
-        return Int8UnitRows(self._Zb, self._Zb_inv)
-
     def _recompute_live_x_sum(self, active_ids: np.ndarray) -> np.ndarray:
         """float64 sum of the canonical raw rows of `active_ids` (validated, bounded chunks)."""
         if not self._is_q8:

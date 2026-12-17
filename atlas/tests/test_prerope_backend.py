@@ -228,12 +228,67 @@ class PreRopeBackendTests(unittest.TestCase):
             yield
 
         backend = self._backend(device="cuda:0", factory=lambda: loads.append(1) or self.reader)
-        with mock.patch("atlas.benchmarks.train_gist_memory._exclusive_gpu_lock", lock),                 mock.patch("atlas.gpu_guard.GpuThermalGuard", return_value=guard),                 mock.patch("atlas.gpu_guard.resolve_nvidia_smi_index", return_value=0),                 mock.patch("torch.cuda.mem_get_info", return_value=(0, 16 * 2**30)),                 mock.patch("torch.cuda.empty_cache"):
+        with mock.patch("atlas.gpu_guard._exclusive_gpu_lock", lock),                 mock.patch("atlas.gpu_guard.GpuThermalGuard", return_value=guard),                 mock.patch("atlas.gpu_guard.resolve_nvidia_smi_index", return_value=0),                 mock.patch("torch.cuda.mem_get_info", return_value=(0, 16 * 2**30)),                 mock.patch("torch.cuda.empty_cache"):
             _, receipt = backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
         self.assertEqual(loads, [])
         self.assertIsNone(backend._reader)
         self.assertEqual((receipt["status"], receipt["reader_invocations"]), ("fallback", 0))
         self.assertIn("VRAM", receipt["memory_budget"]["reason"])
+
+
+class OutputGuardTests(unittest.TestCase):
+    def test_receipt_guard_rejects_existing_and_tracked_aliases(self) -> None:
+        from atlas.benchmarks._output_guard import TRACKED_RESULTS_DIR, fresh_untracked_output_path, write_text_exclusive
+
+        tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        tracked = tmp / "results"
+        tracked.mkdir()
+        (tmp / "existing.json").write_text("{}", encoding="utf-8")
+        cwd = os.getcwd()
+        os.chdir(tmp)
+        self.addCleanup(os.chdir, cwd)
+        rejects = ["", "   ", tmp / "existing.json", tracked, tracked / "x.json", tracked / "sub" / "x.json",
+                   "results/x.json", "nope/../results/x.json", "results/sub/../x.json",
+                   "sub/../results_local/x.json", tmp / "existing.json" / "x.json"]
+        if os.name == "nt":
+            rejects += [str(tracked).upper() + "\\x.json", "\\\\?\\" + str(tracked) + "\\x.json",
+                        str(tmp) + "\\results \\x.json", str(tmp) + "\\results.\\x.json"]
+            import _winapi  # junctions need no symlink privilege
+
+            _winapi.CreateJunction(str(tracked), str(tmp / "junction"))
+            (tmp / "other_dir").mkdir()
+            _winapi.CreateJunction(str(tmp / "other_dir"), str(tmp / "other_junction"))
+            (tmp / "gone").mkdir()
+            _winapi.CreateJunction(str(tmp / "gone"), str(tmp / "dangling_junction"))
+            (tmp / "gone").rmdir()
+            rejects += [tmp / "junction" / "x.json", tmp / "other_junction" / "x.json",
+                        tmp / "dangling_junction", tmp / "dangling_junction" / "x.json"]
+        try:
+            os.symlink(tracked, tmp / "link", target_is_directory=True)
+            os.symlink(tmp / "missing.json", tmp / "dangling.json")
+            rejects += [tmp / "link" / "x.json", tmp / "dangling.json"]
+        except OSError:
+            pass  # symlink privilege unavailable on this Windows host: symlink subcheck only is skipped
+        for raw in rejects:
+            with self.subTest(raw=str(raw)):
+                with self.assertRaises(ValueError):
+                    fresh_untracked_output_path(raw, tracked_dir=tracked)
+                with self.assertRaises(ValueError):
+                    write_text_exclusive(raw, "{}", tracked_dir=tracked)
+        self.assertEqual(list(tracked.iterdir()), [])
+        with self.assertRaises(ValueError):  # the real tracked dir via default arg (validation only, no write)
+            fresh_untracked_output_path(TRACKED_RESULTS_DIR / "x.json")
+        if os.name == "nt":
+            with mock.patch.object(os.path, "isjunction", None, create=True):
+                with self.assertRaises(ValueError):
+                    fresh_untracked_output_path(tmp / "other_junction" / "x.json", tracked_dir=tracked)
+
+        fresh = tmp / "results_local" / "run" / "x.json"  # a sibling prefix of `results` is NOT tracked
+        self.assertEqual(write_text_exclusive(fresh, '{"ok": 1}', tracked_dir=tracked), fresh)
+        self.assertEqual(json.loads(fresh.read_text(encoding="utf-8")), {"ok": 1})
+        with self.assertRaises(ValueError):
+            write_text_exclusive(fresh, "{}", tracked_dir=tracked)
 
 
 if __name__ == "__main__":
