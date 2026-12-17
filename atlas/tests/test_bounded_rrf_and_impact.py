@@ -677,6 +677,82 @@ class TestImpactApiOpenedAndFollow(unittest.TestCase):
                                     ("sha:" + digest, 0), ("index:1", 1)):
                 self.assertEqual(cli._impact_options("receipts", value, False)["follow_id"], expected)
 
+    def test_opened_receipt_parity_matrix_core_cli_mcp(self):
+        from atlas.core_read_session import normalize_json_opened_receipts as norm
+
+        h = "a" * 64
+        raw = dict(source_id="s.py", byte_start=0, byte_end=4, sha256=h, epoch_id=0, data_version=1,
+                   chunk_sha256s=[h])
+        der = dict(source_id="d.pdf", file_sha256=h, extractor_spec_sha256="b" * 64, locator="pdf:page=3",
+                   utf8_start=0, utf8_end=5, derived_span_sha256="c" * 64, epoch_id=0, data_version=1,
+                   unit_id=2, kind="derived")
+        bare = {k: v for k, v in raw.items() if k != "chunk_sha256s"}
+
+        def cli_opened(text: str) -> list:
+            with mock.patch.object(Path, "read_text", return_value=text):
+                return cli._impact_options("receipts", None, False)["opened"]
+
+        def mcp_opened(opened: object) -> list:
+            return mcp_orient._impact_kwargs(opened, None)["opened"]
+
+        bare_der = {k: v for k, v in der.items() if k not in ("unit_id", "kind")}
+        # (opened, accepted by core-strict == CLI, accepted by core-coerce/max16 == MCP)
+        cases = [([raw], True, True), ([der], True, True), ([bare_der], True, True),
+                 ([bare, {**der, "locator": "docx:para=0"}], True, True),
+                 ([{**bare_der, "unit_id": None}], True, False),
+                 ([{**raw, "byte_end": 4.0}], False, True), ([{**der, "unit_id": 1.0}], False, True),
+                 ([bare] * 16, True, True), ([bare] * 17, True, False), ({"opened": [raw]}, False, False)]
+        cases += [([bad], False, False) for bad in (
+            "receipt", {**raw, "locator": "pdf:page=3"}, {**der, "sha256": h}, {**raw, "kind": "derived"},
+            {**raw, "kind": "raw"}, {**der, "kind": "raw"}, {**bare, "extra": 1}, {**der, "extra": 1},
+            {k: v for k, v in bare.items() if k != "sha256"}, {k: v for k, v in der.items() if k != "locator"},
+            {**raw, "sha256": "A" * 64}, {**der, "file_sha256": "g" * 64}, {**raw, "chunk_sha256s": []},
+            {**raw, "chunk_sha256s": [h[:-1]]}, {**raw, "chunk_sha256s": h},
+            {**der, "locator": "pdf:page=03"}, {**der, "locator": "pdf:page=3\n"}, {**der, "locator": "xls:page=1"},
+            {**der, "locator": "pdf:page=\u0663"}, {**der, "locator": "pdf:page=" + "1" * 4301},
+            {**raw, "epoch_id": True}, {**der, "unit_id": False},
+            {**raw, "byte_start": -1}, {**raw, "byte_end": 0}, {**der, "utf8_end": 0}, {**raw, "byte_end": 4.5},
+            {**raw, "byte_end": float("nan")}, {**raw, "byte_end": float("inf")}, {**raw, "byte_end": "4"},
+            {**raw, "source_id": " "}, {**der, "source_id": 7},
+        )]
+        for opened, cli_ok, mcp_ok in cases:
+            with self.subTest(opened=opened):
+                for ok, core, surface, err in (
+                        (cli_ok, lambda o: norm(o, allow_null_unit_id=True), lambda o: cli_opened(json.dumps(o)),
+                         SystemExit),
+                        (mcp_ok, lambda o: norm(o, max_items=16, coerce_whole_floats=True), mcp_opened,
+                         mcp_orient.RpcError)):
+                    if not ok:
+                        self.assertRaises(ValueError, core, opened)
+                        self.assertRaises(err, surface, opened)
+                        continue
+                    snapshot = repr(opened)  # repr, not ==: 4.0 == 4 would hide in-place coercion
+                    out = core(opened)
+                    surf_out = surface(opened)
+                    self.assertEqual(surf_out, out)
+                    self.assertEqual(repr(opened), snapshot)
+                    for candidate in (out, surf_out):
+                        for src, r in zip(opened, candidate):
+                            self.assertIsNot(r, src)
+                            self.assertTrue(all(
+                                (type(v) is int or (k == "unit_id" and v is None))
+                                for k, v in r.items()
+                                if k in ("byte_start", "byte_end", "utf8_start", "utf8_end",
+                                         "epoch_id", "data_version", "unit_id")
+                            ))
+                            if "chunk_sha256s" in src:
+                                self.assertIsNot(r["chunk_sha256s"], src["chunk_sha256s"])
+        class _IntSub(int):
+            pass
+        for bad_sub in ([{**raw, "byte_end": _IntSub(4)}], [{**der, "unit_id": _IntSub(1)}]):
+            self.assertRaises(ValueError, norm, bad_sub)
+            self.assertRaises(ValueError, norm, bad_sub, max_items=16, coerce_whole_floats=True)
+            self.assertRaises(mcp_orient.RpcError, mcp_opened, bad_sub)
+        dup = json.dumps([bare])[:-2] + f', "sha256": "{h}"}}]'
+        self.assertEqual(json.loads(dup), [bare])  # the duplicate is otherwise a valid receipt
+        with self.assertRaises(SystemExit):
+            cli_opened(dup)
+
     def test_soft_cap_ties_and_follow_attribution(self):
         top = engine_mod._top_k_deterministic
         ids = np.array([9, 8, 2, 4, 1])

@@ -53,6 +53,14 @@ from .chunk import (
     tokenize_generic,
     tokenize_path,
 )
+from .core_read_session import (
+    DERIVED_ONLY_KEYS,
+    DERIVED_RECEIPT_KEYS,
+    DERIVED_RECEIPT_OPTIONAL,
+    RAW_RECEIPT_KEYS,
+    RAW_RECEIPT_ONLY_KEYS,
+    is_hex64,
+)
 from .custody import Pin, Publication
 from .quant import Int8UnitRows, dequantize_unit_int8, int8_cosine_scores, validate_unit_int8_chunk
 from .embed import Encoder, HashingEncoder, validate_encoder_for_snapshot
@@ -92,9 +100,7 @@ from .wave1c import (
 
 _DEEP_FIELDS = ("latent_clue", "hop2_added", "deep_meta")
 _HEX64 = frozenset("0123456789abcdef")
-_OPENED_REQUIRED_KEYS = frozenset({
-    "source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version",
-})
+_OPENED_REQUIRED_KEYS = RAW_RECEIPT_KEYS
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,13 +121,10 @@ class _OpenedReceipt:
 
 
 # A DERIVED receipt (one verified PDF / DOCX unit): the exact derived identity, never raw offsets.
-_DERIVED_RECEIPT_KEYS = frozenset({
-    "source_id", "file_sha256", "extractor_spec_sha256", "locator", "utf8_start", "utf8_end",
-    "derived_span_sha256", "epoch_id", "data_version",
-})
-_DERIVED_RECEIPT_OPTIONAL = frozenset({"unit_id", "kind"})
-_RAW_RECEIPT_ONLY_KEYS = frozenset({"byte_start", "byte_end", "sha256", "chunk_sha256s"})
-_DERIVED_ONLY_KEYS = _DERIVED_RECEIPT_KEYS - {"source_id", "epoch_id", "data_version"}
+_DERIVED_RECEIPT_KEYS = DERIVED_RECEIPT_KEYS
+_DERIVED_RECEIPT_OPTIONAL = DERIVED_RECEIPT_OPTIONAL
+_RAW_RECEIPT_ONLY_KEYS = RAW_RECEIPT_ONLY_KEYS
+_DERIVED_ONLY_KEYS = DERIVED_ONLY_KEYS
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,8 +159,7 @@ class _DerivedReceipt:
 _AnyReceipt = _OpenedReceipt | _DerivedReceipt
 
 
-def _is_hex64(value: Any) -> bool:
-    return isinstance(value, str) and len(value) == 64 and all(c in _HEX64 for c in value)
+_is_hex64 = is_hex64
 
 
 def _parse_derived_fields(fields: Mapping[str, Any], what: str) -> _DerivedReceipt:

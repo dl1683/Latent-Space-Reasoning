@@ -1,7 +1,9 @@
 """Host-side bridge from exact source reads to core Atlas impact orientation."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from hashlib import sha256
+import re
 from typing import Any, Callable, Sequence
 
 MAX_FORWARDED_RECEIPTS = 16  # the bounded `opened` view forwarded to Atlas.orient (MCP maxItems)
@@ -11,6 +13,85 @@ _DERIVED_RECEIPT_FIELDS = (
     "source_id", "file_sha256", "extractor_spec_sha256", "locator", "utf8_start", "utf8_end",
     "derived_span_sha256", "epoch_id", "data_version",
 )
+# The ONE canonical JSON receipt shape (CLI `--opened-json` and MCP `opened` share it).
+RAW_RECEIPT_KEYS = frozenset(_RECEIPT_FIELDS)
+RAW_RECEIPT_OPTIONAL = frozenset({"chunk_sha256s"})
+DERIVED_RECEIPT_KEYS = frozenset(_DERIVED_RECEIPT_FIELDS)
+DERIVED_RECEIPT_OPTIONAL = frozenset({"unit_id", "kind"})
+RAW_RECEIPT_ONLY_KEYS = (RAW_RECEIPT_KEYS - DERIVED_RECEIPT_KEYS) | RAW_RECEIPT_OPTIONAL
+DERIVED_ONLY_KEYS = DERIVED_RECEIPT_KEYS - RAW_RECEIPT_KEYS
+_LOCATOR_RE = re.compile(r"(pdf:page|docx:para)=(0|[1-9][0-9]*)")  # used with fullmatch: no \n slack
+_HEX = frozenset("0123456789abcdef")
+
+
+def is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in _HEX for c in value)
+
+
+def is_derived_receipt_mapping(item: Any) -> bool:
+    """True when a receipt mapping claims the derived variant (any derived-only key or kind="derived")."""
+    return isinstance(item, Mapping) and bool(item.keys() & DERIVED_ONLY_KEYS or item.get("kind") == "derived")
+
+
+def normalize_json_opened_receipts(
+    opened: Any,
+    *,
+    max_items: int | None = None,
+    coerce_whole_floats: bool = False,
+    allow_null_unit_id: bool = False,
+) -> list[dict[str, Any]]:
+    """Fail-closed (`ValueError`) validation of a JSON `opened` array into defensive receipt copies.
+
+    Raw: exactly `RAW_RECEIPT_KEYS` + optional `chunk_sha256s`. Derived: exactly `DERIVED_RECEIPT_KEYS`
+    + optional `unit_id` / `kind="derived"`. Mixed, partial or extra-key receipts are refused. With
+    `coerce_whole_floats` (JSON-RPC clients may send `3.0`), whole floats become ints; bools never do."""
+    if not isinstance(opened, list) or (max_items is not None and len(opened) > max_items):
+        raise ValueError("opened must be a bounded JSON array of receipts")
+
+    def strict_int(r: dict[str, Any], key: str, minimum: int) -> None:
+        v = r[key]
+        if coerce_whole_floats and type(v) is float and v.is_integer():
+            v = r[key] = int(v)
+        if type(v) is not int or v < minimum:
+            raise ValueError(f"receipt {key} must be an integer >= {minimum}")
+
+    out = []
+    for item in opened:
+        if not isinstance(item, dict):
+            raise ValueError("each opened receipt must be a JSON object")
+        derived = is_derived_receipt_mapping(item)
+        required, optional = ((DERIVED_RECEIPT_KEYS, DERIVED_RECEIPT_OPTIONAL) if derived
+                              else (RAW_RECEIPT_KEYS, RAW_RECEIPT_OPTIONAL))
+        keys = item.keys()
+        if (derived and keys & RAW_RECEIPT_ONLY_KEYS) or not required <= keys or keys - required - optional:
+            raise ValueError("opened receipt has mixed, missing or unexpected fields")
+        r = dict(item)
+        if not isinstance(r["source_id"], str) or not r["source_id"].strip():
+            raise ValueError("receipt source_id must be a non-empty string")
+        start, end = ("utf8_start", "utf8_end") if derived else ("byte_start", "byte_end")
+        int_keys = [start, "epoch_id", "data_version"]
+        if "unit_id" in r and not (allow_null_unit_id and r["unit_id"] is None):
+            int_keys.append("unit_id")
+        for key in int_keys:
+            strict_int(r, key, 0)
+        strict_int(r, end, r[start] + 1)
+        if derived:
+            digests = [r["file_sha256"], r["extractor_spec_sha256"], r["derived_span_sha256"]]
+            loc_match = _LOCATOR_RE.fullmatch(r["locator"]) if isinstance(r["locator"], str) else None
+            if r.get("kind", "derived") != "derived" or loc_match is None:
+                raise ValueError("derived receipt needs kind='derived' and a canonical locator")
+            int(loc_match.group(2))  # enforce Python int string-digit limit parity with extract.parse_locator
+        else:
+            chunks = r.get("chunk_sha256s", [])
+            if not isinstance(chunks, list) or ("chunk_sha256s" in r and not chunks):
+                raise ValueError("chunk_sha256s must be a non-empty list of digests")
+            if "chunk_sha256s" in r:
+                r["chunk_sha256s"] = list(chunks)
+            digests = [r["sha256"], *chunks]
+        if not all(is_hex64(h) for h in digests):
+            raise ValueError("receipt digests must be 64-char lowercase hex")
+        out.append(r)
+    return out
 
 
 def _is_derived(obj: Any) -> bool:

@@ -31,9 +31,8 @@ from .embed import (
     discover_default_nomic_snapshot, validate_encoder_for_snapshot,
 )
 from .extract import ExtractorUnavailableError
-from .engine import (
-    Atlas, _DERIVED_RECEIPT_KEYS, _DERIVED_RECEIPT_OPTIONAL, _OPENED_REQUIRED_KEYS, _parse_opened_receipts,
-)
+from .core_read_session import is_derived_receipt_mapping, normalize_json_opened_receipts
+from .engine import Atlas
 from .kv_reader import KvBankStore
 from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
 from .snapshot import (
@@ -546,17 +545,6 @@ def _sync_salient(atlas: Atlas, sources: dict[str, bytes], enc: Encoder, existin
         _close(tok_enc)
 
 
-def _is_derived_receipt(r: dict[str, Any]) -> bool:
-    return bool(r.keys() & (_DERIVED_RECEIPT_KEYS - _OPENED_REQUIRED_KEYS)) or r.get("kind") == "derived"
-
-
-def _receipt_keys(r: dict[str, Any]) -> frozenset[str]:
-    """Keys a receipt of `r`'s variant may carry (the engine parser then enforces the exact shape)."""
-    if _is_derived_receipt(r):
-        return _DERIVED_RECEIPT_KEYS | _DERIVED_RECEIPT_OPTIONAL
-    return _OPENED_REQUIRED_KEYS | {"chunk_sha256s"}
-
-
 def _impact_options(path: str | None, follow: str | None, salient: bool) -> dict[str, Any]:
     if path is None and follow is None:
         return {}
@@ -572,10 +560,11 @@ def _impact_options(path: str | None, follow: str | None, salient: bool) -> dict
         return obj
 
     try:
-        opened = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
-        if not isinstance(opened, list) or any(not isinstance(r, dict) or r.keys() - _receipt_keys(r) for r in opened):
-            raise ValueError("expected receipt array")
-        _parse_opened_receipts(opened)
+        opened = normalize_json_opened_receipts(
+            json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_keys),
+            coerce_whole_floats=False,
+            allow_null_unit_id=True,
+        )
     except (OSError, ValueError, RecursionError):
         raise SystemExit("Invalid --opened-json. Expected a UTF-8 JSON array of complete receipts.") from None
     extra = {"opened": opened}
@@ -596,13 +585,13 @@ def _impact_options(path: str | None, follow: str | None, salient: bool) -> dict
         def field(r: dict[str, Any]) -> Any:
             if prefix == "source":
                 return r["source_id"]
-            return r["derived_span_sha256"] if _is_derived_receipt(r) else r["sha256"]
+            return r["derived_span_sha256"] if is_derived_receipt_mapping(r) else r["sha256"]
         matches = [i for i, r in enumerate(opened) if field(r) == value]
         if len(matches) != 1:
             raise SystemExit("--follow-id must match exactly one opened receipt")
         # A derived receipt is selected by the engine's string semantics, which refuse a digest repeated
         # on several pages / paragraphs of the source (never silently resolved to one receipt index).
-        extra["follow_id"] = value if _is_derived_receipt(opened[matches[0]]) else matches[0]
+        extra["follow_id"] = value if is_derived_receipt_mapping(opened[matches[0]]) else matches[0]
     else:
         extra["follow_id"] = follow
     return extra

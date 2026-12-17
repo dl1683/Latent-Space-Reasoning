@@ -32,7 +32,6 @@ import json
 import os
 from pathlib import Path
 import math
-import re
 import socket
 import sys
 import threading
@@ -192,27 +191,6 @@ def _supports_impact_orient(backend: Any) -> bool:
     return getattr(backend, "supports_impact_orient", False) is True
 
 
-def _derived_receipt(item: dict[str, Any], invalid: Exception) -> dict[str, Any]:
-    """A strictly validated derived receipt copy (exact key set, no raw field mixed in)."""
-    keys = item.keys()
-    if (not _DERIVED_RECEIPT_FIELDS.keys() <= keys or keys - _DERIVED_RECEIPT_FIELDS.keys() - _DERIVED_OPTIONAL.keys()
-            or item.get("kind", "derived") != "derived"):
-        raise invalid
-    r = item.copy()
-    if not isinstance(r["source_id"], str) or not r["source_id"].strip():
-        raise invalid
-    for field in ("utf8_start", "utf8_end", "epoch_id", "data_version", *(("unit_id",) if "unit_id" in r else ())):
-        r[field] = _json_integer(r[field])
-        if type(r[field]) is not int or r[field] < 0:
-            raise invalid
-    if (r["utf8_end"] <= r["utf8_start"] or not isinstance(r["locator"], str)
-            or not re.fullmatch(_LOCATOR_PATTERN, r["locator"])
-            or any(not isinstance(r[h], str) or not re.fullmatch(_DIGEST["pattern"], r[h])
-                   for h in ("file_sha256", "extractor_spec_sha256", "derived_span_sha256"))):
-        raise invalid
-    return r
-
-
 def _is_derived(p: dict[str, Any]) -> bool:
     return "locator" in p
 
@@ -240,30 +218,15 @@ def _span_digest(p: dict[str, Any]) -> str:
 def _impact_kwargs(opened: Any, follow_id: Any) -> dict[str, Any]:
     if opened is None and follow_id is None:
         return {}
+    from .core_read_session import normalize_json_opened_receipts  # lazy: module top level stays stdlib-only
+
     invalid = RpcError(-32602, "Invalid opened receipts or follow_id")
-    if not isinstance(opened, list) or len(opened) > _IMPACT_PROPERTIES["opened"]["maxItems"]:
-        raise invalid
-    receipts = []
-    for item in opened:
-        if isinstance(item, dict) and (item.keys() & _DERIVED_ONLY_KEYS or item.get("kind") == "derived"):
-            receipts.append(_derived_receipt(item, invalid))
-            continue
-        if (not isinstance(item, dict) or not _RECEIPT_FIELDS.keys() <= item.keys()
-                or item.keys() - _RECEIPT_FIELDS.keys() - {"chunk_sha256s"}):
-            raise invalid
-        r = item.copy()
-        if not isinstance(r["source_id"], str) or not r["source_id"].strip():
-            raise invalid
-        for field in ("byte_start", "byte_end", "epoch_id", "data_version"):
-            r[field] = _json_integer(r[field])
-            if type(r[field]) is not int or r[field] < 0:
-                raise invalid
-        hashes = r.get("chunk_sha256s", [r["sha256"]])
-        if (r["byte_end"] <= r["byte_start"] or not isinstance(hashes, list) or not hashes
-                or any(not isinstance(h, str) or not re.fullmatch(_DIGEST["pattern"], h)
-                       for h in [r["sha256"], *hashes])):
-            raise invalid
-        receipts.append(r)
+    try:
+        receipts = normalize_json_opened_receipts(
+            opened, max_items=_IMPACT_PROPERTIES["opened"]["maxItems"], coerce_whole_floats=True,
+        )
+    except ValueError:
+        raise invalid from None
     extra: dict[str, Any] = {"opened": receipts}
     if follow_id is not None:
         follow_id = _json_integer(follow_id)
