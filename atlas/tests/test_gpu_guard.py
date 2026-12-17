@@ -1,0 +1,568 @@
+"""CPU-only contract tests for atlas.gpu_guard (no nvidia-smi, no real waits, no GPU)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+from time import perf_counter
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import atlas.gpu_guard as gg
+
+_GG_ENV = ("ATLAS_GPU_MAX_RAM_GIB", "ATLAS_GPU_PACE_RAM_GIB", "ATLAS_GPU_RESUME_RAM_GIB",
+           "ATLAS_GPU_BRIDGE_LEASES_DIR", "ATLAS_GPU_LEASE_NAME")
+
+
+class GpuGuardContractTests(unittest.TestCase):
+    """CPU-only contract for atlas.gpu_guard: poll floor, host-RAM protection, shared bridge lease."""
+
+    def setUp(self) -> None:
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for k in _GG_ENV:
+            os.environ.pop(k, None)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.tmp = Path(td.name).resolve()
+
+    @staticmethod
+    def _tel(temp: float = 60.0) -> "gg.GpuTelemetry":
+        return gg.GpuTelemetry(timestamp=perf_counter(), gpu_index=0, name="mock", temp_c=temp, power_w=30.0,
+                                vram_used_mib=100.0, vram_total_mib=8192.0, ac_online=True)
+
+    def _guard(self, ram=None, **kw) -> tuple["gg.GpuThermalGuard", Mock, Mock]:
+        """Guard with mocked telemetry, RAM reader, and module clock sleep (no nvidia-smi, no real waits)."""
+        q = Mock(return_value=self._tel())
+        r = Mock(side_effect=ram) if isinstance(ram, list) else Mock(return_value=ram)
+        for p in (patch.object(gg, "query_gpu_telemetry", q), patch.object(gg, "_host_ram_used_gib", r),
+                  patch.object(gg, "time", SimpleNamespace(perf_counter=perf_counter, monotonic=lambda: 0.0,
+                                                            sleep=lambda s: None))):
+            p.start()
+            self.addCleanup(p.stop)
+        return gg.GpuThermalGuard(**kw), q, r
+
+    # ---- poll cadence -------------------------------------------------------------------------
+    def test_poll_floor_and_serialized_force_refresh(self) -> None:
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                gg.GpuThermalGuard(poll_interval_s=bad)
+        self.assertEqual([gg.GpuThermalGuard(poll_interval_s=v).poll_interval_s for v in (0.1, 1.0, 3.0)],
+                         [1.0, 1.0, 3.0])
+        self.assertEqual(gg.GpuThermalGuard().poll_interval_s, 1.0)
+        self.assertEqual(gg.GpuThermalGuard(poll_interval_s=3600.0).poll_interval_s, 3600.0)
+        for kw in ({"poll_interval_s": 1e30}, {"poll_interval_s": 3600.5}, {"resume_temp_c": float("nan")},
+                   {"soft_temp_c": float("nan")}, {"soft_temp_c": float("inf")}, {"resume_temp_c": -float("inf")}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                gg.GpuThermalGuard(**kw)
+        g, q, _ = self._guard()
+        clock, sleeps = iter([100.0, 100.3, 101.0, 102.5, 102.5]), []
+        gg.time.monotonic, gg.time.sleep = lambda: next(clock), sleeps.append
+        for _ in range(3):
+            g.checkpoint("f", force_poll=True)
+        self.assertEqual(q.call_count, 3)
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.7)  # 2nd forced read 0.3s after the 1st waits out the 1.0s floor
+        g._last_poll_mono, gg.time.monotonic = None, lambda: 0.0
+        g._poll_lock.acquire()  # a concurrent physical poll (e.g. the watchdog) is in flight
+        th = threading.Thread(target=g.checkpoint, args=("f",), kwargs={"force_poll": True})
+        th.start()
+        th.join(0.2)
+        self.assertEqual(q.call_count, 3)  # forced refresh is serialized behind it
+        g._poll_lock.release()
+        th.join(5.0)
+        self.assertEqual(q.call_count, 4)
+        g._trip_reason = "synthetic trip"  # sticky trip is checked BEFORE any forced poll
+        with self.assertRaisesRegex(RuntimeError, "synthetic trip"):
+            g.checkpoint("f", force_poll=True)
+        self.assertEqual(q.call_count, 4)
+
+    # ---- host RAM -----------------------------------------------------------------------------
+    def test_ram_disabled_env_precedence_and_invalid_config(self) -> None:
+        g, _, r = self._guard(ram=8.0)
+        self.assertIsNone(g.max_ram_gib)
+        g.admit()
+        g.checkpoint("f", force_poll=True)
+        g.pace(sleep_s=0.0, max_wait_s=0.0)
+        g.stop(raise_on_trip=True)
+        self.assertEqual(r.call_count, 0)  # disabled => zero host-RAM reads
+        self.assertNotIn("peak_ram_gib", g.summary())
+        os.environ.update({"ATLAS_GPU_MAX_RAM_GIB": "16", "ATLAS_GPU_PACE_RAM_GIB": "12",
+                            "ATLAS_GPU_RESUME_RAM_GIB": "10"})
+        g = gg.GpuThermalGuard()
+        self.assertEqual((g.max_ram_gib, g.pace_ram_gib, g.resume_ram_gib), (16.0, 12.0, 10.0))
+        g = gg.GpuThermalGuard(max_ram_gib=20.0, pace_ram_gib=14.0)  # explicit args beat env vars
+        self.assertEqual((g.max_ram_gib, g.pace_ram_gib, g.resume_ram_gib), (20.0, 14.0, 10.0))
+        for k in _GG_ENV[:3]:
+            os.environ.pop(k)
+        self.assertEqual(gg.GpuThermalGuard(max_ram_gib=16.0).pace_ram_gib, None)  # hard cutoff alone is valid
+        for env in ({"ATLAS_GPU_MAX_RAM_GIB": "  "}, {"ATLAS_GPU_MAX_RAM_GIB": "nan"},
+                    {"ATLAS_GPU_MAX_RAM_GIB": "abc"}, {"ATLAS_GPU_PACE_RAM_GIB": ""}):
+            with self.subTest(env=env), patch.dict(os.environ, env), self.assertRaises(ValueError):
+                gg.GpuThermalGuard()
+        for kw in ({"max_ram_gib": 0.0}, {"max_ram_gib": -1.0}, {"max_ram_gib": float("inf")},
+                   {"max_ram_gib": 16.0, "pace_ram_gib": 12.0}, {"max_ram_gib": 16.0, "resume_ram_gib": 10.0},
+                   {"pace_ram_gib": 12.0, "resume_ram_gib": 10.0},
+                   {"max_ram_gib": 16.0, "pace_ram_gib": 10.0, "resume_ram_gib": 12.0},
+                   {"max_ram_gib": 12.0, "pace_ram_gib": 12.0, "resume_ram_gib": 10.0}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                gg.GpuThermalGuard(**kw)
+
+    def test_ram_platform_readers_and_invalid_samples(self) -> None:
+        def fake_status(ok: bool, total: int, avail: int):
+            def call(ref):
+                ref._obj.ullTotalPhys, ref._obj.ullAvailPhys = total, avail
+                return int(ok)
+            return SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=call))
+
+        fake_os = SimpleNamespace(name="nt")
+        with patch.object(gg, "os", fake_os):
+            with patch.object(gg.ctypes, "windll", fake_status(True, 16 * 2**30, 4 * 2**30), create=True):
+                self.assertAlmostEqual(gg._host_ram_used_gib(), 12.0)
+            for bad in (fake_status(False, 16 * 2**30, 4 * 2**30), fake_status(True, 4 * 2**30, 16 * 2**30)):
+                with patch.object(gg.ctypes, "windll", bad, create=True), self.assertRaises(RuntimeError):
+                    gg._host_ram_used_gib()
+            fake_os.name = "posix"
+            meminfo = self.tmp / "meminfo"
+            with patch.object(gg, "_PROC_MEMINFO", str(meminfo)):
+                meminfo.write_text("MemTotal: 16777216 kB\nMemFree: 1 kB\nMemAvailable: 4194304 kB\n")
+                self.assertAlmostEqual(gg._host_ram_used_gib(), 12.0)
+                for text in ("MemTotal: 16777216 kB\n", "MemTotal: 1 kB\nMemAvailable: 2 kB\n"):
+                    meminfo.write_text(text)
+                    with self.assertRaises(RuntimeError):
+                        gg._host_ram_used_gib()
+        for bad in (float("nan"), float("inf"), -1.0, "bad", OSError("no meminfo")):
+            with self.subTest(bad=bad):
+                g, _, _ = self._guard(ram=[bad], max_ram_gib=16.0)
+                with self.assertRaisesRegex(RuntimeError, "RAM"):
+                    g.admit()
+                self.assertIsNone(g._watchdog)
+
+    def test_ram_admission_watchdog_and_sticky_trip(self) -> None:
+        g, _, _ = self._guard(ram=16.0, max_ram_gib=16.0)
+        with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'admission'"):
+            g.admit()
+        g, q, _ = self._guard(ram=[8.0, 9.0, 17.0], max_ram_gib=16.0)
+        g.admit()
+        g.stop(raise_on_trip=True)  # real watchdog never polled (1s period); drive it synchronously instead
+        g._stop_evt = SimpleNamespace(wait=Mock(side_effect=[False, False, False]))
+        g._watchdog_loop()  # 9.0 GiB ok, then 17.0 GiB trips and the loop exits
+        self.assertEqual(q.call_count, 3)
+        self.assertIn("Host RAM cutoff at 'watchdog'", g._trip_reason)
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+            g.checkpoint("after")
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+            g.checkpoint("after", force_poll=True)
+        self.assertEqual(q.call_count, 3)  # sticky trip blocks fresh polls
+        self.assertEqual(g.summary()["peak_ram_gib"], 17.0)
+        g, q, _ = self._guard(ram=[20.0], max_ram_gib=16.0)
+        with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'force'"):
+            g.checkpoint("force", force_poll=True)
+        with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff"):
+            g.checkpoint("cached")  # forced-checkpoint RAM failure latched the trip
+
+    def test_ram_thermal_hysteresis_and_timeout(self) -> None:
+        kw = {"max_ram_gib": 16.0, "pace_ram_gib": 12.0, "resume_ram_gib": 10.0}
+        cases = [  # (temps, rams, expect_cooled, ram_reads): exit only once EVERY triggered resource has cooled
+            ([72.0, 64.0, 64.0], [13.0, 11.0, 9.5], True, 3),  # both trigger; RAM cools last
+            ([60.0, 71.0, 64.0], [12.5, 9.0, 9.0], True, 3),  # RAM triggers; heat joins mid-cooldown
+            ([60.0] * 4, [11.0] * 4, True, 1),  # below both pace thresholds: no cooldown at all
+            ([60.0] * 4, [12.0, 11.0, 11.0, 11.0], False, 4),  # RAM stuck above resume: bounded timeout
+            ([72.0] * 4, [9.0] * 4, False, 4),  # thermal stuck above resume: bounded timeout
+        ]
+        for temps, rams, cooled, reads in cases:
+            with self.subTest(temps=temps, rams=rams):
+                g, _, r = self._guard(ram=rams, **kw)
+                g.checkpoint = Mock(side_effect=[self._tel(t) for t in temps])
+                if cooled:
+                    g.pace(sleep_s=1.0, max_wait_s=2.0)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "failed to cool"):
+                        g.pace(sleep_s=1.0, max_wait_s=2.0)
+                self.assertEqual(r.call_count, reads)
+                self.assertEqual(g.cooldown_pauses, int(reads > 1))
+        g, _, r = self._guard(ram=[17.0], **kw)
+        g.checkpoint = Mock(return_value=self._tel(60.0))
+        with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'pace_check'"):
+            g.pace()
+        g, _, r = self._guard(ram=15.0, max_ram_gib=16.0)  # hard cutoff only: pace() never reads RAM
+        g.checkpoint = Mock(return_value=self._tel(60.0))
+        g.pace()
+        self.assertEqual(r.call_count, 0)
+
+    # ---- regression: serialized poll transaction + sticky failures ------------------------------
+    def test_forced_poll_cannot_overtake_inflight_watchdog_trip(self) -> None:
+        g, q, r = self._guard(max_ram_gib=16.0)
+        q.side_effect = lambda **_: self._tel()  # fresh perf_counter timestamp per physical poll
+        entered, gate = threading.Event(), threading.Event()
+
+        def ram() -> float:  # the watchdog poll blocks between telemetry read and trip publication
+            if not entered.is_set():
+                entered.set()
+                gate.wait(5.0)
+                return 20.0
+            return 8.0
+
+        r.side_effect = ram
+        errs: list[BaseException] = []
+
+        def forced() -> None:
+            try:
+                g.checkpoint("forced", force_poll=True)
+            except BaseException as exc:
+                errs.append(exc)
+
+        wd = threading.Thread(target=g._poll_and_record, args=("watchdog",), kwargs={"check_deadline": True})
+        wd.start()
+        self.assertTrue(entered.wait(5.0))
+        fc = threading.Thread(target=forced)
+        fc.start()
+        fc.join(0.2)
+        self.assertTrue(fc.is_alive())  # queued behind the in-flight transaction, not overtaking it
+        self.assertEqual(q.call_count, 1)
+        gate.set()
+        wd.join(5.0)
+        fc.join(5.0)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("Host RAM cutoff at 'watchdog'", str(errs[0]))
+        self.assertEqual((q.call_count, r.call_count, len(g.samples)), (1, 1, 1))  # no poll after the trip
+
+    def test_forced_poll_and_pace_ram_failures_latch_sticky_trip(self) -> None:
+        g, q, _ = self._guard()
+        g.checkpoint("seed", force_poll=True)  # a fresh cached sample exists
+        q.side_effect = RuntimeError("smi gone")
+        with self.assertRaisesRegex(RuntimeError, "smi gone"):
+            g.checkpoint("forced", force_poll=True)
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped before 'cached'.*smi gone"):
+            g.checkpoint("cached")
+        g, _, _ = self._guard(ram=[8.0, 17.0], max_ram_gib=16.0, pace_ram_gib=12.0, resume_ram_gib=10.0)
+        g.checkpoint("seed", force_poll=True)
+        with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'pace_check'"):
+            g.pace()
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped before 'cached'.*Host RAM cutoff"):
+            g.checkpoint("cached")
+        g, _, _ = self._guard(ram=[8.0, OSError("no meminfo")], max_ram_gib=16.0, pace_ram_gib=12.0,
+                              resume_ram_gib=10.0)
+        g.checkpoint("seed", force_poll=True)
+        with self.assertRaisesRegex(RuntimeError, "RAM telemetry unavailable at 'pace_check'"):
+            g.pace()
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+            g.checkpoint("cached")
+
+    def test_watchdog_wait_exception_latches_trip(self) -> None:
+        g, q, _ = self._guard()
+        g.checkpoint("seed", force_poll=True)
+        g._stop_evt = SimpleNamespace(wait=Mock(side_effect=OverflowError("timeout value is too large")))
+        g._watchdog_loop()  # must not escape; latches instead
+        self.assertIn("OverflowError", g._trip_reason)
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+            g.checkpoint("cached")
+        self.assertEqual(q.call_count, 1)
+
+    # ---- shared bridge lease ------------------------------------------------------------------
+    def _bridge(self) -> tuple[Path, Path, Path]:
+        leases = self.tmp / "leases"
+        leases.mkdir()
+        own, peer = leases / "own_gpu.json", leases / "peer_gpu.json"
+        own.write_text(json.dumps({"agent": "own-agent", "project": "Own", "state": "idle", "status": "idle",
+                                   "owner_token": None, "task": "idle"}), encoding="utf-8")
+        peer.write_text(json.dumps({"project": "Peer", "state": "idle", "status": "idle"}), encoding="utf-8")
+        os.environ.update({"ATLAS_GPU_BRIDGE_LEASES_DIR": str(leases), "ATLAS_GPU_LEASE_NAME": own.name})
+        apps = patch.object(gg, "_verify_no_foreign_compute_apps", Mock(return_value=None))
+        self.compute_apps = apps.start()
+        self.addCleanup(apps.stop)
+        return leases, own, peer
+
+    def _assert_idle(self, lease: Path) -> dict:
+        rec = json.loads(lease.read_text(encoding="utf-8"))
+        self.assertEqual((rec["state"], rec["status"], rec.get("owner_token")), ("idle", "idle", None))
+        return rec
+
+    def test_bridge_disabled_and_invalid_configuration(self) -> None:
+        lock = self.tmp / "local" / ".gpu_job.lock"
+        for _ in range(2):  # local-only mode: exclusive, then re-acquirable
+            with gg._exclusive_gpu_lock(lock):
+                with self.assertRaisesRegex(RuntimeError, "Another GPU job already holds"):
+                    with gg._exclusive_gpu_lock(lock):
+                        pass
+        self.assertEqual(sorted(p.name for p in self.tmp.rglob("*")), [".gpu_job.lock", "local"])
+        leases, own, _ = self._bridge()
+        bad_envs = [
+            {"ATLAS_GPU_LEASE_NAME": None}, {"ATLAS_GPU_BRIDGE_LEASES_DIR": None},
+            {"ATLAS_GPU_BRIDGE_LEASES_DIR": "  "}, {"ATLAS_GPU_LEASE_NAME": ""},
+            {"ATLAS_GPU_BRIDGE_LEASES_DIR": "relative/leases"},
+            {"ATLAS_GPU_BRIDGE_LEASES_DIR": str(self.tmp / "missing")},
+            {"ATLAS_GPU_BRIDGE_LEASES_DIR": str(own)},
+            {"ATLAS_GPU_LEASE_NAME": "../own_gpu.json"}, {"ATLAS_GPU_LEASE_NAME": "sub/own_gpu.json"},
+            {"ATLAS_GPU_LEASE_NAME": "own_gpu.txt"}, {"ATLAS_GPU_LEASE_NAME": "yield_request.json"},
+            {"ATLAS_GPU_LEASE_NAME": "absent_gpu.json"},
+        ]
+        for env in bad_envs:
+            with self.subTest(env=env), patch.dict(os.environ):
+                for k, v in env.items():
+                    os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+                with self.assertRaisesRegex(RuntimeError, "fail-closed"):
+                    with gg._exclusive_gpu_lock(lock):
+                        self.fail("body must not run")
+        with gg._exclusive_gpu_lock(lock):  # nothing leaked: local lock + lease still usable
+            pass
+        self._assert_idle(own)
+
+    def test_bridge_contention_peer_state_and_queue(self) -> None:
+        leases, own, peer = self._bridge()
+        lock = self.tmp / ".gpu_job.lock"
+        with gg._os_file_lock(leases / "gpu_lease.lock"):
+            with self.assertRaisesRegex(RuntimeError, "Another GPU job already holds .*gpu_lease.lock"):
+                with gg._exclusive_gpu_lock(lock):
+                    pass
+        with gg._exclusive_gpu_lock(lock):  # contention released the local lock too
+            pass
+        queue = leases / "queue"
+        queue.mkdir()
+        yreq = leases / "yield_request.json"
+        blocked = [
+            (peer, {"project": "Peer", "state": "busy", "status": "busy"}),
+            (peer, {"project": "Peer", "state": "idle"}),  # missing status is not idle
+            (peer, "{not json"), (peer, "[]"),
+            (yreq, {"project": "Peer", "state": "active"}), (yreq, "{"),
+            (queue / "a.json", {"project": "Peer", "enqueued_at": "2026-01-01T00:00:00Z"}),
+        ]
+        allowed = [
+            (yreq, {"project": "Own", "state": "active"}), (yreq, {"project": "Peer", "state": "idle"}),
+            (queue / "a.json", {"project": "Peer", "state": "done", "enqueued_at": "2026-01-01T00:00:00Z"}),
+            (queue / "a.json", {"project": "Own", "enqueued_at": "2026-01-01T00:00:00Z"}),
+        ]
+        (queue / "b.json").write_text(json.dumps({"project": "Own", "enqueued_at": "2026-01-02T00:00:00Z"}))
+        peer_idle = peer.read_text(encoding="utf-8")
+        for path, body, ok in [(p, b, False) for p, b in blocked] + [(p, b, True) for p, b in allowed]:
+            with self.subTest(path=path.name, body=body):
+                path.write_text(body if isinstance(body, str) else json.dumps(body), encoding="utf-8")
+                if ok:
+                    with gg._exclusive_gpu_lock(lock):
+                        self.assertEqual(json.loads(own.read_text(encoding="utf-8"))["state"], "busy")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "fail-closed"):
+                        with gg._exclusive_gpu_lock(lock):
+                            self.fail("body must not run")
+                self._assert_idle(own)
+                peer.write_text(peer_idle, encoding="utf-8")
+                for extra in (yreq, queue / "a.json"):
+                    extra.unlink(missing_ok=True)
+        # Real-format records: display-name lease vs slug tickets/yield requests, integer enqueued_ns, no "lease" key.
+        (queue / "b.json").unlink()
+        own.write_text(json.dumps({"project": "Latent-Space-Reasoning", "state": "idle", "status": "idle"}),
+                       encoding="utf-8")
+        mine = {"project": "latent_space_reasoning", "enqueued_ns": 1000, "created_utc": "2026-12-17T00:00:00Z"}
+        (queue / "a_own.json").write_text(json.dumps(mine), encoding="utf-8")
+        ran = []
+        for with_yield in (False, True):  # (a) own ticket at the head (queue alone, then + own yield request): admits
+            if with_yield:
+                yreq.write_text(json.dumps({"project": "latent_space_reasoning", "state": "active"}),
+                                encoding="utf-8")
+            with gg._exclusive_gpu_lock(lock):
+                ran.append(json.loads(own.read_text(encoding="utf-8"))["state"])
+            self._assert_idle(own)
+        self.assertEqual(ran, ["busy", "busy"])
+        yreq.unlink()
+        (queue / "z_foreign.json").write_text(json.dumps({"project": "other_project", "enqueued_ns": 900}),
+                                              encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "z_foreign.json belongs to 'other_project'"):  # (b) older foreign
+            with gg._exclusive_gpu_lock(lock):
+                self.fail("body must not run")
+        self._assert_idle(own)
+
+    def test_bridge_atomic_claim_rollback_and_token_safe_release(self) -> None:
+        leases, own, peer = self._bridge()
+        lock = self.tmp / ".gpu_job.lock"
+        with gg._exclusive_gpu_lock(lock):
+            raw = own.read_bytes()
+            rec = json.loads(raw.decode("utf-8"))
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertEqual((rec["state"], rec["status"], rec["mode"], rec["pid"]), ("busy", "busy", "gpu", os.getpid()))
+            self.assertTrue(rec["owner_token"])
+            self.assertEqual((rec["project"], rec["agent"]), ("Own", "own-agent"))
+        rec = self._assert_idle(own)
+        self.assertEqual((rec["project"], rec["agent"], rec["pid"]), ("Own", "own-agent", None))
+        with self.assertRaisesRegex(ValueError, "body boom"):  # body exception surfaces, lease still released
+            with gg._exclusive_gpu_lock(lock):
+                raise ValueError("body boom")
+        self._assert_idle(own)
+        foreign = {"project": "Own", "state": "busy", "status": "busy", "owner_token": "foreign"}
+        for body_exc in (None, ValueError("body boom")):  # never overwrite a lease another owner took over
+            with self.subTest(body_exc=body_exc):
+                with self.assertRaisesRegex(type(body_exc) if body_exc else RuntimeError,
+                                            "body boom" if body_exc else "foreign lease left untouched"):
+                    with gg._exclusive_gpu_lock(lock):
+                        own.write_text(json.dumps(foreign), encoding="utf-8")
+                        if body_exc:
+                            raise body_exc
+                self.assertEqual(json.loads(own.read_text(encoding="utf-8"))["owner_token"], "foreign")
+                own.write_text(json.dumps({"project": "Own", "state": "idle", "status": "idle"}), encoding="utf-8")
+        real_write = gg._write_lease
+
+        def racing_write(path: Path, rec: dict, token, **kw) -> None:  # a non-cooperating peer turns busy mid-claim
+            real_write(path, rec, token, **kw)
+            if token:
+                peer.write_text(json.dumps({"project": "Peer", "state": "busy", "status": "busy"}), encoding="utf-8")
+
+        with patch.object(gg, "_write_lease", racing_write):
+            with self.assertRaisesRegex(RuntimeError, "peer_gpu.json is not idle"):
+                with gg._exclusive_gpu_lock(lock):
+                    self.fail("body must not run")
+        self._assert_idle(own)  # token-safe rollback
+        peer.write_text(json.dumps({"project": "Peer", "state": "idle", "status": "idle"}), encoding="utf-8")
+        with patch.object(gg.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(RuntimeError, "Atomic write .* failed"):
+                with gg._exclusive_gpu_lock(lock):
+                    self.fail("body must not run")
+        self._assert_idle(own)
+        self.assertEqual(sorted(p.name for p in leases.iterdir()), ["gpu_lease.lock", "own_gpu.json", "peer_gpu.json"])
+        with gg._exclusive_gpu_lock(lock):  # both OS locks were released on every path
+            pass
+
+    def test_bridge_claim_verify_release_recheck_and_compute_apps(self) -> None:
+        leases, own, _ = self._bridge()
+        base = json.loads(own.read_text(encoding="utf-8"))
+        gg._write_lease(own, base, "tok")
+        gg._bridge_verify(leases, own.name, "tok")  # busy + our token + our pid
+        for bad in ({"state": "idle", "status": "idle"}, {"state": "idle"}, {"status": "idle"}, {"pid": os.getpid() + 1},
+                    {"owner_token": "other"}):
+            with self.subTest(bad=bad):
+                busy = json.loads(own.read_text(encoding="utf-8"))
+                own.write_text(json.dumps({**busy, **bad}), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "not busy under our owner_token/pid"):
+                    gg._bridge_verify(leases, own.name, "tok")
+                gg._write_lease(own, base, "tok")
+        real_fsync, foreign = os.fsync, {"project": "Own", "state": "busy", "status": "busy", "owner_token": "foreign"}
+
+        def takeover_fsync(fd: int) -> None:  # a foreign owner claims the lease between fsync and os.replace
+            real_fsync(fd)
+            own.write_text(json.dumps(foreign), encoding="utf-8")
+
+        with patch.object(gg.os, "fsync", takeover_fsync):
+            err = gg._bridge_release(leases, own.name, "tok")
+        self.assertRegex(err, "foreign lease left untouched")
+        self.assertEqual(json.loads(own.read_text(encoding="utf-8"))["owner_token"], "foreign")
+        self.assertEqual(sorted(p.name for p in leases.iterdir()), ["own_gpu.json", "peer_gpu.json"])  # temp gone
+        own.write_text(json.dumps(base), encoding="utf-8")
+        # Foreign GPU compute process: claim refused under the bridge before the lease is ever published busy.
+        lock = self.tmp / ".gpu_job.lock"
+        self.compute_apps.side_effect = RuntimeError("Foreign GPU compute process pid=1 is running (fail-closed).")
+        with self.assertRaisesRegex(RuntimeError, "Foreign GPU compute process"):
+            with gg._exclusive_gpu_lock(lock):
+                self.fail("body must not run")
+        self._assert_idle(own)
+        for k in _GG_ENV[3:]:
+            os.environ.pop(k)
+        with gg._exclusive_gpu_lock(lock):  # bridge disabled: local-only lock never queries compute apps
+            pass
+        self.assertEqual(self.compute_apps.call_count, 1)
+
+    def test_verify_no_foreign_compute_apps_parsing(self) -> None:
+        me = os.getpid()
+        for apps_out, gpu_out in (
+            ("", "0, 0\n"),
+            ("\n", "0, 0\n"),
+            (f"{me}, 0\n", "0, 0\n"),
+        ):
+            with self.subTest(apps=apps_out, gpu=gpu_out), patch.object(
+                gg.subprocess, "check_output", side_effect=[apps_out, gpu_out]
+            ):
+                gg._verify_no_foreign_compute_apps()
+        # Windows WDDM [N/A] hook allowed ONLY on os.name == 'nt' when GPU is 0 MiB / 0%; rejected on POSIX!
+        with patch.object(gg.os, "name", "nt"), patch.object(
+            gg.subprocess, "check_output", side_effect=[f"{me + 1}, [N/A]\n", "0, 0\n"]
+        ):
+            gg._verify_no_foreign_compute_apps()
+        with patch.object(gg.os, "name", "posix"), patch.object(
+            gg.subprocess, "check_output", side_effect=[f"{me + 1}, [N/A]\n", "0, 0\n"]
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Foreign GPU compute process"):
+                gg._verify_no_foreign_compute_apps()
+        for apps_out, gpu_out, msg in (
+            (f"{me + 1}, 512\n", "0, 0\n", "Foreign GPU compute process"),
+            (f"{me + 1}, [N/A]\n", "128, 0\n", "Foreign GPU compute process"),
+            (f"{me + 1}, [N/A]\n", "0, 5\n", "Foreign GPU compute process"),
+            ("", "512, 0\n", "GPU is not exclusive"),
+            ("[N/A]\n", "0, 0\n", "Unparseable"),
+            ("+5, 0\n", "0, 0\n", "Unparseable"),
+            ("No running processes found\n", "0, 0\n", "Unparseable"),
+            ("", "bad\n", "Unparseable"),
+        ):
+            with self.subTest(apps=apps_out, gpu=gpu_out), patch.object(
+                gg.subprocess, "check_output", side_effect=[apps_out, gpu_out]
+            ):
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    gg._verify_no_foreign_compute_apps()
+        with patch.object(gg.subprocess, "check_output", side_effect=FileNotFoundError("nvidia-smi")):
+            with self.assertRaisesRegex(RuntimeError, "compute-apps query failed"):
+                gg._verify_no_foreign_compute_apps()
+
+    def test_ticket_order_iso_nanoseconds_and_malformed(self) -> None:
+        head = lambda *ts: min(ts, key=gg._ticket_order)[1]  # noqa: E731
+        self.assertEqual(head(({"created_utc": "2026-01-01T00:00:00.500Z"}, "a.json"),
+                              ({"created_utc": "2026-01-01T00:00:00Z"}, "b.json")), "b.json")
+        whole_s = 1_767_225_600 * 10**9  # 2026-01-01T00:00:00Z in epoch ns
+        self.assertEqual(gg._ticket_order(({"enqueued_at": "2026-01-01T00:00:00Z"}, "x")), (1, whole_s, "x"))
+        self.assertEqual(gg._ticket_order(({"created_at": "2026-01-01T00:00:00"}, "x")), (1, whole_s, "x"))  # naive=UTC
+        self.assertEqual(gg._ticket_order(({"created_utc": "2026-01-01T01:00:00+01:00"}, "x")), (1, whole_s, "x"))
+        self.assertEqual(head(({"enqueued_ns": whole_s + 1}, "a.json"),
+                              ({"created_utc": "2026-01-01T00:00:00Z"}, "b.json")), "b.json")  # same ns scale
+        self.assertEqual(head(({"enqueued_ns": whole_s - 1}, "a.json"),
+                              ({"created_utc": "2026-01-01T00:00:00Z"}, "b.json")), "a.json")
+        self.assertEqual(head(({"created_utc": "2026-01-01T00:00:00.000000200Z"}, "a.json"),
+                              ({"created_utc": "2026-01-01T00:00:00.000000100Z"}, "b.json")), "b.json")
+        self.assertEqual(head(({"created_utc": "2026-01-01T00:00:00,000000200Z"}, "a.json"),
+                              ({"created_utc": "2026-01-01T00:00:00.000000100+00"}, "b.json")), "b.json")
+        self.assertEqual(head(({"created_utc": "2026-01-01T00:00:00Z"}, "a.json"), ({}, "b.json")), "b.json")
+        for bad_ns in (None, "bad", -1, True, 1.5):
+            with self.subTest(bad_ns=bad_ns), self.assertRaisesRegex(RuntimeError, "malformed enqueued_ns"):
+                gg._ticket_order(({"enqueued_ns": bad_ns}, "t.json"))
+        for bad in ("not-a-time", "  ", 12345, "2026-13-01T00:00:00Z", "2026-01-01T00:00:00,9,000000100Z",
+                    "2026-01-01,000000100", "2026-01-01T00:00:00Z,000000100", "2026-01-01T00:00:00+01:00,000000100",
+                    "2026-01-01T00:00:00+00:60", "2026-01-01T00:00:00+0199", "2026-01-01T00:00:00+24:00",
+                    "2026-01-01T00:00:00.00000010\u0660Z"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "malformed timestamp .*fail-closed"):
+                gg._ticket_order(({"created_utc": bad}, "t.json"))
+
+    def test_sticky_admission_pace_timeout_nonfinite_soft_and_claim_recheck(self) -> None:
+        # Rejected admission latches _trip_reason (sticky against subsequent cached checkpoint).
+        g = gg.GpuThermalGuard(gpu_index=0, max_temp_c=74.0)
+        with patch.object(gg, "query_gpu_telemetry", return_value=self._tel(78.0)):
+            with self.assertRaisesRegex(RuntimeError, "thermal cutoff"):
+                g.admit()
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+            g.checkpoint("after_failed_admit")
+        # Non-finite soft_temp_c in pace() raises ValueError (cannot bypass cooldown).
+        g2 = gg.GpuThermalGuard(gpu_index=0, max_temp_c=74.0, soft_temp_c=70.0, resume_temp_c=65.0)
+        g2._append_sample_locked(self._tel(72.0))
+        for bad_soft in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                g2.pace(soft_temp_c=bad_soft, sleep_s=0.01, max_wait_s=0.02)
+        # Cooldown timeout latches _trip_reason (sticky against subsequent cached checkpoint).
+        with patch.object(gg.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "failed to cool"):
+                g2.pace(sleep_s=0.01, max_wait_s=0.02)
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+            g2.checkpoint("after_pace_timeout")
+        # Claim re-check catches intervening foreign claim during fsync (does not overwrite foreign lease).
+        leases, own, _ = self._bridge()
+        base = json.loads(own.read_text(encoding="utf-8"))
+        real_fsync, foreign = os.fsync, {"project": "Other", "state": "busy", "status": "busy", "owner_token": "ext"}
+
+        def claim_race(fd: int) -> None:
+            real_fsync(fd)
+            own.write_text(json.dumps(foreign), encoding="utf-8")
+
+        with patch.object(gg.os, "fsync", claim_race):
+            with self.assertRaisesRegex(RuntimeError, "became non-idle before claim"):
+                gg._write_lease(own, base, "our_tok", expect_idle=True)
+        self.assertEqual(json.loads(own.read_text(encoding="utf-8"))["owner_token"], "ext")
+
+
+if __name__ == "__main__":
+    unittest.main()

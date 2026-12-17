@@ -1,12 +1,13 @@
-"""Hardware thermal, power, and VRAM safety supervisor for local GPU runs.
+"""Hardware thermal, power, VRAM, and host-RAM safety supervisor for local GPU runs (fail-closed).
 
-Enforces the local consumer GPU safety policy (fail-closed):
-  - Rejects invalid config (max_temp_c > 76.0 or max_burst_seconds <= 0).
-  - Reads Windows AC status directly via Win32 GetSystemPowerStatus (0.05 ms, no shell).
-  - Queries nvidia-smi for the target GPU index and rejects non-finite or missing temp.
-  - Requires AC online (True) and temp < max_temp_c at admission AND every checkpoint.
-  - Tracks board power (W), peak temp (C), peak VRAM (MiB), and estimated GPU joules.
-  - Owns the cross-process exclusive GPU job lock (`GPU_LOCK`, `_exclusive_gpu_lock`).
+- Rejects invalid config (max_temp_c > 76.0, max_burst_seconds <= 0, non-finite temps, bad poll/RAM thresholds).
+- Every physical poll (nvidia-smi + Win32 AC status + host RAM) is one serialized <= 1 Hz transaction that
+  records its sample and publishes any trip atomically; every safety failure latches a sticky trip.
+- Requires AC online and temp < max_temp_c at admission and every checkpoint; optional host-RAM cutoff and
+  pacing hysteresis (ctor args or ATLAS_GPU_*_RAM_GIB env vars). Tracks power, peaks, and estimated joules.
+- Owns the cross-process exclusive GPU job lock (`GPU_LOCK`, `_exclusive_gpu_lock`), optionally coordinated
+  with a shared lease directory (ATLAS_GPU_BRIDGE_LEASES_DIR + ATLAS_GPU_LEASE_NAME); bridge mode also refuses
+  to start while any foreign process holds a GPU compute context.
 """
 from __future__ import annotations
 
@@ -14,26 +15,36 @@ from collections import deque
 import contextlib
 import ctypes
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import threading
 import time
 from typing import Any, Iterator
+import uuid
 
 GPU_LOCK = Path(__file__).resolve().parents[1] / "data_local" / ".gpu_job.lock"
+_PROC_MEMINFO = "/proc/meminfo"
+_RAM_ENV = {"max": "ATLAS_GPU_MAX_RAM_GIB", "pace": "ATLAS_GPU_PACE_RAM_GIB", "resume": "ATLAS_GPU_RESUME_RAM_GIB"}
+_BRIDGE_DIR_ENV = "ATLAS_GPU_BRIDGE_LEASES_DIR"
+_LEASE_NAME_ENV = "ATLAS_GPU_LEASE_NAME"
+_YIELD_FILE = "yield_request.json"
+_INACTIVE_STATES = frozenset({"idle", "done", "cleared", "cancelled", "released", "expired"})
 
 
 class _SYSTEM_POWER_STATUS(ctypes.Structure):
-    _fields_ = [
-        ("ACLineStatus", ctypes.c_byte),
-        ("BatteryFlag", ctypes.c_byte),
-        ("BatteryLifePercent", ctypes.c_byte),
-        ("SystemStatusFlag", ctypes.c_byte),
-        ("BatteryLifeTime", ctypes.c_ulong),
-        ("BatteryFullLifeTime", ctypes.c_ulong),
-    ]
+    _fields_ = [(f, ctypes.c_byte) for f in ("ACLineStatus", "BatteryFlag", "BatteryLifePercent", "SystemStatusFlag")] + [
+        ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong)]
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+        (f, ctypes.c_ulonglong) for f in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                                          "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
 
 
 @dataclass(frozen=True)
@@ -53,40 +64,51 @@ def query_ac_online() -> bool | None:
     """Return True iff Windows reports AC power connected via Win32 GetSystemPowerStatus."""
     try:
         st = _SYSTEM_POWER_STATUS()
-        ok = ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st))
-        if not ok:
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)):
             return None
-        if st.ACLineStatus == 1:
-            return True
-        if st.ACLineStatus == 0:
-            return False
-        return None
+        return {1: True, 0: False}.get(st.ACLineStatus)
     except Exception:
         return None
+
+
+def _host_ram_used_gib() -> float:
+    """Host physical RAM in use (GiB): Win32 GlobalMemoryStatusEx or /proc/meminfo (fail-closed)."""
+    if os.name == "nt":
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            raise RuntimeError("GlobalMemoryStatusEx failed (fail-closed).")
+        used = (int(st.ullTotalPhys) - int(st.ullAvailPhys)) / 2**30
+    else:
+        kib: dict[str, int] = {}
+        with open(_PROC_MEMINFO, encoding="ascii") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    kib[key] = int(rest.split()[0])
+        if len(kib) != 2:
+            raise RuntimeError(f"{_PROC_MEMINFO} lacks MemTotal/MemAvailable (fail-closed).")
+        used = (kib["MemTotal"] - kib["MemAvailable"]) / 2**20
+    if not math.isfinite(used) or used < 0.0:
+        raise RuntimeError(f"Invalid host RAM reading {used!r} GiB (fail-closed).")
+    return used
 
 
 def resolve_nvidia_smi_index(cuda_device: int = 0) -> int:
     """Resolve PyTorch CUDA device ordinal to exact nvidia-smi GPU index via UUID (fail-closed)."""
     import torch
-
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available (fail-closed).")
     props = torch.cuda.get_device_properties(int(cuda_device))
     raw_uuid = str(getattr(props, "uuid", None) or "").strip().lower().removeprefix("gpu-").replace("-", "")
     if not raw_uuid:
         raise RuntimeError(f"CUDA device {cuda_device} has no UUID (fail-closed).")
-    out = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
-        stderr=subprocess.DEVNULL,
-        timeout=4,
-        text=True,
-    ).strip()
+    out = subprocess.check_output(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+                                  stderr=subprocess.DEVNULL, timeout=4, text=True).strip()
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 2:
-            idx_s, uuid_s = parts[0], parts[1].lower().replace("gpu-", "").replace("-", "")
-            if uuid_s == raw_uuid:
-                return int(idx_s)
+        if len(parts) >= 2 and parts[1].lower().replace("gpu-", "").replace("-", "") == raw_uuid:
+            return int(parts[0])
     raise RuntimeError(f"Could not match CUDA device {cuda_device} UUID {raw_uuid!r} in nvidia-smi.")
 
 
@@ -94,119 +116,189 @@ def query_gpu_telemetry(*, gpu_index: int = 0) -> GpuTelemetry:
     """Query live GPU temp, power, and VRAM for `gpu_index` via nvidia-smi (fail-closed)."""
     try:
         out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                f"--id={int(gpu_index)}",
-                "--query-gpu=name,temperature.gpu,power.draw,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=4,
-            text=True,
+            ["nvidia-smi", f"--id={int(gpu_index)}", "--format=csv,noheader,nounits",
+             "--query-gpu=name,temperature.gpu,power.draw,memory.used,memory.total"],
+            stderr=subprocess.DEVNULL, timeout=4, text=True,
         ).strip()
     except Exception as exc:
         raise RuntimeError(f"GPU telemetry unavailable (fail-closed): {exc}") from exc
-
     if not out:
         raise RuntimeError("nvidia-smi returned empty telemetry (fail-closed)")
     parts = [p.strip() for p in out.splitlines()[0].split(",")]
     if len(parts) < 5:
         raise RuntimeError(f"Unexpected nvidia-smi output: {out!r}")
-    name = parts[0]
     temp_c = float(parts[1])
     if not math.isfinite(temp_c) or temp_c <= 0.0:
         raise RuntimeError(f"Invalid non-finite/non-positive GPU temp: {temp_c!r}")
     power_missing = parts[2] in ("", "[N/A]", "N/A")
     power_w = 0.0 if power_missing else float(parts[2])
     if not math.isfinite(power_w):
-        power_w = 0.0
-        power_missing = True
-    vram_used = float(parts[3])
-    vram_total = float(parts[4])
-    return GpuTelemetry(
-        timestamp=time.perf_counter(),
-        gpu_index=int(gpu_index),
-        name=name,
-        temp_c=temp_c,
-        power_w=power_w,
-        vram_used_mib=vram_used,
-        vram_total_mib=vram_total,
-        ac_online=query_ac_online(),
-        power_missing=power_missing,
-    )
+        power_w, power_missing = 0.0, True
+    return GpuTelemetry(timestamp=time.perf_counter(), gpu_index=int(gpu_index), name=parts[0], temp_c=temp_c,
+                        power_w=power_w, vram_used_mib=float(parts[3]), vram_total_mib=float(parts[4]),
+                        ac_online=query_ac_online(), power_missing=power_missing)
+
+
+def _resolve_gib(value: float | None, env: str) -> float | None:
+    """Explicit non-None value wins; else the env var (blank/non-numeric -> ValueError); must be finite > 0."""
+    if value is None:
+        if env not in os.environ:
+            return None
+        raw = os.environ[env].strip()
+        if not raw:
+            raise ValueError(f"{env} is set but blank")
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{env} must be a number, got {raw!r}") from exc
+    value = float(value)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"RAM threshold {env} must be positive finite GiB, got {value!r}")
+    return value
 
 
 class GpuThermalGuard:
-    """Fail-closed burst supervisor with 0.5s watchdog: smooth cooldown at >=70C, hard abort at <=76C."""
+    """Fail-closed burst supervisor with <= 1 Hz watchdog: smooth cooldown at >=70C, hard abort at <=76C."""
 
     HARD_MAX_TEMP_C = 76.0
+    MIN_POLL_INTERVAL_S = 1.0
+    MAX_POLL_INTERVAL_S = 3600.0
 
     def __init__(
-        self,
-        *,
-        gpu_index: int = 0,
-        max_temp_c: float = 74.0,
-        soft_temp_c: float = 70.0,
-        resume_temp_c: float = 65.0,
-        max_burst_seconds: float = 120.0,
-        poll_interval_s: float = 0.5,
-        require_ac: bool = True,
+        self, *, gpu_index: int = 0, max_temp_c: float = 74.0, soft_temp_c: float = 70.0,
+        resume_temp_c: float = 65.0, max_burst_seconds: float = 120.0, poll_interval_s: float = 1.0,
+        require_ac: bool = True, max_ram_gib: float | None = None, pace_ram_gib: float | None = None,
+        resume_ram_gib: float | None = None,
     ) -> None:
         if not math.isfinite(max_temp_c) or max_temp_c <= 30.0 or max_temp_c > self.HARD_MAX_TEMP_C:
-            raise ValueError(
-                f"max_temp_c must be in (30, {self.HARD_MAX_TEMP_C}], got {max_temp_c}"
-            )
+            raise ValueError(f"max_temp_c must be in (30, {self.HARD_MAX_TEMP_C}], got {max_temp_c}")
         if not math.isfinite(max_burst_seconds) or max_burst_seconds <= 0.0:
             raise ValueError(f"max_burst_seconds must be positive finite, got {max_burst_seconds}")
+        if not math.isfinite(poll_interval_s) or poll_interval_s > self.MAX_POLL_INTERVAL_S:
+            raise ValueError(f"poll_interval_s must be finite and <= {self.MAX_POLL_INTERVAL_S}, got {poll_interval_s}")
+        if not (math.isfinite(soft_temp_c) and math.isfinite(resume_temp_c)):
+            raise ValueError(f"soft_temp_c/resume_temp_c must be finite, got {soft_temp_c}/{resume_temp_c}")
+        self.max_ram_gib = _resolve_gib(max_ram_gib, _RAM_ENV["max"])
+        self.pace_ram_gib = _resolve_gib(pace_ram_gib, _RAM_ENV["pace"])
+        self.resume_ram_gib = _resolve_gib(resume_ram_gib, _RAM_ENV["resume"])
+        if (self.pace_ram_gib is None) != (self.resume_ram_gib is None) or (
+                self.pace_ram_gib is not None and self.max_ram_gib is None):
+            raise ValueError("RAM pacing needs max, pace, and resume thresholds together (or max alone)")
+        if self.pace_ram_gib is not None and not (self.resume_ram_gib < self.pace_ram_gib < self.max_ram_gib):
+            raise ValueError("RAM thresholds must satisfy 0 < resume_ram_gib < pace_ram_gib < max_ram_gib")
         self.gpu_index = int(gpu_index)
         self.max_temp_c = float(max_temp_c)
         self.soft_temp_c = float(min(soft_temp_c, max_temp_c - 2.0))
         self.resume_temp_c = float(min(resume_temp_c, self.soft_temp_c - 2.0))
         self.max_burst_seconds = float(max_burst_seconds)
-        self.poll_interval_s = max(0.25, float(poll_interval_s))
+        self.poll_interval_s = max(self.MIN_POLL_INTERVAL_S, float(poll_interval_s))
         self.require_ac = bool(require_ac)
         self._max_samples: int = 4096
         self.samples: deque[GpuTelemetry] = deque(maxlen=self._max_samples)
         self.t_start: float | None = None
         self.cooldown_pauses: int = 0
-        self._burst_start_idx: int = 0
         self._burst_cooldown_start: int = 0
         self._burst_cooldown_final: int | None = None
         self._burst_active: bool = False
-        self._life_agg: dict[str, Any] = self._new_agg()
-        self._burst_agg: dict[str, Any] = self._new_agg()
+        self._life_agg, self._burst_agg = self._new_agg(), self._new_agg()
         self._lock = threading.Lock()
+        self._poll_lock = threading.Lock()  # lock order: _poll_lock before _lock; never sleep under _lock
+        self._last_poll_mono: float | None = None
         self._stop_evt = threading.Event()
         self._trip_reason: str | None = None
         self._watchdog: threading.Thread | None = None
 
-    def _validate(self, t: GpuTelemetry, label: str) -> None:
+    def _validate(self, t: GpuTelemetry, label: str, ram_gib: float | None = None) -> None:
         if self.require_ac and t.ac_online is not True:
-            raise RuntimeError(
-                f"GPU halted at {label!r}: AC power not confirmed online (ac_online={t.ac_online})."
-            )
+            raise RuntimeError(f"GPU halted at {label!r}: AC power not confirmed online (ac_online={t.ac_online}).")
         if not math.isfinite(t.temp_c) or t.temp_c >= self.max_temp_c:
-            raise RuntimeError(
-                f"GPU thermal cutoff at {label!r}: {t.temp_c:.1f}C >= {self.max_temp_c:.1f}C."
-            )
+            raise RuntimeError(f"GPU thermal cutoff at {label!r}: {t.temp_c:.1f}C >= {self.max_temp_c:.1f}C.")
+        self._ram_cutoff(ram_gib, label)
+
+    def _ram_cutoff(self, ram_gib: float | None, label: str) -> None:
+        if ram_gib is not None and ram_gib >= self.max_ram_gib:
+            raise RuntimeError(f"Host RAM cutoff at {label!r}: {ram_gib:.2f} GiB >= {self.max_ram_gib:.2f} GiB.")
+
+    def _read_ram(self, label: str) -> float | None:
+        """Validated host-RAM sample; None (and zero reader calls) when RAM protection is disabled."""
+        if self.max_ram_gib is None:
+            return None
+        try:
+            v = float(_host_ram_used_gib())
+        except Exception as exc:
+            raise RuntimeError(f"Host RAM telemetry unavailable at {label!r} (fail-closed): {exc}") from exc
+        if not math.isfinite(v) or v < 0.0:
+            raise RuntimeError(f"Invalid host RAM reading at {label!r}: {v!r} GiB (fail-closed).")
+        return v
+
+    def _latch(self, reason: str) -> str:
+        """Publish `reason` as the sticky trip unless one is already latched; returns the latched trip."""
+        with self._lock:
+            if self._trip_reason is None:
+                self._trip_reason = reason
+            return self._trip_reason
+
+    def _poll_telemetry_locked(self) -> GpuTelemetry:
+        """The only physical telemetry read (caller holds _poll_lock): spaced >= MIN_POLL_INTERVAL_S apart."""
+        if self._last_poll_mono is not None:
+            gap = self.MIN_POLL_INTERVAL_S - (time.monotonic() - self._last_poll_mono)
+            if gap > 0.0:
+                time.sleep(gap)
+        try:
+            return query_gpu_telemetry(gpu_index=self.gpu_index)
+        finally:
+            self._last_poll_mono = time.monotonic()
+
+    def _deadline_error(self, where: str) -> str | None:
+        if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
+            return f"GPU burst deadline exceeded {where}: > {self.max_burst_seconds:.1f}s."
+        return None
+
+    def _poll_and_record(self, label: str, *, check_deadline: bool = False) -> tuple[GpuTelemetry, str | None]:
+        """One transaction under _poll_lock (then _lock): poll, RAM read, validate, append, publish trip.
+
+        A forced poll queued behind the watchdog therefore sees its trip (and raises without polling) and samples
+        stay chronological. A telemetry-read failure latches the sticky trip before re-raising; any other failure
+        is latched and returned.
+        """
+        with self._poll_lock:
+            with self._lock:
+                trip = self._trip_reason
+            if trip is not None:  # tripped while we queued for _poll_lock: no further physical poll
+                raise RuntimeError(f"Watchdog tripped before {label!r}: {trip}")
+            try:
+                t = self._poll_telemetry_locked()
+            except BaseException as exc:
+                self._latch(f"GPU telemetry poll failed at {label!r} (fail-closed): {exc!r}")
+                raise
+            ram: float | None = None
+            err: str | None = None
+            try:
+                ram = self._read_ram(label)
+                self._validate(t, label, ram)
+                if check_deadline:
+                    err = self._deadline_error("in watchdog")
+            except BaseException as exc:
+                err = str(exc) or repr(exc)
+            with self._lock:
+                self._append_sample_locked(t, ram)
+                if err is not None and self._trip_reason is None:
+                    self._trip_reason = err
+                return t, self._trip_reason
 
     @staticmethod
     def _new_agg() -> dict[str, Any]:
-        return {
-            "count": 0, "gpu_name": "", "start_temp_c": None, "peak_temp_c": -math.inf, "end_temp_c": None,
-            "valid_power_count": 0, "sum_power_w": 0.0, "peak_power_w": -math.inf, "missing_power": 0,
-            "joules": 0.0, "peak_vram_mib": -math.inf, "ac_online": True, "prev": None,
-        }
+        return {"count": 0, "gpu_name": "", "start_temp_c": None, "peak_temp_c": -math.inf, "end_temp_c": None,
+                "valid_power_count": 0, "sum_power_w": 0.0, "peak_power_w": -math.inf, "missing_power": 0,
+                "joules": 0.0, "peak_vram_mib": -math.inf, "peak_ram_gib": -math.inf, "ac_online": True, "prev": None}
 
     @staticmethod
     def _update_agg(agg: dict[str, Any], t: GpuTelemetry) -> None:
         if agg["count"] == 0:
-            agg["gpu_name"] = t.name
-            agg["start_temp_c"] = t.temp_c
+            agg["gpu_name"], agg["start_temp_c"] = t.name, t.temp_c
         prev: GpuTelemetry | None = agg["prev"]
         if prev is not None and not prev.power_missing and not t.power_missing:
-            dt = max(0.0, t.timestamp - prev.timestamp)
-            agg["joules"] += 0.5 * (prev.power_w + t.power_w) * dt
+            agg["joules"] += 0.5 * (prev.power_w + t.power_w) * max(0.0, t.timestamp - prev.timestamp)
         agg["count"] += 1
         agg["peak_temp_c"] = max(agg["peak_temp_c"], t.temp_c)
         agg["end_temp_c"] = t.temp_c
@@ -217,57 +309,50 @@ class GpuThermalGuard:
             agg["sum_power_w"] += t.power_w
             agg["peak_power_w"] = max(agg["peak_power_w"], t.power_w)
         agg["peak_vram_mib"] = max(agg["peak_vram_mib"], t.vram_used_mib)
-        if t.ac_online is not True:
-            agg["ac_online"] = False
+        agg["ac_online"] = agg["ac_online"] and t.ac_online is True
         agg["prev"] = t
 
-    def _append_sample_locked(self, t: GpuTelemetry) -> None:
+    def _note_ram_locked(self, ram_gib: float | None) -> None:
+        if ram_gib is not None:
+            for agg in (self._life_agg, self._burst_agg) if self._burst_active else (self._life_agg,):
+                agg["peak_ram_gib"] = max(agg["peak_ram_gib"], ram_gib)
+
+    def _append_sample_locked(self, t: GpuTelemetry, ram_gib: float | None = None) -> None:
         self._update_agg(self._life_agg, t)
         if self._burst_active:
             self._update_agg(self._burst_agg, t)
+        self._note_ram_locked(ram_gib)
         if self.samples.maxlen != self._max_samples:
             self.samples = deque(self.samples, maxlen=self._max_samples)
-        was_full = len(self.samples) == self._max_samples
         self.samples.append(t)
-        if was_full:
-            self._burst_start_idx = max(0, self._burst_start_idx - 1)
 
     def _watchdog_loop(self) -> None:
-        while not self._stop_evt.wait(self.poll_interval_s):
-            try:
-                t = query_gpu_telemetry(gpu_index=self.gpu_index)
-                err: str | None = None
-                try:
-                    self._validate(t, "watchdog")
-                    if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
-                        err = f"GPU burst deadline exceeded in watchdog: > {self.max_burst_seconds:.1f}s."
-                except BaseException as exc:
-                    err = str(exc)
-                with self._lock:
-                    self._append_sample_locked(t)
-                    if err is not None and self._trip_reason is None:
-                        self._trip_reason = err
-                if err is not None:
+        """Poll until stopped or tripped; ANY exception (incl. from the stop-event wait) latches a trip."""
+        try:
+            while not self._stop_evt.wait(self.poll_interval_s):
+                if self._poll_and_record("watchdog", check_deadline=True)[1] is not None:
                     return
-            except BaseException as exc:
-                with self._lock:
-                    if self._trip_reason is None:
-                        self._trip_reason = str(exc)
-                return
+        except BaseException as exc:
+            self._latch(f"GPU watchdog failed (fail-closed): {exc!r}")
 
     def admit(self) -> GpuTelemetry:
-        """Fail-closed admission check + start independent 1s watchdog thread."""
-        t = query_gpu_telemetry(gpu_index=self.gpu_index)
-        self._validate(t, "admission")
-        with self._lock:
-            self._burst_start_idx = len(self.samples)
-            self._burst_cooldown_start = self.cooldown_pauses
-            self._burst_cooldown_final = None
-            self._burst_active = True
-            self._life_agg["prev"] = None
-            self._burst_agg = self._new_agg()
-            self._append_sample_locked(t)
-            self._trip_reason = None
+        """Fail-closed admission check (thermal, AC, optional RAM) + start the independent watchdog thread."""
+        with self._poll_lock:  # same _poll_lock -> _lock transaction as every other physical poll
+            try:
+                t = self._poll_telemetry_locked()
+                ram = self._read_ram("admission")
+                self._validate(t, "admission", ram)
+            except BaseException as exc:
+                self._latch(str(exc) or repr(exc))
+                raise
+            with self._lock:
+                self._burst_cooldown_start = self.cooldown_pauses
+                self._burst_cooldown_final = None
+                self._burst_active = True
+                self._life_agg["prev"] = None
+                self._burst_agg = self._new_agg()
+                self._append_sample_locked(t, ram)
+                self._trip_reason = None
         self.t_start = time.perf_counter()
         self._stop_evt.clear()
         self._watchdog = threading.Thread(target=self._watchdog_loop, name="gpu-thermal-watchdog", daemon=True)
@@ -281,10 +366,9 @@ class GpuThermalGuard:
         still_alive = False
         if wd is not None:
             wd.join(timeout=5.0)
-            if not wd.is_alive():
+            still_alive = wd.is_alive()
+            if not still_alive:
                 self._watchdog = None
-            else:
-                still_alive = True
         with self._lock:
             self._burst_active = False
             if self._burst_cooldown_final is None:
@@ -304,36 +388,21 @@ class GpuThermalGuard:
         self.stop(raise_on_trip=(exc_type is None))
 
     def checkpoint(self, label: str = "", *, force_poll: bool = False) -> GpuTelemetry:
-        """Fail-closed in-memory watchdog check; only explicit force_poll=True calls nvidia-smi."""
+        """Fail-closed in-memory watchdog check; only explicit force_poll=True reads fresh telemetry."""
         with self._lock:
             trip = self._trip_reason
             last = self.samples[-1] if self.samples else None
         if trip is not None:
             raise RuntimeError(f"Watchdog tripped before {label!r}: {trip}")
         if force_poll:
-            t = query_gpu_telemetry(gpu_index=self.gpu_index)
-            err: str | None = None
-            try:
-                self._validate(t, label)
-            except BaseException as exc:
-                err = str(exc)
-            with self._lock:
-                self._append_sample_locked(t)
-                if err is not None and self._trip_reason is None:
-                    self._trip_reason = err
-                trip_after = self._trip_reason
-            if trip_after is not None:
-                raise RuntimeError(trip_after)
-            if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
-                raise RuntimeError(
-                    f"GPU burst deadline exceeded at {label!r}: > {self.max_burst_seconds:.1f}s."
-                )
-            return t
-
-        if self.t_start is not None and (time.perf_counter() - self.t_start) > self.max_burst_seconds:
-            raise RuntimeError(
-                f"GPU burst deadline exceeded at {label!r}: > {self.max_burst_seconds:.1f}s."
-            )
+            last, trip = self._poll_and_record(label)
+            if trip is not None:
+                raise RuntimeError(trip)
+        deadline = self._deadline_error(f"at {label!r}")
+        if deadline is not None:
+            raise RuntimeError(deadline)
+        if force_poll:
+            return last
         if last is None:
             raise RuntimeError(f"GPU telemetry missing at {label!r} (fail-closed).")
         age = time.perf_counter() - last.timestamp
@@ -341,20 +410,40 @@ class GpuThermalGuard:
             raise RuntimeError(f"GPU telemetry stale at {label!r}: age={age:.1f}s (fail-closed).")
         return last
 
-    def pace(
-        self,
-        *,
-        soft_temp_c: float | None = None,
-        sleep_s: float = 1.5,
-        duty_sleep_s: float = 0.0,
-        max_wait_s: float = 25.0,
-    ) -> None:
-        """True duty-cycle pacing: optional micro-breather + fail-closed cooldown when >= soft_temp_c."""
+    def pace(self, *, soft_temp_c: float | None = None, sleep_s: float = 1.5, duty_sleep_s: float = 0.0,
+             max_wait_s: float = 25.0) -> None:
+        """Duty-cycle pacing: optional micro-breather + fail-closed cooldown when temp >= soft or RAM >= pace.
+
+        Thermal and RAM triggers are tracked independently; cooldown exits only once every triggered
+        resource is at/below its resume threshold, else fails closed after `max_wait_s`.
+        """
         if duty_sleep_s > 0.0:
             time.sleep(float(duty_sleep_s))
         soft = self.soft_temp_c if soft_temp_c is None else float(soft_temp_c)
-        t = self.checkpoint("pace_check")
-        if t.temp_c < soft:
+        if not math.isfinite(soft):
+            raise ValueError(f"soft_temp_c must be finite, got {soft_temp_c}")
+        hot = full = False
+
+        def _cooled(label: str) -> tuple[bool, float, float | None]:
+            nonlocal hot, full
+            t = self.checkpoint(label)
+            ram: float | None = None
+            if self.pace_ram_gib is not None:
+                try:  # RAM read failure or hard cutoff latches the sticky trip before raising
+                    ram = self._read_ram(label)
+                    with self._lock:
+                        self._note_ram_locked(ram)
+                    self._ram_cutoff(ram, label)
+                except BaseException as exc:
+                    self._latch(str(exc) or repr(exc))
+                    raise
+                full = full or ram >= self.pace_ram_gib
+            hot = hot or t.temp_c >= soft
+            cooled = not (hot and t.temp_c > self.resume_temp_c) and not (full and ram > self.resume_ram_gib)
+            return cooled, t.temp_c, ram
+
+        _cooled("pace_check")
+        if not (hot or full):
             return
         self.cooldown_pauses += 1
         waited = 0.0
@@ -364,71 +453,65 @@ class GpuThermalGuard:
                 break
             time.sleep(step)
             waited += step
-            t = self.checkpoint("pace_cool_wait")
-            if t.temp_c <= self.resume_temp_c:
+            if _cooled("pace_cool_wait")[0]:
                 return
-        t = self.checkpoint("pace_cool_timeout")
-        if t.temp_c > self.resume_temp_c:
-            raise RuntimeError(
-                f"GPU failed to cool to <= {self.resume_temp_c:.1f}C after {waited:.1f}s (still {t.temp_c:.1f}C; fail-closed)."
-            )
+        cooled, temp, ram = _cooled("pace_cool_timeout")
+        if not cooled:
+            ram_note = f" / <= {self.resume_ram_gib:.2f} GiB RAM (still {ram:.2f} GiB)" if full else ""
+            msg = (f"GPU failed to cool to <= {self.resume_temp_c:.1f}C{ram_note} after {waited:.1f}s "
+                   f"(still {temp:.1f}C; fail-closed).")
+            self._latch(msg)
+            raise RuntimeError(msg)
 
     def _summarize_agg(self, agg: dict[str, Any], cooldown_pauses: int) -> dict[str, Any]:
         n = int(agg["count"])
         if n == 0:
             return {"samples": 0}
-        vc = int(agg["valid_power_count"])
-        mp = int(agg["missing_power"])
-        return {
-            "gpu_index": self.gpu_index,
-            "gpu_name": agg["gpu_name"],
-            "samples": n,
-            "start_temp_c": round(float(agg["start_temp_c"]), 1),
-            "peak_temp_c": round(float(agg["peak_temp_c"]), 1),
+        vc, mp = int(agg["valid_power_count"]), int(agg["missing_power"])
+        out = {
+            "gpu_index": self.gpu_index, "gpu_name": agg["gpu_name"], "samples": n,
+            "start_temp_c": round(float(agg["start_temp_c"]), 1), "peak_temp_c": round(float(agg["peak_temp_c"]), 1),
             "end_temp_c": round(float(agg["end_temp_c"]), 1),
             "mean_power_w": round(float(agg["sum_power_w"]) / vc, 1) if vc else None,
             "peak_power_w": round(float(agg["peak_power_w"]), 1) if vc else None,
             "est_gpu_joules": round(float(agg["joules"]), 1) if n >= 2 and mp == 0 else None,
-            "power_missing_samples": mp,
-            "peak_vram_mib": round(float(agg["peak_vram_mib"]), 1),
-            "cooldown_pauses": cooldown_pauses,
-            "ac_online": bool(agg["ac_online"]),
+            "power_missing_samples": mp, "peak_vram_mib": round(float(agg["peak_vram_mib"]), 1),
+            "cooldown_pauses": cooldown_pauses, "ac_online": bool(agg["ac_online"]),
         }
+        if self.max_ram_gib is not None:
+            peak = float(agg["peak_ram_gib"])
+            out["peak_ram_gib"] = round(peak, 2) if math.isfinite(peak) else None
+        return out
 
     def burst_summary(self) -> dict[str, Any]:
         """Telemetry summary strictly for the most recent admit()..stop() burst (O(1) lossless aggregates)."""
         with self._lock:
             agg = dict(self._burst_agg)
-            pauses = (
-                self._burst_cooldown_final
-                if self._burst_cooldown_final is not None
-                else (self.cooldown_pauses - self._burst_cooldown_start)
-            )
+            pauses = self._burst_cooldown_final
+            if pauses is None:
+                pauses = self.cooldown_pauses - self._burst_cooldown_start
         return self._summarize_agg(agg, pauses)
 
     def summary(self) -> dict[str, Any]:
         """Lifetime telemetry summary across all samples (O(1) lossless aggregates, never loses evicted peaks)."""
         with self._lock:
-            agg = dict(self._life_agg)
-            pauses = self.cooldown_pauses
+            agg, pauses = dict(self._life_agg), self.cooldown_pauses
         return self._summarize_agg(agg, pauses)
 
 
 @contextlib.contextmanager
-def _exclusive_gpu_lock(path: Path) -> Iterator[None]:
-    """Cross-process, non-blocking exclusive lock on `path`; fails closed if another job holds it."""
+def _os_file_lock(path: Path) -> Iterator[None]:
+    """Cross-process, non-blocking exclusive OS lock on `path`; fails closed if another holder exists."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as fh:
         fd = fh.fileno()
         try:
             if os.name == "nt":
                 import msvcrt
-
                 fh.seek(0)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
-
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise RuntimeError(f"Another GPU job already holds {path} (fail-closed)") from exc
@@ -440,3 +523,241 @@ def _exclusive_gpu_lock(path: Path) -> Iterator[None]:
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _bridge_config() -> tuple[Path, str] | None:
+    """None when both bridge env vars are absent; else a validated (leases_dir, lease_name) or RuntimeError."""
+    if _BRIDGE_DIR_ENV not in os.environ and _LEASE_NAME_ENV not in os.environ:
+        return None
+    raw_dir = os.environ.get(_BRIDGE_DIR_ENV, "").strip()
+    name = os.environ.get(_LEASE_NAME_ENV, "").strip()
+    if not raw_dir or not name:
+        raise RuntimeError(f"GPU bridge lease needs both {_BRIDGE_DIR_ENV} and {_LEASE_NAME_ENV} non-blank (fail-closed).")
+    leases = Path(raw_dir)
+    if not leases.is_absolute() or not leases.is_dir():
+        raise RuntimeError(f"{_BRIDGE_DIR_ENV} must be an existing absolute directory, got {raw_dir!r} (fail-closed).")
+    if (len(name) <= 5 or not name.endswith(".json") or name == _YIELD_FILE
+            or any(c in name for c in "/\\:") or ".." in name):
+        raise RuntimeError(f"{_LEASE_NAME_ENV} must be a simple lease .json filename, got {name!r} (fail-closed).")
+    if not (leases / name).is_file():  # own lease present => the lease set is non-empty
+        raise RuntimeError(f"GPU bridge lease {name} not found in {leases} (fail-closed).")
+    return leases, name
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"GPU bridge file {path.name} unreadable (fail-closed): {exc}") from exc
+    if not isinstance(rec, dict):
+        raise RuntimeError(f"GPU bridge file {path.name} is not a JSON object (fail-closed).")
+    return rec
+
+
+def _is_active(rec: dict[str, Any]) -> bool:
+    """Yield requests / queue tickets are active unless every present state/status is an inactive word."""
+    vals = [str(rec[k]).strip().lower() for k in ("state", "status") if k in rec]
+    return not vals or any(v not in _INACTIVE_STATES for v in vals)
+
+
+def _norm_project(value: Any) -> str:  # "Latent-Space-Reasoning" and "latent_space_reasoning" share one slug
+    return re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _ticket_order(item: tuple[dict[str, Any], str]) -> tuple[int, int, str]:
+    """Queue order on one UTC-epoch-nanosecond scale: integer `enqueued_ns`, else ISO `created_utc`/`enqueued_at`/
+    `created_at` (full nanosecond precision, naive = UTC; malformed -> RuntimeError); then filename."""
+    r, fname = item
+    if "enqueued_ns" in r:
+        ns = r["enqueued_ns"]
+        if not isinstance(ns, int) or isinstance(ns, bool) or ns < 0:
+            raise RuntimeError(f"GPU bridge queue ticket {fname} has malformed enqueued_ns {ns!r} (fail-closed).")
+        return 1, ns, fname
+    raw = next((r[k] for k in ("created_utc", "enqueued_at", "created_at") if r.get(k) not in (None, "")), None)
+    if raw is None:
+        return 0, 0, fname
+    if not isinstance(raw, str):
+        raise RuntimeError(f"GPU bridge queue ticket {fname} has malformed timestamp {raw!r} (fail-closed).")
+    s = raw.strip()
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:[.,](\d{1,9}))?"
+                     r"(Z|z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)?", s, re.ASCII)
+    if not m:
+        raise RuntimeError(f"GPU bridge queue ticket {fname} has malformed timestamp {raw!r} (fail-closed).")
+    base_str, frac_digits, tz_str = m.group(1), m.group(2) or "", m.group(3) or ""
+    if tz_str in ("Z", "z"):
+        tz_str = "+00:00"
+    elif len(tz_str) == 3:  # +HH -> +HH:00
+        tz_str += ":00"
+    try:
+        dt = datetime.fromisoformat(base_str + tz_str)
+    except ValueError as exc:
+        raise RuntimeError(f"GPU bridge queue ticket {fname} has malformed timestamp {raw!r} (fail-closed).") from exc
+    td = (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)) - _EPOCH
+    return 1, (td.days * 86_400 + td.seconds) * 10**9 + int(frac_digits.ljust(9, "0")), fname
+
+
+def _write_lease(path: Path, rec: dict[str, Any], token: str | None, *, expect_token: str | None = None,
+                 expect_idle: bool = False) -> None:
+    """Publish busy (token) or idle (None) over `rec`, keeping its metadata: UTF-8 (no BOM) temp + fsync +
+    os.replace under the held `gpu_lease.lock`. Re-checks ownership/idle immediately after fsync before os.replace."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    state = "busy" if token else "idle"
+    rec = {**rec, "owner_token": token, "pid": os.getpid() if token else None, "mode": "gpu" if token else "idle",
+           "state": state, "status": state, "updated_at": now, "updated_utc": now}
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(rec, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if expect_idle:
+            cur = _read_json_object(path)
+            if not (cur.get("state") == "idle" and cur.get("status") == "idle"):
+                raise RuntimeError(f"GPU bridge lease {path.name} became non-idle before claim; foreign lease left "
+                                   "untouched (fail-closed).")
+        if expect_token is not None:
+            cur = _read_json_object(path)
+            if not (cur.get("owner_token") == expect_token and cur.get("state") == "busy"
+                    and cur.get("status") == "busy" and cur.get("pid") == os.getpid()):
+                raise RuntimeError(f"GPU bridge lease {path.name} owner_token changed; foreign lease left untouched "
+                                   "(fail-closed).")
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise RuntimeError(f"Atomic write of GPU bridge lease {path.name} failed (fail-closed): {exc}") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def _bridge_verify(leases: Path, name: str, token: str | None) -> dict[str, Any]:
+    """Every lease idle (own lease: idle, or busy under `token`), no foreign yield request, no foreign queue head."""
+    own: dict[str, Any] | None = None
+    for p in sorted(leases.glob("*.json")):
+        if p.name == _YIELD_FILE:
+            continue
+        rec = _read_json_object(p)
+        if p.name == name:
+            own = rec
+            if token is not None:
+                if not (rec.get("owner_token") == token and rec.get("state") == "busy"
+                        and rec.get("status") == "busy" and rec.get("pid") == os.getpid()):
+                    raise RuntimeError(f"GPU bridge lease {name} is not busy under our owner_token/pid after claim "
+                                       "(fail-closed).")
+                continue
+        if not (rec.get("state") == "idle" and rec.get("status") == "idle"):
+            raise RuntimeError(f"GPU bridge lease {p.name} is not idle (state={rec.get('state')!r}, "
+                               f"status={rec.get('status')!r}; fail-closed).")
+    if own is None:
+        raise RuntimeError(f"GPU bridge lease {name} vanished (fail-closed).")
+    stem = Path(name).stem
+    own_slugs = {s for v in (own.get("project"), own.get("agent"), stem, stem.removesuffix("_gpu"))
+                 if (s := _norm_project(v))}
+    yreq = leases / _YIELD_FILE
+    if yreq.exists():
+        rec = _read_json_object(yreq)
+        if _is_active(rec) and _norm_project(rec.get("project")) not in own_slugs:
+            raise RuntimeError(f"GPU bridge yield request active for {rec.get('project')!r} (fail-closed).")
+    queue = leases / "queue"
+    tickets = [(_read_json_object(p), p.name) for p in sorted(queue.glob("*.json"))] if queue.is_dir() else []
+    tickets = [(r, n) for r, n in tickets if _is_active(r)]
+    if tickets:
+        head, head_name = min(tickets, key=_ticket_order)
+        if _norm_project(head.get("project")) not in own_slugs and head.get("lease") != name:
+            raise RuntimeError(f"GPU bridge queue head {head_name} belongs to {head.get('project')!r} (fail-closed).")
+    return own
+
+
+def _bridge_release(leases: Path, name: str, token: str) -> str | None:
+    """Publish idle only while our owner_token still holds the lease (re-checked right before os.replace);
+    returns a cleanup error, never raises."""
+    try:
+        rec = _read_json_object(leases / name)
+        if rec.get("owner_token") != token:
+            return f"GPU bridge lease {name} owner_token changed; foreign lease left untouched (fail-closed)."
+        _write_lease(leases / name, rec, None, expect_token=token)
+    except Exception as exc:
+        return f"GPU bridge lease {name} release failed: {exc}"
+    return None
+
+
+def _verify_no_foreign_compute_apps() -> None:
+    """Fail closed unless the GPU is idle with no foreign active compute process (allows Windows WDDM [N/A] hooks
+    strictly when every GPU reports 0 MiB used and 0% utilization)."""
+    try:
+        apps_out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL, timeout=4, text=True,
+        )
+        gpu_out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL, timeout=4, text=True,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"nvidia-smi compute-apps query failed (fail-closed): {exc}") from exc
+    gpu_lines = [ln.strip() for ln in gpu_out.splitlines() if ln.strip()]
+    if not gpu_lines:
+        raise RuntimeError("Empty nvidia-smi GPU exclusivity output (fail-closed).")
+    max_used, max_util = 0.0, 0.0
+    for ln in gpu_lines:
+        parts = [p.strip() for p in ln.split(",")]
+        try:
+            used_mb, util = (float(parts[0]), float(parts[1])) if len(parts) == 2 else (math.nan, math.nan)
+        except ValueError as exc:
+            raise RuntimeError(f"Unparseable nvidia-smi GPU exclusivity line {ln!r} (fail-closed).") from exc
+        if not (math.isfinite(used_mb) and used_mb >= 0.0 and math.isfinite(util) and util >= 0.0):
+            raise RuntimeError(f"Unparseable nvidia-smi GPU exclusivity line {ln!r} (fail-closed).")
+        max_used, max_util = max(max_used, used_mb), max(max_util, util)
+    for line in filter(None, (ln.strip() for ln in apps_out.splitlines())):
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 2 or not re.fullmatch(r"\d+", parts[0]):
+            raise RuntimeError(f"Unparseable nvidia-smi compute-app line {line!r} (fail-closed).")
+        mem_na = parts[1].upper() == "[N/A]"
+        if not mem_na:
+            try:
+                mem_val = float(parts[1])
+            except ValueError as exc:
+                raise RuntimeError(f"Unparseable nvidia-smi compute-app line {line!r} (fail-closed).") from exc
+            if not (math.isfinite(mem_val) and mem_val >= 0.0):
+                raise RuntimeError(f"Unparseable nvidia-smi compute-app line {line!r} (fail-closed).")
+        if int(parts[0]) != os.getpid() and not (os.name == "nt" and mem_na and max_used == 0.0 and max_util == 0.0):
+            raise RuntimeError(f"Foreign GPU compute process pid={parts[0]} is running (fail-closed).")
+    if max_used > 0.0 or max_util > 0.0:
+        raise RuntimeError(f"GPU is not exclusive (used_mb={max_used}, util={max_util}; fail-closed).")
+
+
+@contextlib.contextmanager
+def _exclusive_gpu_lock(path: Path) -> Iterator[None]:
+    """Cross-process, non-blocking exclusive lock on `path`; fails closed if another job holds it.
+
+    With ATLAS_GPU_BRIDGE_LEASES_DIR / ATLAS_GPU_LEASE_NAME set, also holds `<leases>/gpu_lease.lock` and a
+    token-owned busy lease for the whole body (verify -> no foreign GPU compute process -> publish -> re-verify,
+    token-safe idle on every exit).
+    Also fails closed on an active foreign `yield_request.json` or `queue/*.json` head. Projects match by slug
+    (`_norm_project`) of the own lease's `project`/`agent`/file stem (`lease` == our filename also matches); queue
+    head = smallest int `enqueued_ns`, else earliest `created_utc`/`enqueued_at`/`created_at`, then filename.
+    """
+    bridge = _bridge_config()
+    with _os_file_lock(path):
+        if bridge is None:
+            yield
+            return
+        leases, name = bridge
+        with _os_file_lock(leases / "gpu_lease.lock"):
+            own = _bridge_verify(leases, name, None)
+            _verify_no_foreign_compute_apps()
+            token = uuid.uuid4().hex
+            _write_lease(leases / name, own, token, expect_idle=True)
+            try:
+                _bridge_verify(leases, name, token)
+                yield
+            except BaseException as exc:
+                err = _bridge_release(leases, name, token)
+                if err is not None:
+                    exc.add_note(err)
+                raise
+            err = _bridge_release(leases, name, token)
+            if err is not None:
+                raise RuntimeError(err)
