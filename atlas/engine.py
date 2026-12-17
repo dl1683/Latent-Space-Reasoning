@@ -5891,6 +5891,8 @@ class Atlas:
             if facets
             else [query, *dict.fromkeys(t for t in (*subqueries, *inferred_facets) if t != query)]
         )
+        if not texts:
+            raise ValueError("bounded_rrf requires at least one facet")
         vecs_arr = np.asarray(vecs, dtype=np.float32)
         if vecs_arr.ndim == 1:
             vecs_arr = vecs_arr[None, :]
@@ -5939,10 +5941,14 @@ class Atlas:
                 seed_query_scores += _seed_relevance(bm25, lex, dense, i, n_texts)
             facet_arrays.append(weight * bounded_facet(lex, dense, i == 0))
 
-        total = sum(facet_arrays) if facet_arrays else np.zeros(state.n_active, dtype=np.float64)
-        base_total = total.copy()
-        follow_arr = np.zeros(state.n_active, dtype=np.float64)
+        # Same left-to-right float64 order as `sum()`, without its intermediates; facet arrays stay unmutated.
+        total = facet_arrays[0] if n_texts == 1 else facet_arrays[0].copy()
+        for facet_i in facet_arrays[1:]:
+            total += facet_i
+        base_total = total
+        follow_arr: np.ndarray | None = None
         if follow_uids and safe.size:
+            follow_arr = np.zeros(state.n_active, dtype=np.float64)
             follow_raw = self._follow_neighbor_scores(
                 state, bm25, follow_uids, suppressed_mask, k, seed_query_scores=seed_query_scores,
             )
@@ -5953,7 +5959,7 @@ class Atlas:
                 pos = representative[g]
                 if state.pointers[int(state.active_ids[pos])].source_id not in follow_sources:
                     follow_arr[pos] = 0.5 * f_best[g]
-            total += follow_arr
+            total = base_total + follow_arr  # never in place: `total` may alias `facet_arrays[0]`
 
         pos_indices = np.flatnonzero(eligible_safe_mask & (total > 0.0))
         order = pos_indices[np.lexsort((state.active_ids[pos_indices], -total[pos_indices]))]
@@ -5962,7 +5968,10 @@ class Atlas:
         qualified = set()
         requested = {query, *subqueries}
         best_groups: dict[str, int] = {}
-        for name, scores in zip([*texts, None], [*facet_arrays, follow_arr], strict=True):
+        lanes: list[tuple[str | None, np.ndarray]] = list(zip(texts, facet_arrays, strict=True))
+        if follow_arr is not None:  # an all-zero follow lane never qualifies a folder
+            lanes.append((None, follow_arr))
+        for name, scores in lanes:
             positive = pos_indices[scores[pos_indices] > 0.0]
             top = _top_k_deterministic(positive, scores, state.active_ids, k)
             qualified.update(folders[int(state.active_ids[p])] for p in top)
@@ -6008,8 +6017,10 @@ class Atlas:
         final_pos = [int(state.id_to_pos[p.unit_id]) for p in selected]
         chosen_groups = {int(bm25.sha_group[p]) for p in final_pos}
         uncovered = any(best_groups.get(t) not in chosen_groups for t in requested)
-        roles = tuple("follow" if follow_arr[p] > 0 and follow_arr[p] >= base_total[p] else "rrf"
-                      for p in final_pos)
+        roles = (
+            ("rrf",) * len(final_pos) if follow_arr is None else
+            tuple("follow" if follow_arr[p] > 0 and follow_arr[p] >= base_total[p] else "rrf" for p in final_pos)
+        )
         ptr_scores = tuple(float(total[p]) for p in final_pos)
         ptr_lanes = tuple("hybrid" if lex_group_hit[bm25.sha_group[p]] else "dense" for p in final_pos)
         dup_counts: list[int] = []

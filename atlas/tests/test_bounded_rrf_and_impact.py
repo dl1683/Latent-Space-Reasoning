@@ -315,6 +315,84 @@ class TestBoundedRrfParityAndGuards(unittest.TestCase):
                 shas = [p.sha256 for p in res.pointers]
                 self.assertEqual(len(shas), len(set(shas)))
 
+    def test_incremental_total_and_lazy_follow_exact_parity(self) -> None:
+        """R26 10.1: in-place facet accumulation + lazy `follow_arr` keep legacy `sum()` / zero-follow outputs."""
+        top_k = engine_mod._top_k_deterministic
+
+        def run(atlas, query, follow=None, **kw):
+            seen: list[np.ndarray] = []
+            refs: list[np.ndarray] = []
+            follow_mock = None
+
+            def spy(pos, scores, ids, k):
+                refs.append(scores)
+                seen.append(scores.copy())
+                return top_k(pos, scores, ids, k)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(engine_mod, "_top_k_deterministic", side_effect=spy))
+                if follow is not None:
+                    follow_mock = stack.enter_context(
+                        mock.patch.object(atlas, "_follow_neighbor_scores", return_value=follow)
+                    )
+                    kw["follow_id"] = 0
+                res = atlas.orient(query, evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf", **kw)
+            # Confirm no late post-qualification mutation of any facet/follow score array.
+            for ref, snap in zip(refs, seen, strict=True):
+                self.assertTrue(np.array_equal(ref, snap))
+            return res, seen, follow_mock
+
+        def fields(res):
+            return ([p.unit_id for p in res.pointers], res.pointer_scores, res.pointer_roles, res.pointer_lanes,
+                    res.sufficiency_score, res.warnings, res.sibling_sources)
+
+        def assert_legacy(res, state, facets, follow_arr):
+            base = sum(facets)  # legacy left-to-right `sum()` reference
+            total = base + follow_arr if follow_arr is not None else base
+            final_pos = [int(state.id_to_pos[p.unit_id]) for p in res.pointers]
+            self.assertEqual(res.pointer_scores, tuple(float(total[p]) for p in final_pos))
+            self.assertEqual(res.sufficiency_score, max((float(base[p]) for p in final_pos), default=0.0))
+            self.assertEqual(res.pointer_roles, tuple(
+                "follow" if follow_arr is not None and follow_arr[p] > 0 and follow_arr[p] >= base[p] else "rrf"
+                for p in final_pos))
+
+        atlas = self._build_atlas()  # includes a 3-way identical-content (duplicate) group
+        state = atlas.head().payload
+        opened = [state.pointers[int(state.active_ids[-1])]]
+        follow = np.zeros(state.n_active)
+        follow[::2] = np.linspace(2.0, 0.1, follow[::2].size)
+        for query, n_texts in (
+            ("enforce_rate_limit token bucket", 1),
+            ("enforce_rate_limit token bucket; evict_lru_cache prune_stale_keys", 3),
+            ("shared throttle limiter configuration token bucket burst window", 1),
+        ):
+            with self.subTest(query=query):
+                kw = dict(k=6, max_per_source=2, opened=opened)
+                plain, plain_seen, _ = run(atlas, query, **kw)
+                zero, zero_seen, _ = run(atlas, query, follow=np.zeros(state.n_active), **kw)
+                boosted, boosted_seen, _ = run(atlas, query, follow=follow, **kw)
+                self.assertEqual((len(plain_seen), len(zero_seen), len(boosted_seen)), (n_texts, n_texts + 1, n_texts + 1))
+                # Lazy (None) follow path == legacy allocated all-zero follow path, field for field.
+                self.assertEqual(fields(plain), fields(zero))
+                assert_legacy(plain, state, plain_seen[:n_texts], None)
+                assert_legacy(boosted, state, boosted_seen[:n_texts], boosted_seen[n_texts])
+                self.assertIn("follow", boosted.pointer_roles)
+                # Facet arrays (incl. aliased facet 0 when n_texts == 1) are never mutated by follow.
+                for got, ref in zip(boosted_seen[:n_texts], plain_seen[:n_texts], strict=True):
+                    self.assertTrue(np.array_equal(got, ref))
+
+        # Empty-safe (every unit opened/suppressed) with follow_id: the follow branch is skipped entirely.
+        enc = HashingEncoder(dim=64)
+        a16 = Atlas(AtlasSnapshot.build_from_sources([(f"doc{i}", f"unique{i} content".encode())
+                                                      for i in range(16)], enc), enc)
+        s16 = a16.head().payload
+        res, seen, follow_mock = run(a16, "unique3 content", follow=np.ones(s16.n_active), k=4,
+                                     opened=[s16.pointers[int(u)] for u in s16.active_ids])
+        self.assertEqual(fields(res), ([], (), (), (), 0.0, ("UNCOVERED_FACET", "LOW_CONFIDENCE"), ()))
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(seen[0].any())
+        follow_mock.assert_not_called()
+
     def test_bounded_rrf_fail_closed_preconditions_engine_cli_mcp(self) -> None:
         atlas = self._build_atlas()
         state = atlas.head().payload
