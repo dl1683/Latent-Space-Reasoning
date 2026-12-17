@@ -31,10 +31,10 @@ $$W_t = \big(D_t,\; \{Z_i\}_{i \in \mathcal{A}_t},\; \{H_i^k\}_{i \in \mathcal{H
 | Component | Status | Reference |
 |---|---|---|
 | Immutable generation pins, raw/derived pointers, `CoreReadSession`, logical withdrawal | **Shipped** | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| Parser-free chunking, centered dense + BM25F + `bounded_rrf`, content-addressed unit reuse | **Shipped** | `atlas/engine.py`, `atlas/snapshot.py` |
-| ONNX singleton CPU path, lean MCP, `opened` receipts & `follow_id`, container extraction | **Shipped** | `atlas/cli.py`, `atlas/mcp_orient.py`, `atlas/extract.py` |
+| Parser-free chunking, centered dense + BM25F + `bounded_rrf`, exact-content twin suppression, content-addressed unit reuse | **Shipped** | `atlas/engine.py`, `atlas/snapshot.py` |
+| ONNX singleton CPU path, lean MCP, `opened` receipts & `follow_id`, container extraction, canonical GPU guard | **Shipped** | `atlas/cli.py`, `atlas/mcp_orient.py`, `atlas/extract.py`, `atlas/gpu_guard.py` |
 | Packed pre-RoPE / checkpoint KV primitives & content-addressed `KvBankStore` | **Experimental (frozen; R26 sweep suspended)** | `atlas/kv_reader.py` |
-| Selective contextual allocation, reader-only release & incremental L0 statistics | **Active research (R27–R29+)** | §4–§5 below |
+| Reader qualification (`gemma-4-E4B-it`), compositional reuse (`6 -> 16` worlds) & incremental L0 statistics | **Active research (R30–R32+)** | §4–§5 below |
 | Multimodal cross-modal alignment & region/time pointers | **Deferred until text/code gates pass** | [GOAL.md](GOAL.md) |
 
 Production note: eligible disk-backed snapshots use mapped views (`atlas/engine.py`, `atlas/snapshot.py`) rather than unconditional full per-generation copies, and all shipped CLI/Python interfaces follow `atlas/engine.py`, `atlas/cli.py`, and `atlas/__main__.py` (no separate `mode="fast"|"deep"` or `maintain(ops)` DSL).
@@ -62,16 +62,16 @@ $$p < \frac{u k}{36}$$
 
 At $k = 18, u = 1$, a 50% shared exact prefix already matches the idealized source-layer savings (before charging write cost $W$, transfer, maintenance $M$, or kernel differences). Checkpoints therefore only have an economic lane on workloads with frequent early edits or changing source combinations over mostly unchanged observations — and only when warm read latency $T_k < T_0$ amortizes $W + M$ within realistic reuse counts $R_{\min} = \lceil (W + M) / (T_0 - T_k) \rceil$.
 
-## 5. Active decision sequence (R29+ — R26 delayed-checkpoint sweep suspended)
+## 5. Active decision sequence (R30+ — R26 delayed-checkpoint sweep suspended)
 
 We keep the R26 delayed-checkpoint sweep suspended and freeze all new production reader backends until candidate mechanisms clear one lean five-gate sequence in order:
 
 | Gate | Required evidence | Failure action |
 |---|---|---|
-| **1. Raw competence** | Qualified frozen reader passes the 3-way equal-length factorial (`v XOR r XOR p`, 8 worlds + 4 name-exchanged), missing-evidence abstention, and revision discrimination (R26–R28 retired forced no-think `Qwen3-8B` after `RAW_EXTRACTION_DEFICIT`; next test: native-thinking `Qwen3-8B` with preregistered sampling, else dense non-thinking `gemma-2-9b-it`) | Change reader contract before any memory comparison |
-| **2. Evidence acquisition** | Blind `k=8` policies (`BM25`, `BGE-small + bounded_rrf` with verified-open suppression, and `follow_id`) recover exact byte-span witnesses without oracle lead selection | Improve Tier-0 discovery & lead selection |
-| **3. Sparse sufficiency** | Query-independent active set (`s << N`, e.g. identity + local boundary sites) preserves crossed causal behavior when Layer-0 passive columns are masked throughout reading (question prefill, reasoning, and decode) and then physically released (`94.36 -> 18.00 MiB` at `N=19,677, s=128`), beating compact active-only and failing cleanly under masked negative controls | Localize information loss or prefer source-local encoding |
-| **4. Maintenance** | Updated state (unchanged active prefix + incremental Layer-0 sufficient-statistics update `(m_i, Z_i, A_i)`, `+2.03 MiB` FP32, `5.96e-8` max FP32 discrepancy on 7 fixed-position Dispatch edits) matches fresh reconstruction across repeated edits, cancellation bounds, and position-shifting edits with measured fallback rate | Recompute affected suffix or simplify representation |
+| **1. Raw competence** | Qualified frozen reader passes the 20-case 3-stage equal-byte factorial (`8 -> 4 -> 8`: 16 4-factor ownership worlds `(x1, x2, r, p) in {0,1}^4` including 8 equal-value `FF`/`TT` ownership controls that close complement shortcuts), missing-evidence abstention, and revision discrimination (R26–R29 retired both forced no-think `Qwen3-8B` via `RAW_EXTRACTION_DEFICIT` and native-thinking `Qwen3-8B` via `THINKING_BUDGET_DEFICIT`; active Gate-1 candidate: local `google/gemma-4-E4B-it` under greedy `enable_thinking=False`) | Change reader contract before any memory comparison |
+| **2. Evidence acquisition** | Blind `k=8` policies (`BM25`, `BGE-small + bounded_rrf` with verified-open + exact-content twin suppression, and `follow_id`) recover exact byte-span witnesses without oracle lead selection (twin dedup cut duplicate opens `9/48 -> 0/48` and sped `gate_until_none` completion Turn `4 -> 3`, but monotone rank accumulation stays `2/12` vs `4/12` for initial top-4; next test: complementary-operand signals from existing snapshot state) | Improve Tier-0 discovery & lead selection |
+| **3. Compositional reuse & sparse sufficiency** | Conditional on Gate 1: independently acquire 6 observation variants (4 owner-value fixture variants + 2 implementation variants), freeze bytes/hashes, and compose all 16 worlds comparing `Released` vs `Source-local` vs `Compact` (plus `Explicit` sink/position diagnostic, strict `key_logical_pos <= query_logical_pos`, and preserved logical RoPE end parity); beats compact active-only and fails cleanly under negative controls | Localize ownership/information loss or prefer independent `Source-local` acquisition |
+| **4. Maintenance** | Frozen until Gate 3 beats independent `Source-local` acquisition: updated state (unchanged active prefix + incremental Layer-0 sufficient-statistics update `(m_i, Z_i, A_i)`, `+2.03 MiB` FP32, `5.96e-8` max FP32 discrepancy on 7 fixed-position Dispatch edits) matches fresh reconstruction across repeated edits, cancellation bounds, and position-shifting edits with measured fallback rate | Recompute affected suffix or simplify representation |
 | **5. Lifecycle economics** | Beats blind search, iterative hybrid, and exact causal prefix reuse on full lifecycle cost per correct, useful completion (charging build, maintenance, storage, orientation, reasoning/thinking tokens, verification, and fallback) | Retire the mechanism cleanly |
 
 ## 6. End-goal acceptance gates (working state & multimodality)
