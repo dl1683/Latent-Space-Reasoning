@@ -37,6 +37,7 @@ Durable empirical findings from archived work, December 2026 benchmarks ([EXPERI
 
 | Record | Official Status | Key Lesson |
 |---|---|---|
+| R32 exploratory signature-to-body selector | Exploratory diagnostic (do not ship) | Reached `6/12` complete Airflow sets (physically verified on BM25, replayed on BGE) and survived moving `loop_ti` to EOF, but failed a behavior-preserving keyword rewrite (`BaseOperator(**{"task_" "id":"terminal"})`) under identical 101-unit geometry and rankings; removing `task_id` erased both gains. Same-version callback+predicate custody also tightens attainable follow completions from `6/6` to `4/6` |
 | R21 (`r21_joint_kv_receipt.json`) | `INVALID_CACHE` | Validate exact cache geometry & isolation before interpreting deltas |
 | R23 v4 & R24 (`r23_neutral_prep_v4.json`, `r24_abc_factorial.json`) | `INVALID_CONTROL` | Mechanical/control invariants gate scientific conclusions strictly |
 | Historical small-panel live harness pilots & `gate4a_harness` | Exploratory / asymmetric verification | Earlier token drops coexisted with score regressions; not product proof |
@@ -46,9 +47,9 @@ Durable empirical findings from archived work, December 2026 benchmarks ([EXPERI
 
 | Open Question | Decisive Test |
 |---|---|
-| Does local `google/gemma-4-E4B-it` (`enable_thinking=False`, greedy `max_new_tokens=64`) qualify on the 20-case 3-stage equal-byte 4-factor ownership factorial (`8 -> 4 -> 8`, including 8 equal-value `FF`/`TT` ownership controls), abstention, and revisions? | R30 Gate-1 raw qualification (`exp_r30_gemma4_e4b_qual.py`, 24-producer cache parity + strict thermal envelope) |
-| Conditional on Gate 1: does byte-identical compositional reuse from 6 independently acquired observation variants across all 16 Dispatch worlds preserve crossed causal behavior under `Released` vs `Source-local` vs `Compact` (plus `Explicit` sink/position diagnostic & logical RoPE end parity)? | Gate-3 6-observation -> 16-world compositional reuse test (Gate 4 maintenance & WSP stay frozen until Gate 3 beats `Source-local` or localizes a transferable ownership failure) |
-| Can existing snapshot signals (`cand_term_matrix`, `query_term_coverage`, `_signature_terms`, `_follow_neighbor_scores`) surface complementary operands suppressed by individual relevance rankings without adding new retrieval subsystems? | Offline complementary-operand diagnostic over the Airflow snapshot & blind `k=8` `CoreReadSession` verification across edits and withdrawals |
+| Does local `google/gemma-4-E4B-it` (`enable_thinking=False`, greedy `max_new_tokens=64`) qualify on the 20-case 3-stage factorial (`8 -> 4 -> 8`: 16 equal-byte 4-factor ownership worlds including 8 equal-value `FF`/`TT` controls + 4 variable-length abstention and revision controls)? | R30 Gate-1 raw qualification (`exp_r30_gemma4_e4b_qual.py`, 24-producer cache parity + strict thermal envelope) |
+| Conditional on Gate 1: does byte-identical compositional reuse from 6 independently acquired observation variants across all 16 Dispatch worlds preserve crossed causal behavior under `Released` vs `Source-local` vs `Compact` (plus `Explicit` sink/position diagnostic, logical RoPE end parity, and zero per-layer-input leakage)? | Gate-3 6-observation -> 16-world compositional reuse test; advance the simplest causally sufficient representation (including `Source-local`) to maintenance, and keep WSP frozen unless Gate 3 localizes a transferable ownership/invariance failure |
+| Which independently acquired representation preserves computational relationships across behavior-preserving edits (relocation, equivalent spelling) while staying sensitive to genuine operand changes? | Invariance-vs-sensitivity diagnostic over existing representations & blind `k=8` `CoreReadSession` verification across edits and withdrawals |
 | Does persistent `orient()`/`maintain()` cut real harness cost per grounded completion across recurring revisions? | Paired equal-full-budget live harness runs after restart & single-source edits |
 
 ## 2. Eight enduring engineering laws
