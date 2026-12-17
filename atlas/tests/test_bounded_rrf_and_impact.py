@@ -1080,12 +1080,21 @@ class TestImpactApiOpenedAndFollow(unittest.TestCase):
         self.assertEqual(len(sig_sup.pointers), 1)
         self.assertNotEqual(sig_sup.pointers[0].unit_id, sig_base.pointers[0].unit_id)
 
-        # 3. Lexical-only RRF: opening canonical duplicate (`zeta/dup_z.py`) substitutes unread alias (`alpha/dup_a.py`)!
+        # 3a. Lexical-only RRF, ordinary query: opening the canonical duplicate (`zeta/dup_z.py`) also
+        # retires its unread exact-content twin (`alpha/dup_a.py`) from ranking (only the twins match).
         lex_sup = atlas.orient(
             "common_token_beta", k=2, evidence_set=True, lexical_only=True, fusion_mode="rrf",
             opened=[by_src["zeta/dup_z.py"]],
         )
         got_srcs = [p.source_id for p in lex_sup.pointers]
+        self.assertNotIn("zeta/dup_z.py", got_srcs)
+        self.assertNotIn("alpha/dup_a.py", got_srcs)
+        # 3b. Explicit comparison intent keeps occurrences apart: the unread alias substitutes.
+        cmp_sup = atlas.orient(
+            "compare common_token_beta", k=2, evidence_set=True, lexical_only=True, fusion_mode="rrf",
+            opened=[by_src["zeta/dup_z.py"]],
+        )
+        got_srcs = [p.source_id for p in cmp_sup.pointers]
         self.assertNotIn("zeta/dup_z.py", got_srcs)
         self.assertIn("alpha/dup_a.py", got_srcs)
 
@@ -1298,6 +1307,284 @@ class TestImpactApiOpenedAndFollow(unittest.TestCase):
                              fusion_mode="bounded_rrf")
         self.assertEqual([p.unit_id for p in base1.pointers], [p.unit_id for p in base2.pointers])
         self.assertEqual(base1.pointer_scores, base2.pointer_scores)
+
+
+_TWIN_BODY = b"def twin_gate():\n    return twin_anchor_token(shared_body_payload)\n"
+_TWIN_QUERY = "twin_anchor_token shared_body_payload"
+_TWIN_ROUTES = {
+    "bounded_rrf": dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf"),
+    "evidence_rrf": dict(evidence_set=True, hybrid_bm25=True, fusion_mode="rrf"),
+    "evidence_rrf_hop2_tail": dict(evidence_set=True, hybrid_bm25=True, fusion_mode="rrf", sig_2hop=True,
+                                   tail_sources=6),
+    "tail_lift_hop2_tail": dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift", sig_2hop=True,
+                                tail_sources=6),
+    "lexical_only": dict(evidence_set=True, lexical_only=True),
+    "orient_hybrid": dict(hybrid_bm25=True, empty_seed_floor=0.0),
+    "orient_plain": dict(empty_seed_floor=0.0),
+    "signature_hop2": dict(sig_2hop=True, hop2_quota=1, empty_seed_floor=0.0),
+}
+# Non-vacuity: unopened baselines where a twin DOES arrive through the candidate tail or a Hop-2 slot.
+_TWIN_PREMISES = {
+    ("evidence_rrf_hop2_tail", 1): "tail", ("tail_lift_hop2_tail", 1): "tail",
+    ("signature_hop2", 1): "hop2", ("signature_hop2", 3): "hop2",
+}
+
+
+class TestExactContentTwinEligibility(unittest.TestCase):
+    """R30 §9.3: verified opens retire unread exact-content RAW twins from ranking (one shared owner,
+    `Atlas._ranking_eligibility`) without ever minting custody for the unread occurrence."""
+
+    def _twin_atlas(self) -> tuple[Atlas, dict, dict[str, bytes]]:
+        # 41 byte-identical copies exceed every pre-truncation pool (`max(4k, 40)`).
+        sources = [(f"pool/copy_{i:02d}.py", _TWIN_BODY) for i in range(41)] + [
+            ("m/variant.py", b"def twin_gate():\n    return twin_anchor_token(shared_body_payload, variant_tail)\n"),
+            ("x/filler_one.py", b"def render_chart(points):\n    return polyline(points)\n"),
+            ("y/filler_two.py", b"def notify_oncall(depth):\n    return page(depth)\n"),
+        ]
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, tokenizer_version=3), enc)
+        state = atlas.head().payload
+        by_src = {state.pointers[int(u)].source_id: state.pointers[int(u)] for u in state.active_ids}
+        return atlas, by_src, dict(sources)
+
+    @staticmethod
+    def _is_twin(source_id: str) -> bool:
+        return source_id.startswith("pool/")
+
+    def test_route_matrix_twin_exclusion_distinct_sha_refill_and_no_resurrection(self) -> None:
+        atlas, by_src, _ = self._twin_atlas()
+        opened = by_src["pool/copy_00.py"]
+        for route, kw in _TWIN_ROUTES.items():
+            for k in (1, 3):
+                with self.subTest(route=route, k=k):
+                    base = atlas.orient(_TWIN_QUERY, k=k, **kw)
+                    self.assertTrue(base.pointers)
+                    premise = _TWIN_PREMISES.get((route, k))
+                    if premise == "tail":
+                        self.assertTrue([s for s in base.candidate_tail if self._is_twin(s)])
+                    elif premise == "hop2":
+                        self.assertIn("hop2", [r for p, r in zip(base.pointers, base.pointer_roles)
+                                               if self._is_twin(p.source_id)])
+                    out = atlas.orient(_TWIN_QUERY, k=k, opened=[opened], **kw)
+                    got = [p.source_id for p in out.pointers]
+                    # No twin survives anywhere: pointers, Hop-2, follow or candidate tail.
+                    self.assertFalse([s for s in got if self._is_twin(s)], got)
+                    self.assertFalse([s for s in out.candidate_tail if self._is_twin(s)])
+                    # Pre-truncation refill: 40 unread twins never starve the k=1 slot.
+                    self.assertEqual(len(out.pointers), 1) if k == 1 else self.assertTrue(out.pointers)
+                    if k == 3:  # the distinct-sha near-duplicate is never collapsed into the opened group
+                        self.assertIn("m/variant.py", got)
+
+    def test_occurrence_sensitive_intent_and_explicit_opt_out(self) -> None:
+        occ = engine_mod._occurrence_sensitive
+        for q, subs in (
+            ("At index 2 in loop_ti, how does loop.previous fetch its value?", ()),
+            ("gate.until is None in airflow 3.4.0", ()),
+            ("v3.4.0 runtime and 3.4.0 docs", ()),  # one version after `v` normalization
+            (_TWIN_QUERY, ("loop.previous accessor",)),
+        ):
+            with self.subTest(expands=q, subs=subs):
+                self.assertFalse(occ(q, subs))
+        for q, subs in (
+            ("compare 3.4.0 vs 3.4.1 gate.until is None", ()),
+            ("airflow 3.4.0 and 3.4.1 gate.until", ()),  # two versions, no comparison word
+            ("what did the previous version return", ()),
+            ("gate behavior in 2025", ()),
+            (_TWIN_QUERY, ("compare 3.4.0 vs 3.4.1",)),  # explicit subquery-only intent
+            (_TWIN_QUERY, ("3.4.0 runtime", "v3.4.1 runtime")),
+        ):
+            with self.subTest(opts_out=q, subs=subs):
+                self.assertTrue(occ(q, subs))
+
+        atlas, by_src, _ = self._twin_atlas()
+        state = atlas.head().payload
+        receipts = engine_mod._parse_opened_receipts([by_src["pool/copy_00.py"]])
+        twin_uid = by_src["pool/copy_01.py"].unit_id
+        variant_uid = by_src["m/variant.py"].unit_id
+
+        def suppressed(query: str, subqueries=(), **kw) -> set[int]:
+            return atlas._ranking_eligibility(state, receipts, None, query=query, subqueries=subqueries, **kw)[1]
+
+        self.assertIn(twin_uid, suppressed(_TWIN_QUERY + " loop.previous"))
+        self.assertNotIn(variant_uid, suppressed(_TWIN_QUERY))
+        for kw in (
+            dict(query="compare 3.4.0 vs 3.4.1 " + _TWIN_QUERY),
+            dict(query="previous version " + _TWIN_QUERY),
+            dict(query=_TWIN_QUERY, subqueries=("compare 3.4.0 vs 3.4.1",)),
+            dict(query=_TWIN_QUERY, expand_exact_raw=False),
+        ):
+            with self.subTest(opt_out=kw):
+                self.assertEqual(suppressed(**kw), {by_src["pool/copy_00.py"].unit_id})
+        # Opt-out keeps within-turn exact-sha grouping: one representative of the 40 unread copies.
+        cmp = atlas.orient("compare " + _TWIN_QUERY, k=3, evidence_set=True, hybrid_bm25=True,
+                           fusion_mode="bounded_rrf", opened=[by_src["pool/copy_00.py"]])
+        self.assertEqual(sum(self._is_twin(p.source_id) for p in cmp.pointers), 1)
+        # Inferred (auto-split) facets never reach the intent check: only explicit subqueries do.
+        with mock.patch.object(Atlas, "_ranking_eligibility", autospec=True,
+                               side_effect=Atlas._ranking_eligibility) as spy:
+            atlas.orient(_TWIN_QUERY + "; previous version", k=3, evidence_set=True, hybrid_bm25=True,
+                         fusion_mode="bounded_rrf", opened=[by_src["pool/copy_00.py"]])
+            atlas.orient(_TWIN_QUERY, k=3, evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf",
+                         subqueries=["compare 3.4.0 vs 3.4.1"], opened=[by_src["pool/copy_00.py"]])
+        self.assertEqual(tuple(spy.call_args_list[0].kwargs["subqueries"]), ())
+        self.assertEqual(list(spy.call_args_list[1].kwargs["subqueries"]), ["compare 3.4.0 vs 3.4.1"])
+        # Delta-enriched effective_query (e.g. "0.05 0.10") MUST NOT disable twin suppression, AND an explicit
+        # caller subquery equal to effective_query MUST STILL preserve occurrence-sensitive opt-out on both routes!
+        delta_enr = _TWIN_QUERY + " 0.05 0.10"
+        with (mock.patch("atlas.engine.validate_delta_binding", return_value={
+                "corpus_snapshot_id": "s", "source_commit_before": "a", "source_commit_after": "b"}),
+              mock.patch("atlas.engine.validate_source_delta_record"),
+              mock.patch("atlas.engine.build_delta_impact_query", return_value=delta_enr)):
+            for kw in (
+                dict(evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf"),
+                dict(evidence_set=False, hybrid_bm25=True),
+            ):
+                with self.subTest(delta_route=kw):
+                    r_delta = atlas.orient(_TWIN_QUERY, k=3, opened=[by_src["pool/copy_00.py"]],
+                                           delta_record={"id": "d"}, delta_binding={"id": "b"}, **kw)
+                    self.assertFalse(any(self._is_twin(p.source_id) for p in r_delta.pointers))
+                    r_explicit = atlas.orient(_TWIN_QUERY, subqueries=[delta_enr], k=3,
+                                              opened=[by_src["pool/copy_00.py"]],
+                                              delta_record={"id": "d"}, delta_binding={"id": "b"}, **kw)
+                    self.assertTrue(any(self._is_twin(p.source_id) for p in r_explicit.pointers))
+        # Bounded RRF routing latency includes _ranking_eligibility preparation time.
+        real_elig = Atlas._ranking_eligibility
+
+        def slow_elig(self_a, *args, **kwargs):
+            time.sleep(0.03)
+            return real_elig(self_a, *args, **kwargs)
+
+        with mock.patch.object(Atlas, "_ranking_eligibility", slow_elig):
+            r_lat = atlas.orient(_TWIN_QUERY, k=3, evidence_set=True, hybrid_bm25=True,
+                                 fusion_mode="bounded_rrf", opened=[by_src["pool/copy_00.py"]])
+        self.assertGreaterEqual(r_lat.funnel.route_ms, 20.0)
+
+    def test_follow_identity_and_receipts_unchanged_twin_selector_rejected_real_receipts_ambiguous(self) -> None:
+        from atlas.core_read_session import CoreReadSession
+
+        atlas, by_src, raw = self._twin_atlas()
+        state = atlas.head().payload
+        a, b = by_src["pool/copy_00.py"], by_src["pool/copy_01.py"]
+        receipts = engine_mod._parse_opened_receipts([a])
+        base_mask, base_uids, base_follow = engine_mod._verify_opened_and_follow(state, receipts, 0)
+        mask, uids, follow, elig = atlas._ranking_eligibility(state, receipts, 0, query=_TWIN_QUERY)
+        self.assertEqual(follow, base_follow)
+        self.assertEqual(follow, (a.unit_id,))
+        self.assertEqual(base_uids, {a.unit_id})
+        self.assertEqual(uids, {by_src[f"pool/copy_{i:02d}.py"].unit_id for i in range(41)})
+        self.assertTrue(np.array_equal(elig, state._pos_safe_mask & ~mask))
+        self.assertIsNot(elig, state._pos_safe_mask)  # pin-owned arrays are never handed out mutated
+        # No receipt: the no-receipt fast path hands back the pin-owned mask untouched.
+        _, none_uids, none_follow, none_elig = atlas._ranking_eligibility(state, (), None, query=_TWIN_QUERY)
+        self.assertEqual((none_uids, none_follow), (set(), ()))
+        self.assertIs(none_elig, state._pos_safe_mask)
+
+        r1 = atlas.orient(_TWIN_QUERY, k=3, evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf")
+        sess = CoreReadSession(atlas, r1, lambda s, v, x, y: raw[s][x:y], calls=4, max_bytes=32768)
+        first_twin = next(p for p in r1.pointers if self._is_twin(p.source_id))
+        self.assertIsNotNone(sess.read(first_twin))
+        after = sess.orient(_TWIN_QUERY, follow_id=0, k=3, evidence_set=True, hybrid_bm25=True,
+                            fusion_mode="bounded_rrf")
+        self.assertEqual(len(sess.core_opened), 1)  # ranking never mints a receipt for a twin
+        self.assertEqual(sess.core_opened[0]["source_id"], first_twin.source_id)
+        self.assertFalse([p for p in after.pointers if self._is_twin(p.source_id)])
+
+        # An unread twin is never a follow selector, even though its bytes are identical.
+        for selector in (b, b.to_dict()):
+            with self.subTest(selector=type(selector).__name__), self.assertRaisesRegex(ValueError, "does not match"):
+                atlas.orient(_TWIN_QUERY, k=3, evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf",
+                             opened=[a], follow_id=selector)
+        # Two REAL identical receipts stay two occurrences: a digest selector is ambiguous.
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            atlas.orient(_TWIN_QUERY, k=3, evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf",
+                         opened=[a, b], follow_id=a.sha256)
+        two = engine_mod._parse_opened_receipts([a, b])
+        self.assertEqual(atlas._ranking_eligibility(state, two, 1, query=_TWIN_QUERY)[2], (b.unit_id,))
+
+    def test_raw_derived_collision_duplicate_pages_manifest_and_partial_source(self) -> None:
+        from atlas.snapshot import pointer_to_wire_dict
+        from atlas.tests.test_container_custody import _docx
+
+        para = "Same repeated paragraph text"
+        enc = HashingEncoder(dim=64)
+        snap = AtlasSnapshot.build_from_sources(
+            [("notes.txt", b"unrelated notes about llamas\n"), ("memo.docx", _docx("Alpha intro", para, para)),
+             ("raw_a.txt", para.encode()), ("raw_b.txt", para.encode())],
+            enc, include_containers=True,
+        )
+        atlas = Atlas(snap, enc)
+        state = atlas.head().payload
+        ptrs = [state.pointers[int(u)] for u in state.active_ids]
+        derived = sorted((p for p in ptrs if isinstance(p, engine_mod.DerivedPointer)
+                          and p.derived_span_sha256 == hashlib.sha256(para.encode()).hexdigest()),
+                         key=lambda p: p.unit_id)
+        raw_a, raw_b = (next(p for p in ptrs if p.source_id == s) for s in ("raw_a.txt", "raw_b.txt"))
+        self.assertEqual(len(derived), 2)
+        bm25 = atlas._bm25_for(state)
+        group = {int(bm25.sha_group[int(state.id_to_pos[p.unit_id])]) for p in (*derived, raw_a, raw_b)}
+        self.assertEqual(len(group), 1)  # non-vacuous: raw and derived digests collide in ONE group
+
+        def suppressed(opened) -> set[int]:
+            return atlas._ranking_eligibility(state, engine_mod._parse_opened_receipts(opened), None,
+                                              query=para)[1]
+
+        self.assertEqual(suppressed([raw_a]), {raw_a.unit_id, raw_b.unit_id})  # raw twin only
+        d_wire = pointer_to_wire_dict(derived[0])
+        self.assertEqual(suppressed([d_wire]), {derived[0].unit_id})  # derived: its verified unit only
+        res = atlas.orient(para, k=8, max_per_source=None, opened=[raw_a])
+        self.assertTrue({d.unit_id for d in derived} <= {p.unit_id for p in res.pointers})
+
+        # Manifest + partially opened source: version files share only their first chunk.
+        head = ("# shared header section\n" + "twin_anchor_token shared_gate_payload\n" * 11).encode()
+        old = head + ("# old tail section\n" + "old_tail_handler legacy_drain_queue\n" * 10).encode()
+        new = head + ("# new tail section\n" + "new_tail_handler modern_drain_queue\n" * 10).encode()
+        atlas2 = Atlas(AtlasSnapshot.build_from_sources(
+            [("v340/runtime.py", old), ("v341/runtime.py", new)], enc, max_bytes=450, tokenizer_version=3), enc)
+        st2 = atlas2.head().payload
+        chunks = {(p.source_id, p.byte_start): p for p in (st2.pointers[int(u)] for u in st2.active_ids)}
+        o0, o1 = chunks[("v340/runtime.py", 0)], chunks[("v340/runtime.py", len(head))]
+        n0, n1 = chunks[("v341/runtime.py", 0)], chunks[("v341/runtime.py", len(head))]
+        self.assertEqual(o0.sha256, n0.sha256)
+        self.assertNotEqual(o1.sha256, n1.sha256)
+        single = {**{k: getattr(o0, k) for k in ("source_id", "byte_start", "byte_end", "sha256", "epoch_id",
+                                                 "data_version")}, "chunk_sha256s": [o0.sha256]}
+        joint = {**single, "byte_end": o1.byte_end, "chunk_sha256s": [o0.sha256, o1.sha256],
+                 "sha256": hashlib.sha256(f"{o0.sha256}\0{o1.sha256}".encode("ascii")).hexdigest()}
+        for opened, want in (
+            ([o0], {o0.unit_id, n0.unit_id}),  # partially opened source: o1 / n1 stay eligible
+            ([single], {o0.unit_id, n0.unit_id}),
+            ([joint], {o0.unit_id, o1.unit_id, n0.unit_id}),  # expands from constituents, never the digest
+        ):
+            with self.subTest(opened=opened):
+                got = atlas2._ranking_eligibility(st2, engine_mod._parse_opened_receipts(opened), None,
+                                                  query=_TWIN_QUERY)[1]
+                self.assertEqual(got, want)
+
+    def test_withdrawal_stale_receipts_fresh_pin_survivor_and_include_opened(self) -> None:
+        from atlas.core_read_session import CoreReadSession
+
+        atlas, by_src, raw = self._twin_atlas()
+        kw = dict(k=3, evidence_set=True, hybrid_bm25=True, fusion_mode="bounded_rrf")
+        r1 = atlas.orient(_TWIN_QUERY, **kw)
+        opened = next(p for p in r1.pointers if self._is_twin(p.source_id))
+        sess = CoreReadSession(atlas, r1, lambda s, v, x, y: raw[s][x:y], calls=4, max_bytes=32768)
+        self.assertIsNotNone(sess.read(opened))
+        self.assertFalse([p for p in sess.orient(_TWIN_QUERY, **kw).pointers if self._is_twin(p.source_id)])
+        restored = sess.orient(_TWIN_QUERY, include_opened=True, **kw)  # fresh answer: ordinary eligibility
+        self.assertTrue([p for p in restored.pointers if self._is_twin(p.source_id)])
+
+        atlas.maintain(withdraw_sources=[opened.source_id])
+        with self.assertRaisesRegex(ValueError, "stale"):
+            atlas.orient(_TWIN_QUERY, opened=[opened], **kw)
+        st = atlas.head().payload
+        rebound = {"source_id": opened.source_id, "byte_start": opened.byte_start, "byte_end": opened.byte_end,
+                   "sha256": opened.sha256, "epoch_id": int(st.epoch_id), "data_version": int(st.data_version)}
+        with self.assertRaisesRegex(ValueError, "withdrawn"):
+            atlas.orient(_TWIN_QUERY, opened=[rebound], **kw)
+        fresh = atlas.orient(_TWIN_QUERY, **kw)  # a surviving twin is ordinary evidence on the fresh pin
+        survivors = [p for p in fresh.pointers if self._is_twin(p.source_id)]
+        self.assertTrue(survivors)
+        self.assertNotIn(opened.source_id, [p.source_id for p in survivors])
 
 
 class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):

@@ -2330,6 +2330,23 @@ def _revision_veto(query: str, subqueries: Sequence[str]) -> bool:
     )
 
 
+_MEMBER_PREVIOUS = re.compile(r"(?i)(?<=\.)previous\b")
+_DOTTED_VERSION = re.compile(r"(?i)\bv?\d+(?:\.\d+){1,3}\b")
+
+
+def _occurrence_sensitive(query: str, subqueries: Sequence[str]) -> bool:
+    """Cross-turn exact-content twin suppression opt-out, from the REQUESTED query and explicit
+    subqueries only (never inferred facets): the revision veto after stripping member-access
+    `.previous` (`loop.previous` is an identifier, not comparison intent), or >= 2 distinct dotted
+    version identifiers (leading `v` normalized away)."""
+    texts = [query, *subqueries]
+    stripped = [_MEMBER_PREVIOUS.sub("", t) for t in texts]
+    if _revision_veto(stripped[0], stripped[1:]):
+        return True
+    versions = {m.group(0).lower().lstrip("v") for t in texts for m in _DOTTED_VERSION.finditer(t)}
+    return len(versions) >= 2
+
+
 def _revision_date(source_id: str) -> tuple[int, int, int]:
     """Valid full ISO dates win over bare years; malformed ISO dates never become periods."""
     base = source_id.rsplit("/", 1)[-1]
@@ -4780,8 +4797,12 @@ class Atlas:
         exclude_units: set[int] | None = None,
         rank_score_sink: dict[int, np.ndarray] | None = None,
         precomputed_dense: np.ndarray | None = None,
+        eligible_mask: np.ndarray | None = None,
     ) -> OrientationResult:
-        """`precomputed_dense` (evidence-set only) is the caller's exact `state.z_matrix @
+        """`eligible_mask` (optional) is the caller's shared `_ranking_eligibility` mask; it must already
+        exclude `exclude_units` and replaces the per-unit dense masking.
+
+        `precomputed_dense` (evidence-set only) is the caller's exact `state.z_matrix @
         state.center_vector(q_raw)` column for THIS pin; it is copied before any seed masking.
 
         `sha_group` (per active position, evidence-set only) collapses exact-sha256 copies BEFORE the
@@ -4828,8 +4849,8 @@ class Atlas:
         dense_scores = (
             state.score_dense(q_cent) if precomputed_dense is None else np.array(precomputed_dense, copy=True)
         )
-        dense_scores[~state._pos_safe_mask] = -np.inf
-        for uid in excluded:
+        dense_scores[~(state._pos_safe_mask if eligible_mask is None else eligible_mask)] = -np.inf
+        for uid in excluded if eligible_mask is None else ():
             pos = int(id_to_pos[uid])
             if pos >= 0:
                 dense_scores[pos] = -np.inf
@@ -5503,6 +5524,95 @@ class Atlas:
             self._bm25_lru, self._bm25_inflight, "_bm25_cache", state, _BinaryBM25
         )
 
+    def _ranking_eligibility(
+        self,
+        state: _EnginePinState,
+        receipts: tuple[_AnyReceipt, ...],
+        follow_id: Any,
+        *,
+        query: str,
+        subqueries: Sequence[str] = (),
+        expand_exact_raw: bool = True,
+    ) -> tuple[np.ndarray, set[int], tuple[int, ...], np.ndarray]:
+        """The ONE owner of verified-open ranking eligibility: `(suppressed_mask, suppressed_uids,
+        follow_uids, eligible_mask)`.
+
+        Receipts are verified fail-closed and `follow_id` resolved by `_verify_opened_and_follow`
+        (unchanged). Unless the request is occurrence-sensitive (`_occurrence_sensitive`) or
+        `expand_exact_raw` is False, every exact-sha256 group of a verified RAW suppressed position
+        also suppresses its other safe, active RAW occurrences: content already read is never
+        re-ranked under another path. RANKING ONLY: `follow_uids` stays the verified occurrence and
+        no receipt, witness or follow seed is created for an unread twin. Derived units neither seed
+        nor receive expansion (identical pages and raw/derived digest collisions stay independent).
+        `eligible_mask` is `state._pos_safe_mask` itself (never mutated) when nothing is suppressed."""
+        suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(state, receipts, follow_id)
+        if not suppressed_uids:
+            return suppressed_mask, suppressed_uids, follow_uids, state._pos_safe_mask
+        safe = state._pos_safe_mask
+        if expand_exact_raw and not _occurrence_sensitive(query, subqueries):
+            bm25 = self._bm25_for(state)
+            active_ids, pointers = state.active_ids, state.pointers
+
+            def raw(pos: int) -> bool:
+                return not isinstance(pointers[int(active_ids[pos])], DerivedPointer)
+
+            seeds = np.flatnonzero(suppressed_mask & safe)
+            seeds = seeds[bm25.sha_size[bm25.sha_group[seeds]] > 1]  # singleton groups have no twin
+            groups = sorted({int(bm25.sha_group[p]) for p in seeds.tolist() if raw(p)})
+            twins = [
+                m for g in groups for m in bm25.sha_members(g).tolist()
+                if safe[m] and not suppressed_mask[m] and raw(m)
+            ]
+            if twins:
+                twin_pos = np.asarray(twins, dtype=np.int64)
+                suppressed_mask[twin_pos] = True  # a fresh per-call array, never pin-owned
+                suppressed_uids.update(int(u) for u in active_ids[twin_pos])
+        return suppressed_mask, suppressed_uids, follow_uids, safe & ~suppressed_mask
+
+    def _non_evidence_route(
+        self,
+        state: _EnginePinState,
+        base_fn: Callable[[_EnginePinState, set[int] | None, np.ndarray], OrientationResult],
+        *,
+        query: str,
+        q_raw: np.ndarray | None,
+        opened_receipts: tuple[_AnyReceipt, ...],
+        follow_id: Any,
+        fuse: bool,
+        k: int,
+        hybrid_bm25: bool,
+        folder_diversity: bool,
+        max_per_source: int | None,
+        rank_score_sink: dict[int, np.ndarray],
+        dense_blind: bool,
+        intent_query: str | None = None,
+        intent_subqueries: Sequence[str] = (),
+    ) -> OrientationResult:
+        """Shared preparation + fusion/follow epilogue of the Deep, signature and ordinary non-evidence
+        routes: ONE `_ranking_eligibility` per pin feeds the route's base ranking (`base_fn(state,
+        exclude_units, eligible_mask)`), the hybrid fusion and the follow expansion."""
+        if opened_receipts or follow_id is not None:
+            suppressed_mask, suppressed_uids, follow_uids, eligible_mask = self._ranking_eligibility(
+                state, opened_receipts, follow_id,
+                query=query if intent_query is None else intent_query,
+                subqueries=intent_subqueries,
+            )
+        else:
+            suppressed_mask, suppressed_uids, follow_uids, eligible_mask = None, set(), (), state._pos_safe_mask
+        result = base_fn(state, suppressed_uids or None, eligible_mask)
+        if fuse:
+            result = self._fuse_hybrid(
+                query, state, result, k=k, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
+                max_per_source=max_per_source, rank_score_sink=rank_score_sink, eligible_mask=eligible_mask,
+            )
+        if follow_uids and suppressed_mask is not None:
+            result = self._merge_follow_expansion(
+                result, state, self._bm25_for(state), follow_uids, suppressed_mask, k=k,
+                max_per_source=max_per_source, query=query, q_raw=None if dense_blind else q_raw,
+                allow_dense=not dense_blind, allow_graph=not dense_blind,
+            )
+        return result
+
     def _paths_for(self, state: _EnginePinState) -> _PathIndex:
         """Path-prefix index cached strictly by immutable publication pin object identity."""
         return self._get_or_build_pin_index(
@@ -5547,29 +5657,25 @@ class Atlas:
         folder_diversity: bool,
         max_per_source: int | None,
         rank_score_sink: dict[int, np.ndarray] | None = None,
-        exclude_units: set[int] | None = None,
+        eligible_mask: np.ndarray | None = None,
     ) -> OrientationResult:
-        """RRF-fuse the dense/orient list with snapshot BM25, then reserve bounded folder slots."""
+        """RRF-fuse the dense/orient list with snapshot BM25, then reserve bounded folder slots.
+
+        `eligible_mask` is the shared `_ranking_eligibility` mask (default: every safe position); both
+        lists honor it BEFORE the BM25 pool is truncated."""
         _ensure_cartography(state)
         t0 = time.perf_counter()
         pool = max(k * 4, 40)
         tv = int(state.tokenizer_version)
-        excluded = frozenset(exclude_units or ())
-        fuse_safe = state._pos_safe_mask
-        if excluded:
-            fuse_safe = state._pos_safe_mask.copy()
-            for uid in excluded:
-                if 0 <= uid < len(state.id_to_pos):
-                    pos_e = int(state.id_to_pos[uid])
-                    if pos_e >= 0:
-                        fuse_safe[pos_e] = False
+        fuse_safe = state._pos_safe_mask if eligible_mask is None else eligible_mask
         lists: list[list[int]] = [
-            [p.unit_id for p in base.pointers if p.unit_id not in excluded and not _is_public_secret_path(p.source_id, tv)]
+            [p.unit_id for p in base.pointers
+             if fuse_safe[int(state.id_to_pos[p.unit_id])] and not _is_public_secret_path(p.source_id, tv)]
         ]
         if hybrid_bm25:
             lists.append([
                 u for u in self._bm25_for(state).top(query, pool, safe_mask=fuse_safe)
-                if u not in excluded and not _is_public_secret_path(state.pointers[u].source_id, tv)
+                if not _is_public_secret_path(state.pointers[u].source_id, tv)
             ])
         fused: dict[int, float] = {}
         for ranked in lists:
@@ -5891,21 +5997,20 @@ class Atlas:
         max_per_source: int | None,
         facets: Sequence[str] | None = None,
         inferred_facets: Sequence[str] = (),
-        opened_receipts: tuple[_OpenedReceipt, ...] = (),
-        follow_id: Any = None,
+        eligibility: tuple[np.ndarray, set[int], tuple[int, ...], np.ndarray],
+        t0: float | None = None,
     ) -> OrientationResult:
         """Pure bounded RRF (`A5_plain`, `c=8`, `coord_weight=0.0`, ordinary RSJ body/path IDF).
 
         Explicitly disables Cad21, rare/dense slot reserves, and all slot withholding (`main_cap = k`).
+        `eligibility` is `_evidence_once`'s shared `_ranking_eligibility` tuple, applied before SHA
+        representatives and rank truncation.
         """
-        t0 = time.perf_counter()
+        t0 = time.perf_counter() if t0 is None else t0
         bm25 = self._bm25_for(state)
         _ensure_cartography(state)
         bm25._ensure_path_index(state)
-        suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
-            state, opened_receipts, follow_id,
-        )
-        eligible_safe_mask = state._pos_safe_mask if not suppressed_uids else (state._pos_safe_mask & ~suppressed_mask)
+        suppressed_mask, _suppressed_uids, follow_uids, eligible_safe_mask = eligibility
         safe = np.flatnonzero(eligible_safe_mask)
         groups = bm25.sha_group[safe]
         texts = (
@@ -6151,6 +6256,8 @@ class Atlas:
         dense_weight: float | None = None,
         opened_receipts: tuple[_OpenedReceipt, ...] = (),
         follow_id: Any = None,
+        intent_query: str | None = None,
+        intent_subqueries: Sequence[str] | None = None,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -6197,11 +6304,6 @@ class Atlas:
             )
             if csr_tail:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
-            return self._bounded_rrf_once(
-                query, subqueries, vecs, state, k=k, folder_diversity=folder_diversity,
-                max_per_source=max_per_source, facets=facets, inferred_facets=inferred_facets,
-                opened_receipts=opened_receipts, follow_id=follow_id,
-            )
         tail_lift = fusion_mode == "tail_lift"
         lam = 0.0 if lexical_only else (1.0 if dense_weight is None else float(dense_weight))
         if not tail_lift and lam != 1.0 and not lexical_only:
@@ -6214,13 +6316,22 @@ class Atlas:
         if not dense_on and csr_tail:
             raise ValueError("csr_tail is not supported in lexical_only mode")
         t0 = time.perf_counter()
+        # ONE shared verified-open eligibility for every evidence route (original caller query & explicit subqueries).
+        eligibility = self._ranking_eligibility(
+            state, opened_receipts, follow_id,
+            query=query if intent_query is None else intent_query,
+            subqueries=subqueries if intent_subqueries is None else intent_subqueries,
+        )
+        if fusion_mode == "bounded_rrf":
+            return self._bounded_rrf_once(
+                query, subqueries, vecs, state, k=k, folder_diversity=folder_diversity,
+                max_per_source=max_per_source, facets=facets, inferred_facets=inferred_facets,
+                eligibility=eligibility, t0=t0,
+            )
+        suppressed_mask, suppressed_uids, follow_uids, eligible_mask = eligibility
         pool = max(k * 4, 40)
         bm25 = self._bm25_for(state)
         _ensure_cartography(state)
-        suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
-            state, opened_receipts, follow_id,
-        )
-        eligible_mask = state._pos_safe_mask if not suppressed_uids else (state._pos_safe_mask & ~suppressed_mask)
         texts = list(facets) if facets else [query, *subqueries, *inferred_facets]
         requested_count = len(texts) - len(inferred_facets)
         occ_fused_total = np.zeros(state.n_active, dtype=np.float64)
@@ -6364,7 +6475,7 @@ class Atlas:
                 bases = [
                     self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source,
                                       sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos,
-                                      exclude_units=suppressed_uids or None,
+                                      exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
                                       precomputed_dense=dense_scores(vecs[i]), **orient_kw)
                     for i, t in enumerate(texts[:requested_count])
                 ]
@@ -6415,7 +6526,7 @@ class Atlas:
             bases = [
                 self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source,
                                   sha_group=bm25.sha_group, sha_canonical_pos=sha_canonical_pos,
-                                  exclude_units=suppressed_uids or None,
+                                  exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
                                   precomputed_dense=dense_scores(vecs[i]), **orient_kw)
                 for i, t in enumerate(texts)
             ]
@@ -8083,7 +8194,8 @@ class Atlas:
             if arm4_isolated:
                 raise ValueError("arm4_isolated=True requires delta_record")
             effective_query = query
-        explicit_subs = any(str(sq).strip() for sq in subqueries or ())  # before normalization vs `effective_query`
+        intent_subs = tuple(dict.fromkeys(sq for raw in (subqueries or ()) if (sq := str(raw).strip())))[:6]
+        explicit_subs = bool(intent_subs)  # before normalization vs `effective_query`
         subs: list[str] = []
         for sq in subqueries or ():
             sq = str(sq).strip()
@@ -8204,6 +8316,8 @@ class Atlas:
                 dense_weight=dense_weight,
                 opened_receipts=opened_receipts,
                 follow_id=follow_id,
+                intent_query=query,
+                intent_subqueries=intent_subs,
             )
         elif deep:
             store = self._tier1_store()
@@ -8212,17 +8326,11 @@ class Atlas:
             if store.fingerprint != self.kv_reader.fingerprint:
                 raise ModelFingerprintMismatch("kv_reader fingerprint does not match the attached Tier-1 store")
 
-            def _deep_orient(pin: Pin[_EnginePinState]) -> OrientationResult:
-                if opened_receipts or follow_id is not None:
-                    suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
-                        pin.payload, opened_receipts, follow_id,
-                    )
-                else:
-                    suppressed_mask, suppressed_uids, follow_uids = None, None, ()
-                base_res = self._orient_deep_once(
+            def _deep_base(st: _EnginePinState, excl: set[int] | None, _elig: np.ndarray) -> OrientationResult:
+                return self._orient_deep_once(
                     effective_query,
                     q_raw,
-                    pin.payload,
+                    st,
                     k=k_eff,
                     n_seeds=n_seeds,
                     alpha=alpha,
@@ -8237,37 +8345,16 @@ class Atlas:
                     checkpoint_fn=checkpoint_fn,
                     max_per_source=max_per_source,
                     center_multivec=center_multivec,
-                    exclude_units=suppressed_uids or None,
+                    exclude_units=excl,
                 )
-                if fuse:
-                    base_res = self._fuse_hybrid(
-                        effective_query, pin.payload, base_res, k=k, hybrid_bm25=hybrid_bm25,
-                        folder_diversity=folder_diversity, max_per_source=max_per_source,
-                        rank_score_sink=rank_score_sinks,
-                        exclude_units=suppressed_uids or None,
-                    )
-                if follow_uids and suppressed_mask is not None:
-                    base_res = self._merge_follow_expansion(
-                        base_res, pin.payload, self._bm25_for(pin.payload),
-                        follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
-                        query=effective_query, q_raw=None if dense_blind else q_raw,
-                        allow_dense=not dense_blind, allow_graph=not dense_blind,
-                    )
-                return base_res
 
-            callback = _deep_orient
+            base_fn = _deep_base
         elif sig_2hop:
-            def _sig_2hop_orient(pin: Pin[_EnginePinState]) -> OrientationResult:
-                if opened_receipts or follow_id is not None:
-                    suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
-                        pin.payload, opened_receipts, follow_id,
-                    )
-                else:
-                    suppressed_mask, suppressed_uids, follow_uids = None, None, ()
-                base_res = self._orient_sig_2hop_once(
+            def _sig_2hop_base(st: _EnginePinState, excl: set[int] | None, _elig: np.ndarray) -> OrientationResult:
+                return self._orient_sig_2hop_once(
                     effective_query,
                     q_raw,
-                    pin.payload,
+                    st,
                     k=k_eff,
                     n_seeds=n_seeds,
                     alpha=alpha,
@@ -8280,37 +8367,16 @@ class Atlas:
                     sig_terms=sig_terms,
                     max_per_source=max_per_source,
                     center_multivec=center_multivec,
-                    exclude_units=suppressed_uids or None,
+                    exclude_units=excl,
                 )
-                if fuse:
-                    base_res = self._fuse_hybrid(
-                        effective_query, pin.payload, base_res, k=k, hybrid_bm25=hybrid_bm25,
-                        folder_diversity=folder_diversity, max_per_source=max_per_source,
-                        rank_score_sink=rank_score_sinks,
-                        exclude_units=suppressed_uids or None,
-                    )
-                if follow_uids and suppressed_mask is not None:
-                    base_res = self._merge_follow_expansion(
-                        base_res, pin.payload, self._bm25_for(pin.payload),
-                        follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
-                        query=effective_query, q_raw=None if dense_blind else q_raw,
-                        allow_dense=not dense_blind, allow_graph=not dense_blind,
-                    )
-                return base_res
 
-            callback = _sig_2hop_orient
+            base_fn = _sig_2hop_base
         else:
-            def _non_evidence_orient(pin: Pin[_EnginePinState]) -> OrientationResult:
-                if opened_receipts or follow_id is not None:
-                    suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(
-                        pin.payload, opened_receipts, follow_id,
-                    )
-                else:
-                    suppressed_mask, suppressed_uids, follow_uids = None, None, ()
-                base_res = self._orient_once(
+            def _plain_base(st: _EnginePinState, excl: set[int] | None, elig: np.ndarray) -> OrientationResult:
+                return self._orient_once(
                     effective_query,
                     q_raw,
-                    pin.payload,
+                    st,
                     k=k_eff,
                     n_seeds=n_seeds,
                     steps=steps,
@@ -8322,26 +8388,19 @@ class Atlas:
                     drop_warn_threshold=drop_warn_threshold,
                     max_per_source=max_per_source,
                     center_multivec=center_multivec,
-                    exclude_units=suppressed_uids or None,
+                    exclude_units=excl,
                     rank_score_sink=rank_score_sinks,
+                    eligible_mask=elig,
                 )
-                if fuse:
-                    base_res = self._fuse_hybrid(
-                        effective_query, pin.payload, base_res, k=k, hybrid_bm25=hybrid_bm25,
-                        folder_diversity=folder_diversity, max_per_source=max_per_source,
-                        rank_score_sink=rank_score_sinks,
-                        exclude_units=suppressed_uids or None,
-                    )
-                if follow_uids and suppressed_mask is not None:
-                    base_res = self._merge_follow_expansion(
-                        base_res, pin.payload, self._bm25_for(pin.payload),
-                        follow_uids, suppressed_mask, k=k, max_per_source=max_per_source,
-                        query=effective_query, q_raw=None if dense_blind else q_raw,
-                        allow_dense=not dense_blind, allow_graph=not dense_blind,
-                    )
-                return base_res
 
-            callback = _non_evidence_orient
+            base_fn = _plain_base
+        if not evidence:
+            callback = lambda pin: self._non_evidence_route(  # noqa: E731
+                pin.payload, base_fn, query=effective_query, q_raw=q_raw, opened_receipts=opened_receipts,
+                follow_id=follow_id, fuse=fuse, k=k, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
+                max_per_source=max_per_source, rank_score_sink=rank_score_sinks, dense_blind=dense_blind,
+                intent_query=query, intent_subqueries=intent_subs,
+            )
         if verified_binding is not None:
             inner_bound = callback
 
