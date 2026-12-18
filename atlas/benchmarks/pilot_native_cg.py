@@ -414,8 +414,7 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
     import torch
 
     from atlas.benchmarks.native_kv_corpus_pilot import _burst
-    from atlas.benchmarks.train_gist_memory import _gpu_job_lock
-    from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+    from atlas.gpu_guard import GPU_LOCK, GpuThermalGuard, _exclusive_gpu_lock, resolve_nvidia_smi_index
     from atlas.kv_reader import NativeKvReader
 
     snap = SNAPSHOTS[model]
@@ -468,7 +467,7 @@ def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: flo
     report: dict[str, Any] = {"model": model, "device": device, "mask_c": bool(mask_c), "checkpoint": snap.name,
                               "seed": SEED, "n_worlds": n_worlds, "config": cfg, "max_total_tokens": max_total_tokens,
                               "writer_prompt": WRITER_PROMPT, "gen": GEN}
-    lock_ctx = _gpu_job_lock(torch.device(device)) if use_cuda else contextlib.nullcontext()
+    lock_ctx = _exclusive_gpu_lock(GPU_LOCK) if use_cuda else contextlib.nullcontext()
     pace_cb = pace if use_cuda else None
     with lock_ctx:  # held through full VRAM teardown
         try:

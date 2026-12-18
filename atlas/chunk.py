@@ -1652,7 +1652,9 @@ class DirectoryScan:
     (bytes actually read); excluded: policy-excluded files (oversized / binary) that must be
     retired if previously active; errors: transient (source_id, message) read failures;
     unchanged: files whose streamed SHA-256 equals the caller's `skip_unchanged_sha256` digest
-    (still present and authorized, but no bytes held).
+    (still present and authorized, but no bytes held); excluded_records: canonical absolute path ->
+    (`"binary"` | `"oversized"`, lowercased extension) of every excluded file, so callers merging
+    overlapping scans count each file once (in memory only: never serialized).
     """
 
     sources: list[tuple[str, bytes]]
@@ -1660,6 +1662,7 @@ class DirectoryScan:
     excluded: list[str]
     errors: list[tuple[str, str]]
     unchanged: list[str] = field(default_factory=list)
+    excluded_records: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 def scan_directory_sources(
@@ -1711,7 +1714,8 @@ def scan_directory_sources(
     counts and `excluded_by_ext` (lowercased extension -> count over every excluded file, `""` for
     none), plus `excluded_containers` (only when non-empty: canonical absolute path -> source_id of
     every excluded `.pdf` / `.docx`, so callers can dedupe overlapping scans and drop withheld paths);
-    it never changes what is scanned or excluded.
+    it never changes what is scanned or excluded. Its counters are per scan: callers merging scans
+    dedupe them by `DirectoryScan.excluded_records`.
     """
     root_p = Path(root).resolve()
     if not root_p.exists():
@@ -1747,6 +1751,7 @@ def scan_directory_sources(
     n_oversized = n_binary = 0
     by_ext: dict[str, int] = {}
     excluded_containers: dict[str, str] = {}
+    excluded_records: dict[str, tuple[str, str]] = {}
 
     def outside_or_link(cand: Path) -> bool:
         """Symlink, Windows junction, or anything resolving outside the root (fail closed).
@@ -1821,8 +1826,10 @@ def scan_directory_sources(
                     n_oversized += 1
                 ext = fp.suffix.lower()
                 by_ext[ext] = by_ext.get(ext, 0) + 1
-                if container_kind(fp) is not None:  # root is resolved and links are never followed
-                    excluded_containers[_canonical_compare_str(fp)] = rel
+                canon = _canonical_compare_str(fp)  # root is resolved and links are never followed
+                excluded_records[canon] = ("binary" if raw is _BINARY else "oversized", ext)
+                if container_kind(fp) is not None:
+                    excluded_containers[canon] = rel
             elif not raw:
                 empty.append(rel)
             else:
@@ -1831,12 +1838,16 @@ def scan_directory_sources(
     sources.sort(key=lambda item: Path(item[0]))
     if scan_stats is not None:
         scan_stats.update(oversized=n_oversized, binary=n_binary, excluded_by_ext=dict(sorted(by_ext.items())))
+        # A reused accumulator never keeps a prior merge's dedup map (`atlas.__main__.merge_scan_stats`):
+        # the counters above are this scan's alone, so stale records must not resurrect old exclusions.
+        scan_stats.pop("_excluded_records", None)
         if excluded_containers:
             scan_stats["excluded_containers"] = dict(sorted(excluded_containers.items()))
         else:  # a reused dict never keeps a prior scan's exclusions
             scan_stats.pop("excluded_containers", None)
     return DirectoryScan(
         sources, sorted(empty, key=Path), sorted(excluded, key=Path), errors, sorted(unchanged, key=Path),
+        dict(sorted(excluded_records.items())),
     )
 
 

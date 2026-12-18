@@ -348,14 +348,42 @@ def resolve_container_policy(
     return bool(fresh_default), "default"
 
 
-def merge_scan_stats(into: dict[str, Any], part: Mapping[str, Any]) -> None:
-    """Sum one scan's diagnostics (`scan_directory_sources(scan_stats=...)`) into `into`."""
-    for key in ("oversized", "binary"):
-        into[key] = int(into.get(key, 0)) + int(part.get(key, 0))
-    by_ext = dict(into.get("excluded_by_ext") or {})
-    for ext, n in (part.get("excluded_by_ext") or {}).items():
-        by_ext[ext] = int(by_ext.get(ext, 0)) + int(n)
-    into["excluded_by_ext"] = dict(sorted(by_ext.items()))
+_EXCLUDED_RECORDS = "_excluded_records"  # accumulator-only dedup map (absolute paths): never serialized
+
+
+def merge_scan_stats(
+    into: dict[str, Any], part: Mapping[str, Any], excluded_records: Mapping[str, tuple[str, str]] | None = None,
+) -> None:
+    """Merge one scan's diagnostics (`scan_directory_sources(scan_stats=...)` plus that scan's
+    `DirectoryScan.excluded_records`) into the accumulator `into`.
+
+    Record mode (`excluded_records is not None`, or `into` / `part` already carries the
+    `_excluded_records` map): `oversized`, `binary` and `excluded_by_ext` are rebuilt from the union
+    of per-path records keyed by canonical path, so overlapping scans (`--sync DIR --add DIR`,
+    nested `--add`) count each excluded file once. Counters are never summed in this mode: once
+    records are active, record-derived counts replace any counter-only totals in `into` (those
+    cannot be told apart from a scan's own counters, so keeping them would double count).
+
+    Legacy counter-only mode (no records anywhere): the part's counters are added to `into`."""
+    if excluded_records is not None or _EXCLUDED_RECORDS in into or _EXCLUDED_RECORDS in part:
+        records = dict(into.get(_EXCLUDED_RECORDS) or {})
+        for key, rec in (*(part.get(_EXCLUDED_RECORDS) or {}).items(), *(excluded_records or {}).items()):
+            records.setdefault(key, rec)
+        counts = {"oversized": 0, "binary": 0}
+        by_ext: dict[str, int] = {}
+        for kind, ext in records.values():
+            counts[kind] += 1
+            by_ext[ext] = by_ext.get(ext, 0) + 1
+        if records:
+            into[_EXCLUDED_RECORDS] = dict(sorted(records.items()))
+        else:
+            into.pop(_EXCLUDED_RECORDS, None)
+    else:
+        counts = {k: int(into.get(k) or 0) + int(part.get(k) or 0) for k in ("oversized", "binary")}
+        by_ext = {ext: int(n or 0) for ext, n in (into.get("excluded_by_ext") or {}).items()}
+        for ext, n in (part.get("excluded_by_ext") or {}).items():
+            by_ext[ext] = by_ext.get(ext, 0) + int(n or 0)
+    into.update(counts, excluded_by_ext=dict(sorted(by_ext.items())))
     # Keyed by canonical path: overlapping scans (`--sync DIR --add DIR`) count each file once. A
     # nested scan (`--sync corpus --add corpus/<secret dir>`) sees one file under two source_ids;
     # a withheld spelling always wins, independent of merge order, so it is never counted.
@@ -578,7 +606,7 @@ def _read_add_targets(
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"maintain --add: {exc}") from exc
             if scan_stats is not None:
-                merge_scan_stats(scan_stats, dstats)
+                merge_scan_stats(scan_stats, dstats, dscan.excluded_records)
             added.extend(dscan.sources)
             added_empty.extend(dscan.empty)
         elif rp.is_file():
@@ -1074,13 +1102,15 @@ def main(argv: list[str] | None = None) -> int:
             if sync_p is not None:
                 skip_sha = (None if (args.deep or args.kv_model is not None)
                             else _census_skip_sha256(pre_meta, include_containers=policy))
+                sync_stats: dict[str, Any] = {}
                 try:  # a missing / mistyped / redirected --sync root or custody violation retires nothing
                     scan = scan_directory_sources(
                         str(sync_p), exclude_paths=excl, expected_root=sync_p, skip_unchanged_sha256=skip_sha,
-                        include_containers=policy, scan_stats=scan_stats,
+                        include_containers=policy, scan_stats=sync_stats,
                     )
                 except (OSError, ValueError) as exc:
                     raise SystemExit(f"maintain --sync: {exc}") from exc
+                merge_scan_stats(scan_stats, sync_stats, scan.excluded_records)  # one dedup path with --add
             # Read inside the attempt (after the scan, before the pin check): a retry never
             # submits bytes read under a superseded generation.
             added, added_empty = _read_add_targets(args.add, base, protected, excl, include_containers=policy,

@@ -12,18 +12,21 @@ The fundamental technical tension is **preserving useful computation across chan
 
 ## 2. Three kinds of state
 
-We structure persistent working state $W_t$ cleanly into three distinct layers rather than one monolithic cache:
+Persistent working state $W_t$ has one definition throughout this document: three distinct layers rather than one monolithic cache.
 
-$$W_t = \big(D_t,\; \{Z_i\}_{i \in \mathcal{A}_t},\; \{H_i^k\}_{i \in \mathcal{H}_t},\; \theta_t\big)$$
+$$W_t = \big(D_t,\; Z_t,\; R_t\big), \qquad Z_t = \{Z_i\}_{i \in \mathcal{A}_t}$$
 
-1. **Persistent, source-addressed observations ($D_t$ + $\{Z_i\}_{i \in \mathcal{A}_t}$):**
-   - $D_t$: immutable generation manifests `(epoch_id, data_version)`, raw/derived tagged pointers, and withdrawal/revocation ledgers.
-   - $Z_i$: compact, independently maintained latent state for every active observation in the corpus (currently shipped as centered dense vectors, fine compressed multivectors, and sparse lexical signatures).
-2. **Selectively retained rich state ($\{H_i^k\}_{i \in \mathcal{H}_t}$, $\mathcal{H}_t \subseteq \mathcal{A}_t$, research):**
+1. **Custody ($D_t$, shipped):** immutable generation manifests `(epoch_id, data_version)`, raw/derived tagged pointers, and withdrawal/revocation ledgers.
+2. **Per-source latent state ($Z_t$, shipped):** compact, independently maintained latent state $Z_i$ for every active observation in the corpus (currently shipped as centered dense vectors, fine compressed multivectors, and sparse lexical signatures).
+3. **Sparse predictive state ($R_t$, Phase 2 research, §5):** verified observations and their conditional consequences.
+
+**Optional, later extensions (not part of $W_t$):**
+
+- **Selectively retained rich state ($\{H_i^k\}_{i \in \mathcal{H}_t}$, $\mathcal{H}_t \subseteq \mathcal{A}_t$, research):**
    - Higher-cost per-source intermediate representations retained *only* for observations whose measured reuse earns their storage, write, and invalidation cost — never materialized universally for every chunk.
    - Temporary cross-source interactions are reconstructed dynamically at query time from *current* operands (never persisted as stale cross-source KV).
    - Absent rich state must never cause an implicit raw file read inside `orient()`; the harness remains the sole owner of raw opens.
-3. **Reusable learned operations ($\theta_t$, including Weight-Space Programming):**
+- **Reusable learned operations ($\theta_t$, including Weight-Space Programming):**
    - Shared reader, addressing, and cross-observation reconstruction operators adapted via analytical closed-form / WSP solves or targeted edits — strictly gated against unedited, shuffled, random, and family-disjoint controls (including memory-off parity).
 
 ## 3. Implemented vs. proposed components
@@ -34,7 +37,9 @@ $$W_t = \big(D_t,\; \{Z_i\}_{i \in \mathcal{A}_t},\; \{H_i^k\}_{i \in \mathcal{H
 | Parser-free chunking, centered dense + BM25F + `bounded_rrf`, exact-content twin suppression, content-addressed unit reuse | **Shipped** | `atlas/engine.py`, `atlas/snapshot.py` |
 | ONNX singleton CPU path, lean MCP, `opened` receipts & `follow_id`, container extraction, canonical GPU guard | **Shipped** | `atlas/cli.py`, `atlas/mcp_orient.py`, `atlas/extract.py`, `atlas/gpu_guard.py` |
 | Packed pre-RoPE / checkpoint KV primitives & content-addressed `KvBankStore` | **Experimental (frozen; R26 sweep suspended)** | `atlas/kv_reader.py` |
-| Reader qualification (`gemma-4-E4B-it`), compositional reuse (`6 -> 16` worlds) & incremental L0 statistics | **Active research (R30–R32+)** | §4–§5 below |
+| Phase 1 banked baseline: CPU-only Tier-0 distinct-source pointer plan | **Banked (measured wins; see §5)** | `atlas/engine.py`, `atlas/cli.py` |
+| Phase 2 self-maintaining predictive world state $W_t = (D_t, Z_t, R_t)$ | **Active research direction (proposed)** | §5 below |
+| Reader qualification (compact local reader), compositional reuse (`6 -> 16` worlds) & incremental L0 statistics | **Parked (R30–R32 sequence; falsifications kept in §6 and [LESSONS.md](LESSONS.md))** | §4, §6 below |
 | Multimodal cross-modal alignment & region/time pointers | **Deferred until text/code gates pass** | [GOAL.md](GOAL.md) |
 
 Production note: eligible disk-backed snapshots use mapped views (`atlas/engine.py`, `atlas/snapshot.py`) rather than unconditional full per-generation copies, and all shipped CLI/Python interfaces follow `atlas/engine.py`, `atlas/cli.py`, and `atlas/__main__.py` (no separate `mode="fast"|"deep"` or `maintain(ops)` DSL).
@@ -62,19 +67,40 @@ $$p < \frac{u k}{36}$$
 
 At $k = 18, u = 1$, a 50% shared exact prefix already matches the idealized source-layer savings (before charging write cost $W$, transfer, maintenance $M$, or kernel differences). Checkpoints therefore only have an economic lane on workloads with frequent early edits or changing source combinations over mostly unchanged observations — and only when warm read latency $T_k < T_0$ amortizes $W + M$ within realistic reuse counts $R_{\min} = \lceil (W + M) / (T_0 - T_k) \rceil$.
 
-## 5. Active decision sequence (R30+ — R26 delayed-checkpoint sweep suspended)
+## 5. Active priorities
 
-We keep the R26 delayed-checkpoint sweep suspended and freeze all new production reader backends until candidate mechanisms clear one lean five-gate sequence in order:
+**Phase 1 — banked baseline (frozen).** In the measured Phase 1 evaluation configuration, the Tier-0 path ran on CPU only, used bounded fusion and returned pointers to distinct sources. The shipped CLI does not yet default to that configuration: `python -m atlas.cli orient` uses a soft per-source cap (`--max-per-source 2`, exceeded to fill `k`) until the distinct-source preset is promoted. Savings depended on the workload:
+
+- **518-document PDF/DOCX library.** Total tokens fell 30.8–38.0% across two coding-agent harnesses, and most of that reduction was cached input.
+- **`ripgrep`, an unfamiliar multi-crate Rust repository.** Tokens also fell, with accuracy tied or slightly higher.
+- **Arm E (rejected).** This variant pre-baked verified excerpts into the first turn. Agents stopped early and answer completeness dropped, so plans stay pointer-only and the harness opens raw spans itself.
+- **Flat-chunk ceiling.** On `pytest`, reference documentation and the changelog made up 24.5% of the flat index and crowded out implementation code. On the small, familiar `httpx`, the Atlas gave no gain.
+
+**Phase 2 — active direction: a self-maintaining predictive world state.** The state is the $W_t = (D_t, Z_t, R_t)$ of §2:
+
+- $D_t$ is the custody layer.
+- $Z_t$ is the per-source latent state.
+- $R_t$ is new: a sparse predictive state over verified observations and their conditional consequences.
+
+Selective rich state $\{H_i^k\}$ and learned operations $\theta_t$ remain the optional, later extensions of §2, outside $W_t$.
+
+Execution traces propose hypotheses. Support is established only by controlled operations and independently checked evidence. Custody preserves exact positive ($D^+$), negative ($D^-$) and environmental ($D^{env}$) dependencies. `maintain()` reconciles changes automatically, invalidates the derivations those changes affect, and publishes through the existing custody machinery.
+
+The decisive question is whether persistent conditional state predicts unseen real consequences more accurately or more economically than the same independently retained observations. Learned, action-conditioned latent dynamics are admitted only after that predictive signal is established.
+
+## 6. Parked reader-qualification sequence (R30–R32; superseded as the active priority)
+
+Retained as the record of the R26–R32 decisions. The R26 delayed-checkpoint sweep stays suspended, and new production reader backends stay frozen, until a candidate mechanism clears this five-gate sequence in order:
 
 | Gate | Required evidence | Failure action |
 |---|---|---|
-| **1. Raw competence** | Qualified frozen reader passes the 20-case 3-stage factorial (`8 -> 4 -> 8`: 16 equal-byte 4-factor ownership worlds `(x1, x2, r, p) in {0,1}^4` including 8 equal-value `FF`/`TT` ownership controls that close complement shortcuts, plus 4 variable-length missing-evidence abstention and revision controls; R26–R29 retired both forced no-think `Qwen3-8B` via `RAW_EXTRACTION_DEFICIT` and native-thinking `Qwen3-8B` via `THINKING_BUDGET_DEFICIT`; active Gate-1 candidate: local `google/gemma-4-E4B-it` under greedy `enable_thinking=False`) | Change reader contract before any memory comparison |
-| **2. Evidence acquisition** | Blind `k=8` policies (`BM25`, `BGE-small + bounded_rrf` with verified-open + exact-content twin suppression, and `follow_id`) recover exact byte-span witnesses without oracle lead selection (twin dedup cut duplicate opens `9/48 -> 0/48` and sped `gate_until_none` completion Turn `4 -> 3`, while monotone rank accumulation stays `2/12` vs `4/12` initial top-4; exploratory R32 signature-to-body matching reached `6/12` and survived fixture relocation but failed a behavior-preserving keyword rewrite, isolating representation-dependent selection fragility) | Improve Tier-0 discovery & representation invariance |
-| **3. Compositional reuse & sparse sufficiency** | Conditional on Gate 1: independently acquire 6 observation variants (4 owner-value fixture variants + 2 implementation variants), freeze bytes/hashes, and compose all 16 worlds comparing `Released` vs `Source-local` vs `Compact` (plus `Explicit` sink/position diagnostic, strict `key_logical_pos <= query_logical_pos`, preserved logical RoPE end parity, and zero leakage through Gemma-4 per-layer token inputs); beats compact active-only and fails cleanly under negative controls | Localize ownership/information loss or prefer independent `Source-local` acquisition |
-| **4. Maintenance** | Advance the simplest representation passing Gate 3's causal controls to maintenance (requiring additional acquisition complexity to earn incremental value before retention); require reconstruction parity, semantic stability under behavior-preserving edits, and causal responsiveness under operand changes (earlier `+2.03 MiB` FP32 Layer-0 sufficient-statistics bound and `5.96e-8` max discrepancy apply strictly to the measured Qwen3-8B 7-edit fixed-position geometry, not Gemma-4 without recalculation) | Recompute affected suffix or simplify representation |
+| **1. Raw competence** | Qualified frozen reader passes the 20-case 3-stage factorial (`8 -> 4 -> 8`: 16 equal-byte 4-factor ownership worlds `(x1, x2, r, p) in {0,1}^4` including 8 equal-value `FF`/`TT` ownership controls that close complement shortcuts, plus 4 variable-length missing-evidence abstention and revision controls; R26–R29 retired both the forced no-think 8B local reader via `RAW_EXTRACTION_DEFICIT` and the native-thinking 8B local reader via `THINKING_BUDGET_DEFICIT`; parked Gate-1 candidate: a compact local reader under greedy `enable_thinking=False`) | Change reader contract before any memory comparison |
+| **2. Evidence acquisition** | Blind `k=8` policies (`BM25`, compact local encoder + `bounded_rrf` with verified-open + exact-content twin suppression, and `follow_id`) recover exact byte-span witnesses without oracle lead selection (twin dedup cut duplicate opens `9/48 -> 0/48` and sped `gate_until_none` completion Turn `4 -> 3`, while monotone rank accumulation stays `2/12` vs `4/12` initial top-4; exploratory R32 signature-to-body matching reached `6/12` and survived fixture relocation but failed a behavior-preserving keyword rewrite, isolating representation-dependent selection fragility) | Improve Tier-0 discovery & representation invariance |
+| **3. Compositional reuse & sparse sufficiency** | Conditional on Gate 1: independently acquire 6 observation variants (4 owner-value fixture variants + 2 implementation variants), freeze bytes/hashes, and compose all 16 worlds comparing `Released` vs `Source-local` vs `Compact` (plus `Explicit` sink/position diagnostic, strict `key_logical_pos <= query_logical_pos`, preserved logical RoPE end parity, and zero leakage through the compact reader's per-layer token inputs); beats compact active-only and fails cleanly under negative controls | Localize ownership/information loss or prefer independent `Source-local` acquisition |
+| **4. Maintenance** | Advance the simplest representation passing Gate 3's causal controls to maintenance (requiring additional acquisition complexity to earn incremental value before retention); require reconstruction parity, semantic stability under behavior-preserving edits, and causal responsiveness under operand changes (earlier `+2.03 MiB` FP32 Layer-0 sufficient-statistics bound and `5.96e-8` max discrepancy apply strictly to the measured 8B-reader 7-edit fixed-position geometry, not the compact reader without recalculation) | Recompute affected suffix or simplify representation |
 | **5. Lifecycle economics** | Beats blind search, iterative hybrid, and exact causal prefix reuse on full lifecycle cost per correct, useful completion (charging build, maintenance, storage, orientation, reasoning/thinking tokens, verification, and fallback) | Retire the mechanism cleanly |
 
-## 6. End-goal acceptance gates (working state & multimodality)
+## 7. End-goal acceptance gates (working state & multimodality)
 
 Any candidate architecture promoted toward [GOAL.md](GOAL.md) must independently clear:
 1. **Fresh-process persistent working state:** After process restart and a single-source edit or withdrawal, dependent answers change causally to match the revised bytes while unrelated answers remain invariant and zero retired pointers surface.

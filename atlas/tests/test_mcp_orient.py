@@ -5974,6 +5974,82 @@ class CoverageReportAndLeanPayloadTests(cc._CorpusCase):
             "Container indexing disabled by inherited policy: 0 .pdf and 1 .docx files found but not extracted "
             "(0 container sources indexed). Re-run with --containers to include them."])
 
+    def test_overlapping_sync_and_add_count_each_excluded_file_once(self) -> None:
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        self.write("pic.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 64)  # binary
+        self.write("sub/blob.bin", b"\x00\x01\x02 opaque" * 16)  # binary
+        self.write("sub/memo.docx", cc._docx("memo about plums"))  # binary under the text-only policy
+        self.write("sub/big.md", b"orchard ledger line\n" * 110_000)  # > 2,000,000 B: oversized
+        self.maintain(self.cli_maintain, "--no-containers")
+        root, sub = str(self.root), str(self.root / "sub")
+        unique = {"oversized": 1, "binary": 3, "excluded_by_ext": {".bin": 1, ".docx": 1, ".md": 1, ".png": 1}}
+        sub_only = {"oversized": 1, "binary": 2, "excluded_by_ext": {".bin": 1, ".docx": 1, ".md": 1}}
+        real = atlas_main.merge_scan_stats
+        for argv, expected in (
+            (["--sync", root, "--add", root], unique),
+            (["--sync", root, "--add", sub], unique),  # nested: sync outer, add inner
+            (["--sync", sub, "--add", root], unique),  # nested: sync inner, add outer (then rejected below)
+            (["--add", root, "--add", sub], unique),
+            (["--add", sub, "--add", root], unique),
+            (["--sync", sub, "--add", sub], sub_only),  # non-vacuous: counts follow what was scanned
+        ):
+            with self.subTest(argv=argv):
+                accs: list[dict] = []
+                with mock.patch.object(atlas_main, "merge_scan_stats",
+                                       side_effect=lambda into, *a: accs.append(into) or real(into, *a)):
+                    run = lambda: self.maintain(lambda: self._run(atlas_main.main, ["maintain", str(self.index), *argv]))
+                    if argv[:2] == ["--sync", sub] and argv[3] == root:
+                        # The inner sync retires `notes.txt` that the outer --add re-adds: refused after both
+                        # scans merged, so the accumulator is still checked.
+                        with self.assertRaisesRegex(SystemExit, "both added and withdrawn"):
+                            run()
+                        out = None
+                    else:
+                        out, _ = run()
+                self.assertEqual(len(accs), 2)
+                stats = accs[0]
+                self.assertIs(accs[1], stats)  # one accumulator per attempt
+                self.assertEqual({k: stats[k] for k in ("oversized", "binary", "excluded_by_ext")}, expected)
+                self.assertEqual(len(stats["excluded_containers"]), 1)
+                if out is not None:
+                    wire = json.dumps(out)
+                    self.assertNotIn("_excluded_records", wire)  # the absolute-path dedup map is never serialized
+                    self.assertNotIn("blob.bin", wire)
+        # Legacy counter-only merges (no records anywhere) stay additive and never create the dedup map.
+        legacy: dict = {}
+        part = {"oversized": 2, "binary": 1, "excluded_by_ext": {".bin": 1}}
+        atlas_main.merge_scan_stats(legacy, part)
+        self.assertEqual(legacy, {"oversized": 2, "binary": 1, "excluded_by_ext": {".bin": 1}})
+        atlas_main.merge_scan_stats(legacy, part)
+        self.assertEqual(legacy, {"oversized": 4, "binary": 2, "excluded_by_ext": {".bin": 2}})
+        self.assertEqual(part["excluded_by_ext"], {".bin": 1})  # the part is never aliased or mutated
+        coerced: dict = {"oversized": "1", "binary": None, "excluded_by_ext": {".bin": "2", ".dat": "3"}}
+        atlas_main.merge_scan_stats(coerced, {"oversized": "2", "binary": 1, "excluded_by_ext": {".bin": 1}})
+        self.assertEqual(coerced, {"oversized": 3, "binary": 1, "excluded_by_ext": {".bin": 3, ".dat": 3}})
+        # Record-backed merges: one canonical path seen by two overlapping scans counts once, and the
+        # part's own counters are ignored (its records already describe them).
+        recs = {"/c/corpus/blob.bin": ("binary", ".bin")}
+        merged: dict = {}
+        for _ in range(2):
+            atlas_main.merge_scan_stats(merged, {"oversized": 0, "binary": 1, "excluded_by_ext": {".bin": 1}}, recs)
+        self.assertEqual({k: merged[k] for k in ("oversized", "binary", "excluded_by_ext")},
+                         {"oversized": 0, "binary": 1, "excluded_by_ext": {".bin": 1}})
+        atlas_main.merge_scan_stats(merged, {}, {})  # a clean record-backed scan adds nothing
+        self.assertEqual((merged["binary"], merged["_excluded_records"]), (1, recs))
+        # Mixed: once records are active, record-derived counts replace counter-only totals.
+        atlas_main.merge_scan_stats(legacy, {"binary": 1, "excluded_by_ext": {".bin": 1}}, recs)
+        self.assertEqual({k: legacy[k] for k in ("oversized", "binary", "excluded_by_ext")},
+                         {"oversized": 0, "binary": 1, "excluded_by_ext": {".bin": 1}})
+        # A scan_stats dict reused as its own accumulator: scan -> merge -> clean rescan -> merge.
+        reused: dict = {"oversized": 0, "binary": 1, "excluded_by_ext": {".bin": 1}}
+        atlas_main.merge_scan_stats(reused, reused, recs)
+        self.assertEqual((reused["binary"], reused["excluded_by_ext"]), (1, {".bin": 1}))  # never double counted
+        reused.pop("_excluded_records")  # what a fresh scan_directory_sources(scan_stats=reused) does
+        reused.update(oversized=0, binary=0, excluded_by_ext={})
+        atlas_main.merge_scan_stats(reused, reused, {})
+        self.assertEqual((reused["binary"], reused["excluded_by_ext"]), (0, {}))
+        self.assertNotIn("_excluded_records", reused)
+
     def test_nested_overlapping_scans_keep_withheld_containers_withheld(self) -> None:
         from atlas.chunk import scan_directory_sources
 
@@ -6000,6 +6076,9 @@ class CoverageReportAndLeanPayloadTests(cc._CorpusCase):
         self.assertEqual(list(stats["excluded_containers"].values()), [withheld])
         scan_directory_sources(str(self.root), scan_stats=stats, include_containers=True)
         self.assertNotIn("excluded_containers", stats)
+        stats["_excluded_records"] = {"/c/stale/blob.bin": ("binary", ".bin")}  # a reused merge accumulator
+        scan_directory_sources(str(self.root), scan_stats=stats, include_containers=True)
+        self.assertNotIn("_excluded_records", stats)  # stale records never resurrect a prior scan's exclusions
 
     # ---- P1-3: the lean wire never serializes the full result ----
 

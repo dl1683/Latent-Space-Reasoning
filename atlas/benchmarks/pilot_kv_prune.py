@@ -400,8 +400,7 @@ def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, de
     import torch
 
     from atlas.benchmarks.native_kv_corpus_pilot import _burst
-    from atlas.benchmarks.train_gist_memory import GPU_LOCK, _exclusive_gpu_lock
-    from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+    from atlas.gpu_guard import GPU_LOCK, GpuThermalGuard, _exclusive_gpu_lock, resolve_nvidia_smi_index
     from atlas.kv_reader import NativeKvReader
 
     snap = SNAPSHOTS[model]
