@@ -30,7 +30,7 @@ import sys
 from threading import Event, Lock
 import time
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Sequence
+from typing import AbstractSet, Any, Callable, Iterable, Sequence
 import weakref
 
 import numpy as np
@@ -584,7 +584,7 @@ def _seed_relevance(bm25: _BinaryBM25, lex: np.ndarray, dense: np.ndarray | None
 
 
 def _safe_follow_units(state: _EnginePinState, uids: Sequence[int]) -> set[int]:
-    return {int(u) for u in uids if u in state.active_set and state._pos_safe_mask[state.id_to_pos[u]]}
+    return {int(u) for u in uids if u in state.active_set and state._pos_safe_mask[state.id_to_pos[int(u)]]}
 
 
 _VerifiedReceipt = tuple[_AnyReceipt, tuple[int, ...], tuple[AnyPointer, ...], bool]
@@ -926,11 +926,63 @@ class OrientationResult:
         }
 
 
+def _is_unit_id(uid: object) -> bool:
+    """Genuine integer unit id: Python int (bool counts as 0/1) or NumPy integer, never `np.bool_`
+    (not an np.integer) nor the NumPy temporal scalar `np.timedelta64` (an np.signedinteger)."""
+    return isinstance(uid, (int, np.integer)) and not isinstance(uid, np.timedelta64)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _PinnedActive:
+    """Active-unit membership of one pinned generation, read from its own read-only columns (no
+    corpus-sized Python set). Floats, strings, `np.bool_` and other non-ids are never members."""
+
+    ids: np.ndarray  # read-only ascending active unit ids
+    id_to_pos: np.ndarray  # read-only unit id -> active position (-1 = inactive)
+
+    def __contains__(self, uid: object) -> bool:
+        if not _is_unit_id(uid):
+            return False
+        i = int(uid)  # type: ignore[arg-type]
+        return 0 <= i < len(self.id_to_pos) and int(self.id_to_pos[i]) >= 0
+
+    def __iter__(self):
+        return map(int, self.ids)
+
+    def __len__(self) -> int:
+        return int(len(self.ids))
+
+
+@dataclass(frozen=True, slots=True)
+class _EligibleUnits:
+    """Membership-only `active - excluded`: O(|excluded|) storage, never a materialized complement."""
+
+    active: _PinnedActive | AbstractSet[int]
+    excluded: frozenset[int]
+
+    def __contains__(self, uid: object) -> bool:
+        return uid in self.active and int(uid) not in self.excluded  # type: ignore[call-overload]
+
+
+def _normalize_exclusions(exclude_units: Iterable[object] | None, n_ids: int) -> frozenset[int]:
+    """Validate caller exclusions once, before any NumPy indexing: genuine integer ids in
+    `[0, n_ids)` only (withdrawn ids are harmless no-ops); anything else fails deterministically."""
+    out: set[int] = set()
+    for uid in () if exclude_units is None else exclude_units:  # an ndarray has no truth value
+        if not _is_unit_id(uid):
+            raise TypeError(f"exclude_units entries must be integer unit ids, got {type(uid).__name__}")
+        i = int(uid)  # type: ignore[arg-type]
+        if not 0 <= i < n_ids:
+            raise ValueError(f"exclude_units id {i} is outside [0, {n_ids})")
+        out.add(i)
+    return frozenset(out)
+
+
 @dataclass(frozen=True, slots=True)
 class _PinnedRows(Mapping[int, Mapping[int, float]]):
     """Read-only bounded graph rows detached from the mutable snapshot."""
 
-    _active_ids: frozenset[int]
+    _active_ids: _PinnedActive | AbstractSet[int]
     _dst: np.ndarray
     _weights: np.ndarray
     _lengths: np.ndarray
@@ -948,6 +1000,10 @@ class _PinnedRows(Mapping[int, Mapping[int, float]]):
             int(dst): float(weight)
             for dst, weight in zip(self._dst[uid, :n], self._weights[uid, :n])
         })
+
+    def __contains__(self, key: object) -> bool:
+        # Pinned membership, never `Mapping`'s `self[int(key)]` probe (which admits 2.0, "2", timedelta64).
+        return key in self._active_ids
 
     def __iter__(self):
         raise RuntimeError("full-graph iteration is forbidden on pinned lazy rows")
@@ -1064,7 +1120,7 @@ class _EnginePinState:
     epoch_id: int
     data_version: int
     active_ids: np.ndarray
-    active_set: frozenset[int]
+    active_set: _PinnedActive | AbstractSet[int]  # membership of exactly `active_ids`
     id_to_pos: np.ndarray
     z_matrix: np.ndarray
     center: np.ndarray
@@ -1257,7 +1313,7 @@ class _FrozenPointers(Mapping[int, Pointer]):
     """Lazy O(1) read-only pointer table backed by an immutable CoW frozen snapshot."""
 
     _frozen: AtlasSnapshot
-    _active_set: frozenset[int]
+    _active_set: _PinnedActive | AbstractSet[int]
 
     def __getitem__(self, uid: int) -> Pointer:
         uid = int(uid)
@@ -1272,7 +1328,7 @@ class _FrozenPointers(Mapping[int, Pointer]):
         return len(self._active_set)
 
     def __contains__(self, uid: object) -> bool:
-        return isinstance(uid, (int, np.integer)) and int(uid) in self._active_set
+        return _is_unit_id(uid) and int(uid) in self._active_set  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1280,7 +1336,7 @@ class _FrozenSparseSigs(Mapping[int, Mapping[str, float]]):
     """Lazy O(1) read-only sparse-signature table backed by an immutable CoW frozen snapshot."""
 
     _frozen: AtlasSnapshot
-    _active_set: frozenset[int]
+    _active_set: _PinnedActive | AbstractSet[int]
 
     def __getitem__(self, uid: int) -> Mapping[str, float]:
         uid = int(uid)
@@ -1295,7 +1351,7 @@ class _FrozenSparseSigs(Mapping[int, Mapping[str, float]]):
         return len(self._active_set)
 
     def __contains__(self, uid: object) -> bool:
-        return isinstance(uid, (int, np.integer)) and int(uid) in self._active_set
+        return _is_unit_id(uid) and int(uid) in self._active_set  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1303,7 +1359,7 @@ class _FrozenPostings(Mapping[str, tuple[tuple[int, float], ...]]):
     """Lazy O(1) read-only postings view backed by an immutable CoW frozen snapshot."""
 
     _frozen: AtlasSnapshot
-    _active_set: frozenset[int]
+    _active_set: _PinnedActive | AbstractSet[int]
 
     def __getitem__(self, term: str) -> tuple[tuple[int, float], ...]:
         entries = self._frozen.postings[term]
@@ -2427,11 +2483,15 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         frozen = snapshot.freeze()
         n = int(frozen._n)
         _, _, active_view, z_view, id_to_pos_view = frozen._z_views()
-        active_ids = _ro_view(active_view)
+        cache = snapshot._zcache
+        # Membership columns follow the z policy: a warm pin copies the live cache's arrays, a cold pin
+        # adopts the frozen view's private ones, so nothing reachable from the live snapshot aliases them.
+        active_ids = _pin_column(active_view, np.int32, None if cache is None else cache[2])
+        id_to_pos = _pin_column(id_to_pos_view, np.int32, None if cache is None else cache[4])
+        active_set = _PinnedActive(active_ids, id_to_pos)
         q8 = getattr(frozen, "dense_storage", "fp32") == "int8"
         z_q8 = z_inv = None
         if q8:
-            cache = snapshot._zcache
             z_q8 = _pin_column(z_view, np.int8, None if cache is None else cache[3])
             z_inv = _pin_column(
                 frozen._z_inv_view(), np.float32, None if cache is None or len(cache) < 6 else cache[5],
@@ -2452,8 +2512,6 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         else:
             z_matrix = np.array(z_view, dtype=np.float32, copy=True)
             z_matrix.setflags(write=False)
-        id_to_pos = _ro_view(id_to_pos_view)
-        active_set = frozen.active_frozenset()
         p_src = _ro_view(frozen._p_src[:n])
 
         sparse_signatures = _FrozenSparseSigs(frozen, active_set)
@@ -4849,8 +4907,10 @@ class Atlas:
         pinned_epoch = state.epoch_id
         pinned_ver = state.data_version
         active_ids_arr = state.active_ids
-        excluded = frozenset(exclude_units or ())
-        active_set = state.active_set if not excluded else state.active_set - excluded
+        # Graph eligibility = pinned membership minus explicit exclusions (never the dense
+        # `eligible_mask`, whose extra policy would change transport); membership-only, O(|excluded|).
+        excluded = _normalize_exclusions(exclude_units, len(state.id_to_pos))
+        active_set = state.active_set if not excluded else _EligibleUnits(state.active_set, excluded)
         id_to_pos = state.id_to_pos
 
         n_act = state.n_active
@@ -5835,7 +5895,7 @@ class Atlas:
         seeds = _safe_follow_units(state, follow_uids)
         eligible = state._pos_safe_mask & ~suppressed_mask
         if exclude_follow_sources:
-            sources = {state._pos_src_idx[state.id_to_pos[u]] for u in follow_uids if u in state.active_set}
+            sources = {state._pos_src_idx[state.id_to_pos[int(u)]] for u in follow_uids if u in state.active_set}
             for src in sources:
                 eligible[state._src_pos_idx[state._src_pos_off[src]:state._src_pos_off[src + 1]]] = False
         if not seeds or not np.any(eligible):
@@ -7441,8 +7501,12 @@ class Atlas:
                     text2_vec = _encode_hop2_query(self.encoder, text2)
                     hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
                     if collapsed_members:
-                        collapsed_group_arr = np.fromiter({grp(u) for u in collapsed_members}, dtype=bm25.sha_group.dtype)
-                        collapsed_all_units: set[int] = set(state.active_ids[np.isin(bm25.sha_group, collapsed_group_arr)].tolist())
+                        # Every active member of the collapsed sha groups, gathered per group (no corpus scan).
+                        collapsed_all_units: set[int] = {
+                            int(state.active_ids[pos])
+                            for g in {grp(u) for u in collapsed_members}
+                            for pos in bm25.sha_members(g)
+                        }
                     else:
                         collapsed_all_units = set()
                     hop2_excl = collapsed_all_units | suppressed_uids

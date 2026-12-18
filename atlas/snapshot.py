@@ -1707,7 +1707,6 @@ class AtlasSnapshot:
         # False only for a BM25-only `load(load_dense=False)` reader: raw_x / z_epoch / sub-span
         # columns were never opened (0-row placeholders); every dense read or write fails closed.
         self.dense_loaded = True
-        self._active_fs: tuple[int, int, frozenset[int]] | None = None
 
         # Capped inverted postings: term -> {unit_id: signature weight}
         self.postings: dict[str, dict[int, float]] = {}
@@ -2391,13 +2390,9 @@ class AtlasSnapshot:
         return c[2], c[3]
 
     def active_frozenset(self) -> frozenset[int]:
-        """Frozenset of active unit ids, cached per (data_version, n)."""
-        c = self._active_fs
-        if c is not None and c[0] == self.data_version and c[1] == self._n:
-            return c[2]
-        fs = frozenset(self._z_views()[2].tolist())
-        self._active_fs = (self.data_version, self._n, fs)
-        return fs
+        """Compatibility only: materializes a fresh frozenset of active unit ids on every call (no
+        cache). The engine pins membership from the active-id columns and never calls this."""
+        return frozenset(map(int, self._z_views()[2]))
 
     # ------------------------------------------------------------------
     # Graph row access (bounded degree <= max_degree, lazy provider)
@@ -3611,7 +3606,6 @@ class AtlasSnapshot:
         if bump_version:
             self.data_version += 1
         self._zcache = None  # Z changes under the same (data_version, n) key
-        self._active_fs = None
         n_all = self._n
         active_arr = np.flatnonzero(self._active[:n_all])
         active = active_arr.tolist()

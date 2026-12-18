@@ -5,7 +5,7 @@ never opens sources or scans all units. It does not publish or verify pins.
 """
 from dataclasses import dataclass
 from math import fsum, isfinite
-from typing import AbstractSet, Mapping
+from typing import AbstractSet, Container, Mapping
 
 
 @dataclass(frozen=True)
@@ -25,7 +25,7 @@ def _rank(weights):
 def diffuse(
     seeds: Mapping[int, float],
     rows: Mapping[int, Mapping[int, float]],
-    active: AbstractSet[int],
+    active: Container[int],
     *, alpha: float = 0.45, steps: int = 3, cap: int = 512,
     max_degree: int = 16, edge_budget: int | None = None,
 ) -> Transport:

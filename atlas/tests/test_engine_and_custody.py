@@ -8,7 +8,7 @@ import json
 import math
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import sys
 import tempfile
 import threading
@@ -8134,3 +8134,510 @@ class EncoderReuseTests(unittest.TestCase):
         reloaded, twin = AtlasSnapshot.load(d), AtlasSnapshot.load(self.tmp / "twin")
         self.assertEqual(_full_state(reloaded), _full_state(twin))
         self.assertTrue(np.array_equal(reloaded._reuse_keys, twin._reuse_keys))
+
+
+# --------------------------------------------------------------------------- Stage 3: pinned active membership
+
+class _MembershipOnly:
+    """Membership-only provider: iteration or sizing during transport is a corpus scan and fails."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+
+    def __contains__(self, uid: object) -> bool:
+        return uid in self.inner
+
+    def __iter__(self):
+        raise AssertionError("membership provider iterated")
+
+    def __len__(self) -> int:
+        raise AssertionError("membership provider sized")
+
+
+def _pinned_active(active: list[int], n: int):
+    from atlas.engine import _PinnedActive
+
+    ids = np.asarray(active, dtype=np.int32)
+    id_to_pos = np.full(n, -1, dtype=np.int32)
+    id_to_pos[ids] = np.arange(ids.size, dtype=np.int32)
+    ids.setflags(write=False)
+    id_to_pos.setflags(write=False)
+    return _PinnedActive(ids, id_to_pos)
+
+
+def _membership_answers(provider, n: int) -> list[bool]:
+    return [u in provider for u in range(-1, n + 2)]
+
+
+_HEAP_BOUND = 64 * 1024  # bytes of Python heap a membership path may retain, independent of corpus size
+
+
+def _retained_python_bytes(fn):
+    """`(fn(), Python-heap bytes still referenced afterwards)`; the result stays alive across both snapshots.
+    Snapshot diffs only: a caller's tracing and its peak are never stopped or reset (no `reset_peak`)."""
+    import tracemalloc
+
+    owner = not tracemalloc.is_tracing()
+    if owner:
+        tracemalloc.start()
+    try:
+        heap = [tracemalloc.DomainFilter(True, 0)]  # domain 0 = Python objects; NumPy buffers trace elsewhere
+        gc.collect()
+        before = tracemalloc.take_snapshot().filter_traces(heap)
+        out = fn()
+        after = tracemalloc.take_snapshot().filter_traces(heap)
+        return out, sum(s.size_diff for s in after.compare_to(before, "filename"))
+    finally:
+        if owner:
+            tracemalloc.stop()
+
+
+def _bulk_atlas(n: int) -> Atlas:
+    """Real `n`-unit atlas built cheaply: precomputed unit vectors, one-token texts, no graph edges."""
+    from atlas.chunk import RawUnit
+
+    vecs = np.random.default_rng(n).standard_normal((n, 8)).astype(np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    sids = [f"s{i}.txt" for i in range(16)]
+    svs = [f"{i:016x}" for i in range(16)]
+    shas = [f"{i:064x}" for i in range(16)]
+    units = [RawUnit(source_id=sids[i & 15], source_version=svs[i & 15], byte_start=0, byte_end=10,
+                     sha256=shas[i & 15], text="x") for i in range(n)]
+    enc = HashingEncoder(dim=8)
+    snap = AtlasSnapshot.build_from_precomputed(units, vecs, vecs[:, None, :], encoder_id=enc.model_id, max_degree=0)
+    return Atlas(snap, enc)
+
+
+class Stage3PinnedMembershipTests(unittest.TestCase):
+    # Gapped generation over unit ids 0..7: active {0, 2, 5, 7}; 1, 3, 4, 6 withdrawn.
+    ACTIVE = (0, 2, 5, 7)
+    OKW = dict(k=3, n_seeds=2, steps=2, alpha=0.45, frontier_cap=64, edge_budget=4096, transport_quota=2,
+               empty_seed_floor=0.0, drop_warn_threshold=0.35)
+
+    def _gapped_atlas(self) -> tuple[Atlas, Any, Any]:
+        """(atlas, full generation with every unit 0..7 active, gapped head generation)."""
+        enc = HashingEncoder(dim=48, seed=38)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(_corpus(8), enc), enc)
+        full = atlas.head().payload
+        self.assertEqual(list(full.active_set), list(range(8)))
+        gone = [full.pointers[u].source_id for u in range(8) if u not in self.ACTIVE]
+        atlas.maintain(withdraw_sources=gone)
+        return atlas, full, atlas.head().payload
+
+    def test_membership_matrix_is_exact_across_every_pinned_provider(self) -> None:
+        from atlas.engine import _EligibleUnits, _PinnedActive, _ensure_cartography, _safe_follow_units
+
+        atlas, full, st = self._gapped_atlas()
+        act = st.active_set
+        self.assertIsInstance(act, _PinnedActive)
+        for shared in (st.pointers._active_set, st.sparse_signatures._active_set,
+                       st.postings._active_set, st.rows._active_ids):
+            self.assertIs(shared, act)  # ONE provider instance per pin
+        self.assertEqual(list(act), list(self.ACTIVE))
+        self.assertTrue(all(type(u) is int for u in act))
+        self.assertEqual(len(act), 4)
+        self.assertEqual(len(st.pointers), 4)
+        self.assertEqual(sorted(st.pointers), list(self.ACTIVE))
+        excluded = _EligibleUnits(act, frozenset({2, 6}))
+        cases = [
+            (0, True), (2, True), (7, True), (np.int32(5), True), (np.int64(7), True), (np.uint64(2), True),
+            (1, False), (3, False), (6, False), (-1, False), (8, False), (10**30, False),
+            (np.int64(-2), False), (np.uint64(2**63 + 5), False),
+            (False, True), (True, False),  # Python bool keeps int semantics: units 0 and 1
+            (np.bool_(False), False), (np.bool_(True), False), (2.0, False), (1.5, False), ("2", False),
+            (None, False), (np.array([0]), False), (np.array(2), False), (np.timedelta64(0), False),
+            (np.timedelta64(2), False), ([], False), ({}, False), (object(), False),
+        ]
+        for uid, expected in cases:
+            with self.subTest(uid=repr(uid)):
+                self.assertIs(uid in act, expected)
+                self.assertIs(uid in st.pointers, expected)
+                self.assertIs(uid in st.sparse_signatures, expected)
+                self.assertIs(uid in st.rows, expected)  # Mapping's self[int(key)] probe would admit 2.0, "2"
+                self.assertIs(uid in excluded, expected and int(uid) != 2)
+        self.assertNotIn(2, excluded)
+        self.assertIn(5, excluded)
+        self.assertNotIn(6, excluded)  # withdrawn AND excluded
+        with self.assertRaises(TypeError):
+            iter(excluded)  # membership-only: no iteration surface
+        for u in self.ACTIVE:
+            self.assertEqual(st.pointers[u].unit_id, u)
+            self.assertIsInstance(st.rows[u], MappingProxyType)
+        self.assertEqual(st.pointers[False].unit_id, 0)  # lookup still converts through int(uid)
+        for u in (1, 3, 6):
+            with self.assertRaises(KeyError):
+                st.pointers[u]
+            with self.assertRaises(KeyError):
+                st.rows[u]
+        n_terms = 0
+        for term in st.postings:
+            for uid, _ in st.postings[term]:
+                self.assertIn(uid, self.ACTIVE)
+                n_terms += 1
+        self.assertGreater(n_terms, 0)
+        # Generation where unit 1 IS active: Python True is unit 1 and np.bool_ never is. Every id lookup
+        # converts through int(uid) before NumPy indexing (`arr[True]` is a 2-D view, not element 1).
+        for uid, expected in ((True, True), (False, True), (np.bool_(True), False), (np.bool_(False), False)):
+            for provider in (full.active_set, full.pointers, full.sparse_signatures, full.rows):
+                self.assertIs(uid in provider, expected)
+        self.assertEqual((full.pointers[True].unit_id, full.pointers[False].unit_id), (1, 0))
+        self.assertEqual(dict(full.rows[True]), dict(full.rows[1]))
+        _ensure_cartography(full)
+        self.assertEqual(_safe_follow_units(full, [True, False, np.bool_(True)]), {0, 1})
+        bm25, none_suppressed = atlas._bm25_for(full), np.zeros(full.n_active, dtype=bool)
+        for flag, uid in ((True, 1), (False, 0)):
+            for exclude_sources in (True, False):
+                with self.subTest(follow=flag, exclude_follow_sources=exclude_sources):
+                    got = atlas._follow_neighbor_scores(full, bm25, [flag], none_suppressed, 3,
+                                                        exclude_follow_sources=exclude_sources)
+                    np.testing.assert_array_equal(got, atlas._follow_neighbor_scores(
+                        full, bm25, [uid], none_suppressed, 3, exclude_follow_sources=exclude_sources))
+        for active, n in (([], 0), ([], 3), ([0], 1), ([2], 4)):
+            with self.subTest(active=active, n=n):
+                p = _pinned_active(active, n)
+                self.assertEqual(list(p), active)
+                self.assertEqual(len(p), len(active))
+                self.assertEqual(_membership_answers(p, n), [u in set(active) for u in range(-1, n + 2)])
+                self.assertIs(False in p, 0 in active)
+
+    def test_graph_transport_matches_materialized_reference_exactly(self) -> None:
+        from atlas.engine import _EligibleUnits
+        from atlas.transport import diffuse
+
+        n, withdrawn = 12, {4, 9}
+        active = [u for u in range(n) if u not in withdrawn]
+        rows = {
+            0: {1: 0.9, 2: 0.6, 4: 0.8, 5: 0.2}, 1: {3: 0.7, 2: 0.5, 9: 0.4}, 2: {3: 0.6, 6: 0.3},
+            3: {7: 1.0, 1: 0.2}, 5: {6: 0.5, 7: 0.5}, 6: {}, 7: {8: 0.9, 3: 0.1}, 8: {10: 1.0},
+            10: {11: 0.4, 0: 0.1}, 11: {},
+        }
+        rows = {u: rows.get(u, {}) for u in active}
+        provider = _pinned_active(active, n)
+        seeds = {0: 0.7, 2: 0.2, 5: 0.1}
+        full = diffuse(seeds, rows, frozenset(active), steps=4)
+        cases = [
+            ("none", seeds, frozenset(), {}),
+            ("seed", seeds, frozenset({0}), {}),
+            ("dest", seeds, frozenset({3, 6}), {}),
+            ("all_dest", seeds, frozenset(active) - set(seeds), {}),
+            ("zero_steps", seeds, frozenset({2}), {"steps": 0}),
+            ("prune", seeds, frozenset({1}), {"cap": 3}),
+            ("exact_budget", seeds, frozenset(), {"edge_budget": full.edges_examined}),
+            ("short_budget", seeds, frozenset(), {"edge_budget": full.edges_examined - 3}),
+            ("dangling_only", {6: 1.0, 11: 1.0}, frozenset(), {}),
+        ]
+        partial_seen = False
+        for name, sd, excl, kw in cases:
+            with self.subTest(case=name):
+                kw = {"steps": 4, **kw}
+                ref = diffuse(sd, rows, frozenset(active) - excl, **kw)
+                live = provider if not excl else _EligibleUnits(provider, excl)
+                got = diffuse(sd, rows, _MembershipOnly(live), **kw)
+                self.assertEqual(got, ref)  # frontier order/mass, drops, expanded, reached, edges, partial
+                self.assertFalse(ref.reached & withdrawn)
+                partial_seen |= ref.partial
+        self.assertTrue(partial_seen)
+        self.assertTrue(full.reached & {3, 7})
+
+    def test_orient_graph_eligibility_is_membership_minus_exclusions(self) -> None:
+        import atlas.engine as engine
+
+        atlas, _, st = self._gapped_atlas()
+        seen: list[Any] = []
+        real = engine.diffuse
+
+        def spy(seed_w, rows, active, **kw):
+            seen.append(active)
+            return real(seed_w, rows, _MembershipOnly(active), **kw)
+
+        q = "ledger subsystem beta_0 marker"
+        vec = atlas.encoder.encode_queries([q])[0]
+        okw = self.OKW
+        engine._ensure_cartography(st)
+        with patch.object(engine, "diffuse", spy):
+            plain = atlas._orient_once(q, vec, st, **okw)
+            withdrawn_excl = atlas._orient_once(q, vec, st, exclude_units={1, np.int64(6)}, **okw)
+            excl = atlas._orient_once(q, vec, st, exclude_units={0, True}, **okw)
+        self.assertIs(seen[0], st.active_set)
+        self.assertIsInstance(seen[2], engine._EligibleUnits)
+        self.assertIs(seen[2].active, st.active_set)
+        self.assertEqual(seen[2].excluded, frozenset({0, 1}))
+        self.assertEqual(_pointer_rows(withdrawn_excl), _pointer_rows(plain))  # withdrawn ids are harmless
+        self.assertTrue(plain.pointers)
+        self.assertNotIn(0, [p.unit_id for p in excl.pointers])
+
+    def test_orient_transport_reaches_through_a_dense_ineligible_graph_eligible_unit(self) -> None:
+        import atlas.engine as engine
+
+        enc = HashingEncoder(dim=48, seed=42)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(_corpus(10), enc), enc)
+        st = atlas.head().payload
+        engine._ensure_cartography(st)
+        q = "ledger subsystem beta_0 marker"
+        vec = enc.encode_queries([q])[0]
+        okw = {**self.OKW, "n_seeds": 1}
+        real = engine.diffuse
+        first: list[dict[int, float]] = []
+        with patch.object(engine, "diffuse",
+                          lambda sw, rows, act, **kw: first.append(dict(sw)) or real(sw, rows, act, **kw)):
+            atlas._orient_once(q, vec, st, **okw)
+        (s,) = first[0]
+        m, t, x = [u for u in st.active_ids.tolist() if u != s][:3]
+        # Seed s reaches target t ONLY through m (no s -> t edge); m is dense-ineligible, graph-eligible.
+        chain: dict[int, dict[int, float]] = {u: {} for u in st.active_ids.tolist()}
+        chain[s], chain[m] = {m: 1.0}, {t: 1.0}
+        for exclude in (None, {x}):
+            with self.subTest(exclude=exclude):
+                mask = st._pos_safe_mask.copy()  # the caller's dense mask must already drop the exclusions
+                for u in (m, *(exclude or ())):
+                    mask[int(st.id_to_pos[u])] = False
+                dense_view = {u for u in chain if mask[int(st.id_to_pos[u])]}  # what `eligible_mask` admits
+                calls: list[tuple[Any, ...]] = []
+
+                def spy(sw, rows, active, **kw):
+                    tr = real(sw, chain, _MembershipOnly(active), **kw)
+                    calls.append((dict(sw), active, tr, real(sw, chain, dense_view, **kw)))
+                    return tr
+
+                with patch.object(engine, "diffuse", spy):
+                    atlas._orient_once(q, vec, st, exclude_units=exclude, eligible_mask=mask, **okw)
+                (seed_w, active, graph, masked), = calls
+                self.assertEqual(set(seed_w), {s})
+                self.assertNotIn(t, chain[s])
+                self.assertIn(m, active)
+                self.assertNotIn(m, dense_view)
+                self.assertEqual(x not in active, exclude is not None)
+                self.assertTrue({m, t} <= set(graph.reached))
+                self.assertIn(t, dict(graph.frontier))
+                self.assertNotIn(t, masked.reached)  # substituting the dense mask severs the only route
+
+    def test_malformed_exclusions_fail_before_numpy_indexing(self) -> None:
+        from atlas.engine import _normalize_exclusions
+
+        atlas, _, st = self._gapped_atlas()
+        n = len(st.id_to_pos)
+        self.assertEqual(_normalize_exclusions([np.int32(2), 2, True, np.uint64(6)], n), frozenset({1, 2, 6}))
+        self.assertEqual(_normalize_exclusions(None, n), frozenset())
+        # An ndarray is iterated, never truth-tested: a one-element [0] is not dropped as falsy.
+        self.assertEqual(_normalize_exclusions(np.array([0]), n), frozenset({0}))
+        self.assertEqual(_normalize_exclusions(np.array([0, 2]), n), frozenset({0, 2}))
+        self.assertEqual(_normalize_exclusions(np.array([], dtype=np.int64), n), frozenset())
+        with self.assertRaises(TypeError):
+            _normalize_exclusions(np.array([0.5]), n)
+        q = "ledger subsystem"
+        vec = atlas.encoder.encode_queries([q])[0]
+        okw = {**self.OKW, "steps": 1}
+        res = atlas._orient_once(q, vec, st, exclude_units=np.array([0]), **okw)
+        self.assertNotIn(0, [p.unit_id for p in res.pointers])
+        for bad, err in ((-1, ValueError), (n, ValueError), (10**30, ValueError), (1.5, TypeError), (2.0, TypeError),
+                         ("0", TypeError), (None, TypeError), (np.bool_(True), TypeError),
+                         (np.timedelta64(0), TypeError)):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(err):
+                    _normalize_exclusions([0, bad], n)
+                for mask in (None, st._pos_safe_mask):
+                    with self.assertRaises(err):
+                        atlas._orient_once(q, vec, st, exclude_units=[bad], eligible_mask=mask, **okw)
+
+    def test_pin_capture_and_orient_never_materialize_the_snapshot_frozenset(self) -> None:
+        def boom(self) -> frozenset[int]:
+            raise AssertionError("active_frozenset called")
+
+        enc = HashingEncoder(dim=48, seed=39)
+        with patch.object(AtlasSnapshot, "active_frozenset", boom):
+            atlas = Atlas(AtlasSnapshot.build_from_sources(_corpus(10), enc), enc)
+            atlas.maintain(withdraw_sources=["doc_03.txt"])
+            st = atlas.head().payload
+            self.assertTrue(atlas.orient("ledger beta_1", k=4, empty_seed_floor=0.0).pointers)
+            q = "vault marker"
+            vec = enc.encode_queries([q])[0]
+            self.assertTrue(atlas._orient_once(q, vec, st, exclude_units={1, 3}, **self.OKW).pointers)
+        # The uncached compatibility method still answers exactly, and nothing caches it.
+        self.assertEqual(atlas.snapshot.active_frozenset(), frozenset(st.active_set))
+        self.assertNotIn("_active_fs", atlas.snapshot.__dict__)
+
+    def test_membership_views_are_constant_space_in_corpus_size(self) -> None:
+        from atlas.engine import _EligibleUnits, _normalize_exclusions, _PinnedActive
+
+        for n_active in (10_000, 100_000, 1_000_000):
+            ids = np.arange(0, 2 * n_active, 2, dtype=np.int32)
+            id_to_pos = np.full(2 * n_active, -1, dtype=np.int32)
+            id_to_pos[ids] = np.arange(n_active, dtype=np.int32)
+            for n_excl in (0, 1, 32):
+                raw = ids[:: n_active // n_excl][:n_excl].tolist() if n_excl else []
+
+                def views():
+                    active = _PinnedActive(ids, id_to_pos)
+                    return active, _EligibleUnits(active, _normalize_exclusions(raw, len(id_to_pos)))
+
+                (active, eligible), grown = _retained_python_bytes(views)
+                with self.subTest(n_active=n_active, n_excl=n_excl):
+                    self.assertLess(grown, _HEAP_BOUND)
+                    self.assertEqual(len(active), n_active)
+                    self.assertEqual([u in eligible for u in (0, 1, 2, 2 * n_active - 2)],
+                                     [n_excl == 0, False, True, True])
+        _, grown = _retained_python_bytes(lambda: frozenset(range(0, 20_000, 2)))  # smallest scale's id set
+        self.assertGreater(grown, _HEAP_BOUND)  # the guard is non-vacuous
+
+    def test_pin_capture_and_orient_retain_no_corpus_sized_python_heap(self) -> None:
+        import atlas.engine as engine
+
+        def materialized_pin(ids, id_to_pos):
+            return frozenset(ids.tolist())
+
+        def materialized_eligible(active, excluded):
+            return set(active) - excluded
+
+        for n in (10_000, 100_000, 1_000_000):
+            atlas = _bulk_atlas(n)
+            snap, st = atlas.snapshot, atlas.head().payload
+            pin, grown = _retained_python_bytes(lambda: engine._capture_engine_pin(snap))
+            with self.subTest(n=n, path="pin"):
+                self.assertIsInstance(pin.active_set, engine._PinnedActive)
+                self.assertLess(grown, _HEAP_BOUND)
+                with patch.object(engine, "_PinnedActive", materialized_pin):
+                    pin, grown = _retained_python_bytes(lambda: engine._capture_engine_pin(snap))
+                self.assertIsInstance(pin.active_set, frozenset)
+                self.assertGreater(grown, _HEAP_BOUND)  # injected corpus-sized set fails the guard
+            seen: list[Any] = []
+            real = engine.diffuse
+
+            def spy(seed_w, rows, active, **kw):
+                seen.append(active)  # keeps transport's membership provider alive across the measurement
+                return real(seed_w, rows, active, **kw)
+
+            q = "zz qq"
+            vec = atlas.encoder.encode_queries([q])[0]
+            with patch.object(engine, "diffuse", spy):
+                atlas._orient_once(q, vec, st, **self.OKW)  # warm the pin's cartography / lexical caches
+                for n_excl in (0, 1, 32):
+                    excl = set(range(0, n, n // n_excl)[:n_excl]) if n_excl else None
+                    with self.subTest(n=n, path="orient", n_excl=n_excl):
+                        calls = len(seen)
+                        res, grown = _retained_python_bytes(
+                            lambda: atlas._orient_once(q, vec, st, exclude_units=excl, **self.OKW))
+                        self.assertEqual(len(seen), calls + 1)
+                        self.assertTrue(res.pointers)
+                        self.assertLess(grown, _HEAP_BOUND)
+                        if not excl:
+                            self.assertIs(seen[-1], st.active_set)  # no wrapper, no copy
+                            continue
+                        self.assertIsInstance(seen[-1], engine._EligibleUnits)
+                        with patch.object(engine, "_EligibleUnits", materialized_eligible):
+                            _, grown = _retained_python_bytes(
+                                lambda: atlas._orient_once(q, vec, st, exclude_units=excl, **self.OKW))
+                        self.assertIsInstance(seen[-1], set)
+                        self.assertGreater(grown, _HEAP_BOUND)  # injected `set(active) - excluded` fails
+            del atlas, snap, st, pin, seen
+
+    def test_heap_probe_preserves_a_callers_tracing_and_peak(self) -> None:
+        import tracemalloc
+
+        owner = not tracemalloc.is_tracing()
+        if owner:
+            tracemalloc.start()
+        try:
+            blob = bytearray(32 << 20)
+            del blob
+            peak = tracemalloc.get_traced_memory()[1]
+            self.assertGreaterEqual(peak, 32 << 20)
+            kept, grown = _retained_python_bytes(lambda: list(range(10_000)))
+            self.assertTrue(tracemalloc.is_tracing())
+            self.assertEqual(tracemalloc.get_traced_memory()[1], peak)  # never reset
+            self.assertGreater(grown, _HEAP_BOUND)  # the kept-alive result is what gets counted
+            self.assertEqual(len(kept), 10_000)
+        finally:
+            if owner:
+                tracemalloc.stop()
+
+    def test_sha_member_gather_equals_full_group_scan(self) -> None:
+        enc = HashingEncoder(dim=32, seed=41)
+        same = b"identical refund policy evidence " * 14
+        atlas = Atlas(AtlasSnapshot.build_from_sources(
+            [("a.txt", same), ("b.txt", same), ("c.txt", b"other routing"), ("d.txt", same)], enc), enc)
+        atlas.maintain(withdraw_sources=["b.txt"])
+        st = atlas.head().payload
+        bm25 = atlas._bm25_for(st)
+        self.assertGreater(int(bm25.sha_size.max()), 1)
+        all_groups = [int(g) for g in np.unique(bm25.sha_group)]
+        for groups in [{g} for g in all_groups] + [set(all_groups)]:
+            with self.subTest(groups=sorted(groups)):
+                scan = set(st.active_ids[np.isin(bm25.sha_group, np.fromiter(groups, dtype=bm25.sha_group.dtype))].tolist())
+                gather = {int(st.active_ids[pos]) for g in groups for pos in bm25.sha_members(g)}
+                self.assertEqual(gather, scan)
+
+    def _assert_historical_pins_stable(self, atlas: Atlas, label: str) -> None:
+        from atlas.engine import _capture_engine_pin
+
+        history: list[tuple[str, Any, list[bool], np.ndarray, np.ndarray, dict]] = []
+        horizon = 200
+        folded: list[int] = []  # delta rows folded by each REAL `_compact_delta` run
+        compact = AtlasSnapshot._compact_delta
+
+        def counting_compact(snap: AtlasSnapshot) -> None:
+            folded.append(len(snap._delta_adj))
+            compact(snap)
+
+        def capture(tag: str) -> None:
+            snap = atlas.snapshot
+            for warm in (False, True):
+                if warm:
+                    snap._z_views()
+                else:
+                    snap._zcache = None
+                pin = _capture_engine_pin(snap)
+                cache = snap._zcache
+                if cache is not None:
+                    self.assertFalse(np.shares_memory(pin.id_to_pos, cache[4]))
+                    self.assertFalse(np.shares_memory(pin.active_ids, cache[2]))
+                self.assertFalse(pin.id_to_pos.flags.writeable)
+                self.assertFalse(pin.active_ids.flags.writeable)
+                self.assertEqual(list(pin.active_set), np.flatnonzero(snap._active[: snap._n]).tolist())
+                rows = {u: dict(pin.rows[u]) for u in pin.active_set}
+                history.append((f"{tag}/{'warm' if warm else 'cold'}", pin,
+                                _membership_answers(pin.active_set, horizon),
+                                pin.id_to_pos.copy(), pin.active_ids.copy(), rows))
+
+        def step(tag: str, **kw) -> None:
+            atlas.maintain(**kw)
+            capture(tag)
+
+        capture("initial")
+        # A tiny delta budget makes ordinary maintenance fold the live delta overlay into the base rows.
+        with (patch.object(AtlasSnapshot, "_delta_limit", lambda snap: 2),
+              patch.object(AtlasSnapshot, "_compact_delta", counting_compact)):
+            step("append_small", add_or_edit_sources=[("extra_0.txt", b"Extra ledger evidence zero.")])
+            step("append_growth", add_or_edit_sources=[(f"bulk_{i:03d}.txt", f"Bulk vault note {i}.".encode())
+                                                       for i in range(48)])
+            step("replace", add_or_edit_sources=[("doc_01.txt", b"Replaced routing evidence.")])
+            step("withdraw", withdraw_sources=["doc_02.txt", "bulk_005.txt"])
+            step("withdraw_append", withdraw_sources=["doc_04.txt"],
+                 add_or_edit_sources=[("extra_1.txt", b"Extra quota evidence one.")])
+            step("rotate_compact", rotate_epoch=True)
+            with patch.object(atlas.snapshot, "_build_edges_for_units", side_effect=RuntimeError("injected")):
+                with self.assertRaisesRegex(RuntimeError, "injected"):
+                    atlas.maintain(add_or_edit_sources=[("doc_05.txt", b"rolled back")],
+                                   withdraw_sources=["doc_06.txt"])
+        self.assertTrue(any(folded), f"{label}: no delta rows were ever compacted ({folded})")
+        capture("rollback")
+        # Deliberate writable-alias control: scribbling on the live cache cannot reach any pin.
+        atlas.snapshot._z_views()
+        live = atlas.snapshot._zcache
+        live[4][:] = -1
+        live[2][:] = 0
+        atlas.snapshot._zcache = None
+        for tag, pin, answers, id_to_pos, active_ids, rows in history:
+            with self.subTest(store=label, pin=tag):
+                self.assertEqual(_membership_answers(pin.active_set, horizon), answers)
+                np.testing.assert_array_equal(pin.id_to_pos, id_to_pos)
+                np.testing.assert_array_equal(pin.active_ids, active_ids)
+                self.assertEqual({u: dict(pin.rows[u]) for u in pin.active_set}, rows)
+
+    def test_historical_pins_survive_every_maintenance_path(self) -> None:
+        enc = HashingEncoder(dim=48, seed=40)
+        self._assert_historical_pins_stable(Atlas(AtlasSnapshot.build_from_sources(_corpus(12), enc), enc), "fp32")
+        self._assert_historical_pins_stable(_q8_atlas(enc, n=12), "int8")
+        with tempfile.TemporaryDirectory() as td:
+            Atlas(AtlasSnapshot.build_from_sources(_corpus(12), enc), enc).save(td)
+            for mm in (False, True):
+                self._assert_historical_pins_stable(Atlas.load(td, enc, mmap=mm), f"reloaded mmap={mm}")
