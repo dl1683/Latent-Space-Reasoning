@@ -10,7 +10,7 @@ body:
     id: selftest
     attributes:
       label: Self-test output
-      description: Run `python mcp_selftest.py` in the top folder of the checkout and paste everything it prints. It uses only its own sample files, so it is safe to share.
+      description: Run `python -m atlas.selftest` with the Python you installed Atlas into, for example `~/Latent-Space-Reasoning/.venv/bin/python -m atlas.selftest`, and paste everything it prints. It uses only its own sample files, so it is safe to share.
       render: text
     validations:
       required: true

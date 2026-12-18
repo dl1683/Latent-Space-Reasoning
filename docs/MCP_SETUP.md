@@ -2,7 +2,12 @@
 
 Atlas builds a search index of a folder of text files on your computer. Your AI agent (Claude Code, Codex,
 Cursor) can then ask it "where is this discussed?" and get back a short list of files and line numbers to open,
-instead of searching the whole folder itself. Atlas runs entirely on your machine.
+instead of searching the whole folder itself.
+
+Atlas itself runs on your machine and sends nothing over the internet. Your agent is a separate matter: if it
+uses a hosted model, the model's provider receives your questions, Atlas's results and any file text the agent
+opens, just as it does when the agent reads files without Atlas. Check that this is allowed before you connect
+a folder of private files.
 
 The question to answer is simple: **does Atlas make your agent cheaper without making its answers worse?**
 Steps 1 to 5 set it up. Steps 6 and 7 are the test itself and how to report it. Every command is copy and
@@ -18,14 +23,16 @@ cd ~
 git clone --depth 1 --branch research-review https://github.com/dl1683/Latent-Space-Reasoning.git
 cd ~/Latent-Space-Reasoning
 python3 -m venv .venv
-.venv/bin/pip install numpy scipy
-.venv/bin/python mcp_selftest.py
+.venv/bin/pip install -e .
+.venv/bin/python -m atlas.selftest
 ```
 
-This puts the code in `~/Latent-Space-Reasoning`, on the project's `research-review` branch.
+This puts the code in `~/Latent-Space-Reasoning`, on the project's `research-review` branch, and installs it
+into its own Python environment in `.venv`.
 
-The last command is the self-test. It indexes five small sample files, searches them, starts the server your
-agent will talk to, and asks it a question. You should see six `PASS` lines and then:
+The last command is the self-test. It indexes four small sample files, searches them, starts the server your
+agent will talk to and asks it a question, then adds a fifth file and checks that the server finds it. You
+should see six `PASS` lines and then:
 
 ```
 ALL 6 CHECKS PASSED. Atlas and its MCP server work on this machine.
@@ -73,7 +80,7 @@ Pick your agent. In each case the agent starts Atlas for you. You do not need to
 
 ```bash
 cd /path/to/your/folder
-claude mcp add atlas -e PYTHONPATH="$HOME/Latent-Space-Reasoning" -- "$HOME/Latent-Space-Reasoning/.venv/bin/python" -B -m atlas.mcp_orient --index "$HOME/atlas-index" --bounded-rrf --lean-mcp
+claude mcp add atlas -- "$HOME/Latent-Space-Reasoning/.venv/bin/python" -B -m atlas.mcp_orient --index "$HOME/atlas-index" --bounded-rrf --lean-mcp
 claude mcp get atlas
 ```
 
@@ -82,7 +89,7 @@ The second command should show `Status: ✔ Connected`.
 **Codex CLI**
 
 ```bash
-codex mcp add atlas --env PYTHONPATH="$HOME/Latent-Space-Reasoning" -- "$HOME/Latent-Space-Reasoning/.venv/bin/python" -B -m atlas.mcp_orient --index "$HOME/atlas-index" --bounded-rrf --lean-mcp
+codex mcp add atlas -- "$HOME/Latent-Space-Reasoning/.venv/bin/python" -B -m atlas.mcp_orient --index "$HOME/atlas-index" --bounded-rrf --lean-mcp
 codex mcp list
 ```
 
@@ -101,8 +108,7 @@ cat > .cursor/mcp.json <<EOF
   "mcpServers": {
     "atlas": {
       "command": "$HOME/Latent-Space-Reasoning/.venv/bin/python",
-      "args": ["-B", "-m", "atlas.mcp_orient", "--index", "$HOME/atlas-index", "--bounded-rrf", "--lean-mcp"],
-      "env": { "PYTHONPATH": "$HOME/Latent-Space-Reasoning" }
+      "args": ["-B", "-m", "atlas.mcp_orient", "--index", "$HOME/atlas-index", "--bounded-rrf", "--lean-mcp"]
     }
   }
 }
@@ -112,8 +118,8 @@ EOF
 Then open your folder in Cursor and go to Cursor Settings, then **Tools & MCPs**. `atlas` should be listed under
 Installed MCP Servers with one tool. Switch it on if it is off.
 
-**Any other agent** that supports MCP servers over stdio: give it the same command, arguments and `PYTHONPATH`
-setting as in the Cursor file above.
+**Any other agent** that supports MCP servers over stdio: give it the same command and arguments as in the
+Cursor file above.
 
 ## 4. Check that your agent uses it
 
@@ -149,28 +155,35 @@ and your agent sees the update without a restart. Adding one file to a 6,000-fil
 
 ## 6. Run the comparison
 
-This is the point of the exercise. You ask the same questions with and without Atlas and see what changes.
+This is the point of the exercise. You ask the same questions with and without Atlas and see what changes. It
+is a quick pilot: it shows whether Atlas looks worth it for your kind of work, but it is not a controlled
+benchmark.
 
-1. **Pick five questions.** Choose things you would really ask your agent about this folder, where you already
-   know what a good answer looks like. Word two of them differently from how the files put it, because that is
-   where results differed most in our tests.
+1. **Pick five questions.** Choose things you would really ask your agent about this folder. Word two of them
+   differently from how the files put it, because that is where results differed most in our tests. Before you
+   run anything, **write down what a right answer must contain**, so you judge both rounds the same way.
 2. **Round one, without Atlas.** Atlas must not be connected. Do this round before step 3, or disconnect it
    first (`claude mcp remove atlas -s local`, `codex mcp remove atlas`, or switch it off in Cursor), and leave
    out the instruction text from step 4. Ask each question in a new session.
 3. **Round two, with Atlas.** Connect it (step 3) and add the instruction text (step 4). Ask the same five
-   questions, each in a new session, with the same model as round one.
-4. **After every session, write down two things:** how much it used, and whether the answer was right. In round
-   two, also note whether the agent called `atlas_orient`.
+   questions, worded exactly the same, each in a new session, with the same model as round one. This round
+   measures Atlas and the instruction together, which is how you would use them.
+4. **After every session, write down:** what it cost, and whether the answer was right. In round two, also note
+   whether the agent called `atlas_orient`.
 
-How much it used: in Claude Code, type `/cost` before you close the session. In other agents, use whatever token
-or cost figure the session shows. If yours shows none, count the tool calls the agent made.
+What it cost: in Claude Code, type `/cost` before you close the session and copy the cost and token figures. In
+other agents, use whatever cost or token figure the session shows. If yours shows none, write "not measured".
+You can also note how many tool calls the agent made, but that is not a measure of cost.
 
 Good to know:
 
 - Judge by the total over all your questions. The same question can cost very different amounts from one run to
   the next.
+- If several of you are testing, have about half do round two first, so the order evens out.
 - Atlas has a cost of its own. In Claude Code, having it connected added about 1,500 tokens to every request, and
   each search result was about 3,700 tokens. It pays off only if it saves more searching than that.
+- Building the index costs time and disk space on your machine, not tokens. Report those separately (the
+  template has a line for them).
 - Either index will do to start. The semantic index (below) is the project's own baseline, so repeat round two
   with it if you have time, and say which index you used.
 
@@ -181,15 +194,16 @@ Fill in this template and send it to whoever asked you to test, or share it with
 your file names and words from your documents, so remove anything private first.
 
 ```
-Atlas comparison
-Self-test line: (the first line mcp_selftest.py prints)
+Atlas comparison (pilot)
+Self-test line: (the first line python -m atlas.selftest prints)
 Agent and model:
 Folder: (what it is, roughly how many files)
-Index: keyword or semantic
+Index: keyword or semantic | build time: | size (du -sh ~/atlas-index):
+Order: without Atlas first / with Atlas first
 
 Q1: (the question in a few words)
-  without Atlas: (tokens or cost) | answer right / partly / wrong
-  with Atlas:    (tokens or cost) | answer right / partly / wrong | called atlas_orient yes / no
+  without Atlas: cost or tokens, or "not measured" | answer right / partly / wrong
+  with Atlas:    cost or tokens, or "not measured" | answer right / partly / wrong | called atlas_orient yes / no
 Q2:
 Q3:
 Q4:
@@ -206,12 +220,13 @@ Problems people have hit so far, and what fixed them. This list grows as reports
 
 | What you see | What it means | What to do |
 |---|---|---|
-| `No module named 'atlas'` | Python cannot find the Atlas code. | In a terminal, run `cd ~/Latent-Space-Reasoning` first. In an agent, redo step 3. |
-| `dataclass() got an unexpected keyword argument 'slots'`, or the self-test says "Atlas needs Python 3.11 or newer" | Your Python is too old. | Install Python 3.11 or newer, delete the `.venv` folder, and redo step 1 from the `python3 -m venv .venv` line. |
+| `No module named 'atlas'` | This Python does not have Atlas installed. | Use the Python in `~/Latent-Space-Reasoning/.venv/bin/`, as the commands in this guide do. If that one fails too, run step 1 again from its `cd ~/Latent-Space-Reasoning` line. |
+| `No module named` another package, such as `numpy` | A package Atlas needs is missing. This can happen after an update. | Run `cd ~/Latent-Space-Reasoning && .venv/bin/pip install -e .` |
+| `requires a different Python`, `Directory cannot be installed in editable mode`, `dataclass() got an unexpected keyword argument 'slots'`, or "Atlas needs Python 3.11 or newer" | Your Python is too old. | Install Python 3.11 or newer, delete the `.venv` folder, and run step 1 again from its `cd ~/Latent-Space-Reasoning` line. |
 | `No atlas at ...` | There is no index at that path. | Run step 2, or correct the path after `--index`. |
 | `destination path 'Latent-Space-Reasoning' already exists` | Your home folder already has a folder with that name. | Rename the old folder, then run step 1 again. |
-| The agent does not show `atlas`, or it is not connected. | Either Atlas or the agent setup is broken. | Run `cd ~/Latent-Space-Reasoning && .venv/bin/python mcp_selftest.py ~/atlas-index "a question"`. If that prints results, Atlas is fine: redo step 3 from inside your folder. |
-| The agent tries to open a file that "does not exist". | It misread a path from Atlas, which does not yet say what its paths are relative to ([issue #10](https://github.com/dl1683/Latent-Space-Reasoning/issues/10)). | Start the agent inside the folder you indexed, and add the instruction text from step 4. |
+| The agent does not show `atlas`, or it is not connected. | Either Atlas or the agent setup is broken. | Run `cd ~/Latent-Space-Reasoning && .venv/bin/python -m atlas.selftest ~/atlas-index "a question"`. If that prints results, Atlas is fine: redo step 3 from inside your folder. |
+| The agent tries to open a file that "does not exist". | It misread a path from Atlas. Since commit `04c38b9` the tool tells the agent that its paths are relative to the indexed folder, so this should now be rare. | Start the agent inside the folder you indexed, and add the instruction text from step 4. |
 | `atlas_orient failed: internal error` | We saw this when a semantic index was used without its extra packages. | Run the install lines from the semantic section below. |
 
 ## Report a bug
@@ -221,7 +236,7 @@ reported it already, and the answer may be there.
 
 If it is new:
 
-1. Run `cd ~/Latent-Space-Reasoning && .venv/bin/python mcp_selftest.py` and copy what it prints.
+1. Run `cd ~/Latent-Space-Reasoning && .venv/bin/python -m atlas.selftest` and copy what it prints.
 2. Open a new issue at <https://github.com/dl1683/Latent-Space-Reasoning/issues/new>. If it offers an "Atlas MCP
    setup problem" form, use it.
 3. Say what you were doing, what you expected, and what happened instead. Paste the exact message you saw.
@@ -242,7 +257,7 @@ seconds above).
 
 ```bash
 cd ~/Latent-Space-Reasoning
-.venv/bin/pip install torch transformers safetensors huggingface_hub
+.venv/bin/pip install -e ".[semantic]"
 .venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('BAAI/bge-small-en-v1.5', allow_patterns=['*.json', '*.txt', 'model.safetensors'])"
 .venv/bin/python -m atlas.cli maintain /path/to/your/folder --index ~/atlas-index-semantic --encoder bge
 ```
@@ -253,7 +268,7 @@ For Cursor, running the step 3 command again replaces the file.
 
 ## What was checked
 
-Last checked on 18 December 2026 against commit `a919232`.
+Last checked on 18 December 2026 against the project's commit `04c38b9`.
 
 | Setup | What was run |
 |---|---|

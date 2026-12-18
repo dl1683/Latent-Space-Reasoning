@@ -1,12 +1,12 @@
-#!/usr/bin/env python3
 """Check that Latent Atlas and its MCP server work on this machine.
 
-    python mcp_selftest.py                       full check on five built-in sample files
-    python mcp_selftest.py INDEX "a question"    ask your own index through the MCP server
+    python -m atlas.selftest                       full check on built-in sample files
+    python -m atlas.selftest INDEX "a question"    ask your own index through the MCP server
 
-Run it with the Python that has numpy and scipy installed (for example .venv/bin/python).
-The full check works in a temporary folder and reads none of your own files, so its output
-is safe to paste into a public bug report. The second form prints file names from your index.
+Run it with the Python you installed Atlas into (for example .venv/bin/python after `pip install -e .`).
+The full check indexes four sample files, then adds a fifth to test updates. It works in a temporary
+folder and reads none of your own files, so its output is safe to paste into a public bug report.
+The second form prints file names from your index.
 """
 from __future__ import annotations
 
@@ -21,7 +21,9 @@ import threading
 import time
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent
+# The checkout's top folder when run from a checkout; on PYTHONPATH so the child processes find atlas
+# even when it is not installed.
+REPO = Path(__file__).resolve().parents[1]
 ISSUES = "https://github.com/dl1683/Latent-Space-Reasoning/issues/new"
 TIMEOUT = 300  # seconds allowed for any single step
 ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
@@ -127,7 +129,7 @@ class Server:
     def start(self) -> list[str]:
         """Do the MCP handshake and return the names of the tools the server offers."""
         self.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                 "clientInfo": {"name": "mcp_selftest", "version": "1"}})
+                                 "clientInfo": {"name": "atlas-selftest", "version": "1"}})
         self.send("notifications/initialized", expect_reply=False)
         return [tool["name"] for tool in self.send("tools/list", {})["tools"]]
 
@@ -156,7 +158,13 @@ def header() -> None:
                                 text=True, timeout=20).stdout.strip() or "unknown"
     except (OSError, subprocess.TimeoutExpired):
         commit = "unknown"
-    print(f"Latent Atlas self-test   commit {commit}   Python {platform.python_version()}   {platform.platform()}")
+    try:
+        from importlib.metadata import version
+        package = version("latent-atlas")
+    except Exception:  # not installed with pip, or metadata unreadable
+        package = "not installed"
+    print(f"Latent Atlas self-test   commit {commit}   package {package}   Python {platform.python_version()}   "
+          f"{platform.platform()}")
 
 
 def full_check() -> int:
@@ -172,8 +180,8 @@ def full_check() -> int:
             import numpy
             import scipy
         except ImportError as error:
-            raise Failed(f"{error}. Install the packages into this Python: "
-                         f"{sys.executable} -m pip install numpy scipy") from None
+            raise Failed(f"{error}. In the Latent-Space-Reasoning folder, run: "
+                         f"{sys.executable} -m pip install -e .") from None
         return f"numpy {numpy.__version__}, scipy {scipy.__version__}"
 
     def build() -> str:
@@ -249,6 +257,7 @@ def full_check() -> int:
 
 
 def ask_own_index(index: str, question: str) -> int:
+    ENV.setdefault("CUDA_VISIBLE_DEVICES", "-1")  # encode the question on the CPU: avoids GPU driver problems
     server = Server(index)
     try:
         tools = server.start()
@@ -269,8 +278,6 @@ def ask_own_index(index: str, question: str) -> int:
 
 
 if __name__ == "__main__":
-    if not (REPO / "atlas" / "mcp_orient.py").is_file():
-        sys.exit("Keep mcp_selftest.py in the top folder of the Latent-Space-Reasoning checkout and run it from there.")
     if len(sys.argv) == 1:
         header()
         sys.exit(full_check())
