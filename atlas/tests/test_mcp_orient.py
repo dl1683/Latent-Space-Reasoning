@@ -4376,6 +4376,19 @@ class V3dChannelAndContractTests(unittest.TestCase):
                     self.assertEqual([f for f in frags if f in wire], [])
                     self.assertNotIn(gone, wire)
 
+    def test_tools_list_preserves_source_id_path_guidance(self) -> None:
+        atlas = self._atlas()
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        guidance = (
+            "Resolve source_id relative to the indexed corpus root; preserve every directory component exactly as returned."
+        )
+        for lean in (False, True):
+            for style in _V3D_STYLES:
+                with self.subTest(lean_mcp=lean, output_style=style):
+                    server = OrientServer(atlas, lean_mcp=lean, output_style=style)
+                    tool = server.handle(request)["result"]["tools"][0]
+                    self.assertIn(guidance, tool["description"])
+
     def test_v3d_text_only_default_opt_in_and_legacy_guard(self) -> None:
         atlas = self._atlas()
         call = {"query": "cobalt retention ledger", "k": 2}
