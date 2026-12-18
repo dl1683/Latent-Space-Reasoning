@@ -1,0 +1,41 @@
+name: Atlas MCP setup problem
+description: Something went wrong installing Atlas, building an index, or attaching the MCP server to an agent.
+title: "MCP setup: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Issues here are public. Paths and text from your own documents can be private, so remove anything you would not want to share.
+  - type: textarea
+    id: selftest
+    attributes:
+      label: Self-test output
+      description: Run `python mcp_selftest.py` in the top folder of the checkout and paste everything it prints. It uses only its own sample files, so it is safe to share.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you were doing, what you expected, and what happened instead. Paste the exact error message.
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent and version
+      placeholder: "for example: Claude Code 2.1.352, Codex CLI 0.171.0, Cursor 3.0.16"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      placeholder: "for example: macOS 26.3 on Apple Silicon"
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands you ran
+      description: The build command and the MCP server command or config, with private paths shortened if you prefer.
+      render: shell
