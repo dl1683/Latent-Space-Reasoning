@@ -286,10 +286,11 @@ new one. Accepted serving on the refreshed generation therefore stops returning 
 
 - **Facets.** A call may pass explicit `subqueries`. On the evidence-set path without explicit subqueries, guarded
   semicolon/newline structural splitting (`_CLAUSE_SPLIT = [;\n]`, clauses must contain real words) infers facets from
-  compound questions. Natural-subquery splitting runs only on the evidence-set path with `tail_lift`, a non-lexical-only
-  run, no explicit subqueries, and no facets from the guarded splitter. Facet selection is subject to eligibility and
-  available slots, with requested facets considered first; inferred facets are helpers and never displace requested
-  ones.
+  compound questions. Natural-subquery splitting (`_split_natural_subqueries`) is a fallback on two paths, used only
+  when there are no explicit subqueries and the guarded splitter finds no facets: the evidence-set path with
+  `tail_lift` (lexical-only runs included), and `fusion_mode="bounded_rrf"`, whose bounded fusion lanes otherwise come
+  from the guarded splitter. Facet selection is subject to eligibility and available slots, with requested facets
+  considered first; inferred facets are helpers and never displace requested ones.
 - **Exact dense cache.** The FP32 GEMV cache is scoped to one evidence-set pin attempt and keyed by centered-vector
   bytes for cached full-active dense scores ($Z q_{\text{cent}}$). Each cached vector is evaluated as its own GEMV
   rather than one batched GEMM, because BLAS GEMM kernels may reorder accumulation and drift by a few ULPs. (The RRF

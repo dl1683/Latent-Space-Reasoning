@@ -507,7 +507,8 @@ class CliTests(unittest.TestCase):
 
     def test_nested_dot_atlas_never_opened_any_case(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            corpus, idx = Path(tmp) / "corpus", Path(tmp) / "idx"
+            root = Path(tmp).resolve()  # macOS: /var/... is a symlink to /private/var/...
+            corpus, idx = root / "corpus", root / "idx"
             # Different parents: `.atlas` and `.ATLAS` are one directory on case-insensitive filesystems.
             _write(corpus, _code_corpus(3) + [
                 ("lower/.atlas/manifest.json", b'{"nestedatlasleak": 1}\n'),

@@ -19,6 +19,7 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 .venv/
+*.egg-info/
 venv/
 node_modules/
 .coverage

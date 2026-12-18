@@ -2302,6 +2302,49 @@ class OrientLockTests(unittest.TestCase):
         self.assertFalse(server._orient_lock.locked())
         self.assertFalse(server.call_orient({"query": "refund policy", "k": 2})["isError"])
 
+    def test_initialize_instructions_and_missing_dependency_error(self) -> None:
+        class MissingDep(AtlasBackend):
+            exc: ImportError = ModuleNotFoundError("No module named 'torch'", name="torch", path="/secret/site.py")
+
+            def orient(self, query, **kwargs):
+                raise self.exc
+
+        server, backend = self._server(MissingDep)
+        init = server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]
+        self.assertIn("atlas_orient", init["instructions"])
+        self.assertIn("corpus-relative", init["instructions"])
+        self.assertIn("source_id", init["instructions"])
+        self.assertIn("pdf:page=N", init["instructions"])
+
+        def call(mid: int) -> dict:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return server.handle({"jsonrpc": "2.0", "id": mid, "method": "tools/call", "params": {
+                    "name": "atlas_orient", "arguments": {"query": "refund policy", "k": 2}}})["result"]
+
+        reply = call(2)
+        text = reply["content"][0]["text"]
+        self.assertTrue(reply["isError"])
+        self.assertIn("missing dependency (torch)", text)
+        self.assertIn(".[semantic]", text)
+        self.assertNotIn("Traceback", text)
+        self.assertNotIn("/secret", text)
+        self.assertFalse(server._orient_lock.locked())
+
+        backend.exc = ImportError("boom", name="/secret/leak.py")  # path-valued name never reaches the wire
+        reply = call(3)
+        text = reply["content"][0]["text"]
+        self.assertTrue(reply["isError"])
+        self.assertIn("missing dependency (unknown module)", text)
+        self.assertIn("check the server stderr", text)
+        self.assertNotIn("/secret", text)
+        self.assertNotIn(".[semantic]", text)
+        self.assertFalse(server._orient_lock.locked())
+
+        backend.exc = ModuleNotFoundError("No module named 'scipy.sparse'", name="scipy.sparse")
+        text = call(4)["content"][0]["text"]
+        self.assertIn("missing dependency (scipy); install core dependencies with pip install -e .", text)
+        self.assertNotIn(".[semantic]", text)
+
 
 class _TcpDaemonBase(unittest.TestCase):
     """Starts one warm `--serve-tcp` daemon per test with the subclass's startup FLAGS."""
@@ -2379,11 +2422,15 @@ class TcpDaemonTests(_TcpDaemonBase):
     def test_two_sessions_wrong_token_and_clean_eof(self) -> None:
         # wrong token: handshake refused and no RPC frame is ever served
         bad = socket.create_connection(("127.0.0.1", self.port), timeout=10)
-        bad.sendall(b'{"auth":"nope"}\n{"jsonrpc":"2.0","id":9,"method":"ping"}\n')
         data = b""
-        while chunk := bad.recv(4096):
-            data += chunk
-        bad.close()
+        try:  # the daemon may close with unread input pending: some OSes (macOS) then reset the socket
+            bad.sendall(b'{"auth":"nope"}\n{"jsonrpc":"2.0","id":9,"method":"ping"}\n')
+            while chunk := bad.recv(4096):
+                data += chunk
+        except (ConnectionResetError, BrokenPipeError):
+            pass  # a reset is a refusal too; whatever arrived before it is still checked below
+        finally:
+            bad.close()
         self.assertNotIn(b'"ok"', data)
         self.assertNotIn(b'"id":9', data)
         wrong = self._proxy("not-the-token")

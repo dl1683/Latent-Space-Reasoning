@@ -130,6 +130,13 @@ DESCRIPTION = (
     "only check them with targeted Grep for uncovered facets — never full-Read them."
     " For multi-part questions pass each part in `subqueries`."
 )
+INSTRUCTIONS = (  # MCP initialize `instructions`: zero-config routing hint for clients
+    "Call atlas_orient first, before broad Grep/Glob searches over the indexed corpus. It returns ranked "
+    "pointers whose source_id is corpus-relative (resolve it against the indexed corpus root). Text pointers "
+    "carry line/byte spans: open those spans directly with your own file-reading tools. Document pointers "
+    "carry a derived locator (pdf:page=N / docx:para=N) over extracted text, not raw bytes: open that page "
+    "or paragraph with a PDF/DOCX-aware tool."
+)
 SUBQUERIES_HINT = " For multi-part questions pass each part in `subqueries`."  # stripped when not offered
 # Same literal as atlas.engine.ABSENCE_CLAUSE (kept local: this module must stay importable stdlib-only).
 ABSENCE_CLAUSE = (
@@ -137,6 +144,31 @@ ABSENCE_CLAUSE = (
     "check unlisted sibling/newer files or verify absence with Grep/Glob."
 )
 BUSY_TEXT = "atlas_orient busy: inference queue timeout; retry shortly"
+# Missing-dependency wire text: only allowlisted top-level module names ever reach the client
+# (ImportError.name can be path-valued); hints follow pyproject.toml dependency groups.
+_CORE_HINT = "install core dependencies with pip install -e ."
+_SEMANTIC_HINT = "install semantic extras with pip install -e '.[semantic]'"
+_ONNX_HINT = "install onnx extras with pip install -e '.[onnx]'"
+_PDF_HINT = "install pdf extras with pip install -e '.[pdf]'"
+# Groups mirror pyproject.toml (DOCX needs no extra: atlas/extract.py reads it with stdlib zipfile + xml.etree).
+_DEPENDENCY_HINTS = {
+    "numpy": _CORE_HINT, "scipy": _CORE_HINT,
+    **dict.fromkeys(("torch", "transformers", "huggingface_hub", "safetensors"),
+                    _SEMANTIC_HINT),
+    **dict.fromkeys(("onnxruntime", "tokenizers"), _ONNX_HINT),
+    **dict.fromkeys(("fitz", "pymupdf"), _PDF_HINT),
+}
+_UNKNOWN_DEPENDENCY_HINT = "check the server stderr for the missing package"
+
+
+def _missing_dependency_text(exc: ImportError) -> str:
+    """Client-safe error text: an allowlisted module name + group hint, else a generic stderr pointer."""
+    name = exc.name if isinstance(exc.name, str) else ""
+    top = name.split(".")[0]
+    hint = _DEPENDENCY_HINTS.get(top)
+    if hint is None:
+        top, hint = "unknown module", _UNKNOWN_DEPENDENCY_HINT
+    return f"atlas_orient failed: missing dependency ({top}); {hint}"
 # Standard MCP tool annotations: the tool reads one pinned local snapshot and never writes.
 TOOL_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 MAX_CENSUS_SHOWN = 8
@@ -1365,6 +1397,7 @@ class OrientServer:
                         "name": "atlas-orient", "version": "1.0",
                         "backend": self._public_backend_name(),
                     },
+                    "instructions": INSTRUCTIONS,
                 }
             elif method == "ping":
                 result = {}
@@ -1479,6 +1512,10 @@ class OrientServer:
                     result = self.call_orient(params.get("arguments", {}))
                 except RpcError:
                     raise
+                except ImportError as exc:  # e.g. torch/transformers absent for a semantic index
+                    # Allowlisted module name only: ImportError text and .name can embed local file paths.
+                    sys.stderr.write(f"atlas_orient missing dependency: {type(exc).__name__}: {exc}\n")
+                    result = self._mcp_tool_result(_missing_dependency_text(exc), is_error=True)
                 except Exception as exc:  # tool-execution failure, not a protocol error
                     # Opaque, arm-neutral wire text; the diagnostic goes to the operator's stderr only.
                     sys.stderr.write(f"atlas_orient internal error: {type(exc).__name__}: {exc}\n")

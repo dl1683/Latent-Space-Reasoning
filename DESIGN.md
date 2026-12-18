@@ -84,7 +84,7 @@ At $k = 18, u = 1$, a 50% shared exact prefix already matches the idealized sour
 
 Selective rich state $\{H_i^k\}$ and learned operations $\theta_t$ remain the optional, later extensions of §2, outside $W_t$.
 
-Execution traces propose hypotheses. Support is established only by controlled operations and independently checked evidence. Custody preserves exact positive ($D^+$), negative ($D^-$) and environmental ($D^{env}$) dependencies. `maintain()` reconciles changes automatically, invalidates the derivations those changes affect, and publishes through the existing custody machinery.
+Execution traces propose hypotheses. Support is established only by controlled operations and independently checked evidence. The target Phase-2 contract (not yet shipped) is that custody preserves exact positive ($D^+$), negative ($D^-$) and environmental ($D^{env}$) dependencies, and `maintain()` invalidates the derivations those changes affect, publishing through the existing custody machinery. Today the shipped `atlas/snapshot.py` reconciles changed source files and their vectors; relationship-level conditional invalidation does not exist yet.
 
 The decisive question is whether persistent conditional state predicts unseen real consequences more accurately or more economically than the same independently retained observations. Learned, action-conditioned latent dynamics are admitted only after that predictive signal is established.
 
