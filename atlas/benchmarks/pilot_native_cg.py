@@ -16,32 +16,15 @@ inputs_embeds parity + soft-vs-replay self-parity. One thermal burst per world a
 """
 from __future__ import annotations
 
-import argparse
-import contextlib
-import gc
 import hashlib
-import json
-from pathlib import Path
 import random
 import re
 import struct
-import sys
-import time
 from typing import Any, Callable, Sequence
 
-if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas.kv_reader import CHAT_QUERY_TAIL, CHAT_SINK_PREFIX, serialize_exact_prefix_units
 from atlas.native_generate import generate_from_bank
 
-ROOT = Path(__file__).resolve().parents[2]
-_HUB = Path.home() / ".cache/huggingface/hub"
-SNAPSHOTS = {
-    "qwen3_4b": _HUB / "models--Qwen--Qwen3-4B/snapshots/1cfa9a7208912126459214e8b04321603b3df60c",
-    "qwen3_1.7b": _HUB / "models--Qwen--Qwen3-1.7B/snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
-}
 SEED = 20261203
 N_WORLDS = 12
 KINDS = ("multihop", "revision", "control")
@@ -52,10 +35,6 @@ WRITER_PROMPT = (
     "only the latest superseding figures):\n"
 )
 REPLAY_REL_TOL = 2e-2  # soft (24 single steps) vs replay (one batched prefill): bf16, not bit-exact
-COOLDOWN_S = 10.0
-DUTY_REST_FRAC = 0.45  # rest >= 0.45 * active  =>  duty <= 1 / 1.45 = 69% (in-burst and between bursts)
-PACE_MIN_SLEEP_S = 0.02
-PACE_EVERY_LAYERS = 6
 CHECKSUM_REL_TOL = 1e-2
 GEN = {"max_new_tokens": 24, "latent_steps": 0, "stop_at_newline": True}
 
@@ -407,180 +386,3 @@ def summarize(worlds: Sequence[dict[str, Any]], preds: dict[str, list[list[str]]
         "paired_bootstrap_soft_vs": {o: _bootstrap(per_world["C_plus_soft_G"], per_world[o]) for o in ARMS if o != "C_plus_soft_G"},
         "donor_pull_rate": round(sum(pulls) / len(pulls), 4),
     }
-
-
-def run(model: str, *, n_worlds: int, n_steps: int, top_k: int, temperature: float,
-        max_total_tokens: int, device: str = "cuda:0", mask_c: bool = False) -> dict[str, Any]:
-    import torch
-
-    from atlas.benchmarks.native_kv_corpus_pilot import _burst
-    from atlas.gpu_guard import GPU_LOCK, GpuThermalGuard, _exclusive_gpu_lock, resolve_nvidia_smi_index
-    from atlas.kv_reader import NativeKvReader
-
-    snap = SNAPSHOTS[model]
-    if not snap.exists():
-        raise FileNotFoundError(f"Local snapshot missing: {snap}")
-    use_cuda = str(device).startswith("cuda")
-    worlds = make_worlds()[:n_worlds]
-    cfg = {"n_steps": n_steps, "top_k": top_k, "temperature": temperature}
-    guard = (
-        GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(0), max_temp_c=75.0, soft_temp_c=71.0, resume_temp_c=68.0,
-                        max_burst_seconds=240.0, require_ac=True)
-        if use_cuda else None
-    )
-
-    last_pace = [time.perf_counter()]
-
-    def pace(label: str) -> None:
-        if guard is None:
-            return
-        # Rest >= DUTY_REST_FRAC x active GPU time since the previous pause (callers sync first).
-        active_s = max(0.0, time.perf_counter() - last_pace[0])
-        rest_s = max(PACE_MIN_SLEEP_S, DUTY_REST_FRAC * active_s)
-        guard.pace(sleep_s=1.2, duty_sleep_s=rest_s)
-        guard.checkpoint(label)
-        last_pace[0] = time.perf_counter()
-
-    def _layer_pace(_module: Any, _args: Any) -> None:
-        if use_cuda:
-            torch.cuda.synchronize()
-        pace("layer")
-
-    @contextlib.contextmanager
-    def paced_burst(label: str):
-        t_b = time.perf_counter()
-        if guard is None:
-            yield
-            bursts.append({"burst": label, "seconds": round(time.perf_counter() - t_b, 2),
-                           "peak_cuda_reserved_mib": 0.0, "telemetry": {"peak_temp_c": 0.0}})
-            return
-        last_pace[0] = t_b
-        with _burst(guard, label, 0.0, bursts):
-            yield
-        time.sleep(max(COOLDOWN_S, DUTY_REST_FRAC * (time.perf_counter() - t_b)))
-
-    bursts: list[dict[str, Any]] = []
-    reader = None
-    hooks: list[Any] = []
-    res = res_b = None
-    t0 = time.perf_counter()
-    report: dict[str, Any] = {"model": model, "device": device, "mask_c": bool(mask_c), "checkpoint": snap.name,
-                              "seed": SEED, "n_worlds": n_worlds, "config": cfg, "max_total_tokens": max_total_tokens,
-                              "writer_prompt": WRITER_PROMPT, "gen": GEN}
-    lock_ctx = _exclusive_gpu_lock(GPU_LOCK) if use_cuda else contextlib.nullcontext()
-    pace_cb = pace if use_cuda else None
-    with lock_ctx:  # held through full VRAM teardown
-        try:
-            with paced_burst("setup_gates"):
-                reader = NativeKvReader(snap, device=device, sink_prefix=CHAT_SINK_PREFIX)
-                if use_cuda:
-                    hooks = [layer.register_forward_pre_hook(_layer_pace)
-                             for idx, layer in enumerate(reader.model.model.layers) if idx % PACE_EVERY_LAYERS == 0]
-                _ = reader.newline_token_ids
-                g1 = gate1_token_parity(reader, worlds, max_total_tokens)
-                g2 = gate2_latent_parity(reader, worlds[0], cfg, max_total_tokens, pace_cb) if g1["passed"] else None
-            report["gates"] = {"gate1": g1, "gate2": g2}
-            if not g1["passed"] or g2 is None or not g2["passed"]:
-                report["status"] = "aborted_gates"
-                return report
-            preds: dict[str, list[list[str]]] = {arm: [] for arm in ARMS}
-            recorded, sizes, summaries, empty_preds = [], [], [], []
-            for w in worlds:
-                with paced_burst(f"world{w['world']}_a"):
-                    res = eval_world_phase_a(reader, w, cfg, max_total_tokens, pace_cb, mask_c=mask_c)
-                for arm, p in res["preds"].items():
-                    preds[arm].append(p)
-                if mask_c:
-                    empty_preds.append(res["empty_preds"])
-                recorded.append(res["recorded_embeds"])
-                sizes.append({"c_tokens": res["c_tokens"], "source_token_ids_sha256": res["source_token_ids_sha256"],
-                              "c_bank_sha256": res["c_bank_sha256"], "c_mib": res["c_mib"],
-                              "cg_mib": res["cg_mib"], "c_checksum": res["c_checksum"]})
-                summaries.append(res["discrete_text"])
-                res = None
-                gc.collect()
-                if use_cuda:
-                    torch.cuda.empty_cache()
-            for i, w in enumerate(worlds):
-                with paced_burst(f"world{i}_b"):
-                    res_b = eval_world_phase_b(reader, w, recorded[(i + 1) % n_worlds], cfg, max_total_tokens, pace_cb, mask_c=mask_c)
-                preds["C_plus_swapped_G"].append(res_b["preds"])
-                _check_same_c(sizes[i]["c_checksum"], res_b["c_checksum"], f"world{i}_b")
-                if (sizes[i]["source_token_ids_sha256"] != res_b["source_token_ids_sha256"]
-                        or sizes[i]["c_tokens"] != res_b["c_tokens"]
-                        or sizes[i]["c_bank_sha256"] != res_b["c_bank_sha256"]):
-                    raise RuntimeError(f"canonical source stream or exact C bank changed at world{i}_b")
-                sizes[i]["swap_c_identical"] = True
-                res_b = None
-                gc.collect()
-                if use_cuda:
-                    torch.cuda.empty_cache()
-        finally:
-            for h in hooks:
-                with contextlib.suppress(Exception):
-                    h.remove()
-            hooks = []
-            if reader is not None:
-                with contextlib.suppress(Exception):
-                    reader.close()
-            reader = res = res_b = None
-            gc.collect()
-            if use_cuda:
-                with contextlib.suppress(Exception):
-                    torch.cuda.empty_cache()
-            if guard is not None:
-                with contextlib.suppress(Exception):
-                    guard.stop()
-    report["status"] = "ok"
-    report.update(summarize(worlds, preds))
-    if mask_c:
-        e_scores = [grade(p, q) for row, w in zip(empty_preds, worlds) for p, q in zip(row, w["questions"])]
-        report["empty_no_C_no_G_acc"] = round(sum(e_scores) / max(len(e_scores), 1), 4)
-    report["bank_sizes"] = sizes
-    report["preds"] = {arm: [[p[:64] for p in row] for row in rows] for arm, rows in preds.items()}
-    report["discrete_summaries"] = summaries
-    report["peak_reserved_vram_gb"] = round(max(b["peak_cuda_reserved_mib"] for b in bursts) / 1024, 3)
-    report["max_temp_c"] = max(b["telemetry"].get("peak_temp_c", 0.0) for b in bursts)
-    report["bursts"] = [{"burst": b["burst"], "s": b["seconds"], "peak_temp_c": b["telemetry"].get("peak_temp_c")} for b in bursts]
-    report["wall_seconds"] = round(time.perf_counter() - t0, 1)
-    return report
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--model", default="qwen3_4b", choices=sorted(SNAPSHOTS))
-    ap.add_argument("--n-worlds", type=int, default=N_WORLDS)
-    ap.add_argument("--n-steps", type=int, default=24)
-    ap.add_argument("--top-k", type=int, default=64)
-    ap.add_argument("--temperature", type=float, default=0.7)
-    ap.add_argument("--max-total-tokens", type=int, default=3072)
-    ap.add_argument("--smoke", action="store_true", help="2 worlds (donor swap still well-defined)")
-    ap.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
-    ap.add_argument("--mask-c", action="store_true", help="Mask corpus tokens [sink:c_len] on suffix arms (G-only compressed readout)")
-    ap.add_argument("--output", type=Path, required=True,
-                    help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
-    args = ap.parse_args()
-    n_worlds = 2 if args.smoke else args.n_worlds
-    if not 2 <= n_worlds <= N_WORLDS:
-        raise SystemExit(f"--n-worlds must be in [2, {N_WORLDS}]")
-    args.output = fresh_untracked_output_path(args.output)
-    res = run(args.model, n_worlds=n_worlds, n_steps=args.n_steps, top_k=args.top_k,
-              temperature=args.temperature, max_total_tokens=args.max_total_tokens,
-              device=args.device, mask_c=args.mask_c)
-    blob = json.dumps(res, separators=(",", ":"))
-    write_text_exclusive(args.output, blob)
-    if res["status"] != "ok":
-        print(f"LAUNCH GATES FAILED -> {args.output}")
-        print(json.dumps(res["gates"], indent=1))
-        return 2
-    print(f"=== NATIVE CG PILOT {args.model} ({res['wall_seconds']}s, {len(blob) / 1024:.1f} KB) -> {args.output}")
-    for arm, row in res["arms"].items():
-        print(f"  {arm:26s} " + " ".join(f"{k}={v:.3f}" for k, v in row.items()))
-    for o, b in res["paired_bootstrap_soft_vs"].items():
-        print(f"  soft_G - {o:24s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
-    print(f"  donor_pull_rate={res['donor_pull_rate']} peak_vram={res['peak_reserved_vram_gb']}GB max_temp={res['max_temp_c']}C")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

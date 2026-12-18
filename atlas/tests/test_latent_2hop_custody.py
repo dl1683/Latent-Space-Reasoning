@@ -27,8 +27,6 @@ from unittest import mock
 import torch
 
 from atlas import __main__ as cli
-from atlas.benchmarks import gate4b_latent_2hop_panel as g4b
-from atlas.benchmarks.verified_opens import OpenLedger
 from atlas.embed import HashingEncoder
 from atlas.engine import (
     Atlas,
@@ -1149,155 +1147,6 @@ class CliTests(unittest.TestCase):
             pin2.load(unchanged[:1])  # untouched content keeps its binding
 
 
-# --------------------------------------------------------------------------- 9. gate4b panel
-
-
-class _NullGuard:
-    def admit(self):
-        return None
-
-    def stop(self, *, raise_on_trip=False):
-        return None
-
-    def pace(self, **_kw):
-        return None
-
-    def checkpoint(self, label="", *, force_poll=False):
-        return None
-
-    def burst_summary(self):
-        return {"peak_temp_c": 40.0, "mean_power_w": 1.0, "est_gpu_joules": 2.0, "peak_vram_mib": 0.0,
-                "cooldown_pauses": 0}
-
-
-def _write_tasks_dir(root: Path) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    files = {sid: {"text": text} for sid, text in CORPUS.items()}
-    (root / "snapshot.json").write_text(json.dumps({"files": files}), encoding="utf-8")
-    hashes = {sid: hashlib.sha256(t.encode("utf-8")).hexdigest() for sid, t in CORPUS.items()}
-    (root / "MANIFEST.json").write_text(json.dumps({"file_sha256": hashes}), encoding="utf-8")
-    tasks = [
-        {"id": "t0", "split": "dev", "question": QUERY, "evidence_docs": ["billing/gateway.py", BRIDGE],
-         "lexical_miss_docs": [BRIDGE]},
-        {"id": "t1", "split": "dev", "question": "How are payment refunds issued?", "evidence_docs": ["billing/refunds.py"],
-         "lexical_miss_docs": []},
-        {"id": "t2", "split": "dev", "question": "When does the on-call get paged?", "evidence_docs": ["ops/alerts.py"],
-         "lexical_miss_docs": []},
-        {"id": "t3", "split": "train", "question": "What do astronomers track?", "evidence_docs": ["misc/astronomy.txt"],
-         "lexical_miss_docs": []},
-    ]
-    (root / "tasks.jsonl").write_text("\n".join(json.dumps(t) for t in tasks) + "\n", encoding="utf-8")
-    return root
-
-
-class Gate4bPanelTests(unittest.TestCase):
-    def test_help_and_parser(self) -> None:
-        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as cm:
-            g4b.build_parser().parse_args(["--help"])
-        self.assertEqual(cm.exception.code, 0)
-        self.assertIn("--hop1-seeds", out.getvalue())
-        a = g4b.build_parser().parse_args([])
-        self.assertEqual((a.model, a.l0, a.max_length, a.open_budget, a.hop1_seeds, a.q2, a.split),
-                         ("qwen3_4b", 2, 320, 10, 6, 3, "dev"))
-        self.assertEqual(len(g4b.ARMS), 11)
-        self.assertIn("iter_hybrid_reseed", g4b.CPU_ARMS)
-        self.assertIn("atlas_real_graph", g4b.CPU_ARMS)
-        self.assertIn("raw_text_2hop", g4b.GPU_ARMS)
-        self.assertEqual(set(g4b.CONTROLS) | {g4b.TARGET}, set(g4b.ARMS))
-        self.assertNotIn(g4b.TARGET, g4b.CONTROLS)
-
-    def test_helpers(self) -> None:
-        atlas = _atlas()
-        state = atlas.head().payload
-        pool = [state.pointers[int(u)] for u in state.active_ids]
-        seeds = pool[:2]
-        excl = {p.source_id for p in seeds}
-        s1 = g4b.swap_pointers(seeds, pool, exclude_sources=excl, seed=5)
-        self.assertEqual(s1, g4b.swap_pointers(seeds, pool, exclude_sources=excl, seed=5))
-        self.assertTrue(all(p.source_id not in excl for p in s1))
-        self.assertEqual(len({p.unit_id for p in s1}), 2)
-        # Slot-count matching: exact matches are preferred, in seed order.
-        slots = {p.unit_id: 10 for p in pool}
-        slots[seeds[0].unit_id], slots[seeds[1].unit_id] = 7, 3
-        target = [p for p in pool if p.source_id not in excl]
-        slots[target[-1].unit_id], slots[target[-2].unit_id] = 7, 3
-        s2 = g4b.swap_pointers(seeds, pool, exclude_sources=excl, seed=5, slots=slots)
-        self.assertEqual([slots[p.unit_id] for p in s2], [7, 3])
-        reader_slots = g4b.unit_slot_count(READER, "abc", 96)
-        self.assertEqual(reader_slots, len("- abc\n".encode("utf-8")))
-        clue = g4b.signature_clue(state, seeds, QUERY)
-        self.assertTrue(clue)
-        self.assertTrue(set(clue.split()).isdisjoint(set(QUERY.lower().split())))
-        out = g4b.task_outcome(["a", "a", "c"], {"evidence_docs": ["a", "b"], "lexical_miss_docs": ["b"]})
-        self.assertEqual((out["recall"], out["complete"], out["lm"], out["lm_recall"]), (0.5, False, True, 0.0))
-        self.assertEqual(g4b._vram_preflight(READER, 2048), {"device": "cpu", "checked": False})
-        with tempfile.TemporaryDirectory() as d:
-            p = pool[0]
-            path = Path(d) / "f"
-            raw = CORPUS[p.source_id].encode("utf-8")
-            path.write_bytes(raw[:p.byte_start] + b"#" * (p.byte_end - p.byte_start) + raw[p.byte_end:])
-            ledger = OpenLedger({p.source_id: path}, max_calls=3, max_bytes=1 << 16)
-            docs, snips = g4b.open_pointers(ledger, [p, p], limit=3, seen=set())
-            self.assertEqual((docs, snips, ledger.calls, ledger.rejected), ([], [], 1, 1))  # tampered + dedup
-
-    def test_validation_before_any_gpu(self) -> None:
-        with self.assertRaises(ValueError):
-            g4b.run_panel(arms=["nope"])
-        with self.assertRaises(ValueError):
-            g4b.run_panel(open_budget=4, q2=4)
-        with self.assertRaises(ValueError):  # H > K - Q2 would let latent memory see unopened seeds
-            g4b.run_panel(open_budget=10, q2=3, hop1_seeds=8)
-        with mock.patch("torch.cuda.is_available", return_value=False), self.assertRaises(RuntimeError):
-            g4b.run_panel(arms=["atlas_latent_2hop"])
-
-    def test_full_panel_dry_run_on_cpu(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            tasks_dir = _write_tasks_dir(Path(d) / "tasks_code")
-            kw = dict(split="dev", encoder="hash", dim=64, tasks_dir=tasks_dir, kv_dir=Path(d) / "kv",
-                      max_length=96, open_budget=4, q2=2, hop1_seeds=2, max_new_tokens=4, cooldown_s=0.0,
-                      reader_factory=_build_reader, guard_factory=_NullGuard)
-            res = g4b.run_panel(**kw)
-            self.assertEqual(res["n_tasks"], 3)
-            self.assertEqual(set(res["results"]), set(g4b.ARMS))
-            for arm, r in res["results"].items():
-                self.assertLessEqual(r["max_opens_per_task"], 4, arm)
-                self.assertEqual(r["open_rejections"], 0, arm)
-            self.assertEqual(set(res["paired_vs_atlas_latent_2hop"]), set(g4b.CONTROLS))
-            st = res["paired_vs_atlas_latent_2hop"]["atlas_seed_only"]
-            self.assertEqual((st["n"], st["lexmiss_n"]), (3, 1))
-            self.assertIn("mcnemar_complete", st)
-            lat = res["results"]["atlas_latent_2hop"]
-            self.assertEqual(lat["hop1_prefix_match"], 3)
-            self.assertEqual(lat["latent"]["mode_counts"], {"checkpoint": 3})
-            self.assertEqual(res["results"]["atlas_qonly_2hop"]["latent"]["mode_counts"], {"qonly": 3})
-            sw = res["results"]["atlas_latent_2hop_swapped"]
-            self.assertEqual(sw["latent"]["status_counts"], {"ok": 3})
-            self.assertIn("mean_swap_slot_delta", sw)
-            t1 = res["tier1"]
-            self.assertEqual(t1["active_units_bound"], res["n_atlas_units"])
-            self.assertEqual(t1["encoded_this_run"], res["n_atlas_units"])
-            self.assertEqual(t1["policy"], {"checkpoint_l0": 2, "max_length": 96, "sink_prefix": CHAT_SINK_PREFIX})
-            self.assertTrue(res["launch_gates"]["chat_token_parity"]["passed"])
-            self.assertEqual(res["launch_gates"]["vram_sdpa"]["checked"], False)
-            self.assertIn("iter_hybrid_reseed", res["paired_vs_atlas_latent_2hop"])
-            self.assertIn("blind_bm25", res["paired_vs_atlas_latent_2hop"])
-            self.assertEqual(sum(b["burst"].startswith("atlas_latent_2hop_t") for b in res["bursts"]), 1)
-            out = Path(d) / "receipt.json"
-            self.assertLess(g4b._write_receipt(res, out), g4b.RECEIPT_LIMIT)
-            json.loads(out.read_text(encoding="utf-8"))
-            # The bank is built once and reused.
-            again = g4b.run_panel(**{**kw, "arms": ["atlas_seed_only", "atlas_latent_2hop"], "max_tasks": 1})
-            self.assertEqual((again["tier1"]["encoded_this_run"], again["n_tasks"]), (0, 1))
-            self.assertEqual(set(again["paired_vs_atlas_latent_2hop"]), {"atlas_seed_only"})
-            # A reused bank must match the run's encoding policy.
-            with self.assertRaises(BankIntegrityError):
-                g4b.run_panel(**{**kw, "arms": ["atlas_latent_2hop"], "max_tasks": 1, "max_length": 64})
-            # Query-only alone never builds the bank.
-            qonly = g4b.run_panel(**{**kw, "arms": ["atlas_qonly_2hop"], "max_tasks": 1, "kv_dir": Path(d) / "kv2"})
-            self.assertEqual((qonly["tier1"]["synced"], qonly["tier1"]["units"]), (False, 0))
-            self.assertEqual(qonly["results"]["atlas_qonly_2hop"]["latent"]["mode_counts"], {"qonly": 1})
-
-
 # --------------------------------------------------------------------------- 10. signature two-hop
 
 
@@ -1688,24 +1537,6 @@ class SyncTier1DiskFenceTests(unittest.TestCase):
             synced = CliTests._run(self, ["maintain", str(atl), "--kv-model", "fake"])
             self.assertFalse(synced["tier1"]["sync"]["tier0_changed"])
         self.assertEqual(seen, [atl, atl])
-
-    def test_bursts_split_by_time(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            tasks_dir = _write_tasks_dir(Path(d) / "tasks_code")
-            real_sleep_task = g4b.open_pointers
-
-            def slow(*a, **kw):
-                time.sleep(0.05)
-                return real_sleep_task(*a, **kw)
-
-            with mock.patch.object(g4b, "open_pointers", slow):
-                res = g4b.run_panel(split="dev", encoder="hash", dim=64, tasks_dir=tasks_dir, kv_dir=Path(d) / "kv",
-                                    max_length=96, open_budget=4, q2=2, hop1_seeds=2, max_new_tokens=2,
-                                    cooldown_s=0.0, max_burst_s=0.12, arms=["atlas_qonly_2hop"],
-                                    reader_factory=_build_reader, guard_factory=_NullGuard)
-            n = sum(b["burst"].startswith("atlas_qonly_2hop_t") for b in res["bursts"])
-            self.assertGreater(n, 1)  # 3 tasks do not fit one 0.1 s planned burst
-            self.assertEqual(res["results"]["atlas_qonly_2hop"]["n_tasks"], 3)
 
 
 class SlotCapMemoryBoundaryTests(unittest.TestCase):

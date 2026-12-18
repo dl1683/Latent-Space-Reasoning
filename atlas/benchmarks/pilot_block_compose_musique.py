@@ -2,14 +2,14 @@
 
 Each example's 20 paragraphs form 4 disjoint 5-paragraph blocks [0..4], [5..9], [10..14], [15..19];
 only examples whose supporting paragraphs span >= 2 blocks are used (16 x 2-hop + 8 x 3/4-hop at n=24,
-deterministic SEED-hash order, joint serialization within --max-joint-tokens). Every block is prefilled
+deterministic SEED-hash order, joint serialization within the configured max_joint_tokens). Every block is prefilled
 ALONE (sink + its 5 bullets), stripped of its sink, inverse-RoPE'd, optionally KVzip-compressed into a
 ragged INT8 pack, and composed behind ONE shared sink at compact contiguous positions
 (`NativeKvReader.compose_prerope_blocks`), so live K/V is pad_len = max_lh(sink + sum_b kept_b[l, h]).
 
 Arms: empty_no_C (sink only; pretraining-leakage control) | joint_exact_C (one monolithic prefill of all
 20; upper bound) | indep_blocks_uncompressed (4 raw-dtype blocks composed) | indep_blocks_capped_kvzip_int8
-(per-block KVzip repeat scores, global budget --mean-keep per head, hard cap --max-per-head, INT8) |
+(per-block KVzip repeat scores, global budget mean_keep per head, hard cap max_per_head, INT8) |
 indep_blocks_capped_am_int8 (same + closed-form attention matching, answered under kv_bias) |
 swapped_blocks_int8 (example (i+1)%N's kvzip blocks answering example i) | withdrawn_hop_block_int8
 (O(1)-block maintain(): the final-hop supporting paragraph is removed and ONLY its block is re-encoded;
@@ -22,15 +22,13 @@ call itself (`record_kv_attention(respect_kv_mask=True)`), snapshotted at the en
 kept slots per head. Support Recall@2 / Recall@4 / Complete@4 vs BM25 over the same 20 paragraphs.
 
 Data: `dgslibisey/MuSiQue` validation from the local HF cache (HF_HUB_OFFLINE=1, HF_DATASETS_OFFLINE=1),
-or an explicit `--input musique_ans_v1.0_dev.jsonl` (same validation split); the receipt records the
+or an explicit local MuSiQue JSONL path (same validation split); the receipt records the
 source and its sha256. Nothing is ever downloaded.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
 import contextlib
-import gc
 import hashlib
 import io
 import json
@@ -39,22 +37,12 @@ import os
 from pathlib import Path
 import re
 import string
-import subprocess
-import sys
 import time
-import traceback
 from typing import Any, Callable, Sequence
 
-if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
-from atlas.benchmarks.pilot_native_cg import COOLDOWN_S, DUTY_REST_FRAC, PACE_EVERY_LAYERS, SEED, SNAPSHOTS, \
-    _bootstrap, exact_suffix
-from atlas.kv_reader import CHAT_SINK_PREFIX, serialize_exact_prefix_units
+from atlas.benchmarks.pilot_native_cg import SEED, _bootstrap, exact_suffix
 from atlas.native_generate import generate_from_bank
 
-ROOT = Path(__file__).resolve().parents[2]
 DATASET_ID = "dgslibisey/MuSiQue"
 BLOCK, N_BLOCKS = 5, 4
 N_PARAGRAPHS = BLOCK * N_BLOCKS
@@ -81,8 +69,6 @@ def _active(skip_am: bool) -> tuple[tuple[str, ...], tuple[str, ...], tuple[tupl
 GEN = {"max_new_tokens": 24, "latent_steps": 0, "stop_at_newline": True}
 DEFAULT_CFG = {"mean_keep": 128, "max_per_head": 256, "max_block_tokens": 2048, "max_joint_tokens": 4096,
                "repeat_chunk": 128}
-MAX_JOINT_TOKENS_CAP = 8192
-PACE_ACTIVE_S = 0.25
 _WORD = re.compile(r"\w+", flags=re.UNICODE)
 
 # --------------------------------------------------------------------------- scoring helpers
@@ -174,7 +160,7 @@ def load_records(input_path: Path | None) -> tuple[list[dict[str, Any]], dict[st
             ds = datasets.load_dataset(DATASET_ID, split="validation")
         except Exception as exc:  # fail closed: never download, never substitute silently
             raise SystemExit(f"{DATASET_ID} validation is not in the local HF cache ({type(exc).__name__}: {exc}); "
-                             "pass --input <musique_ans_v1.0_dev.jsonl>") from None
+                             "pass the MuSiQue JSONL path directly to load_records") from None
         recs = [dict(r) for r in ds]
         meta = {"source": DATASET_ID, "split": "validation", "fingerprint": getattr(ds, "_fingerprint", None)}
     need = {"id", "question", "answer", "answer_aliases", "paragraphs", "question_decomposition"}
@@ -484,192 +470,3 @@ def summarize(recs: Sequence[dict[str, Any]], rows: Sequence[dict[str, Any]], *,
         "mean_maintain_tokens_fraction": round(sum(t["maintain_tokens_fraction"] for t in tel) / n, 4),
     }
     return out
-
-
-# --------------------------------------------------------------------------- runner
-
-
-def run(model: str, recs: Sequence[dict[str, Any]], cfg: dict[str, Any], *, device: str = "cuda:0",
-        skip_am: bool = False) -> dict[str, Any]:
-    import torch
-
-    from atlas.benchmarks.native_kv_corpus_pilot import _burst
-    from atlas.gpu_guard import GPU_LOCK, GpuThermalGuard, _exclusive_gpu_lock, resolve_nvidia_smi_index
-    from atlas.kv_reader import NativeKvReader
-
-    snap = SNAPSHOTS[model]
-    if not snap.exists():
-        raise FileNotFoundError(f"Local snapshot missing: {snap}")
-    use_cuda = str(device).startswith("cuda")
-    guard = (GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(torch.device(device).index or 0), max_temp_c=75.0, soft_temp_c=67.0, resume_temp_c=63.0,
-                             max_burst_seconds=240.0, require_ac=True) if use_cuda else None)
-    last_pace = [time.perf_counter()]
-    bursts: list[dict[str, Any]] = []
-
-    def pace(label: str) -> None:  # callers sync first; rest = DUTY_REST_FRAC x active => duty <= 69%
-        if guard is None:
-            return
-        guard.pace(sleep_s=1.2, duty_sleep_s=DUTY_REST_FRAC * max(0.0, time.perf_counter() - last_pace[0]))
-        guard.checkpoint(label)
-        last_pace[0] = time.perf_counter()
-
-    def _layer_pace(_module: Any, _args: Any) -> None:  # sync + rest only every >= PACE_ACTIVE_S of compute
-        if time.perf_counter() - last_pace[0] >= PACE_ACTIVE_S:
-            torch.cuda.synchronize()
-            pace("layer")
-
-    @contextlib.contextmanager
-    def burst(label: str):
-        t_b = time.perf_counter()
-        if guard is None:
-            yield
-            bursts.append({"burst": label, "seconds": round(time.perf_counter() - t_b, 2),
-                           "peak_cuda_alloc_mib": 0.0, "peak_cuda_reserved_mib": 0.0, "telemetry": {"peak_temp_c": 0.0}})
-            return
-        last_pace[0] = t_b
-        try:
-            with _burst(guard, label, 0.0, bursts):
-                yield
-        finally:
-            time.sleep(max(COOLDOWN_S, DUTY_REST_FRAC * (time.perf_counter() - t_b)))
-
-    pace_cb = pace if use_cuda else None
-    reader = None
-    hooks: list[Any] = []
-    rows: list[dict[str, Any]] = []
-    first_donor = None
-    t0 = time.perf_counter()
-    with _exclusive_gpu_lock(GPU_LOCK):  # one heavy job at a time, cuda or cpu; held through teardown
-        exc_ref: BaseException | None = None
-        try:
-            with burst("setup"):
-                reader = NativeKvReader(snap, device=device, sink_prefix=CHAT_SINK_PREFIX)
-                if use_cuda:  # one by one: a partial registration is still removed in teardown
-                    for idx, layer in enumerate(reader.model.model.layers):
-                        if idx % PACE_EVERY_LAYERS == 0:
-                            hooks.append(layer.register_forward_pre_hook(_layer_pace))
-                _ = reader.newline_token_ids
-            for i, rec in enumerate(recs):
-                row = eval_example(reader, rec, cfg, pace_cb, burst, measure_disk=i == 0, skip_am=skip_am)
-                donor = row.pop("donor_blocks")
-                if i == 0:
-                    first_donor = donor
-                else:  # example i-1 answered on example i's blocks: only one donor set is ever held
-                    with burst(f"swapped{i - 1}"):
-                        rows[i - 1]["preds"]["swapped_blocks_int8"] = eval_swapped(reader, recs[i - 1], donor, pace_cb, cfg)
-                donor = None
-                rows.append(row)
-                gc.collect()
-            with burst(f"swapped{len(recs) - 1}"):
-                rows[-1]["preds"]["swapped_blocks_int8"] = eval_swapped(reader, recs[-1], first_donor, pace_cb, cfg)
-        except BaseException as exc:
-            exc_ref = exc
-            raise
-        finally:
-            seen: set[int] = set()
-            stack = [exc_ref] if exc_ref is not None else []
-            while stack:  # chained-exception frames must not pin device tensors past teardown
-                cur = stack.pop()
-                if cur is None or id(cur) in seen:
-                    continue
-                seen.add(id(cur))
-                if cur.__traceback__ is not None:
-                    with contextlib.suppress(Exception):
-                        traceback.clear_frames(cur.__traceback__)
-                stack.extend((cur.__cause__, cur.__context__))
-                if isinstance(cur, BaseExceptionGroup):
-                    stack.extend(cur.exceptions)
-            exc_ref = cur = None
-            stack.clear()
-            for h in hooks:
-                with contextlib.suppress(Exception):
-                    h.remove()
-            hooks = []
-            if reader is not None:
-                with contextlib.suppress(Exception):
-                    reader.close()
-            reader = first_donor = None
-            gc.collect()
-            if use_cuda:
-                with contextlib.suppress(Exception):
-                    torch.cuda.synchronize()
-                with contextlib.suppress(Exception):
-                    torch.cuda.empty_cache()  # final teardown flush only
-            if guard is not None:
-                with contextlib.suppress(Exception):
-                    guard.stop()
-    report: dict[str, Any] = {"model": model, "device": device, "checkpoint": snap.name, "seed": SEED, "cfg": cfg,
-                              "gen": GEN, "n_examples": len(recs), "example_ids": [r["id"] for r in recs]}
-    report.update(summarize(recs, rows, skip_am=skip_am))
-    report["preds"] = {a: [r["preds"][a][:120] for r in rows] for a in _active(skip_am)[0]}
-    stage_s: dict[str, float] = {}
-    for r in rows:
-        for k, s in r["stage_seconds"].items():
-            stage_s[k] = round(stage_s.get(k, 0.0) + s, 2)
-    report["stage_seconds"] = stage_s
-    report["git_commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    report["pacing"] = {"duty_rest_frac": DUTY_REST_FRAC, "cooldown_s": COOLDOWN_S,
-                        "pace_every_layers": PACE_EVERY_LAYERS, "pace_active_s": PACE_ACTIVE_S}
-    arm_of = {"joint": "empty_and_joint_exact_C", "raw": "indep_blocks_uncompressed", "kvzip": "indep_blocks_capped_kvzip_int8",
-              "am": "indep_blocks_capped_am_int8", "withdraw": "withdrawn_hop_block_int8", "block": "block_encode"}
-    peak_alloc: dict[str, float] = {}
-    for b in bursts:  # per-arm max of the CUDA allocator peak (reset at every burst start)
-        m = re.fullmatch(r"ex_.+_(joint|raw|kvzip|am|withdraw|block)\d*", b["burst"])
-        arm = arm_of[m.group(1)] if m else "swapped_blocks_int8" if b["burst"].startswith("swapped") else b["burst"]
-        peak_alloc[arm] = max(peak_alloc.get(arm, 0.0), float(b.get("peak_cuda_alloc_mib", 0.0)))
-    report["peak_alloc_mib"] = peak_alloc
-    report["peak_reserved_vram_gb"] = round(max(b["peak_cuda_reserved_mib"] for b in bursts) / 1024, 3)
-    report["max_temp_c"] = max(b["telemetry"].get("peak_temp_c", 0.0) for b in bursts)
-    report["wall_seconds"] = round(time.perf_counter() - t0, 1)
-    n = len(recs)
-    report["status"] = "ok" if report["withdrawn_zero_leak"] == n and report["reused_blocks_bit_identical"] == n else "maintain_gate_failed"
-    return report
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--model", default="qwen3_1.7b", choices=sorted(SNAPSHOTS))
-    ap.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
-    ap.add_argument("--input", type=Path, default=None, help="local musique_ans_v1.0_dev.jsonl (else the HF cache)")
-    ap.add_argument("--n-examples", type=int, default=24)
-    ap.add_argument("--smoke", action="store_true", help="4 examples (3 x 2-hop + 1 x 3/4-hop)")
-    ap.add_argument("--mean-keep", type=int, default=DEFAULT_CFG["mean_keep"])
-    ap.add_argument("--max-per-head", type=int, default=DEFAULT_CFG["max_per_head"])
-    ap.add_argument("--max-joint-tokens", type=int, default=DEFAULT_CFG["max_joint_tokens"])
-    ap.add_argument("--skip-am", action="store_true", help="skip the attention-matching pack and its answer arm")
-    ap.add_argument("--output", type=Path, required=True,
-                    help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
-    args = ap.parse_args()
-    n = 4 if args.smoke else args.n_examples
-    if n < 2 or args.mean_keep < 1 or args.max_per_head < 1 or not 1 <= args.max_joint_tokens <= MAX_JOINT_TOKENS_CAP:
-        raise SystemExit(f"need --n-examples >= 2, --mean-keep >= 1, --max-per-head >= 1, "
-                         f"1 <= --max-joint-tokens <= {MAX_JOINT_TOKENS_CAP}")
-    out = fresh_untracked_output_path(args.output)
-    cfg = {**DEFAULT_CFG, "mean_keep": args.mean_keep, "max_per_head": args.max_per_head,
-           "max_joint_tokens": args.max_joint_tokens}
-    records, source = load_records(args.input)
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(str(SNAPSHOTS[args.model]), local_files_only=True)
-    count = lambda texts: len(tok(CHAT_SINK_PREFIX + serialize_exact_prefix_units(texts))["input_ids"])  # noqa: E731
-    answer = lambda q: len(tok(exact_suffix(q), add_special_tokens=False)["input_ids"]) + int(GEN["max_new_tokens"])  # noqa: E731
-    recs, skipped = select_examples(records, n, count_tokens=count, max_joint_tokens=cfg["max_joint_tokens"],
-                                    max_block_tokens=cfg["max_block_tokens"], answer_tokens=answer)
-    res = run(args.model, recs, cfg, device=args.device, skip_am=args.skip_am)
-    res["data"] = {**source, "selection_skipped": skipped}
-    blob = json.dumps(res, separators=(",", ":"))
-    write_text_exclusive(out, blob)
-    print(f"=== BLOCK COMPOSE MUSIQUE {args.model} n={n} ({res['wall_seconds']}s) -> {out}")
-    for arm, row in res["arms"].items():
-        print(f"  {arm:32s} F1={row['f1']:.3f} EM={row['em']:.3f}")
-    for k, b in res["paired_bootstrap_f1"].items():
-        print(f"  {k:62s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
-    for k, m in res["support_retrieval"].items():
-        print(f"  {k:52s} " + " ".join(f"{a}={v:.3f}" for a, v in m.items()))
-    print(f"  systems={res['systems']} zero_leak={res['withdrawn_zero_leak']}/{n} reused={res['reused_blocks_bit_identical']}/{n} "
-          f"peak_vram={res['peak_reserved_vram_gb']}GB max_temp={res['max_temp_c']}C")
-    return 0 if res["status"] == "ok" else 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

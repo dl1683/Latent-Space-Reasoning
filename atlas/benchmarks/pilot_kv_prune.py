@@ -27,31 +27,14 @@ The ragged global INT8 pack gets the same save/reload gate (global_int8_*) plus 
 """
 from __future__ import annotations
 
-import argparse
-import contextlib
-import gc
-import json
 from pathlib import Path
 import re
-import subprocess
-import tempfile
-import sys
-import time
-import traceback
 from typing import Any, Sequence
 
-if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 from atlas.benchmarks.pilot_native_cg import (
-    COOLDOWN_S,
-    DUTY_REST_FRAC,
     KINDS,
     N_WORLDS,
-    PACE_EVERY_LAYERS,
     SEED,
-    SNAPSHOTS,
     _bootstrap,
     _mib,
     _norm,
@@ -60,7 +43,6 @@ from atlas.benchmarks.pilot_native_cg import (
     make_worlds,
 )
 from atlas.kv_reader import (
-    CHAT_SINK_PREFIX,
     _pack_int8,
     _unpack_int8,
     compact_kv_bank,
@@ -69,7 +51,6 @@ from atlas.kv_reader import (
 )
 from atlas.native_generate import generate_from_bank
 
-ROOT = Path(__file__).resolve().parents[2]
 ALL_KINDS = KINDS + ("hop1_fact", "hop2_fact")
 PRUNE_ARMS = ("prune_random", "prune_value_norm", "prune_surprisal", "prune_surprisal_span",
               "prune_kvzip_prompt", "prune_kvzip_repeat", "prune_info_kvzip")
@@ -85,7 +66,6 @@ FUSE_V_WEIGHT = 0.15  # fused global score = kvzip_repeat + FUSE_V_WEIGHT * per-
 REPEAT_CHUNK = 128
 # Local override (pilot_native_cg keeps 24): full-sentence answers must not truncate before the gold value.
 GEN = {"max_new_tokens": 48, "latent_steps": 0, "stop_at_newline": True}
-PACE_ACTIVE_S = 0.25  # layer hook syncs + rests only after >= 250 ms of active compute
 _HOP1_RE = re.compile(r"Project (\S+) is coordinated by field liaison ([^.]+)\.")
 _HOP2_RE = re.compile(r"Field liaison ([^.]+?) is assigned vault access code (\S+?)\.")
 
@@ -393,209 +373,3 @@ def summarize(worlds: Sequence[dict[str, Any]], preds: dict[str, list[list[str]]
         "donor_pull_rate": _pull_rate("swapped_kvzip_repeat"),
         "donor_pull_rate_global": _pull_rate("swapped_kvzip_global_int8"),
     }
-
-
-def run(model: str, *, n_worlds: int, keep_slots: int, max_total_tokens: int, device: str = "cuda:0",
-        recent_slots: int = 16) -> dict[str, Any]:
-    import torch
-
-    from atlas.benchmarks.native_kv_corpus_pilot import _burst
-    from atlas.gpu_guard import GPU_LOCK, GpuThermalGuard, _exclusive_gpu_lock, resolve_nvidia_smi_index
-    from atlas.kv_reader import NativeKvReader
-
-    snap = SNAPSHOTS[model]
-    if not snap.exists():
-        raise FileNotFoundError(f"Local snapshot missing: {snap}")
-    use_cuda = str(device).startswith("cuda")
-    worlds = make_prune_worlds(n_worlds)
-    guard = (
-        GpuThermalGuard(gpu_index=resolve_nvidia_smi_index(0), max_temp_c=75.0, soft_temp_c=71.0, resume_temp_c=68.0,
-                        max_burst_seconds=240.0, require_ac=True)
-        if use_cuda else None
-    )
-    last_pace = [time.perf_counter()]
-    bursts: list[dict[str, Any]] = []
-
-    def pace(label: str) -> None:  # callers sync first; rest = DUTY_REST_FRAC x active (uncapped) => duty <= 69%
-        if guard is None:
-            return
-        rest_s = DUTY_REST_FRAC * max(0.0, time.perf_counter() - last_pace[0])
-        guard.pace(sleep_s=1.2, duty_sleep_s=rest_s)
-        guard.checkpoint(label)
-        last_pace[0] = time.perf_counter()
-
-    def _layer_pace(_module: Any, _args: Any) -> None:  # sync + rest only every >= PACE_ACTIVE_S of compute
-        if time.perf_counter() - last_pace[0] >= PACE_ACTIVE_S:
-            torch.cuda.synchronize()
-            pace("layer")
-
-    @contextlib.contextmanager
-    def burst(label: str):
-        t_b = time.perf_counter()
-        if guard is None:
-            yield
-            bursts.append({"burst": label, "seconds": round(time.perf_counter() - t_b, 2),
-                           "peak_cuda_reserved_mib": 0.0, "telemetry": {"peak_temp_c": 0.0}})
-            return
-        last_pace[0] = t_b
-        try:
-            with _burst(guard, label, 0.0, bursts):
-                yield
-        finally:
-            time.sleep(max(COOLDOWN_S, DUTY_REST_FRAC * (time.perf_counter() - t_b)))
-
-    pace_cb = pace if use_cuda else None
-    reader = None
-    hooks: list[Any] = []
-    res = None
-    t0 = time.perf_counter()
-    report: dict[str, Any] = {"model": model, "device": device, "checkpoint": snap.name, "seed": SEED,
-                              "n_worlds": n_worlds, "keep_slots": keep_slots, "max_total_tokens": max_total_tokens,
-                              "recent_slots": recent_slots, "recent_len": min(recent_slots, keep_slots // 4),
-                              "repeat_chunk": REPEAT_CHUNK, "gen": GEN}
-    preds: dict[str, list[list[str]]] = {arm: [] for arm in ARMS}
-    sizes: list[dict[str, Any]] = []
-    donors: list[Any] = []
-    donors_global: list[Any] = []
-    # Same heavy-job lock for cuda and cpu runs (one heavy job at a time); held through VRAM teardown.
-    with _exclusive_gpu_lock(GPU_LOCK), tempfile.TemporaryDirectory(prefix="kv_prune_") as tmp:
-        exc_ref: BaseException | None = None
-        try:
-            with burst("setup"):
-                reader = NativeKvReader(snap, device=device, sink_prefix=CHAT_SINK_PREFIX)
-                if use_cuda:
-                    hooks = [layer.register_forward_pre_hook(_layer_pace)
-                             for idx, layer in enumerate(reader.model.model.layers) if idx % PACE_EVERY_LAYERS == 0]
-                _ = reader.newline_token_ids
-            for w in worlds:
-                res = eval_world(reader, w, keep_slots, max_total_tokens, pace_cb, burst,
-                                 save_dir=Path(tmp) if w["world"] == 0 else None, recent_slots=recent_slots)
-                for arm, p in res["preds"].items():
-                    preds[arm].append(p)
-                donors.append(res["donor"])
-                donors_global.append(res["donor_global"])
-                if "save_gate" in res:
-                    report["save_gate"] = res["save_gate"]
-                sizes.append({k: res[k] for k in ("c_tokens", "c_mib", "compact_tokens", "compact_mib", "int8_mib",
-                                                  "global_int8_mib")})
-                res = None
-                gc.collect()
-                if use_cuda:
-                    torch.cuda.empty_cache()
-            for i in range(0, n_worlds, 4):
-                with burst(f"swapped{i // 4}"):
-                    for j in range(i, min(i + 4, n_worlds)):
-                        preds["swapped_kvzip_repeat"].append(eval_swapped(reader, worlds[j], donors[(j + 1) % n_worlds], pace_cb))
-                gc.collect()
-                if use_cuda:
-                    torch.cuda.empty_cache()
-            for i in range(0, n_worlds, 4):
-                with burst(f"swapped_global{i // 4}"):
-                    for j in range(i, min(i + 4, n_worlds)):
-                        preds["swapped_kvzip_global_int8"].append(
-                            eval_swapped_global(reader, worlds[j], donors_global[(j + 1) % n_worlds], pace_cb))
-                gc.collect()
-                if use_cuda:
-                    torch.cuda.empty_cache()
-        except BaseException as exc:
-            exc_ref = exc
-            raise
-        finally:
-            seen: set[int] = set()
-            stack = [exc_ref] if exc_ref is not None else []
-            while stack:
-                cur = stack.pop()
-                if cur is None or id(cur) in seen:
-                    continue
-                seen.add(id(cur))
-                if cur.__traceback__ is not None:
-                    with contextlib.suppress(Exception):
-                        traceback.clear_frames(cur.__traceback__)
-                stack.extend((cur.__cause__, cur.__context__))
-                if isinstance(cur, BaseExceptionGroup):
-                    stack.extend(cur.exceptions)
-            exc_ref = cur = None
-            stack.clear()
-            for h in hooks:
-                with contextlib.suppress(Exception):
-                    h.remove()
-            hooks = []
-            if reader is not None:
-                with contextlib.suppress(Exception):
-                    reader.close()
-            reader = res = None
-            donors = []
-            donors_global = []
-            gc.collect()
-            if use_cuda:
-                with contextlib.suppress(Exception):
-                    torch.cuda.empty_cache()
-            if guard is not None:
-                with contextlib.suppress(Exception):
-                    guard.stop()
-    gate = report.get("save_gate", {})
-    report["status"] = ("ok" if gate.get("passed") and gate.get("int8_passed") and gate.get("global_int8_passed")
-                        else "save_gate_failed")
-    report.update(summarize(worlds, preds))
-    report["bank_sizes"] = sizes
-    report["mean_physical_compression"] = round(sum(s["c_mib"] / max(s["compact_mib"], 1e-9) for s in sizes) / len(sizes), 2)
-    report["mean_int8_physical_compression"] = round(sum(s["c_mib"] / max(s["int8_mib"], 1e-9) for s in sizes) / len(sizes), 2)
-    report["preds"] = {arm: [[p[:120] for p in row] for row in rows] for arm, rows in preds.items()}
-    stage_s: dict[str, float] = {}
-    for b in bursts:
-        lbl = str(b.get("burst", ""))
-        key = re.sub(r"^world\d+_", "", lbl).rstrip("0123456789") or lbl
-        stage_s[key] = round(stage_s.get(key, 0.0) + float(b.get("seconds", 0.0)), 2)
-    git_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    report["git_commit"] = git_sha
-    report["pacing"] = {"duty_rest_frac": DUTY_REST_FRAC, "cooldown_s": COOLDOWN_S,
-                        "pace_every_layers": PACE_EVERY_LAYERS, "pace_active_s": PACE_ACTIVE_S}
-    report["stage_seconds"] = stage_s
-    report["peak_reserved_vram_gb"] = round(max(b["peak_cuda_reserved_mib"] for b in bursts) / 1024, 3)
-    report["max_temp_c"] = max(b["telemetry"].get("peak_temp_c", 0.0) for b in bursts)
-    report["wall_seconds"] = round(time.perf_counter() - t0, 1)
-    return report
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--model", default="qwen3_1.7b", choices=sorted(SNAPSHOTS))
-    ap.add_argument("--device", default="cuda:0", choices=("cuda:0", "cpu"))
-    ap.add_argument("--n-worlds", type=int, default=N_WORLDS)
-    ap.add_argument("--keep-slots", type=int, default=96)
-    ap.add_argument("--recent-slots", type=int, default=16,
-                    help="most-recent corpus tokens kept inside the keep budget (capped at keep_slots // 4)")
-    ap.add_argument("--max-total-tokens", type=int, default=3072)
-    ap.add_argument("--smoke", action="store_true", help="2 worlds (donor swap still well-defined)")
-    ap.add_argument("--output", type=Path, required=True,
-                    help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)")
-    args = ap.parse_args()
-    n_worlds = 2 if args.smoke else args.n_worlds
-    if not 2 <= n_worlds <= N_WORLDS:
-        raise SystemExit(f"--n-worlds must be in [2, {N_WORLDS}]")
-    if args.keep_slots < 1:
-        raise SystemExit("--keep-slots must be positive")
-    if args.recent_slots < 0:
-        raise SystemExit("--recent-slots must be >= 0")
-    out = fresh_untracked_output_path(args.output)
-    res = run(args.model, n_worlds=n_worlds, keep_slots=args.keep_slots, max_total_tokens=args.max_total_tokens,
-              device=args.device, recent_slots=args.recent_slots)
-    blob = json.dumps(res, separators=(",", ":"))
-    write_text_exclusive(out, blob)
-    print(f"=== KV PRUNE PILOT {args.model} keep={args.keep_slots} ({res['wall_seconds']}s, {len(blob) / 1024:.1f} KB) -> {out}")
-    for arm, row in res["arms"].items():
-        print(f"  {arm:22s} " + " ".join(f"{k}={v:.3f}" for k, v in row.items()))
-    for o, b in res["paired_bootstrap_kvzip_repeat_vs"].items():
-        print(f"  kvzip_repeat - {o:22s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
-    for key in ("paired_bootstrap_info_kvzip_vs", "paired_bootstrap_global_kvzip_vs"):
-        for a, row in res[key].items():
-            for o, b in row.items():
-                print(f"  {a} - {o:22s} {b['mean_diff']:+.3f} CI95 {b['ci95']}")
-    print(f"  save_gate={res.get('save_gate')} compression={res['mean_physical_compression']}x "
-          f"int8_compression={res['mean_int8_physical_compression']}x "
-          f"donor_pull={res['donor_pull_rate']} donor_pull_global={res['donor_pull_rate_global']} peak_vram={res['peak_reserved_vram_gb']}GB max_temp={res['max_temp_c']}C")
-    return 0 if res["status"] == "ok" else 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
