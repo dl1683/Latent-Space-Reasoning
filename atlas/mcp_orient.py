@@ -108,10 +108,14 @@ SCHEMA = {
     },
     "required": ["query"],
 }
+SOURCE_ID_HINT = (
+    "Resolve source_id relative to the indexed corpus root; preserve every directory component exactly as returned."
+)
 DESCRIPTION = (
     "Orient over the persistent latent snapshot of the corpus (no raw file reads): returns ranked "
     "hash-pinned pointers first (source_id, line/byte span, sha256, epoch_id, data_version), followed "
-    "by orientation and coverage notes. Open and verify cited spans yourself with bounded targeted "
+    f"by orientation and coverage notes. {SOURCE_ID_HINT} "
+    "Open and verify cited spans yourself with bounded targeted "
     "reads (for short files known to be <= 250 lines, a single full-file read is fine; avoid full-file "
     "reads on longer files). When line_start/line_end are present, read source_id with a bounded "
     "file-read tool (offset=max(1, line_start-10) and limit=line_end-line_start+60) or bounded shell line "
@@ -1448,6 +1452,7 @@ class OrientServer:
                         f"Corpus map: ranked span search over a pre-built local latent snapshot of this corpus"
                         f"{custody_desc}. Query it before broad directory listings or recursive greps: one compact "
                         f"call returns ranked candidate files and spans. {returns_desc} "
+                        f"{SOURCE_ID_HINT} "
                         "Returns pointers, not raw file text; non-exhaustive (top-k only) and does not reflect "
                         "unsaved disk edits, so verify exact text directly in the source files."
                     )
