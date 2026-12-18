@@ -87,6 +87,7 @@ Pointers are a raw-or-derived tagged union tied to one immutable generation `(ep
 
 - [GOAL.md](GOAL.md) — mission and end-goal capability acceptance gates.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — exact shipped implementation, CLI/MCP surfaces, and custody contract.
+- [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — step-by-step: attach the MCP server to Claude Code, Codex or Cursor, check that it works, and measure whether it saves tokens.
 - [DESIGN.md](DESIGN.md) — active research architecture, economic boundaries, and decision gates.
 - [LESSONS.md](LESSONS.md) — durable empirical findings, falsified dead ends, and reopening conditions.
 - [experiments/EXPERIMENTS.md](experiments/EXPERIMENTS.md) & [experiments/ledger.jsonl](experiments/ledger.jsonl) — empirical experiment log and machine-readable ledger.
