@@ -372,6 +372,24 @@ def folder_counts(source_ids: Any, top: int = TOP_FOLDERS) -> dict[str, int]:
     return dict(sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))[:top])
 
 
+def _lean_result_fields(res: Any) -> dict[str, Any]:
+    """The `to_dict()` keys the lean wire reads, taken straight from the result's attributes (same
+    values, so the lean wire and its receipt stay byte-identical to the full serialization)."""
+    funnel = res.funnel
+    return {
+        "pointers": [p.to_dict() for p in res.pointers],
+        "partial": res.partial,
+        "epoch_id": res.epoch_id,
+        "data_version": res.data_version,
+        "funnel": {"route_ms": getattr(funnel, "route_ms", None),
+                   "n_active_units": getattr(funnel, "n_active_units", 0)},
+        "pointer_dup_counts": [int(c) for c in getattr(res, "pointer_dup_counts", ()) or ()],
+        "sibling_sources": [list(s) for s in getattr(res, "sibling_sources", ()) or ()],
+        "unlisted_siblings": list(getattr(res, "unlisted_siblings", ()) or ()),
+        "warnings": list(getattr(res, "warnings", ()) or ()),
+    }
+
+
 def _route_ms(funnel: Any) -> float | None:
     """Backend-reported route_ms when a finite non-negative number, else None."""
     v = funnel.get("route_ms") if isinstance(funnel, Mapping) else None
@@ -767,7 +785,6 @@ class OrientServer:
             raw_source_reads=int(tier1_receipt["raw_source_reads"]) if tier1_receipt else 0,
             latent_steps=int(tier1_receipt["latent_steps"]) if tier1_receipt else 0,
         )
-        d = result.to_dict()
         record = {
             "schema_version": 1,
             "run_id": self.run_id,
@@ -778,7 +795,7 @@ class OrientServer:
                 if tier1_receipt else getattr(self.backend, "name", "tier0"),
             "source_manifest_id": tier1_receipt.get("source_manifest_id") if tier1_receipt else None,
             "pin_identity": tier1_receipt.get("pin_identity") if tier1_receipt else
-                f"epoch:{d['epoch_id']}:data:{d['data_version']}",
+                f"epoch:{result.epoch_id}:data:{result.data_version}",
             # Manifest the ACCEPTED pin was loaded from (None = never loaded): an A->B->A swap is
             # visible per call even when (epoch, data_version) repeat.
             "loaded_manifest_sha256": getattr(result, "loaded_manifest_sha256", None) or None,
@@ -1030,7 +1047,9 @@ class OrientServer:
         if not isinstance(call, tuple) or len(call) != 2:
             raise ValueError("backend orient() must return (orientation_result, receipt_mapping)")
         res, raw_receipt = call
-        d = res.to_dict()
+        # The lean wire reads only the result fields it serves (no full `to_dict()`, no `pointer_terms`
+        # / `why`); the legacy wire serializes the whole result.
+        d = _lean_result_fields(res) if self.lean_mcp else res.to_dict()
         funnel = d.get("funnel") or {}
         result_partial = bool(d.get("partial", getattr(res, "partial", False)))
         is_tier1 = getattr(self.backend, "kind", None) == "tier1"
@@ -1059,21 +1078,15 @@ class OrientServer:
             "raw_source_read_violation",
         )
         route_ms = _route_ms(funnel)
-        encode_ms = float(getattr(res, "encode_ms", 0.0))
         self._write_receipt(q, res, memory_status=tier1_memory_status, partial=partial,
                             tier1_receipt=tier1_receipt, native_success=native_success,
                             backend_wall_ms=elapsed_ms, route_ms=route_ms,
                             backend_invocations=backend_invocations, total_backend_ms=total_backend_ms)
         terms, dups = d.get("pointer_terms") or [], d.get("pointer_dup_counts") or []
         sibs = d.get("sibling_sources") or []
-        census = d.get("path_census") or []
         listed = {p.get("source_id") for p in d["pointers"]}  # Tier-1 adapters may append pointers late
         unlisted = [s for s in d.get("unlisted_siblings") or [] if s not in listed]
         warnings = list(d.get("warnings") or [])
-        # Installed Claude Code serializes structuredContent (not content[0].text) to the model.
-        # Ranked actionable pointers and the optional source-only tail come first; orientation,
-        # warnings, sibling/coverage notes, and telemetry stay below them.
-        flags = warnings + (["PARTIAL_RESULT"] if partial and "PARTIAL_FRONTIER" not in warnings else [])
         pointers = []
         for i, p in enumerate(d["pointers"]):
             p = dict(p)
@@ -1089,43 +1102,10 @@ class OrientServer:
             if i < len(terms) and terms[i]:
                 p["why"] = list(terms[i])
             pointers.append(p)
-        payload: dict[str, Any] = {"pointers": pointers}
-        candidate_tail = getattr(res, "candidate_tail", ())
-        if candidate_tail:
-            payload["additional_sources"] = list(candidate_tail)
-        payload["orientation_text"] = d["orientation_text"]
-        payload["warnings"] = [*flags, ABSENCE_CLAUSE]
-        if unlisted:
-            payload["unlisted_siblings"] = unlisted
-        if terms:
-            payload["pointer_terms"] = terms
-        if census:
-            payload["path_census"] = census
         n_units = int(funnel.get("n_active_units", getattr(res.funnel, "n_active_units", 0)))
         n_sources = int(getattr(res, "active_source_count", 0) or 0)
         accepted_folders = tuple(getattr(res, "active_folder_counts", ()) or ())
-        active_count = getattr(res, "active_source_count", None)
-        pinned_folders = (
-            dict(accepted_folders) if accepted_folders or active_count is not None
-            else folder_counts(p["source_id"] for p in pointers)
-        )
-        payload.update({
-            "partial": partial, "partial_flag": partial,
-            "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
-            "backend": self._public_backend_name(),
-            "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": float(elapsed_ms),
-            "encode_ms": encode_ms,
-            "epoch_id": d["epoch_id"], "data_version": d["data_version"],
-            "n_active_units": n_units, "n_active_sources": n_sources, "folder_counts": pinned_folders,
-            "pointer_roles": d["pointer_roles"], "pointer_scores": d["pointer_scores"],
-            "tier1_memory_status": tier1_memory_status,
-        })
-        if any(sibs):
-            payload["sibling_sources"] = sibs  # parallel per-pointer list (kept for existing consumers)
-        if dups:
-            payload["pointer_dup_counts"] = dups
-        if subs:
-            payload["subqueries_applied"] = use_subs
+        # Lean wire first: it never builds the legacy payload / folder census / backend metadata below.
         if self.lean_mcp:
             matched_all = list(getattr(res, "pointer_matched_terms", ()) or ())
             lanes_all = list(getattr(res, "pointer_lanes", ()) or ())
@@ -1253,6 +1233,45 @@ class OrientServer:
                 bl_payload["orientation_text"] = "; ".join(fact_bits) + "."
             bl_text = json.dumps(bl_payload, ensure_ascii=False, separators=(",", ":"))
             return self._mcp_tool_result(bl_text, bl_payload)
+        # Legacy payload. Installed Claude Code serializes structuredContent (not content[0].text) to
+        # the model: ranked actionable pointers and the optional source-only tail come first;
+        # orientation, warnings, sibling/coverage notes, and telemetry stay below them.
+        census = d.get("path_census") or []
+        flags = warnings + (["PARTIAL_RESULT"] if partial and "PARTIAL_FRONTIER" not in warnings else [])
+        payload: dict[str, Any] = {"pointers": pointers}
+        candidate_tail = getattr(res, "candidate_tail", ())
+        if candidate_tail:
+            payload["additional_sources"] = list(candidate_tail)
+        payload["orientation_text"] = d["orientation_text"]
+        payload["warnings"] = [*flags, ABSENCE_CLAUSE]
+        if unlisted:
+            payload["unlisted_siblings"] = unlisted
+        if terms:
+            payload["pointer_terms"] = terms
+        if census:
+            payload["path_census"] = census
+        active_count = getattr(res, "active_source_count", None)
+        pinned_folders = (
+            dict(accepted_folders) if accepted_folders or active_count is not None
+            else folder_counts(p["source_id"] for p in pointers)
+        )
+        payload.update({
+            "partial": partial, "partial_flag": partial,
+            "atlas_version": f"e{d['epoch_id']}.v{d['data_version']}",
+            "backend": self._public_backend_name(),
+            "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": float(elapsed_ms),
+            "encode_ms": float(getattr(res, "encode_ms", 0.0)),
+            "epoch_id": d["epoch_id"], "data_version": d["data_version"],
+            "n_active_units": n_units, "n_active_sources": n_sources, "folder_counts": pinned_folders,
+            "pointer_roles": d["pointer_roles"], "pointer_scores": d["pointer_scores"],
+            "tier1_memory_status": tier1_memory_status,
+        })
+        if any(sibs):
+            payload["sibling_sources"] = sibs  # parallel per-pointer list (kept for existing consumers)
+        if dups:
+            payload["pointer_dup_counts"] = dups
+        if subs:
+            payload["subqueries_applied"] = use_subs
         if self.compact:
             compact_pointers = []
             for p in pointers:

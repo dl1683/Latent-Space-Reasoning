@@ -4400,14 +4400,16 @@ class Atlas:
         exclude_paths: Iterable[str] = (),
         expected_root: str | Path | None = None,
         tokenizer_version: int = TOKENIZER_VERSION_CURRENT,
+        scan_stats: dict[str, Any] | None = None,
         **snapshot_kwargs: Any,
     ) -> "Atlas":
         """Fresh atlas over `root_dir`; `tokenizer_version` pins the lineage's lexical tokenizer (v1 and
-        v2 controls share this exact build path: same scan, chunking, epoch rotation and centering)."""
+        v2 controls share this exact build path: same scan, chunking, epoch rotation and centering).
+        `scan_stats` (optional) receives the scan's exclusion diagnostics."""
         enc = encoder or HashingEncoder(dim=256)
         scan = scan_directory_sources(
             str(root_dir), exclude_paths=exclude_paths, expected_root=expected_root,
-            include_containers=bool(snapshot_kwargs.get("include_containers", False)),
+            include_containers=bool(snapshot_kwargs.get("include_containers", False)), scan_stats=scan_stats,
         )
         if scan.errors:
             details = "; ".join(f"{sid}: {msg}" for sid, msg in scan.errors)

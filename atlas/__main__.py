@@ -18,8 +18,8 @@ output only when a Tier-1 flag is passed.
 
 `.pdf` / `.docx` files are indexed as derived container sources (extracted text, pointers carry
 `locator` + `utf8_start/utf8_end` + `derived_span_sha256`) when the container policy is on: a fresh
-`build` defaults to on (off with Tier-1, which has no derived ingestion); `maintain` inherits the
-index's persisted policy; `--containers` / `--no-containers` override it.
+`build` defaults to on (off with Tier-1, which has no derived ingestion); an in-place `build` and
+`maintain` inherit the index's persisted policy; `--containers` / `--no-containers` override it.
 """
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ from .kv_reader import CHAT_SINK_PREFIX, KvBankStore, NativeKvReader, model_fing
 from .snapshot import (
     _ABSENT_MANIFEST_TOKEN, _INT8_FORMATS, DENSE_STORAGE_MODES, AtlasSnapshot, SnapshotConflict,
     _active_extractor_spec, _disk_key, _manifest_token_from_bytes, _read_manifest_bytes, _save_lock,
-    source_unchanged,
+    is_withheld_path, source_unchanged,
 )
 
 # Versioned Qwen3-Embedding factory profile: any change to these constants requires a new version.
@@ -331,6 +331,99 @@ def _census_skip_sha256(meta: Mapping[str, Any], include_containers: bool = Fals
     return out
 
 
+# ---------------------------------------------------------------------- container policy + coverage
+
+
+def resolve_container_policy(
+    explicit: bool | None, meta: Mapping[str, Any] | None, *, fresh_default: bool,
+) -> tuple[bool, str]:
+    """`(include_containers, origin)` for both CLI surfaces: an explicit `--[no-]containers` wins
+    (`"explicit"`); an existing index inherits its persisted policy, legacy manifests without one
+    meaning text-only (`"inherited"`); a fresh index takes `fresh_default` (`"default"`: on, except
+    with Tier-1 / `--salient`, which have no derived ingestion). Never flips a persisted policy."""
+    if explicit is not None:
+        return bool(explicit), "explicit"
+    if meta is not None:
+        return bool(meta.get("include_containers", False)), "inherited"
+    return bool(fresh_default), "default"
+
+
+def merge_scan_stats(into: dict[str, Any], part: Mapping[str, Any]) -> None:
+    """Sum one scan's diagnostics (`scan_directory_sources(scan_stats=...)`) into `into`."""
+    for key in ("oversized", "binary"):
+        into[key] = int(into.get(key, 0)) + int(part.get(key, 0))
+    by_ext = dict(into.get("excluded_by_ext") or {})
+    for ext, n in (part.get("excluded_by_ext") or {}).items():
+        by_ext[ext] = int(by_ext.get(ext, 0)) + int(n)
+    into["excluded_by_ext"] = dict(sorted(by_ext.items()))
+    # Keyed by canonical path: overlapping scans (`--sync DIR --add DIR`) count each file once. A
+    # nested scan (`--sync corpus --add corpus/<secret dir>`) sees one file under two source_ids;
+    # a withheld spelling always wins, independent of merge order, so it is never counted.
+    containers = dict(into.get("excluded_containers") or {})
+    for key, sid in (part.get("excluded_containers") or {}).items():
+        prev = containers.get(key)
+        if prev is None or not is_withheld_path(prev):
+            containers[key] = sid
+    if containers:
+        into["excluded_containers"] = dict(sorted(containers.items()))
+
+
+def coverage_summary(
+    snap: Any, scan_stats: Mapping[str, Any] | None, *, include_containers: bool, policy_origin: str,
+    allow_containers_hint: bool = True,
+) -> dict[str, Any]:
+    """Diagnostic coverage report over the published snapshot (never changes what is indexed):
+    `top_contributors` (the 3 sources holding the most active units) and `coverage_warnings` when
+    the container policy skipped `.pdf` / `.docx` files the scan saw, or when at most 2 of >= 5
+    indexed sources hold over half of the active units. Withheld (credential-shaped) paths count
+    toward the unit total only: they are never named. `allow_containers_hint=False` (Tier-1 /
+    `--salient` / pre-v3 index) never recommends an incompatible `--containers`."""
+    counts = {sid: len(uids) for sid, uids in snap.source_to_units.items() if uids}
+    total = sum(counts.values())
+    public = [(sid, n) for sid, n in counts.items() if not is_withheld_path(sid)]
+    top = sorted(public, key=lambda kv: (-kv[1], kv[0]))[:3]
+    top_contributors = [
+        {"source_id": sid, "units": n, "share_pct": round(100.0 * n / total, 1)} for sid, n in top
+    ]
+    warnings: list[str] = []
+    if not include_containers:
+        # Not extracted = excluded by the scan (binary / oversized, deduped by canonical path) + indexed
+        # as raw bytes (a PDF whose bytes happen to classify as UTF-8 text); "indexed" counts derived
+        # census entries only. Withheld paths are never counted.
+        found = {"pdf": 0, "docx": 0}
+        for sid in ((scan_stats or {}).get("excluded_containers") or {}).values():
+            if (kind := container_kind(sid)) in found and not is_withheld_path(sid):
+                found[kind] += 1
+        n_derived = 0
+        for sid in snap.active_source_ids():
+            if is_withheld_path(sid):
+                continue
+            if (snap.source_census.get(sid) or {}).get("kind") == "derived":
+                n_derived += 1
+            elif (kind := container_kind(sid)) in found:
+                found[kind] += 1
+        if found["pdf"] or found["docx"]:
+            why = {"explicit": "--no-containers", "inherited": "inherited policy"}.get(policy_origin, "default policy")
+            fix = ("Re-run with --containers to include them." if allow_containers_hint else
+                   "Container indexing is unavailable in the current mode (Tier-1 / --salient / pre-v3 index).")
+            warnings.append(
+                f"Container indexing disabled by {why}: {found['pdf']} .pdf and {found['docx']} .docx files "
+                f"found but not extracted ({n_derived} container sources indexed). {fix}"
+            )
+    dominant = top_contributors[:2]
+    share = sum(c["units"] for c in dominant)
+    if len(counts) >= 5 and 2 * share > total:
+        shown = ", ".join(f"{c['source_id']} ({c['units']} units, {c['share_pct']}%)" for c in dominant)
+        warnings.append(f"Top index contributors: {shown} hold {100.0 * share / total:.1f}% of {total} active units.")
+    return {"coverage_warnings": warnings, "top_contributors": top_contributors}
+
+
+def emit_coverage_warnings(report: Mapping[str, Any]) -> None:
+    """Conspicuous stderr copy of `coverage_warnings` (stdout stays pure JSON)."""
+    for w in report.get("coverage_warnings") or ():
+        print(f"atlas: WARNING: {w}", file=sys.stderr)
+
+
 # ---------------------------------------------------------------------- Tier 1 helpers
 
 
@@ -465,22 +558,27 @@ def _read_direct_add(rp: Path, protected: tuple[Path, ...], *, container: bool =
 
 def _read_add_targets(
     paths: list[Path], base: Path | None, protected: tuple[Path, ...], excl: tuple[str, ...],
-    *, include_containers: bool = False,
+    *, include_containers: bool = False, scan_stats: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bytes]], list[str]]:
     """Validate and read every --add target against ONE attempt's protected dirs: (sources, empty ids).
     Two --add paths mapping to one source_id (even byte-identical or empty) are ambiguous.
-    `include_containers` (the resolved policy) admits `.pdf` / `.docx` as container sources."""
+    `include_containers` (the resolved policy) admits `.pdf` / `.docx` as container sources;
+    `scan_stats` (optional) accumulates every directory target's scan diagnostics."""
     added: list[tuple[str, bytes]] = []
     added_empty: list[str] = []
     for p in paths:
         rp = _validated_target(p, protected, "--add")
         if rp.is_dir():
+            dstats: dict[str, Any] = {}
             try:
                 dscan = scan_directory_sources(
                     str(rp), exclude_paths=excl, expected_root=rp, include_containers=include_containers,
+                    scan_stats=dstats,
                 )
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"maintain --add: {exc}") from exc
+            if scan_stats is not None:
+                merge_scan_stats(scan_stats, dstats)
             added.extend(dscan.sources)
             added_empty.extend(dscan.empty)
         elif rp.is_file():
@@ -660,7 +758,8 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--no-moments", action="store_true")
     _add_tier1_flags(p_build, deep_help="Also build the Tier-1 KV checkpoint bank (needs --kv-model)")
     p_build.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
-                         help="index .pdf/.docx as derived container sources (default: on, off with Tier-1)")
+                         help="index .pdf/.docx as derived container sources (default: the existing index's "
+                              "policy; fresh: on, off with Tier-1)")
 
     p_orient = sub.add_parser("orient", help="Orient over an existing Latent Atlas (zero raw file reads)")
     p_orient.add_argument("atlas_dir", type=Path)
@@ -792,7 +891,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.containers and tier1:
             raise SystemExit("build: --containers cannot combine with Tier-1 (--deep / --kv-model): Tier-1 has "
                              "no derived (.pdf/.docx) ingestion; use --no-containers (fail-closed)")
-        policy = (not tier1) if args.containers is None else bool(args.containers)
+        # An in-place rebuild inherits the pinned policy (legacy manifests: text-only) unless explicit.
+        policy, policy_origin = resolve_container_policy(args.containers, pinned_meta, fresh_default=not tier1)
+        if policy and tier1:  # inherited: never silently flip the pinned container policy
+            raise SystemExit(f"build: the existing index at {args.out} indexes .pdf/.docx containers, which "
+                             "Tier-1 (--deep / --kv-model) cannot cover; pass --no-containers to rebuild "
+                             "text-only, or build into a new --out (fail-closed)")
+        build_stats: dict[str, Any] = {}
         if not args.corpus_dir.is_dir():
             raise SystemExit(f"corpus_dir {args.corpus_dir} is not a directory")
         # The Atlas and KV dirs are never corpus: pruned from the scan, and never the scan root.
@@ -803,7 +908,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"build: corpus_dir {corpus_p} is inside --out or the Tier-1 KV directory")
         try:  # root-handle mismatch / unavailable verifier: fail closed before any write
             if tier1:
-                scan = scan_directory_sources(str(corpus_p), exclude_paths=excl, expected_root=corpus_p)
+                scan = scan_directory_sources(str(corpus_p), exclude_paths=excl, expected_root=corpus_p,
+                                              scan_stats=build_stats)
                 if scan.errors:
                     details = "; ".join(f"{sid}: {msg}" for sid, msg in scan.errors)
                     raise OSError(f"directory scan failed: {details}")
@@ -820,6 +926,7 @@ def main(argv: list[str] | None = None) -> int:
                 atlas = Atlas.build_directory(
                     corpus_p, encoder=enc, exclude_paths=excl, expected_root=corpus_p,
                     enable_moments=not args.no_moments, dense_storage=dense_storage, include_containers=policy,
+                    scan_stats=build_stats,
                 )
         except (OSError, ValueError) as exc:
             raise SystemExit(f"build: {exc}") from exc
@@ -847,6 +954,8 @@ def main(argv: list[str] | None = None) -> int:
             "active_units": rep.active_units,
             "sources": len(atlas.snapshot.source_to_units),
         }
+        out.update(coverage_summary(atlas.snapshot, build_stats, include_containers=policy,
+                                    policy_origin=policy_origin, allow_containers_hint=not tier1))
         if tier1:
             reader = _make_kv_reader(args.kv_model)
             try:
@@ -860,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
                 _close_kv_reader(reader)
         if replaced is not None and tier1_flags:
             out.setdefault("tier1", {"kv_dir": str(kv_dir)})["replaced"] = replaced
+        emit_coverage_warnings(out)
         print(json.dumps(out, indent=2))
         return 0
 
@@ -945,8 +1055,8 @@ def main(argv: list[str] | None = None) -> int:
             pre_meta = json.loads(raw_pre.decode("utf-8"))
             # Container policy of THIS generation: an explicit flag wins, else the persisted one
             # (legacy manifests without it: text-only).
-            policy = (bool(pre_meta.get("include_containers", False)) if args.containers is None
-                      else bool(args.containers))
+            policy, policy_origin = resolve_container_policy(args.containers, pre_meta, fresh_default=False)
+            scan_stats: dict[str, Any] = {}  # this attempt's scan diagnostics only
             if policy and pre_meta.get("tokenizer_version") != 3:
                 raise SystemExit("maintain: --containers requires a tokenizer-v3 index (fail-closed)")
             # Re-resolved every attempt: a bank a peer linked since the last attempt is never
@@ -967,13 +1077,14 @@ def main(argv: list[str] | None = None) -> int:
                 try:  # a missing / mistyped / redirected --sync root or custody violation retires nothing
                     scan = scan_directory_sources(
                         str(sync_p), exclude_paths=excl, expected_root=sync_p, skip_unchanged_sha256=skip_sha,
-                        include_containers=policy,
+                        include_containers=policy, scan_stats=scan_stats,
                     )
                 except (OSError, ValueError) as exc:
                     raise SystemExit(f"maintain --sync: {exc}") from exc
             # Read inside the attempt (after the scan, before the pin check): a retry never
             # submits bytes read under a superseded generation.
-            added, added_empty = _read_add_targets(args.add, base, protected, excl, include_containers=policy)
+            added, added_empty = _read_add_targets(args.add, base, protected, excl, include_containers=policy,
+                                                   scan_stats=scan_stats)
             snap = AtlasSnapshot.load(args.atlas_dir)  # no encoder yet: a newer generation never validates
             if snap._loaded_manifest_sha256 != pre_token:
                 if attempt == _PIN_ATTEMPTS:
@@ -1117,6 +1228,11 @@ def main(argv: list[str] | None = None) -> int:
                 out["tier1"] = tier1
         finally:
             _close_kv_reader(reader)
+        # Tier-1 and pre-v3 indexes cannot take --containers: never recommend it there.
+        hint = not (args.deep or args.kv_model is not None) and pre_meta.get("tokenizer_version") == 3
+        out.update(coverage_summary(atlas.snapshot, scan_stats, include_containers=policy,
+                                    policy_origin=policy_origin, allow_containers_hint=hint))
+        emit_coverage_warnings(out)
         print(json.dumps(out, indent=2))
         return 0
 

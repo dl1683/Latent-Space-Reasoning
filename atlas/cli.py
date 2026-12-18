@@ -23,7 +23,8 @@ from typing import Any
 
 from .__main__ import (
     _auto_encoder_name, _census_skip_sha256, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir,
-    _make_encoder, _onnx_encoder, default_build_dim, manifest_dense_storage, verify_snapshot_encoder,
+    _make_encoder, _onnx_encoder, coverage_summary, default_build_dim, emit_coverage_warnings,
+    manifest_dense_storage, resolve_container_policy, verify_snapshot_encoder,
 )
 from .chunk import _IGNORE_DIRS, container_kind, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import (
@@ -340,18 +341,6 @@ def _scan_corpus(
     return scan.sources, scan.empty, set(scan.excluded), [f"{sid}: {msg}" for sid, msg in scan.errors]
 
 
-def _container_policy(args: argparse.Namespace, meta: dict[str, Any] | None) -> bool:
-    """Resolved `.pdf` / `.docx` policy: an explicit `--containers` / `--no-containers` wins; an
-    existing index inherits its persisted policy (legacy manifests without one: False); a fresh index
-    defaults to True, except with `--salient` (whose token-state bank has no derived support)."""
-    explicit = getattr(args, "containers", None)
-    if explicit is not None:
-        return bool(explicit)
-    if meta is not None:
-        return bool(meta.get("include_containers", False))
-    return not getattr(args, "salient", False)
-
-
 def _maintain(args: argparse.Namespace) -> dict[str, Any]:
     corpus, index = Path(args.corpus_dir).resolve(), Path(args.index).resolve()
     if not corpus.is_dir():
@@ -390,7 +379,10 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             except Exception as exc:
                 raise SystemExit(f"Linked Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
         excludes = tuple(p.resolve() for p in (index, kv_dir, default_kv) if p is not None)
-        policy = _container_policy(args, pinned_meta)
+        # A fresh index defaults on, except with --salient (its token-state bank has no derived support).
+        policy, policy_origin = resolve_container_policy(
+            getattr(args, "containers", None), pinned_meta, fresh_default=not getattr(args, "salient", False),
+        )
         if policy and pinned_meta is not None and pinned_meta.get("tokenizer_version") != 3:
             raise SystemExit("maintain: --containers requires a tokenizer-v3 index (fail-closed)")
         scan_stats: dict[str, Any] = {}
@@ -511,6 +503,11 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         }
         if salient_info is not None:
             out["salient"] = salient_info
+        # --salient / a salient bank and pre-v3 indexes cannot take --containers: never recommend it there.
+        hint = not (args.salient or existing_bank is not None) and (
+            pinned_meta is None or pinned_meta.get("tokenizer_version") == 3)
+        out.update(coverage_summary(atlas.snapshot, scan_stats, include_containers=policy,
+                                    policy_origin=policy_origin, allow_containers_hint=hint))
         return out
 
 
@@ -770,6 +767,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.onnx_model is not None and args.salient:
         parser.error("--salient uses the torch token-state encoder; cannot combine with --onnx-model")
     out = _maintain(args) if args.cmd == "maintain" else _orient(args)
+    if args.cmd == "maintain":
+        emit_coverage_warnings(out)
     print(out if isinstance(out, str) else json.dumps(out, indent=2))
     return 0
 

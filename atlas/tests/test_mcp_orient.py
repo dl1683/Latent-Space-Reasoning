@@ -26,6 +26,7 @@ from unittest import mock
 from atlas import Atlas, AtlasSnapshot, HashingEncoder, __main__ as atlas_main
 from atlas import mcp_orient
 from atlas.mcp_orient import AtlasBackend, OrientServer, _NoEncoder
+import atlas.tests.test_container_custody as cc
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FILES = {
@@ -1396,11 +1397,12 @@ class Tier1TimingTests(unittest.TestCase):
 
 
 def _proxy_result(res, **overrides):
-    """OrientationResult stand-in whose to_dict() is patched (the result itself is frozen)."""
+    """OrientationResult stand-in whose to_dict() and matching attributes are patched (the result itself
+    is frozen; the lean wire reads attributes, the legacy wire reads to_dict())."""
 
     class Proxy:
         def __getattr__(self, name):
-            return getattr(res, name)
+            return overrides[name] if name in overrides else getattr(res, name)
 
         def to_dict(self):
             return {**res.to_dict(), **overrides}
@@ -5747,6 +5749,318 @@ class V4aCommit2McpTests(unittest.TestCase):
             for bad in (True, False, float("nan"), float("inf"), 0, 0.0, mcp_orient.MAX_K + 1, 31.0, "3", 2.5):
                 with self.subTest(server=name, k=bad), self.assertRaises(mcp_orient.RpcError):
                     srv.call_orient({"query": "refund", "k": bad})
+
+
+class CoverageReportAndLeanPayloadTests(cc._CorpusCase):
+    """Round 41 cuts: one container-policy resolver + coverage report on both maintain surfaces, and a
+    lean MCP wire that never builds the legacy payload."""
+
+    def maintain(self, runner, *flags) -> tuple[dict, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            out = runner(*flags)
+        return out, err.getvalue()
+
+    def test_inherited_text_only_policy_warns_until_containers(self) -> None:
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        self.write("memo.docx", cc._docx("Quarterly memo about llamas"))
+        self.write("sub/brief.docx", cc._docx("Second memo about alpacas"))
+        n_pdf = 0
+        if cc.fitz is not None:
+            self.write("deck.pdf", cc._pdf("Slide about shearing")); n_pdf = 1
+        out, err = self.maintain(self.cli_maintain, "--no-containers")  # a text-only index
+        self.assertIn("Container indexing disabled by --no-containers", err)
+        expected = (f"Container indexing disabled by inherited policy: {n_pdf} .pdf and 2 .docx files found but "
+                    "not extracted (0 container sources indexed). Re-run with --containers to include them.")
+        # Both maintain surfaces, incl. a no-op re-run, keep the persisted policy and keep warning.
+        for runner in (self.cli_maintain, self.cli_maintain, self.main_sync):
+            out, err = self.maintain(runner)
+            self.assertEqual(out["coverage_warnings"], [expected])
+            self.assertIn(f"atlas: WARNING: {expected}", err)
+            self.assertFalse(self.meta().get("include_containers", False))  # text-only manifests omit it
+        out, err = self.maintain(self.cli_maintain, "--containers")
+        self.assertTrue(out["include_containers"])
+        self.assertEqual((out["coverage_warnings"], err), ([], ""))
+        indexed = {sid for sid, uids in AtlasSnapshot.load(self.index).source_to_units.items() if uids}
+        self.assertLessEqual({"memo.docx", "sub/brief.docx", *(["deck.pdf"] if n_pdf else [])}, indexed)
+        out, err = self.maintain(self.main_sync)  # now inherits the container policy: quiet
+        self.assertEqual((out["coverage_warnings"], err), ([], ""))
+        self.assertTrue(self.meta()["include_containers"])
+
+    def test_top_contributors_report_a_dominant_source(self) -> None:
+        for i in range(5):
+            self.write(f"notes/n{i}.md", f"short note {i} about orchards\n".encode())
+        self.write("metadata.json", b"".join(
+            f'{{"id": {i}, "name": "record {i} alpha beta gamma delta"}}\n'.encode() for i in range(400)))
+        out, err = self.maintain(self.cli_maintain)
+        units = {sid: len(u) for sid, u in AtlasSnapshot.load(self.index).source_to_units.items() if u}
+        total, n = sum(units.values()), units["metadata.json"]
+        self.assertGreater(2 * n, total)
+        self.assertEqual(out["top_contributors"][0],
+                         {"source_id": "metadata.json", "units": n, "share_pct": round(100.0 * n / total, 1)})
+        self.assertEqual(len(out["top_contributors"]), 3)
+        [warning] = out["coverage_warnings"]
+        self.assertTrue(warning.startswith(f"Top index contributors: metadata.json ({n} units, "), warning)
+        self.assertIn(f"of {total} active units.", warning)
+        self.assertIn(warning, err)
+        (self.root / "metadata.json").unlink()  # five even sources: top-2 hold 40%, no warning
+        out, err = self.maintain(self.cli_maintain)
+        self.assertEqual((out["coverage_warnings"], err), ([], ""))
+        self.assertEqual(len(out["top_contributors"]), 3)
+
+    # ---- withheld-path custody + dominance edges (coverage_summary over a controlled snapshot) ----
+
+    @staticmethod
+    def _snap(counts: dict[str, int]) -> SimpleNamespace:
+        s2u = {sid: list(range(n)) for sid, n in counts.items()}
+        return SimpleNamespace(source_to_units=s2u, source_census={},
+                               active_source_ids=lambda: {sid for sid, n in counts.items() if n})
+
+    def _summary(self, counts: dict[str, int], **kw) -> dict:
+        kw = {"include_containers": True, "policy_origin": "default", **kw}
+        return atlas_main.coverage_summary(self._snap(counts), None, **kw)
+
+    def test_dominance_warning_edges(self) -> None:
+        self.assertEqual(self._summary({}), {"coverage_warnings": [], "top_contributors": []})
+        # exactly 50% held by the top two of six sources: not dominant
+        even = self._summary({"a": 30, "b": 20, "c": 15, "d": 15, "e": 10, "f": 10})
+        self.assertEqual(even["coverage_warnings"], [])
+        self.assertEqual([c["source_id"] for c in even["top_contributors"]], ["a", "b", "c"])
+        # fewer than five indexed sources: never a dominance warning, however skewed
+        self.assertEqual(self._summary({"a": 90, "b": 4, "c": 3, "d": 3})["coverage_warnings"], [])
+        # two jointly dominant sources (30% + 25% = 55% of 100 units across six sources)
+        joint = self._summary({"a": 30, "b": 25, "c": 15, "d": 10, "e": 10, "f": 10})
+        self.assertEqual(joint["coverage_warnings"], [
+            "Top index contributors: a (30 units, 30.0%), b (25 units, 25.0%) hold 55.0% of 100 active units."])
+
+    def test_withheld_sources_never_named_in_summary(self) -> None:
+        v3_only, v2_only = "vault/zz_ab3d4ef6ghij.md", "vault/\u0130sk_live_abcdef123456.md"
+        self.assertTrue(all(atlas_main.is_withheld_path(s) for s in (v3_only, v2_only)))
+        for secret in (v3_only, v2_only):
+            with self.subTest(secret=secret):
+                rep = self._summary({secret: 60, "a": 20, "b": 8, "c": 6, "d": 4, "e": 2})
+                self.assertEqual([c["source_id"] for c in rep["top_contributors"]], ["a", "b", "c"])
+                self.assertEqual(rep["top_contributors"][0]["share_pct"], 20.0)  # of all 100 active units
+                self.assertEqual(rep["coverage_warnings"], [])  # public top-2 hold 28%
+                single = self._summary({secret: 9})
+                self.assertEqual(single, {"coverage_warnings": [], "top_contributors": []})
+
+    def test_remediation_never_recommends_an_incompatible_containers_flag(self) -> None:
+        stats = {"excluded_containers": {"/c/a.pdf": "a.pdf", "/c/b.docx": "b.docx", "/c/s/b.docx": "s/b.docx"}}
+        for hint, tail in ((True, "Re-run with --containers to include them."),
+                           (False, "Container indexing is unavailable in the current mode "
+                                   "(Tier-1 / --salient / pre-v3 index).")):
+            rep = atlas_main.coverage_summary(self._snap({"a": 1}), stats, include_containers=False,
+                                              policy_origin="inherited", allow_containers_hint=hint)
+            [w] = rep["coverage_warnings"]
+            self.assertTrue(w.endswith(tail), w)
+            self.assertIn("1 .pdf and 2 .docx files found but not extracted", w)
+            self.assertEqual("Re-run with --containers" in w, hint)
+
+    def test_pre_v3_index_warning_never_recommends_containers(self) -> None:
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        self.write("memo.docx", cc._docx("Quarterly memo about llamas"))
+        enc = cc.cli._encoder(self.index, "hashing")
+        Atlas.build_directory(self.root, encoder=enc, tokenizer_version=2).save(self.index)
+        self.assertEqual(self.meta()["tokenizer_version"], 2)
+        expected = ("Container indexing disabled by inherited policy: 0 .pdf and 1 .docx files found but not "
+                    "extracted (0 container sources indexed). Container indexing is unavailable in the current "
+                    "mode (Tier-1 / --salient / pre-v3 index).")
+        for runner in (self.cli_maintain, self.main_sync):  # both maintain call sites pass the hint
+            with self.subTest(runner=runner.__name__):
+                out, err = self.maintain(runner)
+                self.assertEqual(out["coverage_warnings"], [expected])
+                self.assertEqual(err, f"atlas: WARNING: {expected}\n")
+                self.assertNotIn("--containers", err)
+
+    def test_withheld_paths_never_leak_through_maintain_or_build(self) -> None:
+        v3_only, v2_only = "vault/zz_ab3d4ef6ghij.md", "vault/\u0130sk_live_abcdef123456.md"
+        big = b"".join(f"record {i} alpha beta gamma delta epsilon\n".encode() for i in range(400))
+        for secret in (v3_only, v2_only):
+            with self.subTest(secret=secret):
+                self.setUp()
+                self.write(secret, big)  # alone first: a single-source corpus never names it
+                out, err = self.maintain(self.cli_maintain)
+                units = {s: len(u) for s, u in AtlasSnapshot.load(self.index).source_to_units.items() if u}
+                self.assertGreater(units.get(secret, 0), 0)  # non-vacuous: the withheld file IS indexed
+                self.assertEqual((out["top_contributors"], out["coverage_warnings"], err), ([], [], ""))
+                for i in range(5):
+                    self.write(f"notes/n{i}.md", f"short note {i} about orchards\n".encode())
+                runs = [self.maintain(self.cli_maintain), self.maintain(self.main_sync)]
+                build_out = self.index.parent / "built"
+                runs.append(self.maintain(lambda: self._run(atlas_main.main, [
+                    "build", str(self.root), "--out", str(build_out), "--encoder", "hash"])))
+                for out, err in runs:
+                    units = sum(c["units"] for c in out["top_contributors"])
+                    self.assertTrue(out["top_contributors"])
+                    self.assertLess(units, 50)  # the 400-line withheld file is absent from the list
+                    exposed = json.dumps([out["top_contributors"], out["coverage_warnings"]]) + err
+                    for frag in (secret, "zz_ab3d4ef6ghij", "sk_live_abcdef123456", "\\u0130sk_live"):
+                        self.assertNotIn(frag, exposed)
+
+    # ---- P1: build inherits the pinned container policy and reports excluded containers ----
+
+    def build(self, *flags) -> tuple[dict, str]:
+        return self.maintain(lambda: self._run(atlas_main.main, [
+            "build", str(self.root), "--out", str(self.index), *flags]))
+
+    def test_build_no_containers_reports_and_in_place_build_inherits(self) -> None:
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        self.write("memo.docx", cc._docx("Quarterly memo about llamas"))
+        self.write("sub/brief.docx", cc._docx("Second memo about alpacas"))
+        tail = "found but not extracted (0 container sources indexed). Re-run with --containers to include them."
+        out, err = self.build("--no-containers", "--encoder", "hash")
+        [w] = out["coverage_warnings"]
+        self.assertEqual(w, f"Container indexing disabled by --no-containers: 0 .pdf and 2 .docx files {tail}")
+        self.assertIn(f"atlas: WARNING: {w}", err)
+        out, err = self.build()  # in place, no flag: inherits text-only (never flips to the fresh default)
+        self.assertEqual(out["coverage_warnings"],
+                         [f"Container indexing disabled by inherited policy: 0 .pdf and 2 .docx files {tail}"])
+        self.assertFalse(self.meta().get("include_containers", False))
+        out, err = self.build("--containers")
+        self.assertTrue(self.meta()["include_containers"])
+        self.assertEqual((out["coverage_warnings"], err), ([], ""))
+        before = self.manifest_bytes()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            self._run(atlas_main.main, ["build", str(self.root), "--out", str(self.index), "--kv-model", "unused"])
+        self.assertIn("pass --no-containers", str(cm.exception))  # inherited containers + Tier-1: fail closed
+        self.assertEqual(self.manifest_bytes(), before)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            self._run(atlas_main.main, ["build", str(self.root), "--out", str(self.index), "--containers",
+                                        "--kv-model", "unused"])
+        self.assertIn("--containers cannot combine with Tier-1", str(cm.exception))
+        self.assertEqual(self.manifest_bytes(), before)
+
+    def test_maintain_add_directories_aggregate_excluded_containers(self) -> None:
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        self.maintain(self.cli_maintain, "--no-containers")
+        extra = self.index.parent / "extra"
+        for d in ("one", "two"):
+            (extra / d).mkdir(parents=True)
+            (extra / d / f"{d}.md").write_bytes(f"note {d} about pears\n".encode())
+            (extra / d / f"{d}.docx").write_bytes(cc._docx(f"memo {d} about plums"))
+        out, err = self.maintain(lambda: self._run(atlas_main.main, [
+            "maintain", str(self.index), "--add", str(extra / "one"), "--add", str(extra / "two")]))
+        self.assertEqual(out["coverage_warnings"], [
+            "Container indexing disabled by inherited policy: 0 .pdf and 2 .docx files found but not extracted "
+            "(0 container sources indexed). Re-run with --containers to include them."])
+
+    def test_withheld_containers_never_counted_under_no_containers(self) -> None:
+        withheld = ("vault/zz_ab3d4ef6ghij.docx", "vault/zz_ab3d4ef6ghij.pdf",  # v3 shape
+                    "vault/\u0130sk_live_abcdef123456.docx", "vault/\u0130sk_live_abcdef123456.pdf")  # v2-only
+        self.assertTrue(all(atlas_main.is_withheld_path(s) for s in withheld))
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        for sid in withheld:  # binary bytes: excluded by the text-only scan
+            self.write(sid, cc._docx("secret memo") if sid.endswith(".docx") else b"%PDF-1.4\x00\x01secret")
+        build_out = self.index.parent / "built"
+        runs = lambda: [self.maintain(self.cli_maintain, "--no-containers"), self.maintain(self.main_sync),
+                        self.maintain(lambda: self._run(atlas_main.main, [
+                            "build", str(self.root), "--out", str(build_out), "--no-containers", "--encoder", "hash"]))]
+        for out, err in runs():
+            self.assertEqual((out["coverage_warnings"], err), ([], ""))
+        self.write("memo.docx", cc._docx("public memo"))  # non-vacuous: a public container still counts
+        for out, err in runs():
+            [w] = out["coverage_warnings"]
+            self.assertIn("0 .pdf and 1 .docx files found but not extracted (0 container sources indexed)", w)
+            self.assertEqual(err, f"atlas: WARNING: {w}\n")
+
+    def test_overlapping_sync_and_add_count_each_excluded_container_once(self) -> None:
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        self.write("memo.docx", cc._docx("Quarterly memo about llamas"))
+        self.maintain(self.cli_maintain, "--no-containers")
+        out, err = self.maintain(lambda: self._run(atlas_main.main, [
+            "maintain", str(self.index), "--sync", str(self.root), "--add", str(self.root)]))
+        self.assertEqual(out["coverage_warnings"], [
+            "Container indexing disabled by inherited policy: 0 .pdf and 1 .docx files found but not extracted "
+            "(0 container sources indexed). Re-run with --containers to include them."])
+
+    def test_nested_overlapping_scans_keep_withheld_containers_withheld(self) -> None:
+        from atlas.chunk import scan_directory_sources
+
+        secret = "zz_ab3d4ef6ghij"
+        withheld, public = f"{secret}/memo.docx", "memo.docx"  # one file, as the outer / nested scan names it
+        self.assertTrue(atlas_main.is_withheld_path(withheld))
+        self.assertFalse(atlas_main.is_withheld_path(public))
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        self.write(withheld, cc._docx("secret memo"))
+        self.maintain(self.cli_maintain, "--no-containers")
+        nested = str(self.root / secret)
+        for argv in (["--sync", str(self.root), "--add", nested],  # both merge orders
+                     ["--add", str(self.root), "--add", nested], ["--add", nested, "--add", str(self.root)]):
+            with self.subTest(argv=argv):
+                out, err = self.maintain(lambda: self._run(atlas_main.main, ["maintain", str(self.index), *argv]))
+                self.assertEqual((out["coverage_warnings"], err), ([], ""))
+        for order in ((withheld, public), (public, withheld)):
+            merged: dict = {}
+            for sid in order:
+                atlas_main.merge_scan_stats(merged, {"excluded_containers": {"/c/zz/memo.docx": sid}})
+            self.assertEqual(merged["excluded_containers"], {"/c/zz/memo.docx": withheld}, order)
+        stats: dict = {}  # a reused dict drops the prior scan's exclusions
+        scan_directory_sources(str(self.root), scan_stats=stats)
+        self.assertEqual(list(stats["excluded_containers"].values()), [withheld])
+        scan_directory_sources(str(self.root), scan_stats=stats, include_containers=True)
+        self.assertNotIn("excluded_containers", stats)
+
+    # ---- P1-3: the lean wire never serializes the full result ----
+
+    def test_lean_orient_never_calls_result_to_dict(self) -> None:
+        from atlas.engine import OrientationResult
+
+        enc = HashingEncoder(dim=64)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(FILES.items()), enc), enc)
+        args = {"query": "zephyrlink gateway refund", "k": 3}
+
+        def custody(evidence: bool) -> list[tuple]:
+            """Independent `atlas.orient()` with the backend's exact options (no MCP serialization)."""
+            ev = {"evidence_set": True, "diversify_cad21": True} if evidence else {"diversify_cad21": True}
+            res = atlas.orient(args["query"], k=3, n_seeds=8, sig_2hop=False, hop2_quota=3, max_per_source=1,
+                               hybrid_bm25=evidence, folder_diversity=False, **ev)
+            return [(p.unit_id, p.source_id, p.byte_start, p.byte_end, p.sha256, p.epoch_id, p.data_version)
+                    for p in res.pointers]
+
+        # Receipt fields that legitimately differ between two calls (ordinal, clocks, cumulative totals).
+        volatile = ("call_index", "backend_wall_ms", "total_backend_ms", "route_ms", "run_totals")
+        receipts = self.index.parent / "r.jsonl"
+        for evidence in (False, True):
+            backend = AtlasBackend(atlas, evidence_set=evidence, hybrid_bm25=evidence)
+            want = custody(evidence)
+            self.assertTrue(want)
+            for style in ("compact_facts", "free_form", "pointers_only"):
+                with self.subTest(evidence_set=evidence, style=style):
+                    lean = OrientServer(atlas, backend=backend, lean_mcp=True, output_style=style,
+                                        receipt_path=receipts, run_id="lean")
+                    with mock.patch.object(OrientationResult, "to_dict",
+                                           side_effect=AssertionError("lean")) as lean_to_dict, \
+                            mock.patch.object(OrientServer, "_public_backend_name",
+                                              side_effect=AssertionError("legacy-only")):
+                        got = lean.call_orient(args)
+                    lean_to_dict.assert_not_called()
+                    self.assertFalse(got["isError"])
+                    # Byte parity with the full serialization the lean wire used to read.
+                    with mock.patch.object(mcp_orient, "_lean_result_fields", lambda res: res.to_dict()):
+                        full = lean.call_orient(args)
+                    self.assertEqual(got["content"][0]["text"], full["content"][0]["text"])
+                    rec_lean, rec_full = (
+                        {k: v for k, v in json.loads(line).items() if k not in volatile}
+                        for line in receipts.read_text(encoding="utf-8").splitlines()[-2:]
+                    )
+                    self.assertEqual(rec_lean, rec_full)
+                    self.assertEqual(rec_lean["pin_identity"], f"epoch:{want[0][5]}:data:{want[0][6]}")
+                    wire = json.loads(got["content"][0]["text"])
+                    self.assertTrue({"backend", "folder_counts", "pointer_roles"}.isdisjoint(wire))
+                    self.assertTrue(all("why" not in p for p in wire["pointers"]))
+                    # Lean pointers carry no unit_id: the six receipt fields match the engine exactly.
+                    self.assertEqual([(p["source_id"], p["byte_start"], p["byte_end"], p["sha256"],
+                                       p["epoch_id"], p["data_version"]) for p in wire["pointers"]],
+                                     [w[1:] for w in want])
+        want = custody(False)
+        legacy = OrientServer(atlas, lean_mcp=False)
+        with mock.patch.object(OrientationResult, "to_dict", autospec=True,
+                               side_effect=OrientationResult.to_dict) as to_dict:
+            sc = legacy.call_orient(args)["structuredContent"]
+        to_dict.assert_called_once()
+        self.assertEqual([(p["unit_id"], p["source_id"], p["byte_start"], p["byte_end"], p["sha256"],
+                           p["epoch_id"], p["data_version"]) for p in sc["pointers"]], want)
 
 
 if __name__ == "__main__":

@@ -1709,7 +1709,9 @@ def scan_directory_sources(
 
     `scan_stats` (optional, diagnostic only) is filled with `oversized` and `binary` exclusion
     counts and `excluded_by_ext` (lowercased extension -> count over every excluded file, `""` for
-    none); it never changes what is scanned or excluded.
+    none), plus `excluded_containers` (only when non-empty: canonical absolute path -> source_id of
+    every excluded `.pdf` / `.docx`, so callers can dedupe overlapping scans and drop withheld paths);
+    it never changes what is scanned or excluded.
     """
     root_p = Path(root).resolve()
     if not root_p.exists():
@@ -1744,6 +1746,7 @@ def scan_directory_sources(
     skip_sha = dict(skip_unchanged_sha256 or {})
     n_oversized = n_binary = 0
     by_ext: dict[str, int] = {}
+    excluded_containers: dict[str, str] = {}
 
     def outside_or_link(cand: Path) -> bool:
         """Symlink, Windows junction, or anything resolving outside the root (fail closed).
@@ -1818,6 +1821,8 @@ def scan_directory_sources(
                     n_oversized += 1
                 ext = fp.suffix.lower()
                 by_ext[ext] = by_ext.get(ext, 0) + 1
+                if container_kind(fp) is not None:  # root is resolved and links are never followed
+                    excluded_containers[_canonical_compare_str(fp)] = rel
             elif not raw:
                 empty.append(rel)
             else:
@@ -1826,6 +1831,10 @@ def scan_directory_sources(
     sources.sort(key=lambda item: Path(item[0]))
     if scan_stats is not None:
         scan_stats.update(oversized=n_oversized, binary=n_binary, excluded_by_ext=dict(sorted(by_ext.items())))
+        if excluded_containers:
+            scan_stats["excluded_containers"] = dict(sorted(excluded_containers.items()))
+        else:  # a reused dict never keeps a prior scan's exclusions
+            scan_stats.pop("excluded_containers", None)
     return DirectoryScan(
         sources, sorted(empty, key=Path), sorted(excluded, key=Path), errors, sorted(unchanged, key=Path),
     )
