@@ -702,11 +702,11 @@ def _revoke_replaced(atlas_dir: Path, new_snapshot: AtlasSnapshot, kv_dir: Path)
 
 
 def _make_kv_reader(model_dir: Path) -> NativeKvReader:
-    """Load the local Qwen3 KV reader in the validated chat-sink format."""
-    import torch
+    """Load the local Qwen3 KV reader in the validated chat-sink format, pinned to CPU.
 
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    return NativeKvReader(model_dir, device=device, sink_prefix=CHAT_SINK_PREFIX)
+    The CLI never auto-selects CUDA: its reader outlives any single guarded burst, so it cannot sit
+    under the GPU lease / thermal guard. Guarded CUDA lives only in `prerope_backend` (`_burst`)."""
+    return NativeKvReader(model_dir, device="cpu", sink_prefix=CHAT_SINK_PREFIX)
 
 
 def _close_kv_reader(reader: NativeKvReader | None) -> None:

@@ -1954,6 +1954,26 @@ class CartographerV2Tests(unittest.TestCase):
                     if source_id == "edited.txt":
                         self.assertNotEqual(p["source_version"], old_version)
 
+    def test_unchanged_pointer_receipt_after_incremental_maintain_is_accepted(self) -> None:
+        atlas = self._atlas(FILES)  # v1
+        atlas.maintain(add_or_edit_sources=[("alpha/notes.txt", b"Quarterly notes: zephyrlink moved again.\n")])
+        q, src = "refund policy thirty days", "alpha/policy.txt"  # src is unchanged since v1
+        eng = next(p for p in atlas.orient(q, k=3).pointers if p.source_id == src)
+        self.assertEqual((atlas.snapshot.data_version, eng.data_version), (2, 1))
+        for lean in (True, False):
+            with self.subTest(lean=lean):
+                srv = OrientServer(atlas, lean_mcp=lean)
+                payload = (lambda o: _bl(o) if lean else o["structuredContent"])(srv.call_orient({"query": q, "k": 3}))
+                p = next(p for p in payload["pointers"] if p["source_id"] == src)
+                self.assertEqual((p["epoch_id"], p["data_version"]), (atlas.snapshot.epoch_id, 2))
+                self.assertEqual((p["byte_start"], p["byte_end"], p["sha256"]), (eng.byte_start, eng.byte_end, eng.sha256))
+                receipt = {k: p[k] for k in mcp_orient._RECEIPT_FIELDS} | {"chunk_sha256s": [p["sha256"]]}
+                out = srv.call_orient({"query": q, "k": 3, "opened": [receipt]})
+                self.assertFalse(out["isError"])
+                again = _bl(out) if lean else out["structuredContent"]
+                spans = {(x["source_id"], x["byte_start"], x["byte_end"]) for x in again["pointers"]}
+                self.assertNotIn((src, eng.byte_start, eng.byte_end), spans)
+
     def test_structured_content_puts_navigation_first_and_keeps_custody(self) -> None:
         same = b"Refund policy: customers may request a refund within thirty days of purchase.\n"
         files = {f"copy{i}/policy.txt": same for i in range(4)}

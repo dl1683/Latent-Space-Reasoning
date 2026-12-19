@@ -1126,6 +1126,10 @@ class OrientServer:
         pointers = []
         for i, p in enumerate(d["pointers"]):
             p = dict(p)
+            # Receipt binding = the accepted orientation generation (core_read_session parity): an
+            # unchanged unit keeps its first-observed data_version, which the engine would reject
+            # when echoed back as `opened`. Span custody (source_id, span, sha256) is untouched.
+            p["epoch_id"], p["data_version"] = d["epoch_id"], d["data_version"]
             line_start = int(p.get("line_start", 0) or 0)
             line_end = int(p.get("line_end", 0) or 0)
             if line_start > 0 and line_end >= line_start:
