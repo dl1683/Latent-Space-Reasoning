@@ -24,7 +24,7 @@ import atlas.gated_reader as GR
 from atlas.benchmarks.eval_gated_reader_swap import _Runtime
 from atlas.benchmarks.eval_neighbor_ctx_kv import PromptTokenizer, SmokeTokenizer, tiny_donor
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
-from atlas.world_state import StaleWorldStateError, WorldStateArtifact
+from atlas.world_state import StaleWorldStateError, WorldStateArtifact, WorldStateCompiler
 
 D, V = 8, 256
 LN2, LN3 = math.log(2.0), math.log(3.0)
@@ -92,9 +92,12 @@ def _custody(seed: int = 0, n: int = 6, K: int = 4):
     ptr = lambda u: SimpleNamespace(source_id=f"s{u}", byte_start=u, byte_end=u + 1, sha256="0" * 64)
     snap = SimpleNamespace(epoch_id=1, data_version=1, encoder_id="stub-enc", dim=D, active_ids=set(range(n)),
                            _pointer_at=ptr, _raw_x=X)
-    G = rng.standard_normal((K, D)).astype(np.float32)
-    art = WorldStateArtifact.bind(snap, (G, rng.integers(0, K, (n, 2)), rng.dirichlet(np.ones(2), n)),
-                                  np.arange(n, dtype=np.int64), "synthetic")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        comp = WorldStateCompiler(dim=D, n_slots=K, link_budget=2, n_heads=1, slot_interact=False)
+    with torch.no_grad():
+        compiled = comp.compile(X)
+    art = WorldStateArtifact.bind(snap, compiled, np.arange(n, dtype=np.int64), comp)
     return snap, art, art.bind_detail_bank(snap)
 
 

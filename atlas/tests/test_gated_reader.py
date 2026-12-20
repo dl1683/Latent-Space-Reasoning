@@ -30,7 +30,7 @@ from atlas.gated_reader import (
     extract_attached_prerope_kv,
     fit_wsp_bridge,
 )
-from atlas.world_state import BoundLatentBank, StaleWorldStateError, WorldStateArtifact
+from atlas.world_state import BoundLatentBank, StaleWorldStateError, WorldStateArtifact, WorldStateCompiler
 
 D_ATLAS, V, PROMPT, NEW = 32, 256, 10, 6
 
@@ -59,8 +59,12 @@ def _custody(seed: int = 0, n: int = 6, K: int = 4):
     rng = np.random.default_rng(seed)
     snap = _stub_snapshot(rng.standard_normal((n, D_ATLAS)).astype(np.float32))
     ids = np.arange(n, dtype=np.int64)
-    G = rng.standard_normal((K, D_ATLAS)).astype(np.float32)
-    art = WorldStateArtifact.bind(snap, (G, rng.integers(0, K, (n, 2)), rng.dirichlet(np.ones(2), n)), ids, "synthetic")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        comp = WorldStateCompiler(dim=D_ATLAS, n_slots=K, link_budget=2, n_heads=1, slot_interact=False)
+    with torch.no_grad():
+        compiled = comp.compile(snap._raw_x[ids])
+    art = WorldStateArtifact.bind(snap, compiled, ids, comp)
     return snap, art, art.bind_detail_bank(snap)
 
 

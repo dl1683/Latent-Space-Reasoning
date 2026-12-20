@@ -297,6 +297,7 @@ class PreRopeBackend:
         t = guard.checkpoint("before_model_load", force_poll=True)
         if t.ac_online is not True or not t.temp_c < MAX_START_TEMP_C:
             raise RuntimeError(f"GPU not ready (ac_online={t.ac_online}, temp={t.temp_c}C); refusing model load")
+        guard.pace()  # honor a pause the forced poll just latched (thermal or host RAM) before allocating
         ram = guard._read_ram("before_model_load")
         if guard.pace_ram_gib is not None and ram >= guard.pace_ram_gib:
             raise RuntimeError(
@@ -365,6 +366,7 @@ class PreRopeBackend:
                     self._preload_gate(guard)
                     reader = self._reader_factory()
                     guard.checkpoint("after_model_load", force_poll=True)
+                    guard.pace()  # a post-load latch (e.g. host RAM >= pace) pauses BEFORE any compute
                 else:
                     if self._reader is None:
                         self._reader = self._reader_factory()
@@ -382,6 +384,7 @@ class PreRopeBackend:
                     bank, vis, bias, uid_pad = reader.compose_prerope_blocks(fitted, preserve_positions=True)
                     if guard is not None:
                         guard.checkpoint("after_compose", force_poll=True)
+                        guard.pace()  # same pause gate before generation allocates or computes
                     self._fence()  # re-check custody after compose BEFORE starting generation
                     pos_offset = int(reader.sink_len) + sum(int(b["orig_body_len"]) for b in fitted)
                     pad_len = int(bank[2])

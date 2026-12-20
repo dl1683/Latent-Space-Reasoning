@@ -185,6 +185,42 @@ class McpOrientTests(unittest.TestCase):
                                      (row["reader_invocations"], row["latent_steps"]))
                 self.assertEqual(restarted._run_totals, server._run_totals)
 
+    def test_retry_exception_after_stale_attempt_still_records_its_work(self) -> None:
+        atlas, pin = self._atlas(), "a" * 64
+
+        class _StaleThenRaise(_MockTier1Backend):
+            def orient(self, query: str, **kw: Any):
+                if self.calls:
+                    self.calls += 1
+                    raise RuntimeError("retry blew up at /secret/path.txt")
+                res, rec = super().orient(query, **kw)
+                rec.update(reader_invocations=2, latent_steps=3)
+                return replace(res, loaded_manifest_sha256=pin), rec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            backend = _StaleThenRaise(atlas, _MockNativeReader())
+            server = OrientServer(atlas, backend=backend, receipt_path=receipts, run_id="stale-then-raise")
+            server._index_dir, server._adopted_disk_token = Path(tmp), f"sha256:{pin}"
+            with mock.patch.object(server, "_sync_disk_generation", return_value=True), \
+                    mock.patch.object(server, "_disk_token_now", side_effect=["changed"]), \
+                    self.assertRaisesRegex(RuntimeError, "retry blew up"):
+                server.call_orient({"query": "refund within thirty days", "k": 2})
+            raw = receipts.read_text(encoding="utf-8")
+            (row,) = [json.loads(x) for x in raw.splitlines()]
+            restarted = OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),
+                                     receipt_path=receipts, run_id="stale-then-raise")
+        self.assertEqual(backend.calls, 2)
+        self.assertEqual((row["schema_version"], row["accounting_semantics"], row["event"], row["abort_reason"]),
+                         (1, "all_returned_attempts", "stale_aborted", "generation_changed"))
+        self.assertEqual((row["backend_invocations"], row["reader_invocations"], row["latent_steps"]), (1, 2, 3))
+        self.assertEqual((row["admitted_items"], row["used_items"], row["pin_identity"]), ([], [], None))
+        for leaked in ("retry blew up", "secret", "refund"):
+            self.assertNotIn(leaked, raw)
+        for totals in (server._run_totals, restarted._run_totals):
+            self.assertEqual((totals["reader_invocations"], totals["latent_steps"]), (2, 3))
+        self.assertEqual(restarted._run_totals, server._run_totals)
+
     def test_failed_stale_abort_append_still_counts_raw_reads_exactly_once(self) -> None:
         atlas = self._atlas()
         with tempfile.TemporaryDirectory() as tmp:

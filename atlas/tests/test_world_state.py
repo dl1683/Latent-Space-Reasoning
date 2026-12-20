@@ -206,6 +206,16 @@ class TestCompilerStreaming(unittest.TestCase):
         np.testing.assert_array_equal(Pi.numpy(), np.tile([0, 1, 2], (5, 1)))
         np.testing.assert_allclose(Pv.numpy(), 1 / 3, atol=1e-7)
 
+    def test_half_precision_compile_keeps_mass_at_65536_identical_rows(self):
+        comp = WorldStateCompiler(dim=4, n_slots=1, link_budget=1, n_heads=1, slot_interact=False, p_norm="slot")
+        with torch.no_grad():
+            for lin in (comp.W_k, comp.W_v, comp.W_q2, comp.W_k2, comp.W_v2):
+                lin.weight.copy_(torch.eye(4))
+            G, _, Pv = comp.half().compile(np.full((65_536, 4), 0.5, np.float32))
+        self.assertEqual((G.dtype, Pv.dtype), (torch.float16, torch.float16))
+        np.testing.assert_allclose(G.double().numpy(), 0.5, atol=1e-3)  # not 0 from an overflowed denominator
+        self.assertAlmostEqual(float(Pv.double().sum()), 1.0, places=3)  # slot-normalized mass, not 0
+
     def test_update_additive_parity(self):
         comp = WorldStateCompiler(dim=16, n_slots=8, link_budget=3, n_heads=4)
         D = self.D
@@ -352,6 +362,343 @@ class TestProvenanceAndCustody(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "compiled rows"):  # extra (retired) compiled row
             WorldStateArtifact.bind(snap, (art.G, art.P_idx, art.P_val), [0, 2, 3], "x")
 
+    def test_bind_rejects_rows_changed_after_compile_and_unverified_g0(self):
+        X = np.random.default_rng(7).standard_normal((9, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        comp = WorldStateCompiler(dim=16, n_slots=4, link_budget=2, n_heads=4)
+        with torch.no_grad():
+            compiled = comp.compile(X.copy(), 4)
+            overridden = comp.compile(X.copy(), 4, g0=comp.pass1(X, 4))
+        WorldStateArtifact.bind(snap, compiled, range(9), comp)  # unchanged rows bind
+        with self.assertRaisesRegex(StaleWorldStateError, "g0 override"):
+            WorldStateArtifact.bind(snap, overridden, range(9), comp)
+        with self.assertRaisesRegex(StaleWorldStateError, "no compile-time custody"):  # provenance stripped
+            WorldStateArtifact.bind(snap, tuple(compiled), range(9), comp)
+        class _Drifting(_CountingCorpus):  # Pass 2 (reads 4..6) sees rows Pass 1 (reads 1..3) did not
+            def __getitem__(self, s):
+                return super().__getitem__(s) + (0.25 if self.reads > 3 else 0.0)
+
+        with torch.no_grad(), self.assertRaisesRegex(ValueError, "changed between the two compile passes"):
+            comp.compile(_Drifting(X.copy()), 4)
+        X[4] += 0.25  # embeddings change between compile and bind; pointers are untouched
+        with self.assertRaisesRegex(ValueError, "snapshot rows differ"):
+            WorldStateArtifact.bind(snap, compiled, range(9), comp)
+
+    def _fixture(self, seed: int = 11):
+        X = np.random.default_rng(seed).standard_normal((9, 16)).astype(np.float32)
+        torch.manual_seed(seed)
+        return X, _stub_snapshot(X), WorldStateCompiler(dim=16, n_slots=4, link_budget=2, n_heads=4)
+
+    def test_string_digest_cannot_bypass_custody(self):
+        X, snap, comp = self._fixture()
+        with torch.no_grad():
+            compiled = comp.compile(X.copy(), 4)
+        digest = module_digest(comp)
+        for unverified in (tuple(compiled), world_state.CompiledWorldState(*compiled)):
+            with self.assertRaisesRegex(StaleWorldStateError, "no compile-time custody"):
+                WorldStateArtifact.bind(snap, unverified, range(9), digest)
+        with self.assertRaisesRegex(StaleWorldStateError, "compiler changed"):
+            WorldStateArtifact.bind(snap, compiled, range(9), "0" * 64)
+        self.assertEqual(WorldStateArtifact.bind(snap, compiled, range(9), digest).meta["compiler_digest"], digest)
+        X[2] += 0.5  # the string form re-checks the rows too
+        with self.assertRaisesRegex(StaleWorldStateError, "snapshot rows differ"):
+            WorldStateArtifact.bind(snap, compiled, range(9), digest)
+
+    def test_compiler_weight_drift_between_passes_rejected(self):
+        X, _, comp = self._fixture()
+
+        class _Mutating(_CountingCorpus):  # first Pass-2 read (read 4 of 3 + 3) edits the compiler
+            def __getitem__(self, s):
+                if self.reads == 3:
+                    with torch.no_grad():
+                        comp.W_k2.weight.add_(0.1)
+                return super().__getitem__(s)
+
+        with torch.no_grad(), self.assertRaisesRegex(ValueError, "compiler weights or buffers changed"):
+            comp.compile(_Mutating(X), 4)
+
+    def test_float64_input_below_float32_precision_rejected(self):
+        X, snap, comp = self._fixture()
+        exact64 = X.astype(np.float64)
+        nudged64 = exact64.copy()
+        nudged64[3, 0] += 1e-12
+        self.assertTrue(np.array_equal(nudged64.astype(np.float32), X))  # identical as float32
+        with torch.no_grad():
+            exact, nudged = comp.compile(exact64, 4), comp.compile(nudged64, 4)
+        self.assertNotEqual(exact.provenance.input_sha256, nudged.provenance.input_sha256)
+        WorldStateArtifact.bind(snap, exact, range(9), comp)  # the snapshot's exact rows, read as float64
+        with self.assertRaisesRegex(StaleWorldStateError, "snapshot rows differ"):
+            WorldStateArtifact.bind(snap, nudged, range(9), comp)
+
+    def test_input_rows_mutated_after_hashing_never_reach_compute(self):
+        X, snap, comp = self._fixture()
+        with torch.no_grad():
+            clean = comp.compile(X.copy(), 4)
+        D = X.copy()
+        real_update = world_state._InputDigest.update
+        hashed, undo = [], []
+
+        def racing_update(self_, x):  # after each block is hashed, edit the caller rows behind it until the next hash
+            while undo:
+                undo.pop()()
+            real_update(self_, x)
+            s = 4 * (len(hashed) % 3)
+            hashed.append(s)
+            saved = D[s : s + 4].copy()
+            D[s : s + 4] = saved + 1.0
+            undo.append(lambda s=s, saved=saved: D.__setitem__(slice(s, s + 4), saved))
+
+        with torch.no_grad(), mock.patch.object(world_state._InputDigest, "update", racing_update):
+            raced = comp.compile(D, 4)
+        while undo:
+            undo.pop()()
+        self.assertEqual(len(hashed), 6)  # every block of both passes was edited right after hashing
+        np.testing.assert_array_equal(D, X)
+        self.assertEqual(raced.provenance.input_sha256, clean.provenance.input_sha256)
+        for got, want in zip(raced, clean):
+            self.assertTrue(torch.equal(got, want))
+        WorldStateArtifact.bind(snap, raced, range(9), comp)
+
+    def test_compiler_weights_changed_and_restored_mid_compile_never_reach_outputs(self):
+        X, snap, comp = self._fixture()
+        with torch.no_grad():
+            clean = comp.compile(X.copy(), 4)
+        saved: dict[str, torch.Tensor] = {}
+
+        class _Swapping(_CountingCorpus):  # edit on the last first-pass read, restore on the first second-pass read
+            def __getitem__(self, s):
+                with torch.no_grad():
+                    if self.reads == 2:
+                        for n, p in comp.named_parameters():
+                            saved[n] = p.clone()
+                            p.add_(0.1)
+                    elif self.reads == 3:
+                        for n, p in comp.named_parameters():
+                            p.copy_(saved[n])
+                return super().__getitem__(s)
+
+        with torch.no_grad():
+            raced = comp.compile(_Swapping(X.copy()), 4)
+        self.assertIn("W_q2.weight", saved)
+        self.assertEqual(raced.provenance.compiler_digest, module_digest(comp))
+        for got, want in zip(raced, clean):
+            self.assertTrue(torch.equal(got, want))
+        WorldStateArtifact.bind(snap, raced, range(9), comp)
+
+    def test_caller_unit_ids_mutated_during_bind_are_ignored(self):
+        X, snap, comp = self._fixture()
+        perm = np.random.default_rng(5).permutation(9)
+        with torch.no_grad():
+            compiled = comp.compile(X[perm], 4)
+        ref = WorldStateArtifact.bind(snap, compiled, perm.tolist(), comp)
+        real_read = world_state._bind_read
+        for caller_ids in (perm.astype(np.int64), perm.tolist()):
+            with self.subTest(kind=type(caller_ids).__name__):
+                def racing_read(*a, _ids=caller_ids, **kw):
+                    out = real_read(*a, **kw)
+                    _ids[:] = list(range(9))  # rows already verified: same id set, different order
+                    return out
+
+                with mock.patch.object(world_state, "_bind_read", racing_read):
+                    art = WorldStateArtifact.bind(snap, compiled, caller_ids, comp)
+                self.assertEqual(list(caller_ids), list(range(9)))
+                for name in ("unit_ids", "P_idx", "P_val", "G"):
+                    np.testing.assert_array_equal(getattr(art, name), getattr(ref, name))
+                art.validate_against_snapshot(snap)
+
+    def test_float64_snapshot_change_below_float32_precision_invalidates_bound_artifact(self):
+        X, _, comp = self._fixture()
+        for with_decoder in (False, True):
+            with self.subTest(with_decoder=with_decoder):
+                X64 = X.astype(np.float64)
+                snap = _stub_snapshot(X64)
+                if with_decoder:  # float64 row storage behind a row decoder
+                    snap._X = X64
+                    snap._decode_x_rows = lambda idx, *, dtype, _X=X64: _X[np.asarray(idx)].astype(dtype)
+                with torch.no_grad():
+                    compiled = comp.compile(X64.copy(), 4)
+                art = WorldStateArtifact.bind(snap, compiled, range(9), comp)
+                self.assertEqual(art.validate_against_snapshot(snap)["snapshot_input_sha256"],
+                                 snapshot_input_digest(snap))
+                bank = art.bind_detail_bank(snap)
+                bank.validate(art, snapshot=snap, verify_bytes=True)
+                X64[3, 0] += 1e-12
+                self.assertTrue(np.array_equal(X64.astype(np.float32), X))  # identical as float32
+                with self.assertRaisesRegex(StaleWorldStateError, "snapshot_input_sha256"):
+                    art.validate_against_snapshot(snap)
+                with self.assertRaises(StaleWorldStateError):
+                    bank.validate(art, snapshot=snap)
+                with self.assertRaisesRegex(StaleWorldStateError, "snapshot rows differ"):
+                    WorldStateArtifact.bind(snap, compiled, range(9), comp)
+
+    def test_int8_scale_change_below_float32_decode_invalidates_artifact_and_bank(self):
+        from atlas.quant import dequantize_unit_int8
+
+        Q = np.zeros((9, 16), np.int8)
+        Q[np.arange(9), np.arange(9)] = 127
+        scale = np.float32(1 / 127)  # a scale whose next float32 leaves the FP32 decode of code 127 unchanged
+        for _ in range(256):
+            if np.float32(127) * scale == np.float32(127) * np.nextafter(scale, np.float32(np.inf)):
+                break
+            scale = np.nextafter(scale, np.float32(np.inf))
+        else:
+            self.fail("no float32 scale with an FP32-invisible next value")
+        inv = np.full(9, scale, np.float32)
+        decode = lambda idx, *, dtype: dequantize_unit_int8(Q[np.asarray(idx)], inv[np.asarray(idx)], dtype=dtype)
+        snap = _stub_snapshot(decode(range(9), dtype=np.float32))  # _raw_x: the FP32 compatibility decode
+        snap._is_q8, snap._X, snap._X_inv, snap._decode_x_rows = True, Q, inv, decode
+        comp = self._fixture()[2]
+        with torch.no_grad():
+            compiled = comp.compile(decode(range(9), dtype=np.float64), 4)  # the exact decode compile consumes
+        art = WorldStateArtifact.bind(snap, compiled, range(9), comp)
+        art.validate_against_snapshot(snap)
+        bank = art.bind_detail_bank(snap)
+        bank.validate(art, snapshot=snap, verify_bytes=True)
+        f32, f64 = decode(range(9), dtype=np.float32), decode(range(9), dtype=np.float64)
+        inv[3] = np.nextafter(inv[3], np.float32(np.inf))  # one-ULP scale change
+        self.assertTrue(np.array_equal(decode(range(9), dtype=np.float32), f32))  # identical FP32 decode
+        self.assertFalse(np.array_equal(decode(range(9), dtype=np.float64), f64))
+        with torch.no_grad():
+            recompiled = comp.compile(decode(range(9), dtype=np.float64), 4)
+        self.assertNotEqual(recompiled.provenance.input_sha256, compiled.provenance.input_sha256)
+        with self.assertRaisesRegex(StaleWorldStateError, "snapshot_input_sha256"):
+            art.validate_against_snapshot(snap)
+        with self.assertRaises(StaleWorldStateError):
+            bank.validate(art, snapshot=snap)
+        with self.assertRaisesRegex(StaleWorldStateError, "snapshot rows differ"):
+            WorldStateArtifact.bind(snap, compiled, range(9), comp)
+
+    def test_shared_view_decoder_mutation_after_snapshot_hash_rejected_at_bind(self):
+        X, _, comp = self._fixture()
+        edited = X.copy()
+        edited[3] += 1.0
+        perm = np.random.default_rng(6).permutation(9)
+        with torch.no_grad():
+            states = {"ascending": (comp.compile(edited, 4), np.arange(9)),
+                      "permuted": (comp.compile(edited[perm], 4), perm)}
+        for name, (compiled, ids) in states.items():
+            with self.subTest(order=name):
+                S = X.copy()  # decoder storage: contiguous ascending reads return views onto it
+                snap = _stub_snapshot(S)
+                snap._X = S
+                views = []
+
+                def decode(idx, *, dtype, _S=S):
+                    idx = np.asarray(idx)
+                    if dtype == _S.dtype and np.array_equal(idx, np.arange(idx[0], idx[0] + idx.size)):
+                        views.append(_S[idx[0] : idx[0] + idx.size])
+                        return views[-1]
+                    return _S[idx].astype(dtype)
+
+                snap._decode_x_rows = decode
+                real_update = world_state._SnapshotInputDigest.update
+
+                def racing_update(self_, rows, _S=S):  # storage edited right after the snapshot rows are hashed
+                    real_update(self_, rows)
+                    _S[3] = edited[3]
+
+                with mock.patch.object(world_state._SnapshotInputDigest, "update", racing_update), \
+                        self.assertRaisesRegex(StaleWorldStateError, "snapshot rows (differ|changed)"):
+                    WorldStateArtifact.bind(snap, compiled, ids, comp)
+                self.assertTrue(views and np.shares_memory(views[0], S))
+
+    def test_bind_decodes_active_rows_in_bounded_blocks(self):
+        n = 4097
+        X = np.random.default_rng(9).standard_normal((n, 4)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        decoded: list[int] = []
+
+        def decode(idx, *, dtype):
+            decoded.append(len(idx))
+            return X[np.asarray(idx)].astype(dtype)
+
+        snap._decode_x_rows = decode
+        torch.manual_seed(9)
+        comp = WorldStateCompiler(dim=4, n_slots=2, link_budget=1, n_heads=1, slot_interact=False)
+        perm = np.random.default_rng(10).permutation(n)
+        with torch.no_grad():
+            ascending, permuted = comp.compile(X, 4096), comp.compile(X[perm], 4096)
+        for compiled, ids, total in ((ascending, np.arange(n), n), (permuted, perm, 2 * n)):
+            with self.subTest(ascending=total == n):
+                decoded.clear()
+                art = WorldStateArtifact.bind(snap, compiled, ids, comp)
+                self.assertLessEqual(max(decoded), 4096)
+                self.assertEqual(sum(decoded), total)
+                art.validate_against_snapshot(snap)
+        calls: list[int] = []
+
+        def aba(idx, *, dtype):  # the first read serves one edited row; later reads are clean
+            rows = X[np.asarray(idx)].astype(dtype)
+            if not calls:
+                rows[0, 0] += 1.0
+            calls.append(len(idx))
+            return rows
+
+        snap._decode_x_rows = aba
+        with self.assertRaisesRegex(StaleWorldStateError, "changed while binding"):
+            WorldStateArtifact.bind(snap, permuted, perm, comp)
+
+    def test_output_mutation_and_provenance_tamper_rejected(self):
+        X, snap, comp = self._fixture()
+        with torch.no_grad():
+            clean, overridden = comp.compile(X.copy(), 4), comp.compile(X.copy(), 4, g0=comp.pass1(X, 4) + 1.0)
+        with self.assertRaises(AttributeError):
+            clean.provenance = None
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            overridden.provenance.g0_override = False
+        with self.assertRaises(TypeError):  # the construction sentinel cannot be copied
+            dataclasses.replace(overridden.provenance, g0_override=False)
+        object.__setattr__(overridden.provenance, "g0_override", False)  # forced edit breaks the seal
+        with self.assertRaisesRegex(StaleWorldStateError, "no compile-time custody"):
+            WorldStateArtifact.bind(snap, overridden, range(9), comp)
+        transplanted = world_state.CompiledWorldState(*overridden, provenance=clean.provenance)
+        with self.assertRaisesRegex(StaleWorldStateError, "changed after compile"):
+            WorldStateArtifact.bind(snap, transplanted, range(9), comp)
+        for field_name, bump in (("G", 0.5), ("P_val", 0.25), ("P_idx", 1)):
+            with self.subTest(field=field_name):
+                with torch.no_grad():
+                    compiled = comp.compile(X.copy(), 4)
+                    getattr(compiled, field_name).add_(bump)  # in place, after compile
+                with self.assertRaisesRegex(StaleWorldStateError, "changed after compile"):
+                    WorldStateArtifact.bind(snap, compiled, range(9), comp)
+
+    def test_bf16_no_grad_compile_binds(self):
+        X, snap, comp = self._fixture()
+        comp = comp.to(torch.bfloat16)
+        with torch.no_grad():
+            compiled = comp.compile(X.copy(), 4)
+        self.assertEqual(compiled.G.dtype, torch.bfloat16)
+        art = WorldStateArtifact.bind(snap, compiled, range(9), comp)
+        self.assertTrue(np.all(np.isfinite(art.G)))
+        np.testing.assert_array_equal(art.G, compiled.G.float().numpy().astype(np.float16))
+        art.validate_against_snapshot(snap)
+        with torch.no_grad():  # BF16 input rows (not only BF16 weights) bind as well
+            bf16_rows = comp.compile(torch.from_numpy(X).to(torch.bfloat16), 4)
+        self.assertEqual(bf16_rows.provenance.input_dtype, "torch.bfloat16")
+        WorldStateArtifact.bind(snap, bf16_rows, range(9), comp).validate_against_snapshot(snap)
+
+    def test_bind_reads_snapshot_rows_once(self):
+        X, snap, comp = self._fixture()
+        with torch.no_grad():
+            compiled = comp.compile(X.copy(), 4)
+        reads = []
+
+        class _MutateAfterRead:  # rows change right after bind's read: binding must reflect that one read
+            shape = X.shape
+
+            def __getitem__(self, idx):
+                reads.append(1)
+                out = X[idx].copy()
+                X[2] += 0.5
+                return out
+
+        snap._raw_x = _MutateAfterRead()
+        art = WorldStateArtifact.bind(snap, compiled, range(9), comp)
+        self.assertEqual(len(reads), 1)
+        snap._raw_x = X
+        with self.assertRaisesRegex(StaleWorldStateError, "snapshot_input_sha256"):
+            art.validate_against_snapshot(snap)  # bound to the rows read, which are now stale
+
     def test_tampering_fails_closed(self):
         snap = self._snap()
         art = self._artifact(snap)
@@ -413,13 +760,14 @@ class TestProvenanceAndCustody(unittest.TestCase):
                 snap.maintain(withdraw_sources=["s1.txt", "s4.txt"])  # retired rows stay in the columns
                 ids = np.fromiter(sorted(int(u) for u in snap.active_ids), np.int64)
                 self.assertLess(ids.size, snap._n)
-                X = snap._raw_x  # reference: the full-materialization digest bytes and ordering
+                row_dt = np.dtype(np.float64 if storage == "int8" else np.float32)  # INT8: exact decode
+                X = snap._decode_x_rows(np.arange(snap._n), dtype=row_dt)  # full-materialization reference
                 from atlas.mcp_orient import snapshot_content_digest
                 h = hashlib.sha256(
                     f"{world_state.FORMAT}:snapshot-input\n{snapshot_content_digest(snap)}\n".encode("utf-8"))
-                h.update(f"rows={ids.size}:dim={X.shape[1]}:<f4\n".encode("utf-8"))
+                h.update(f"rows={ids.size}:dim={X.shape[1]}:{row_dt.str}\n".encode("utf-8"))
                 for s in range(0, ids.size, 2):
-                    h.update(np.ascontiguousarray(X[ids[s : s + 2]], dtype=np.float32).tobytes())
+                    h.update(np.ascontiguousarray(X[ids[s : s + 2]], dtype=row_dt).tobytes())
                 expected = h.hexdigest()
                 art = self._artifact(snap)
                 decoded: list[int] = []
@@ -520,15 +868,15 @@ class TestArtifactScale(unittest.TestCase):
 # ----------------------------------------------------------------------
 
 
-def _synthetic_bound(snap, K: int = 8, L: int = 2, seed: int = 0, P_idx=None, P_val=None) -> WorldStateArtifact:
-    """Snapshot-bound artifact over synthetic (G, P): bind_detail_bank needs a real binding."""
-    rng = np.random.default_rng(seed)
+def _synthetic_bound(snap, K: int = 8, L: int = 2, seed: int = 0) -> WorldStateArtifact:
+    """Snapshot-bound artifact compiled from the snapshot's own rows (bind accepts only verified compiles)."""
     ids = np.array(sorted(int(u) for u in snap.active_ids), np.int64)
-    n, d = ids.size, snap._raw_x.shape[1]
-    G = rng.standard_normal((K, d)).astype(np.float32)
-    P_idx = rng.integers(0, K, (n, L)) if P_idx is None else P_idx
-    P_val = rng.dirichlet(np.ones(L), n) if P_val is None else P_val
-    return WorldStateArtifact.bind(snap, (G, P_idx, P_val), ids, "synthetic")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        comp = WorldStateCompiler(dim=snap._raw_x.shape[1], n_slots=K, link_budget=L, n_heads=1, slot_interact=False)
+    with torch.no_grad():
+        compiled = comp.compile(snap._raw_x[ids])
+    return WorldStateArtifact.bind(snap, compiled, ids, comp)
 
 
 def _sparse_stub(X: np.ndarray, active) -> SimpleNamespace:
@@ -718,7 +1066,11 @@ class TestBoundLatentBank(unittest.TestCase):
     def test_empty_bank_binds_and_validates(self):
         X = np.random.default_rng(43).standard_normal((5, 16)).astype(np.float32)
         snap = _sparse_stub(X, [])
-        art = _synthetic_bound(snap, K=4, L=2)
+        # A zero-row compile is undefined, so bind() cannot produce this; construct it like load() does.
+        art = WorldStateArtifact(
+            G=np.zeros((4, 16), np.float16), P_idx=np.zeros((0, 2), np.uint16), P_val=np.zeros((0, 2), np.float16),
+            unit_ids=np.zeros(0, np.int64), active_mask=np.zeros(0, np.bool_),
+            meta={"format": world_state.FORMAT, **world_state._snapshot_binding(snap), "compiler_digest": "empty"})
         self.assertEqual(art.unit_ids.size, 0)
         bank = art.bind_detail_bank(snap)
         self.assertEqual(bank.n, 0)

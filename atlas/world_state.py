@@ -17,7 +17,9 @@ is recompiled over the surviving units.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -47,6 +49,16 @@ class StaleWorldStateError(ValueError):
     """World-state is not bound to the given AtlasSnapshot generation."""
 
 
+def _raw_bytes(t: Tensor) -> bytes:
+    """Exact bytes of a tensor in its own dtype (BF16/FP16/FP32/FP64/int/bool; 0-dim and empty included)."""
+    return t.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
+
+
+def _absorb_tensor(h: Any, name: str, t: Tensor) -> None:
+    h.update(f"{name}:{t.dtype}:{tuple(t.shape)}\n".encode("utf-8"))
+    h.update(_raw_bytes(t))
+
+
 def module_digest(module: nn.Module) -> str:
     """SHA-256 over a module's class, explicit config, repr, and every state tensor (name, dtype, shape, bytes).
 
@@ -56,20 +68,61 @@ def module_digest(module: nn.Module) -> str:
     config = json.dumps(getattr(module, "config", None), sort_keys=True, separators=(",", ":"))
     h = hashlib.sha256(f"{type(module).__name__}\n{config}\n{module!r}\n".encode("utf-8"))
     for name, t in sorted(module.state_dict().items()):
-        a = np.ascontiguousarray(t.detach().cpu().numpy())
-        h.update(f"{name}:{a.dtype.str}:{a.shape}\n".encode("utf-8"))
-        h.update(a.tobytes())
+        _absorb_tensor(h, name, t)
     return h.hexdigest()
 
 
-def _chunks(D: Any, chunk_size: int, like: Tensor) -> Iterator[tuple[int, Tensor]]:
-    """Yield (start, chunk) of D as tensors with `like`'s dtype/device. D: ndarray, Tensor, or sliceable."""
+class _InputDigest:
+    """Ordered, chunking-invariant SHA-256 of the exact compile-input rows (raw bytes, own dtype, no cast).
+
+    Every chunk must share one dtype and the row width; dtype, width and row count are bound in the
+    trailer, so compile chunks and bind blocks of any size give one digest for the same rows.
+    """
+
+    def __init__(self, dim: int) -> None:
+        self.dim, self.dtype, self.rows = int(dim), None, 0
+        self._h = hashlib.sha256(f"{FORMAT}:compile-input\n".encode("utf-8"))
+
+    def update(self, x: Tensor) -> None:
+        if x.ndim != 2 or x.shape[1] != self.dim:
+            raise ValueError(f"compile input rows must be [n, {self.dim}], got {tuple(x.shape)}")
+        if self.dtype is None:
+            self.dtype = x.dtype
+        elif x.dtype != self.dtype:
+            raise ValueError(f"compile input dtype changed across chunks: {self.dtype} -> {x.dtype}")
+        self._h.update(_raw_bytes(x))
+        self.rows += int(x.shape[0])
+
+    def hexdigest(self) -> str:
+        h = self._h.copy()
+        h.update(f"\nrows={self.rows}:dim={self.dim}:dtype={self.dtype}\n".encode("utf-8"))
+        return h.hexdigest()
+
+
+def _outputs_digest(G: Tensor, P_idx: Tensor, P_val: Tensor) -> str:
+    """Raw-byte digest of compiled (G, P_idx, P_val), dtype and shape included."""
+    h = hashlib.sha256(f"{FORMAT}:compile-output\n".encode("utf-8"))
+    for name, t in (("G", G), ("P_idx", P_idx), ("P_val", P_val)):
+        _absorb_tensor(h, name, t)
+    return h.hexdigest()
+
+
+def _chunks(D: Any, chunk_size: int, like: Tensor, digest: _InputDigest | None = None) -> Iterator[tuple[int, Tensor]]:
+    """Yield (start, chunk) of D as tensors with `like`'s dtype/device. D: ndarray, Tensor, or sliceable.
+
+    `digest` (optional) absorbs every chunk in order, in its own dtype, before the cast. With a digest each
+    chunk is first copied privately: the hashed bytes are the bytes computed on, whatever the caller's
+    memory holds afterwards.
+    """
     if chunk_size < 1:
         raise ValueError("chunk_size must be >= 1")
     n = len(D)
     for s in range(0, n, chunk_size):
         x = D[s : s + chunk_size]
         x = x if torch.is_tensor(x) else torch.as_tensor(np.asarray(x))
+        if digest is not None:
+            x = x.detach().clone()
+            digest.update(x)
         yield s, x.to(device=like.device, dtype=like.dtype)
 
 
@@ -108,10 +161,60 @@ class _SlotMixer(nn.Module):
         return x + self.ffn(self.ln2(x))
 
 
-class CompiledWorldState(NamedTuple):
+class _CompiledFields(NamedTuple):
     G: Tensor  # [K, d]
     P_idx: Tensor  # [N, L] int64 slot ids, deterministic (lowest slot on tie)
     P_val: Tensor  # [N, L] nonnegative differentiable weights
+
+
+_PROVENANCE_KEY = os.urandom(32)  # process-local seal key: provenance is sealed and verified in one process
+_PROVENANCE_TOKEN = object()  # private construction sentinel: provenance comes only from compile()
+
+
+@dataclass(frozen=True, eq=False)
+class _CompileProvenance:
+    """Sealed compile-time custody: ordered raw-byte digest (and dtype) of the rows both passes read,
+    raw-byte digest of the returned (G, P_idx, P_val), the compiler digest (identical before Pass 1 and
+    after Pass 2), and whether Pass 1 was replaced by a caller-supplied G0. `seal` is a keyed digest over
+    every field, so an edited or replaced record fails verified()."""
+
+    input_sha256: str
+    input_dtype: str
+    output_sha256: str
+    compiler_digest: str
+    g0_override: bool
+    _token: InitVar[object]
+    seal: str = field(init=False, repr=False)
+
+    def __post_init__(self, _token: object) -> None:
+        if _token is not _PROVENANCE_TOKEN:
+            raise TypeError("compile provenance is created only by WorldStateCompiler.compile()")
+        object.__setattr__(self, "seal", self._expected_seal())
+
+    def _expected_seal(self) -> str:
+        body = json.dumps([self.input_sha256, self.input_dtype, self.output_sha256, self.compiler_digest,
+                           bool(self.g0_override)], separators=(",", ":"))
+        return hmac.new(_PROVENANCE_KEY, body.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def verified(self) -> bool:
+        return isinstance(self.seal, str) and hmac.compare_digest(self.seal, self._expected_seal())
+
+
+class CompiledWorldState(_CompiledFields):
+    """(G, P_idx, P_val) plus read-only compile-time custody `provenance` (sealed under no_grad,
+    None for grad-enabled compiles). bind() requires it verified and matching the output bytes."""
+
+    def __new__(cls, G: Tensor, P_idx: Tensor, P_val: Tensor,
+                provenance: _CompileProvenance | None = None) -> "CompiledWorldState":
+        self = super().__new__(cls, G, P_idx, P_val)
+        object.__setattr__(self, "provenance", provenance)
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("CompiledWorldState is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("CompiledWorldState is read-only")
 
 
 @dataclass
@@ -266,7 +369,7 @@ class WorldStateCompiler(nn.Module):
 
     def _stream(
         self, D: Any, Q: Tensor, W_k: nn.Linear, W_v: nn.Linear, chunk_size: int, L: int = 0,
-        checkpoint_chunks: bool = False,
+        checkpoint_chunks: bool = False, digest: _InputDigest | None = None,
     ) -> Tensor | tuple[Tensor, Tensor, Tensor]:
         """Online log-sum-exp attention of queries Q over all rows of D; optionally top-L postings.
 
@@ -280,31 +383,40 @@ class WorldStateCompiler(nn.Module):
         """
         if W_k.bias is not None or W_v.bias is not None:
             raise ValueError("folded streaming attention requires bias-free W_k and W_v")
-        scale = self._scale()
         K = Q.shape[0]
-        q_k = Q @ W_k.weight  # [K, d], inside the autograd graph
-        m = torch.full((K,), -math.inf, dtype=Q.dtype, device=Q.device)
-        num = Q.new_zeros(K, W_k.weight.shape[1])
-        den = Q.new_zeros(K)
         idx_parts: list[Tensor] = []
         val_parts: list[Tensor] = []
         ckpt = checkpoint_chunks and torch.is_grad_enabled()
-        for _, x in _chunks(D, chunk_size, Q):
-            args = (x, q_k, scale, m, num, den, L)
-            res = checkpoint(self._chunk_step, *args, use_reentrant=False) if ckpt else self._chunk_step(*args)
-            m, num, den = res[:3]
-            if L:
-                idx_parts.append(res[3])
-                val_parts.append(res[4])
-        if not torch.all(den > 0):
-            raise ValueError("world-state compile needs at least one window")
-        out = W_v(num / den[:, None])
+        # Attention weights and posting mass accumulate in >= float32 outside autocast: half-precision
+        # sums overflow (e.g. 65,536 equal rows) and silently zero G and P.
+        acc = torch.promote_types(Q.dtype, torch.float32)
+        with torch.autocast(Q.device.type, enabled=False):
+            scale = self._scale().to(acc)
+            q_k = Q.to(acc) @ W_k.weight.to(acc)  # [K, d], inside the autograd graph
+            m = torch.full((K,), -math.inf, dtype=acc, device=Q.device)
+            num = q_k.new_zeros(K, W_k.weight.shape[1])
+            den = q_k.new_zeros(K)
+            for _, x in _chunks(D, chunk_size, q_k, digest):
+                args = (x, q_k, scale, m, num, den, L)
+                res = checkpoint(self._chunk_step, *args, use_reentrant=False) if ckpt else self._chunk_step(*args)
+                m, num, den = res[:3]
+                if L:
+                    idx_parts.append(res[3])
+                    val_parts.append(res[4])
+            if not torch.all(den > 0):
+                raise ValueError("world-state compile needs at least one window")
+            if not torch.all(torch.isfinite(den)):
+                raise ValueError("world-state compile hit a non-finite attention denominator")
+            pooled = num / den[:, None]
+        out = W_v(pooled.to(Q.dtype))
         if not L:
             return out
         return out, torch.cat(idx_parts), torch.cat(val_parts)
 
-    def pass1(self, D: Any, chunk_size: int = 4096, checkpoint_chunks: bool = False) -> Tensor:
-        return self._stream(D, self.slot_queries, self.W_k, self.W_v, chunk_size, 0, checkpoint_chunks)
+    def pass1(
+        self, D: Any, chunk_size: int = 4096, checkpoint_chunks: bool = False, digest: _InputDigest | None = None,
+    ) -> Tensor:
+        return self._stream(D, self.slot_queries, self.W_k, self.W_v, chunk_size, 0, checkpoint_chunks, digest)
 
     def pass1_state(self, D: Any, chunk_size: int = 4096) -> StreamingPass1State:
         with torch.no_grad():
@@ -324,15 +436,18 @@ class WorldStateCompiler(nn.Module):
         return self.mixer(G0)
 
     def pass2(
-        self, D: Any, G1: Tensor, chunk_size: int = 4096, checkpoint_chunks: bool = False
+        self, D: Any, G1: Tensor, chunk_size: int = 4096, checkpoint_chunks: bool = False,
+        digest: _InputDigest | None = None,
     ) -> CompiledWorldState:
         G, P_idx, P_val = self._stream(
-            D, self.W_q2(G1), self.W_k2, self.W_v2, chunk_size, self.link_budget, checkpoint_chunks
+            D, self.W_q2(G1), self.W_k2, self.W_v2, chunk_size, self.link_budget, checkpoint_chunks, digest
         )
-        if self.p_norm == "slot":
+        if self.p_norm == "slot":  # P_val is still in the >= float32 accumulation dtype here
             col = P_val.new_zeros(self.n_slots).scatter_add(0, P_idx.reshape(-1), P_val.reshape(-1))
+            if not torch.all(torch.isfinite(col)):
+                raise ValueError("world-state compile hit non-finite slot posting mass")
             P_val = P_val / col.clamp_min(torch.finfo(P_val.dtype).tiny)[P_idx]
-        return CompiledWorldState(G, P_idx, P_val)
+        return CompiledWorldState(G, P_idx, P_val.to(G.dtype))
 
     def compile(
         self, D: Any, chunk_size: int = 4096, g0: Tensor | None = None, checkpoint_chunks: bool = False
@@ -341,9 +456,29 @@ class WorldStateCompiler(nn.Module):
 
         checkpoint_chunks=True gives identical outputs and gradients with per-chunk activation
         checkpointing (bounded activation memory for large-N grouped training).
+        Under no_grad the result carries sealed custody provenance (raw-byte digests of the rows both
+        passes read and of the returned (G, P), the compiler digest, the g0 override flag) that bind()
+        requires; grad-enabled compiles skip it. Both no_grad passes run on a private copy of the compiler
+        taken at entry, whose digest is the recorded one; ValueError if the live compiler no longer matches it
+        after Pass 2. StaleWorldStateError if the two passes read different rows.
         """
-        G0 = self.pass1(D, chunk_size, checkpoint_chunks) if g0 is None else g0.to(self.slot_queries)
-        return self.pass2(D, self.interact(G0), chunk_size, checkpoint_chunks)
+        if torch.is_grad_enabled():
+            G0 = self.pass1(D, chunk_size, checkpoint_chunks) if g0 is None else g0.to(self.slot_queries)
+            return self.pass2(D, self.interact(G0), chunk_size, checkpoint_chunks)
+        frozen = copy.deepcopy(self)  # every parameter and buffer, fixed for both passes
+        compiler_before = module_digest(frozen)
+        d1, d2 = _InputDigest(frozen.dim), _InputDigest(frozen.dim)
+        G0 = frozen.pass1(D, chunk_size, checkpoint_chunks, d1) if g0 is None else g0.to(frozen.slot_queries)
+        G, P_idx, P_val = frozen.pass2(D, frozen.interact(G0), chunk_size, checkpoint_chunks, d2)
+        if module_digest(frozen) != compiler_before or module_digest(self) != compiler_before:
+            raise ValueError("compiler weights or buffers changed during compile")
+        if g0 is None and d1.hexdigest() != d2.hexdigest():
+            raise StaleWorldStateError("D changed between the two compile passes")
+        provenance = _CompileProvenance(
+            d2.hexdigest(), str(d2.dtype), _outputs_digest(G, P_idx, P_val), compiler_before, g0 is not None,
+            _PROVENANCE_TOKEN,
+        )
+        return CompiledWorldState(G, P_idx, P_val, provenance)
 
 
 # ----------------------------------------------------------------------
@@ -358,8 +493,67 @@ _BINDING_KEYS = ("epoch_id", "data_version", "snapshot_sha256", "snapshot_input_
 _REPLACE_ATTEMPTS = 12  # capped exponential backoff: ~2.5 s worst case before giving up
 
 
+class _SnapshotInputDigest:
+    """Streaming snapshot_input_sha256: snapshot content digest, then the active rows in ascending unit_id
+    order as raw bytes of one row dtype (taken from the first block; float32 for zero rows) bound in the
+    header with the row count. Decoded snapshot rows hash in _snapshot_row_dtype (float32 for FP32 storage,
+    the exact float64 decode for INT8 storage), a stand-in's rows in their own dtype, so float64 rows are
+    never rounded to float32."""
+
+    def __init__(self, snapshot_sha256: str, n_rows: int, dim: int) -> None:
+        self.snapshot_sha256, self.n_rows, self.dim = snapshot_sha256, int(n_rows), int(dim)
+        self.dtype: np.dtype | None = None
+        self.rows = 0
+        self._h: Any = None
+
+    def update(self, rows: np.ndarray) -> None:
+        if self._h is None:
+            self.dtype = rows.dtype
+            self._h = hashlib.sha256(f"{FORMAT}:snapshot-input\n{self.snapshot_sha256}\n".encode("utf-8"))
+            self._h.update(f"rows={self.n_rows}:dim={self.dim}:{self.dtype.str}\n".encode("utf-8"))
+        elif rows.dtype != self.dtype:
+            raise StaleWorldStateError(f"snapshot row dtype changed across blocks: {self.dtype} -> {rows.dtype}")
+        self._h.update(np.ascontiguousarray(rows).tobytes())
+        self.rows += int(rows.shape[0])
+
+    def hexdigest(self) -> str:
+        if self._h is None:
+            self.update(np.zeros((0, self.dim), np.float32))
+        if self.rows != self.n_rows:
+            raise StaleWorldStateError(f"snapshot input digest saw {self.rows} rows, expected {self.n_rows}")
+        return self._h.hexdigest()
+
+
+def _read_rows(snap: Any, block: np.ndarray, decode_dtype: Any) -> np.ndarray:
+    """Freshly owned C-contiguous copy of rows `block` (never a view onto decoder or caller storage):
+    decoded as `decode_dtype` when the snapshot has a row decoder, else indexed from a stand-in's `_raw_x`
+    in its own dtype (never downcast)."""
+    decode = getattr(snap, "_decode_x_rows", None)
+    if decode is not None:
+        return np.array(decode(block, dtype=decode_dtype), dtype=decode_dtype, order="C", copy=True)
+    rows = snap._raw_x[block]
+    return np.array(rows, dtype=rows.dtype, order="C", copy=True)
+
+
+def _snapshot_row_dtype(snap: Any) -> np.dtype:
+    """Dtype snapshot_input_sha256 hashes decoded rows in, from the snapshot alone: float64 for INT8 storage
+    (its exact `codes * scale` decode, so a scale change below float32 resolution is still covered), else the
+    stored row dtype widened to at least float32 (float64 when the storage dtype is unknown), so float64 rows
+    are never rounded to float32."""
+    if getattr(snap, "_is_q8", False):
+        return np.dtype(np.float64)
+    return np.result_type(getattr(getattr(snap, "_X", None), "dtype", np.float64), np.float32)
+
+
+def _snapshot_rows(snap: Any, rows: np.ndarray) -> np.ndarray:
+    """The rows as snapshot_input_sha256 hashes them: decoded rows in _snapshot_row_dtype, a stand-in's own dtype."""
+    if getattr(snap, "_decode_x_rows", None) is not None:
+        return np.ascontiguousarray(rows, dtype=_snapshot_row_dtype(snap))
+    return rows
+
+
 def snapshot_input_digest(snap: Any, block_rows: int = 4096) -> str:
-    """SHA-256 of snapshot_content_digest(snap) + the float32 embedding rows of its active units.
+    """SHA-256 of snapshot_content_digest(snap) + the embedding rows of its active units (see _SnapshotInputDigest).
 
     The pointer digest alone does not cover the vectors the compiler reads, so an embedding
     change with unchanged pointers must still invalidate a bound world-state.
@@ -369,26 +563,79 @@ def snapshot_input_digest(snap: Any, block_rows: int = 4096) -> str:
     from atlas.mcp_orient import snapshot_content_digest
 
     ids = np.fromiter(sorted(int(u) for u in snap.active_ids), np.int64)
-    decode = getattr(snap, "_decode_x_rows", None)
-    h = hashlib.sha256(f"{FORMAT}:snapshot-input\n{snapshot_content_digest(snap)}\n".encode("utf-8"))
-    h.update(f"rows={ids.size}:dim={int(snap.dim)}:<f4\n".encode("utf-8"))
+    h = _SnapshotInputDigest(snapshot_content_digest(snap), ids.size, int(snap.dim))
     for s in range(0, ids.size, block_rows):
-        block = ids[s : s + block_rows]
-        rows = decode(block, dtype=np.float32) if decode is not None else snap._raw_x[block]
-        h.update(np.ascontiguousarray(rows, dtype=np.float32).tobytes())
+        h.update(_snapshot_rows(snap, _read_rows(snap, ids[s : s + block_rows], _snapshot_row_dtype(snap))))
     return h.hexdigest()
 
 
 def _snapshot_input_digest_from_rows(
     snapshot_sha256: str, raw_rows: np.ndarray, dim: int, block_rows: int = 4096,
 ) -> str:
-    """snapshot_input_digest over already-extracted rows (sorted active-id order); 0 rows is valid."""
+    """snapshot_input_digest over already-extracted rows (sorted active-id order, own dtype); 0 rows is valid."""
     n = int(raw_rows.shape[0])
-    h = hashlib.sha256(f"{FORMAT}:snapshot-input\n{snapshot_sha256}\n".encode("utf-8"))
-    h.update(f"rows={n}:dim={int(dim)}:<f4\n".encode("utf-8"))
+    h = _SnapshotInputDigest(snapshot_sha256, n, dim)
     for s in range(0, n, block_rows):
-        h.update(np.ascontiguousarray(raw_rows[s : s + block_rows], dtype=np.float32).tobytes())
+        h.update(raw_rows[s : s + block_rows])
     return h.hexdigest()
+
+
+def _bind_read(
+    snap: Any, ids: np.ndarray, active: np.ndarray, input_dtype: str, block_rows: int = 4096,
+) -> tuple[dict[str, Any], str]:
+    """Blockwise read of the active rows -> (snapshot binding, compile-input digest of those rows in `ids` order).
+
+    Rows are decoded `block_rows` at a time in ascending unit_id order, in the wider of _snapshot_row_dtype and
+    the compile width (float64 for 8-byte compile inputs: an exact superset of the float32 decoded rows), each
+    block a private copy, and streamed into snapshot_input_sha256 (cast to _snapshot_row_dtype, exact) and,
+    when `ids` is ascending, into the input digest (cast to the compile input dtype, BF16 included) from the
+    same block. INT8 rows reach narrower compile inputs through their FP32 decode, as compile receives them.
+    Otherwise each row's SHA-256 is kept (32 bytes per row, never the rows) and a second blockwise read in
+    `ids` order feeds the input digest only if every row matches the first read. The pointer-side binding
+    and active set must be identical before and after the reads.
+    """
+    from atlas.mcp_orient import snapshot_content_digest
+
+    in_dtype = getattr(torch, input_dtype.removeprefix("torch."), None)
+    if not isinstance(in_dtype, torch.dtype):
+        raise StaleWorldStateError(f"compile input dtype {input_dtype} has no snapshot row decode")
+    wide = np.result_type(np.float64 if in_dtype.itemsize >= 8 else np.float32, _snapshot_row_dtype(snap))
+    feed = np.float32 if getattr(snap, "_is_q8", False) and in_dtype.itemsize < 8 else wide
+
+    def compile_rows(rows: np.ndarray) -> Tensor:
+        return torch.from_numpy(rows.astype(feed, copy=False)).to(in_dtype)
+
+    def head() -> tuple[Any, ...]:
+        return (int(snap.epoch_id), int(snap.data_version), str(snap.encoder_id), snapshot_content_digest(snap),
+                sorted(int(u) for u in snap.active_ids))
+
+    before = head()
+    if not np.array_equal(np.asarray(before[4], np.int64), active):
+        raise StaleWorldStateError("snapshot changed while binding")
+    epoch_id, data_version, encoder_id, content_sha, _ = before
+    dim = int(snap.dim)
+    snap_digest, digest = _SnapshotInputDigest(content_sha, active.size, dim), _InputDigest(dim)
+    ascending = np.array_equal(ids, active)  # else ids is a permutation of active (checked by bind)
+    row_sha: list[bytes] = []
+    for s in range(0, active.size, block_rows):
+        rows = _read_rows(snap, active[s : s + block_rows], wide)
+        snap_digest.update(_snapshot_rows(snap, rows))
+        if ascending:
+            digest.update(compile_rows(rows))
+        else:
+            row_sha.extend(hashlib.sha256(r.tobytes()).digest() for r in rows)
+    if not ascending:
+        pos = np.searchsorted(active, ids)
+        for s in range(0, ids.size, block_rows):
+            rows = _read_rows(snap, ids[s : s + block_rows], wide)
+            if any(hashlib.sha256(r.tobytes()).digest() != row_sha[p] for r, p in zip(rows, pos[s : s + block_rows])):
+                raise StaleWorldStateError("snapshot rows changed while binding")
+            digest.update(compile_rows(rows))
+    if head() != before:
+        raise StaleWorldStateError("snapshot changed while binding")
+    binding = {"epoch_id": epoch_id, "data_version": data_version, "snapshot_sha256": content_sha,
+               "snapshot_input_sha256": snap_digest.hexdigest(), "encoder_id": encoder_id}
+    return binding, digest.hexdigest()
 
 
 def _snapshot_binding(snap: Any) -> dict[str, Any]:
@@ -409,10 +656,6 @@ def _replace_with_backoff(src: Path, dst: Path) -> None:
             if i == _REPLACE_ATTEMPTS - 1:
                 raise
             time.sleep(min(0.005 * 2**i, 0.5))
-
-
-def _to_numpy(x: Any) -> np.ndarray:
-    return x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)
 
 
 @dataclass(eq=False)
@@ -444,18 +687,41 @@ class WorldStateArtifact:
     def bind(
         cls, snap: Any, compiled: CompiledWorldState, unit_ids: Sequence[int], compiler: nn.Module | str,
     ) -> "WorldStateArtifact":
-        """Bind compiled (G, P) whose rows are `unit_ids` (must equal the snapshot's active set)."""
-        ids = np.asarray(unit_ids, dtype=np.int64)
-        if not np.array_equal(np.sort(ids), np.sort(np.fromiter((int(u) for u in snap.active_ids), np.int64))):
+        """Bind compiled (G, P) whose rows are `unit_ids` (must equal the snapshot's active set).
+
+        Fail-closed for every `compiler` form (module or digest string): `compiled` must carry verified
+        no_grad compile provenance without a g0 override, still hold the exact (G, P) bytes compile
+        returned, name a compiler digest equal to `compiler`'s, and have read exactly the snapshot's
+        `unit_ids` rows. The snapshot binding and that row check come from one snapshot read.
+        """
+        unit_ids = tuple(int(u) for u in unit_ids)  # one private copy: every check, lookup and sort reads only it
+        ids = np.array(unit_ids, dtype=np.int64)
+        ids.setflags(write=False)
+        active = np.fromiter(sorted(int(u) for u in snap.active_ids), np.int64)
+        if not np.array_equal(np.sort(ids), active):
             raise StaleWorldStateError("world-state rows must be exactly the snapshot's active units")
-        G, P_idx, P_val = (_to_numpy(t) for t in compiled)
-        if not P_idx.shape[0] == P_val.shape[0] == ids.size:
-            raise ValueError(f"compiled rows ({P_idx.shape[0]}, {P_val.shape[0]}) != unit_ids ({ids.size})")
+        n_idx, n_val = compiled[1].shape[0], compiled[2].shape[0]
+        if not n_idx == n_val == ids.size:
+            raise ValueError(f"compiled rows ({n_idx}, {n_val}) != unit_ids ({ids.size})")
+        prov = getattr(compiled, "provenance", None)
+        if not (isinstance(prov, _CompileProvenance) and prov.verified()):
+            raise StaleWorldStateError("compiled state has no compile-time custody; compile under no_grad")
+        if prov.g0_override:
+            raise StaleWorldStateError("Pass-1 g0 override is unverified against the rows; compile without g0")
+        compiler_digest = compiler if isinstance(compiler, str) else module_digest(compiler)
+        if compiler_digest != prov.compiler_digest:
+            raise StaleWorldStateError("compiler changed between compile and bind")
+        # Private copies: the bytes verified here are exactly the bytes persisted below.
+        G_t, Pi_t, Pv_t = (t.detach().clone() for t in compiled)
+        if _outputs_digest(G_t, Pi_t, Pv_t) != prov.output_sha256:
+            raise StaleWorldStateError("compiled (G, P) changed after compile")
+        binding, rows_sha256 = _bind_read(snap, ids, active, prov.input_dtype)
+        if rows_sha256 != prov.input_sha256:
+            raise StaleWorldStateError("snapshot rows differ from the rows that produced (G, P)")
+        G, P_idx, P_val = (t.cpu().float().numpy() if t.dtype == torch.bfloat16 else t.cpu().numpy()
+                           for t in (G_t, Pi_t, Pv_t))
         order = np.argsort(ids, kind="stable")
-        meta = {
-            "format": FORMAT, **_snapshot_binding(snap),
-            "compiler_digest": compiler if isinstance(compiler, str) else module_digest(compiler),
-        }
+        meta = {"format": FORMAT, **binding, "compiler_digest": compiler_digest}
         return cls(
             G=G.astype(np.float16), P_idx=P_idx[order].astype(np.uint16), P_val=P_val[order].astype(np.float16),
             unit_ids=ids[order], active_mask=np.ones(ids.size, dtype=np.bool_), meta=meta,
@@ -550,7 +816,7 @@ class WorldStateArtifact:
         ids_copy = np.array(self.unit_ids, dtype=np.int64, copy=True)
         d = int(self.G.shape[1])
         if ids_copy.size:
-            raw = np.ascontiguousarray(snap._raw_x[ids_copy], dtype=np.float32)
+            raw = _snapshot_rows(snap, _read_rows(snap, ids_copy, _snapshot_row_dtype(snap)))  # hashed as bound
         else:
             raw = np.zeros((0, d), dtype=np.float32)
         # The rows actually extracted must hash to the bound input digest: a transient swap of
@@ -558,6 +824,7 @@ class WorldStateArtifact:
         if (_snapshot_input_digest_from_rows(before_binding["snapshot_sha256"], raw, d)
                 != before_binding["snapshot_input_sha256"]):
             raise StaleWorldStateError("extracted detail rows do not match bound snapshot_input_sha256")
+        raw = np.ascontiguousarray(raw, dtype=np.float32)
         if (self.tombstoned_dirty or self.content_sha256() != artifact_sha
                 or not np.array_equal(self.unit_ids, ids_copy)
                 or self.validate_against_snapshot(snap) != before_binding):

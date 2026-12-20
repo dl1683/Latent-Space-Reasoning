@@ -1193,6 +1193,14 @@ class OrientServer:
                     break  # a raw-source read is terminal: never retry it away
                 call = None
             adopted_before_abort = self._adopted_disk_token is not None
+        except BaseException:
+            if abort_reason:  # an earlier returned attempt was discarded as stale: its work must not vanish
+                self._write_stale_abort_receipt(
+                    backend_invocations=backend_invocations, abort_reason=abort_reason,
+                    adopted_before_abort=self._adopted_disk_token is not None, backend_wall_ms=total_backend_ms,
+                    **work,
+                )
+            raise
         finally:
             self._orient_lock.release()
         if stale:

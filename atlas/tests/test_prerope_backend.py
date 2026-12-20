@@ -252,6 +252,49 @@ class PreRopeBackendTests(unittest.TestCase):
         self.assertIn("VRAM", receipt["memory_budget"]["reason"])
         self.assertEqual([c[0] for c in guard.method_calls[:2]], ["pace", "checkpoint"])  # paced before load
 
+    def test_cuda_post_load_ram_latch_pauses_before_compute(self) -> None:
+        import contextlib
+        import types
+
+        latched: list[float] = []
+
+        def checkpoint(label, *, force_poll=False):
+            if label == "after_model_load":
+                latched.append(53.0)  # the forced post-load sample reads 53 GiB host RAM
+            return types.SimpleNamespace(ac_online=True, temp_c=50.0)
+
+        def pace(**_kw):
+            if latched:
+                raise RuntimeError(f"cooldown timed out: host RAM {latched[-1]:.2f} GiB still >= resume")
+
+        guard = mock.MagicMock()
+        guard.checkpoint.side_effect, guard.pace.side_effect = checkpoint, pace
+        guard._read_ram.return_value = 8.0
+        guard.pace_ram_gib = 52.0
+        guard.__enter__.return_value = guard
+        reader = mock.MagicMock()
+
+        @contextlib.contextmanager
+        def lock(_path):
+            yield
+
+        backend = self._backend(device="cuda:0", factory=lambda: reader)
+        with mock.patch("atlas.gpu_guard._exclusive_gpu_lock", lock), \
+                mock.patch("atlas.gpu_guard.GpuThermalGuard", return_value=guard), \
+                mock.patch("atlas.gpu_guard.resolve_nvidia_smi_index", return_value=0), \
+                mock.patch("torch.cuda.mem_get_info", return_value=(16 * 2**30, 16 * 2**30)), \
+                mock.patch("torch.cuda.empty_cache"):
+            _, receipt = backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
+        calls = [(c[0], c[1][0] if c[0] == "checkpoint" else None) for c in guard.method_calls
+                 if c[0] in ("checkpoint", "pace")]
+        i = calls.index(("checkpoint", "after_model_load"))
+        self.assertEqual(calls[i + 1], ("pace", None))  # paced right after the forced post-load poll
+        reader.tokenizer.assert_not_called()
+        reader.compose_prerope_blocks.assert_not_called()
+        reader.close.assert_called_once()
+        self.assertEqual((receipt["status"], receipt["reader_invocations"]), ("fallback", 0))
+        self.assertIn("53.00 GiB", receipt["memory_budget"]["reason"])
+
     def test_cpu_default_and_cuda_without_bridge_lease_fails_closed(self) -> None:
         import atlas.gpu_guard as gg
         import atlas.prerope_backend as prb
