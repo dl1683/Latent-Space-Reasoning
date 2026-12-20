@@ -38,11 +38,9 @@ Protocol
   INVALID_PAIRS when the step-1 held-out oracle gate fails.
 
 Safety: default --device cpu never touches CUDA or the GPU leases. --device cuda (only after the
-mandatory pre-GPU audit) holds data_local/.gpu_job.lock, fails closed on any running peer lease in
-_agent_bridge/leases, publishes its own lease before the donor loads (reset to idle only after the donor is
-released, or on any startup failure), resolves
-the GPU by UUID, and requires AC power, <= 70 C and enough free VRAM (5 GB 1.7B / 10 GB 4B) before the
-donor moves to CUDA. It then runs under GpuThermalGuard bursts with batch_size=1 and a 0.15 s checkpoint
+mandatory pre-GPU audit) holds the canonical `atlas.gpu_guard.cuda_admission` (exclusive GPU job lock plus the
+shared bridge lease) from before the donor loads until it is released, resolves the GPU by UUID, and requires
+AC power, <= 70 C and enough free VRAM (5 GB 1.7B / 10 GB 4B) before the donor moves to CUDA. It then runs under GpuThermalGuard bursts with batch_size=1 and a 0.15 s checkpoint
 breather per pair and per ridge-capture item.
 
 Ladder mode (--mode ladder): a joint-attention diagnostic ladder on the same 24 pairs, native KV only (no
@@ -87,7 +85,6 @@ import time
 import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -111,18 +108,6 @@ BREATHER_CHUNK_S = 5.0  # longest single breather sleep; the watchdog is checked
 HOST_RAM_MAX_USED_GB, HOST_RAM_MIN_AVAIL_GB = 50.0, 4.0
 LADDER_SDPA_BACKENDS = ("FLASH_ATTENTION", "CUDNN_ATTENTION", "EFFICIENT_ATTENTION")  # fused only (CUDA ladder)
 ENCODER_DIM = 512
-_BRIDGE_LEASES_ENV = os.environ.get("AGENT_BRIDGE_LEASES_DIR")
-_BRIDGE_LEASES_BLANK_ENV = _BRIDGE_LEASES_ENV is not None and not _BRIDGE_LEASES_ENV.strip()
-BRIDGE_LEASES = (
-    Path(_BRIDGE_LEASES_ENV.strip())
-    if (_BRIDGE_LEASES_ENV is not None and _BRIDGE_LEASES_ENV.strip())
-    else (ROOT.parent / "_agent_bridge" / "leases")
-)
-OUR_LEASE = BRIDGE_LEASES / "latent_space_reasoning_gpu.json"
-LOCAL_GPU_LOCK = ROOT / "data_local" / ".gpu_job.lock"
-BRIDGE_LEASE_MUTEX = BRIDGE_LEASES / ".gpu_lease.lock"
-LEASE_MUTEX_TIMEOUT_S = 10.0
-ALLOWED_INACTIVE_LEASE_STATES = frozenset({"idle", "done", "completed", "free"})
 GPU_MAX_START_TEMP_C = 70.0
 
 
@@ -955,9 +940,10 @@ def run_ladder(base: torch.nn.Module, encode: Callable[[str], list[int]], pairs:
     diag_fams = {p.family for p in calib[:max(0, int(frame_diag_pairs))]}
 
     with contextlib.ExitStack() as installed:
-        rot = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
-                                memory_rope_mode="negative", fixed_joint_bias=0.0).eval()
-        installed.callback(rot.remove_hooks)
+        with rt.burst():  # the adapters allocate on the donor's device: built inside the burst
+            rot = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
+                                    memory_rope_mode="negative", fixed_joint_bias=0.0).eval()
+            installed.callback(rot.remove_hooks)
 
         # ---- Pass 1: rungs 0 + 1 (+ frame diagnostic on the first calib pairs), one pair alive at a time.
         def pass1_pair(p: SwapPair) -> dict[str, Any]:
@@ -1020,9 +1006,10 @@ def run_ladder(base: torch.nn.Module, encode: Callable[[str], list[int]], pairs:
             return out
 
         # ---- Pass 2: rungs 2-4, re-capturing one pair at a time.
-        none = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
-                                 memory_rope_mode="none", fixed_joint_bias=0.0).eval()
-        installed.callback(none.remove_hooks)
+        with rt.burst():  # the adapters allocate on the donor's device: built inside the burst
+            none = GatedLatentReader(base, d_atlas=LADDER_D_ATLAS, attach_layers=all_layers, attachment_mode="joint",
+                                     memory_rope_mode="none", fixed_joint_bias=0.0).eval()
+            installed.callback(none.remove_hooks)
         readers = {"rot": rot, "none": none}
         plan = _ladder_plan(k_hi, k_lo)
 
@@ -1125,11 +1112,7 @@ def run_ladder_smoke_tiny(pairs: Sequence[SwapPair] | None = None) -> dict[str, 
     return res
 
 
-# --------------------------------------------------------------------------- GPU lock + cross-project lease
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+# --------------------------------------------------------------------------- canonical GPU admission
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -1145,143 +1128,6 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _require_bridge_leases_dir() -> None:
-    """Fail closed on blank AGENT_BRIDGE_LEASES_DIR env or missing/unverified shared lease dir."""
-    env_now = os.environ.get("AGENT_BRIDGE_LEASES_DIR")
-    if _BRIDGE_LEASES_BLANK_ENV or (env_now is not None and not env_now.strip()):
-        raise RuntimeError("AGENT_BRIDGE_LEASES_DIR is blank/whitespace (fail-closed)")
-    if not BRIDGE_LEASES.is_dir():
-        raise RuntimeError(f"bridge lease directory missing (fail-closed): {BRIDGE_LEASES}")
-    if not OUR_LEASE.is_file():
-        raise RuntimeError(
-            f"canonical project GPU lease file missing in {BRIDGE_LEASES} "
-            f"(refusing unverified/empty directory; fail-closed): {OUR_LEASE.name}"
-        )
-
-
-@contextlib.contextmanager
-def _bridge_lease_mutex() -> Any:
-    """Brief OS byte-range lock on the shared lease mutex; held only across check -> publish, never the run."""
-    _require_bridge_leases_dir()
-    fd = os.open(str(BRIDGE_LEASE_MUTEX), os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        deadline = time.monotonic() + LEASE_MUTEX_TIMEOUT_S
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"bridge lease mutex busy for {LEASE_MUTEX_TIMEOUT_S:.0f}s (fail-closed)") from exc
-                time.sleep(0.1)
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                import msvcrt
-
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
-def _check_peer_leases(owner_token: str | None = None) -> None:
-    """Fail closed on a missing/unverified lease dir, any non-idle peer lease, or our own lease busy/yielding.
-
-    With `owner_token`, our own lease running under that token is ours (post-publish re-verification).
-    """
-    _require_bridge_leases_dir()
-    lease_files = sorted(BRIDGE_LEASES.glob("*.json"))
-    if not lease_files:
-        raise RuntimeError(f"no bridge lease JSON records found in {BRIDGE_LEASES} (fail-closed)")
-    for p in lease_files:
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise RuntimeError(f"unreadable bridge lease {p.name} (fail-closed): {exc}") from exc
-        if not isinstance(data, dict):
-            raise RuntimeError(f"malformed bridge lease {p.name} (fail-closed)")
-        ours_running = (p.name == OUR_LEASE.name and owner_token is not None
-                        and data.get("owner_token") == owner_token)
-        if not ours_running:
-            present_keys = [k for k in ("state", "status") if k in data]
-            if not present_keys:
-                raise RuntimeError(
-                    f"GPU lease {p.name} is missing state/status (task={data.get('task')}); refusing collision"
-                )
-            states: set[str] = set()
-            for k in present_keys:
-                raw_val = data.get(k)
-                if not isinstance(raw_val, str) or not raw_val.strip():
-                    raise RuntimeError(
-                        f"GPU lease {p.name} has blank/non-string {k}={raw_val!r} "
-                        f"(task={data.get('task')}); refusing collision"
-                    )
-                states.add(raw_val.strip().lower())
-            if len(states) > 1:
-                raise RuntimeError(
-                    f"GPU lease {p.name} has conflicting state/status values ({sorted(states)}, "
-                    f"task={data.get('task')}); refusing collision"
-                )
-            if not states <= ALLOWED_INACTIVE_LEASE_STATES:
-                if "running" in states:
-                    raise RuntimeError(f"GPU lease {p.name} is running ({data.get('task')}); refusing collision")
-                raise RuntimeError(
-                    f"GPU lease {p.name} is not safely inactive (states={sorted(states)}, task={data.get('task')}); "
-                    "refusing collision"
-                )
-        if p.name == OUR_LEASE.name and bool(data.get("yield_requested")):
-            raise RuntimeError("our bridge lease has yield_requested=true; refusing startup")
-
-
-def _set_our_lease(state: str, *, owner_token: str, vram_gb: float = 0.0, task: str = "idle") -> None:
-    if state == "idle" and OUR_LEASE.exists():
-        try:
-            cur = json.loads(OUR_LEASE.read_text(encoding="utf-8"))
-            if cur.get("state") == "running" and cur.get("owner_token") not in (None, owner_token):
-                return  # never clobber another owner's active lease
-        except Exception:
-            pass
-    body: dict[str, Any] = {"agent": "latent-space-reasoning", "state": state, "vram_gb": round(float(vram_gb), 2),
-                            "task": task, "updated_at": _utc_now(), "yield_requested": False}
-    if state == "running":
-        body.update(owner_token=owner_token, pid=os.getpid())
-    _atomic_write_text(OUR_LEASE, json.dumps(body, indent=2) + "\n")
-
-
-def _acquire_local_gpu_lock(owner_token: str) -> None:
-    LOCAL_GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(str(LOCAL_GPU_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
-        raise RuntimeError(f"exclusive local GPU lock already held: {LOCAL_GPU_LOCK}") from exc
-    try:
-        os.write(fd, json.dumps({"pid": os.getpid(), "owner_token": owner_token, "acquired_at": _utc_now()}).encode())
-    finally:
-        os.close(fd)
-
-
-def _release_local_gpu_lock(owner_token: str) -> None:
-    try:
-        if json.loads(LOCAL_GPU_LOCK.read_text(encoding="utf-8")).get("owner_token") == owner_token:
-            LOCAL_GPU_LOCK.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
 def min_free_vram_gb(n_params: int) -> float:
     """5 GB for <= 1.7B-class donors, 10 GB for 4B-class; larger donors are refused."""
     if n_params <= 2.5e9:
@@ -1293,54 +1139,31 @@ def min_free_vram_gb(n_params: int) -> float:
 
 @contextlib.contextmanager
 def gpu_session(task: str) -> Any:
-    """Local lock + shared bridge lease claimed at entry (before any CPU-heavy work or from_pretrained);
-    yields `admit(n_params) -> gpu_index`.
+    """Canonical `atlas.gpu_guard.cuda_admission` held for the whole block (exclusive GPU job lock + shared bridge
+    lease, claimed at entry before any CPU-heavy work or from_pretrained); yields `admit(n_params) -> gpu_index`.
 
-    Entry atomically checks peer leases, publishes our running lease (reserving the largest admitted VRAM
-    class until the donor size is known) and re-verifies, all under the shared .gpu_lease.lock mutex.
-    admit() refreshes the lease with the exact VRAM need, resolves the GPU by UUID and requires AC, <= 70 C
-    and enough free VRAM; call it immediately before the donor moves to CUDA. The caller releases every CUDA
-    reference (gc + empty_cache) inside the block; any failure in the block (from_pretrained, admission, the
-    run) and normal exit reset the lease to idle and release the lock only after the block exits.
+    admit() requires AC, <= GPU_MAX_START_TEMP_C and the donor's VRAM class free on the admitted (UUID-resolved)
+    GPU; call it immediately before the donor moves to CUDA. The caller releases every CUDA reference (gc +
+    empty_cache) inside the block; the admission is released only after the block exits, normally or on failure.
     """
-    owner = f"{os.getpid()}:{secrets.token_hex(8)}"
-    lease = [False]
+    from atlas.gpu_guard import cuda_admission, query_gpu_telemetry
 
-    def admit(n_params: int) -> int:
-        from atlas.gpu_guard import query_gpu_telemetry, resolve_nvidia_smi_index
+    with cuda_admission("cuda") as gpu_index:
+        def admit(n_params: int) -> int:
+            need_gb = min_free_vram_gb(n_params)
+            t = query_gpu_telemetry(gpu_index=gpu_index)
+            free_gb = (t.vram_total_mib - t.vram_used_mib) / 1024.0
+            if t.ac_online is not True:
+                raise RuntimeError(f"{task}: AC power required before the donor moves to CUDA "
+                                   f"(ac_online={t.ac_online})")
+            if not t.temp_c <= GPU_MAX_START_TEMP_C:
+                raise RuntimeError(f"{task}: GPU {t.temp_c:.1f} C > {GPU_MAX_START_TEMP_C:.0f} C at admission; "
+                                   "cool down first")
+            if free_gb < need_gb:
+                raise RuntimeError(f"{task}: free VRAM {free_gb:.2f} GB < {need_gb:.1f} GB required at admission")
+            return gpu_index
 
-        need_gb = min_free_vram_gb(n_params)
-        _set_our_lease("running", owner_token=owner, vram_gb=need_gb, task=task)  # our own lease: exact need
-        idx = resolve_nvidia_smi_index(0)
-        t = query_gpu_telemetry(gpu_index=idx)
-        free_gb = (t.vram_total_mib - t.vram_used_mib) / 1024.0
-        if t.ac_online is not True:
-            raise RuntimeError(f"AC power required before the donor moves to CUDA (ac_online={t.ac_online})")
-        if not t.temp_c <= GPU_MAX_START_TEMP_C:
-            raise RuntimeError(f"GPU {t.temp_c:.1f} C > {GPU_MAX_START_TEMP_C:.0f} C at admission; cool down first")
-        if free_gb < need_gb:
-            raise RuntimeError(f"free VRAM {free_gb:.2f} GB < {need_gb:.1f} GB required at admission")
-        return idx
-
-    _acquire_local_gpu_lock(owner)
-    try:
-        with _bridge_lease_mutex():  # atomic check -> publish -> re-verify; mutex released before any work
-            _check_peer_leases()
-            _set_our_lease("running", owner_token=owner, vram_gb=min_free_vram_gb(int(4.5e9)), task=task)
-            lease[0] = True
-            try:
-                _check_peer_leases(owner_token=owner)  # a peer that ignores the mutex may have raced us
-            except BaseException:
-                _set_our_lease("idle", owner_token=owner)
-                lease[0] = False
-                raise
         yield admit
-    finally:
-        try:
-            if lease[0]:
-                _set_our_lease("idle", owner_token=owner)
-        finally:
-            _release_local_gpu_lock(owner)
 
 
 def _clear_exc_chain(exc: BaseException) -> None:
@@ -1441,10 +1264,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 n_params = sum(p.numel() for p in base.parameters())
                 runtime = _Runtime(args.device, None if admit is None else admit(n_params))
-                if args.device == "cuda":
-                    with runtime.burst():
+                with runtime.burst():  # the adapters allocate on the donor's device: built inside the burst
+                    if args.device == "cuda":
                         base = base.to("cuda")
-                reader = GatedLatentReader(base, d_atlas=ENCODER_DIM, use_null_slot=True).eval()
+                    reader = GatedLatentReader(base, d_atlas=ENCODER_DIM, use_null_slot=True).eval()
                 t0 = time.perf_counter()
                 res = run_protocol(reader, encode, vecs, PAIRS, keep_slots=args.keep_slots,
                                    ridge_lambda=args.ridge_lambda, rope_delta=args.diag_rope_delta, runtime=runtime)

@@ -40,8 +40,12 @@ layer state. Rollback is exact only for out-of-place caches, so live custody and
 only DynamicCache (or past_key_values=None) and raise TypeError for static/in-place caches.
 `past_key_values` and `streamer` are intercepted whether passed by keyword or positionally.
 
-KV-cache binding: a `past_key_values` cache produced under memory is bound to (memory digest,
-custody_key). The digest is computed only when a cache is involved (past_key_values given, use_cache
+KV-cache binding: a `past_key_values` cache produced under memory (passed in, or returned on the output,
+including every cache in a tuple `return_dict=False` output) is bound to (memory digest, custody_key) in one
+process-wide registry, so EVERY reader rejects it under memory=None, not only its producer, and every reader
+(additive included) rejects it under a binding that differs from any recorded one. A passed-in cache is reserved
+before the call can mutate it; the reservation is released only if the call fails and provably left the cache
+untouched. The digest is computed only when a cache is involved (past_key_values given, use_cache
 resolved true, or live custody, where it is the pinned custody digest); cache-free scoring skips it. Reusing it with memory=None or with different memory slots raises ValueError; reusing
 it under a different custody generation raises StaleWorldStateError (a ValueError subclass).
 Either way the caller must prefill a fresh cache.
@@ -117,6 +121,7 @@ import contextlib
 import contextvars
 import hashlib
 import inspect
+import itertools
 import threading
 import types
 import weakref
@@ -128,7 +133,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from transformers import DynamicCache
+from transformers import Cache, DynamicCache
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb, rotate_half
 
 from atlas.world_state import BoundLatentBank, StaleWorldStateError, WorldStateArtifact
@@ -253,6 +258,109 @@ def _finite_memo_put(t: Tensor) -> None:
         return
     key = id(t)
     _FINITE_OK[key] = (weakref.ref(t, lambda _r, key=key: _FINITE_OK.pop(key, None)), ver)
+
+
+# Process-wide KV-cache provenance consulted by EVERY reader: id(cache) -> (weakref, {reader owner token:
+# (memory digest, custody key, adapter-state digest, donor id)}). One binding per reader that bound the cache; a
+# reader may continue it only when its binding equals EVERY recorded one, so a second reader sharing a cache never
+# erases the first one's and incompatible KV is never mixed. Bindings are reserved before a call can mutate the
+# cache. Keyed by id with a liveness check (never by object equality); the weakref callback drops only its own entry.
+# Reentrant: a finalizer may fire under the lock, and a check + reservation is one critical section.
+_KV_PROVENANCE: dict[int, tuple[weakref.ref, dict[object, tuple[str, Any, str, int]]]] = {}
+_KV_PROVENANCE_LOCK = threading.RLock()
+# id(cache) of every past_key_values an in-flight call owns (plain or latent), from admission until its commit or full
+# rollback: a second call on that cache fails closed instead of interleaving K/V writes or rolling back the owner's.
+# Guarded by _KV_PROVENANCE_LOCK; the owning call holds `past` alive, so its id cannot be reused meanwhile.
+_KV_INFLIGHT: set[int] = set()
+# Never-reused donor token per distinct base_model object: id(model) -> (weakref, token). Keyed by id with a liveness
+# check (never by object equality or hash, so equal-comparing or unhashable donors stay distinct); a recycled id after
+# the donor dies gets a fresh token, and the weakref callback drops only its own entry. Guarded by _KV_PROVENANCE_LOCK.
+_DONOR_IDS: dict[int, tuple[weakref.ReferenceType[Any], int]] = {}
+_DONOR_ID_COUNTER = itertools.count(1)
+
+
+def _donor_identity(model: nn.Module) -> int:
+    """Monotonic token of the donor object: readers sharing one base_model share it; distinct donors never do."""
+    key = id(model)
+
+    def _drop(r: weakref.ReferenceType[Any], k: int = key) -> None:
+        with _KV_PROVENANCE_LOCK:
+            if _DONOR_IDS.get(k, (None,))[0] is r:
+                del _DONOR_IDS[k]
+
+    with _KV_PROVENANCE_LOCK:
+        entry = _DONOR_IDS.get(key)
+        if entry is not None and entry[0]() is model:
+            return entry[1]
+        token = next(_DONOR_ID_COUNTER)
+        _DONOR_IDS[key] = (weakref.ref(model, _drop), token)
+        return token
+
+
+def _kv_provenance(cache: Any) -> dict[object, tuple[str, Any, str, int]] | None:
+    """{reader owner token: binding} when any reader prefilled `cache` under latent memory, else None."""
+    if cache is None:
+        return None
+    with _KV_PROVENANCE_LOCK:
+        entry = _KV_PROVENANCE.get(id(cache))
+        if entry is None or entry[0]() is not cache:
+            return None
+        return dict(entry[1])
+
+
+def _bind_kv_provenance(cache: Any, owner: object, binding: tuple[str, Any, str, int]) -> bool:
+    """Record `owner`'s binding on `cache`; True only when `owner` had no binding on it before (a new reservation)."""
+    key = id(cache)
+
+    def forget(ref: weakref.ref, key: int = key) -> None:
+        with _KV_PROVENANCE_LOCK:
+            entry = _KV_PROVENANCE.get(key)
+            if entry is not None and entry[0] is ref:
+                del _KV_PROVENANCE[key]
+
+    with _KV_PROVENANCE_LOCK:
+        entry = _KV_PROVENANCE.get(key)
+        if entry is not None and entry[0]() is cache:
+            new = owner not in entry[1]
+            entry[1][owner] = binding
+            return new
+        try:
+            ref = weakref.ref(cache, forget)
+        except TypeError:  # not weak-referenceable: cannot carry provenance
+            return False
+        _KV_PROVENANCE[key] = (ref, {owner: binding})
+        return True
+
+
+def _reject_inflight(cache: Any) -> None:
+    """Raise when another in-flight call owns `cache` (caller holds _KV_PROVENANCE_LOCK)."""
+    if id(cache) in _KV_INFLIGHT:
+        raise ValueError("past_key_values is already in use by another in-flight call")
+
+
+def _release_inflight(cache: Any) -> None:
+    """Drop the in-flight ownership the calling request took on `cache` (only its owner calls this)."""
+    with _KV_PROVENANCE_LOCK:
+        _KV_INFLIGHT.discard(id(cache))
+
+
+def _unbind_kv_provenance(cache: Any, owner: object) -> None:
+    """Drop `owner`'s binding on `cache` (and the entry once no reader holds one)."""
+    with _KV_PROVENANCE_LOCK:
+        entry = _KV_PROVENANCE.get(id(cache))
+        if entry is None or entry[0]() is not cache:
+            return
+        entry[1].pop(owner, None)
+        if not entry[1]:
+            del _KV_PROVENANCE[id(cache)]
+
+
+def _returned_kv_caches(out: Any) -> list[Any]:
+    """Caches a call returned: `out.past_key_values`, or every Cache in a tuple (`return_dict=False`) output."""
+    if isinstance(out, (tuple, list)):
+        return [x for x in out if isinstance(x, Cache)]
+    past = getattr(out, "past_key_values", None)
+    return [] if past is None else [past]
 
 
 def _finite_memo_forget(ts: Sequence[Tensor]) -> None:
@@ -458,6 +566,18 @@ def _restore_kv_cache(past: Any, state: tuple[list[Any], list[dict[str, Any]], d
     for layer, st in zip(layers, layer_states):
         vars(layer).clear()
         vars(layer).update(st)
+
+
+def _kv_cache_unchanged(past: Any, state: tuple[list[Any], list[dict[str, Any]], dict[str, Any]] | None) -> bool:
+    """True only when `past` provably still holds exactly `state`: a non-offloaded DynamicCache (out-of-place
+    updates) whose layer list and every attribute are the same objects. In-place caches are never provably clean."""
+    if state is None or not isinstance(past, DynamicCache) or bool(getattr(past, "offloading", False)):
+        return False
+    layers, layer_states, cache_state = state
+    same = lambda now, then: now.keys() == then.keys() and all(now[k] is v for k, v in then.items())
+    return (len(past.layers) == len(layers) and all(a is b for a, b in zip(past.layers, layers))
+            and same(vars(past), cache_state)
+            and all(same(vars(l), st) for l, st in zip(layers, layer_states)))
 
 
 class _BoundCall:
@@ -1136,10 +1256,7 @@ class GatedLatentReader(nn.Module):
                                                use_null_slot,
                                                float(joint_bias_init) if joint and fixed_joint_bias is None else None)
             for l in self.attach_layers}).to(device=ref.device)
-        self._owner = object()
-        # past_key_values cache -> (memory_key, custody_key, adapter_state_digest) it was populated under.
-        self._kv_bindings: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-        self._kv_lock = threading.Lock()
+        self._owner = object()  # also this reader's identity in the process-wide KV-cache provenance registry
         # (per-tensor metadata, private bitwise copy of the adapter state, its SHA-256); see _adapter_state_digest.
         self._adapter_digest_memo: tuple[Any, Any, str] | None = None
         self._adapter_digest_lock = threading.Lock()
@@ -1503,45 +1620,40 @@ class GatedLatentReader(nn.Module):
             _ACTIVE.reset(token)
 
     # -- past_key_values binding --------------------------------------------
-    def _check_kv_binding(self, past: Any, binding: tuple[str, Any, str] | None) -> None:
+    def _check_kv_binding(self, past: Any, binding: tuple[str, Any, str, int] | None) -> None:
         """Fail closed when a latent-conditioned cache is reused without the memory/custody it was built under.
 
-        Joint mode with active memory also rejects a nonempty cache this reader never bound (donor-prefilled or
-        another reader's): its prompt K/V were not produced under this memory. Raised before any cache mutation.
+        memory=None rejects a cache ANY reader prefilled under memory. With memory, every reader (additive included)
+        checks its binding against EVERY recorded one, this reader's and other readers' alike, so A(memory A) ->
+        B(memory B) -> A(memory A) never mixes incompatible K/V. Joint mode with active memory also rejects a
+        nonempty cache this reader never bound (donor-prefilled or another reader's): its prompt K/V were not
+        produced under this memory. Raised before any cache mutation.
         """
         if past is None:
             return
-        with self._kv_lock:
-            try:
-                bound = self._kv_bindings.get(past)
-            except TypeError:  # not weak-referenceable: never bound
-                bound = None
-        if bound is None:
-            if (binding is not None and self.attachment_mode == "joint"
-                    and int(getattr(past, "get_seq_length", lambda: 0)()) > 0):
-                raise ValueError("past_key_values already holds tokens not prefilled by this joint reader under "
-                                 "memory (donor or another reader's cache); prefill a fresh cache")
-            return
-        if binding is None:
+        prov = _kv_provenance(past)
+        if prov and binding is None:
             raise ValueError("past_key_values was prefilled with latent memory; memory=None needs a fresh prefill")
-        if bound[1] != binding[1]:
-            raise StaleWorldStateError("past_key_values was prefilled under a different custody generation; "
-                                       "prefill a fresh cache")
-        if bound[0] != binding[0]:
-            raise ValueError("past_key_values was prefilled with different latent memory; prefill a fresh cache")
-        if bound[2] != binding[2]:
-            raise ValueError("past_key_values was prefilled under different adapter/gate parameter values; its "
-                             "upper-layer K/V are stale; prefill a fresh cache")
+        if (binding is not None and self.attachment_mode == "joint" and (prov is None or self._owner not in prov)
+                and int(getattr(past, "get_seq_length", lambda: 0)()) > 0):
+            raise ValueError("past_key_values already holds tokens not prefilled by this joint reader under "
+                             "memory (donor or another reader's cache); prefill a fresh cache")
+        for bound in (prov or {}).values():
+            if bound[1] != binding[1]:
+                raise StaleWorldStateError("past_key_values was prefilled under a different custody generation; "
+                                           "prefill a fresh cache")
+            if bound[0] != binding[0]:
+                raise ValueError("past_key_values was prefilled with different latent memory; prefill a fresh cache")
+            if bound[2] != binding[2]:
+                raise ValueError("past_key_values was prefilled under different adapter/gate parameter values; its "
+                                 "upper-layer K/V are stale; prefill a fresh cache")
+            if bound[3] != binding[3]:
+                raise ValueError("past_key_values was prefilled under a different donor model; prefill a fresh cache")
 
-    def _bind_kv(self, binding: tuple[str, Any, str], *caches: Any) -> None:
-        with self._kv_lock:
-            for c in caches:
-                if c is None:
-                    continue
-                try:
-                    self._kv_bindings[c] = binding
-                except TypeError:
-                    pass
+    def _bind_kv(self, binding: tuple[str, Any, str, int], *caches: Any) -> None:
+        for c in caches:
+            if c is not None:
+                _bind_kv_provenance(c, self._owner, binding)
 
     def _adapter_state_digest(self) -> str:
         """SHA-256 over every adapter/gate parameter and buffer (name, dtype, shape, raw bytes).
@@ -1579,12 +1691,14 @@ class GatedLatentReader(nn.Module):
         tag = "" if self.fixed_joint_bias is None else f"fixed={self.fixed_joint_bias!r}:"
         return hashlib.sha256(f"joint:{self.memory_rope_mode}:{tag}{d}".encode("utf-8")).hexdigest()
 
-    def _kv_binding(self, cache: PreparedMemoryCache, _adapter_digest: str | None = None) -> tuple[str, Any, str]:
-        """(memory digest, custody key, adapter-state digest) a KV cache is bound to: a cache prefilled under
-        other memory, another custody generation, or other adapter/gate parameter values is never continued.
-        `_adapter_digest`: the request's single entry digest (see _run); None computes it fresh."""
+    def _kv_binding(self, cache: PreparedMemoryCache, _adapter_digest: str | None = None) -> tuple[str, Any, str, int]:
+        """(memory digest, custody key, adapter-state digest, donor id) a KV cache is bound to: a cache prefilled
+        under other memory, another custody generation, other adapter/gate parameter values, or another donor model
+        object is never continued. `_adapter_digest`: the request's single entry digest (see _run); None computes it
+        fresh."""
         return (self._binding_digest(cache), cache.custody_key,
-                self._adapter_state_digest() if _adapter_digest is None else _adapter_digest)
+                self._adapter_state_digest() if _adapter_digest is None else _adapter_digest,
+                _donor_identity(self.base_model))
 
     # -- entry points --------------------------------------------------------
     def _needs_binding(self, call: _BoundCall, past: Any, cache: PreparedMemoryCache) -> bool:
@@ -1604,9 +1718,17 @@ class GatedLatentReader(nn.Module):
         call = _BoundCall(sig_fn, args, kwargs)  # positional and keyword past_key_values/streamer alike
         past = call.get("past_key_values")
         if memory is None:
-            self._check_kv_binding(past, None)
-            with self.memory_scope(None):
-                return call(fn)
+            if past is not None:  # admit exclusively: a concurrent latent call cannot reserve `past` until this ends
+                with _KV_PROVENANCE_LOCK:
+                    _reject_inflight(past)
+                    self._check_kv_binding(past, None)
+                    _KV_INFLIGHT.add(id(past))
+            try:
+                with self.memory_scope(None):
+                    return call(fn)
+            finally:
+                if past is not None:
+                    _release_inflight(past)
         # GradientCheckpointingLayer.__call__ only checkpoints when `self.gradient_checkpointing and self.training`.
         if torch.is_grad_enabled() and any(getattr(m, "gradient_checkpointing", False) is True and m.training
                                            for m in self.base_model.modules()):
@@ -1625,27 +1747,46 @@ class GatedLatentReader(nn.Module):
             # Digest only when a cache is involved: cache-free scoring never hashes slot bytes.
             binding = (self._kv_binding(cache, _adapter_digest=adapter_digest)
                        if self._needs_binding(call, past, cache) else None)
-            self._check_kv_binding(past, binding)  # after the type guard: a bound StaticCache still TypeErrors
             streamer, buffered = (call.get("streamer") if buffer_streamer else None), None
             if buffer_streamer and cache.live_custody and streamer is not None:
                 buffered = _BufferedStreamer()
                 call.set("streamer", buffered)
-            state = _kv_cache_state(past)
-            mass_token = None if staging is None else _MASS_COLLECTOR.set((self._owner, staging, col[2]))
-            try:
-                out = call(fn)
-                cache.validate_custody()  # release outputs only if custody still holds
-            except BaseException:
-                _restore_kv_cache(past, state)  # zero tokens from a rejected call stay in the caller's cache
-                raise  # staged attention masses are dropped with the request
+            # Check + snapshot + reserve + take exclusive in-flight ownership in one critical section, BEFORE the
+            # call can mutate `past`: a concurrent request on this cache (plain or latent, this reader or another)
+            # fails closed instead of consuming latent-conditioned K/V or undoing this call's reservation/rollback.
+            # The lock is released before the call, so such a request raises rather than blocks. After the type
+            # guard: a bound StaticCache still TypeErrors. Nothing below can raise before the `try`.
+            with _KV_PROVENANCE_LOCK:
+                if past is not None:
+                    _reject_inflight(past)
+                self._check_kv_binding(past, binding)
+                state = _kv_cache_state(past)  # under ownership: rollback never restores another call's commit
+                reserved = past is not None and _bind_kv_provenance(past, self._owner, binding)
+                if past is not None:
+                    _KV_INFLIGHT.add(id(past))
+            try:  # ownership of `past` is held through custody validation and commit or full rollback
+                mass_token = None if staging is None else _MASS_COLLECTOR.set((self._owner, staging, col[2]))
+                try:
+                    out = call(fn)
+                    cache.validate_custody()  # release outputs only if custody still holds
+                except BaseException:
+                    # Release a fresh reservation only when the call provably left `past` untouched; once any K/V
+                    # was written the cache stays bound (tainted) even though its tokens are rolled back below.
+                    if reserved and _kv_cache_unchanged(past, state):
+                        _unbind_kv_provenance(past, self._owner)
+                    _restore_kv_cache(past, state)  # zero tokens from a rejected call stay in the caller's cache
+                    raise  # staged attention masses are dropped with the request
+                finally:
+                    if mass_token is not None:
+                        _MASS_COLLECTOR.reset(mass_token)
+                returned = _returned_kv_caches(out)  # ModelOutput or tuple (return_dict=False) alike
+                if binding is None and returned:  # callee produced a cache despite use_cache resolving off
+                    binding = self._kv_binding(cache, _adapter_digest=adapter_digest)
+                if binding is not None:
+                    self._bind_kv(binding, past, *returned)  # `past` was reserved pre-call (idempotent); returned new
             finally:
-                if mass_token is not None:
-                    _MASS_COLLECTOR.reset(mass_token)
-            new_past = getattr(out, "past_key_values", None)
-            if binding is None and new_past is not None:  # callee produced a cache despite use_cache resolving off
-                binding = self._kv_binding(cache, _adapter_digest=adapter_digest)
-        if binding is not None:
-            self._bind_kv(binding, past, new_past)
+                if past is not None:
+                    _release_inflight(past)
         if buffered is not None:
             buffered.replay(streamer)
         if staging:

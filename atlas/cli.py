@@ -22,9 +22,10 @@ import sys
 from typing import Any
 
 from .__main__ import (
-    _auto_encoder_name, _census_skip_sha256, _default_kv_dir, _infer_encoder_from_manifest, _linked_kv_dir,
-    _make_encoder, _onnx_encoder, coverage_summary, default_build_dim, emit_coverage_warnings,
-    manifest_dense_storage, resolve_container_policy, verify_snapshot_encoder,
+    _Tier1AttachmentChanged, _auto_encoder_name, _census_skip_sha256, _default_kv_dir,
+    _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder, _onnx_encoder, _tier1_attachment_changed,
+    coverage_summary, default_build_dim, emit_coverage_warnings, manifest_dense_storage, resolve_container_policy,
+    verify_snapshot_encoder,
 )
 from .chunk import _IGNORE_DIRS, container_kind, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import (
@@ -370,7 +371,11 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         manifest_exists = pinned_meta is not None  # the generation pinned under the lock (no re-read)
         linked_kv = _linked_kv_dir(index)
         default_kv = _default_kv_dir(index)
-        kv_dir = linked_kv if linked_kv is not None else (default_kv if default_kv.exists() else None)
+        # The attachment is pinned ONCE, before scanning: every later use opens the pinned canonical path and
+        # `before_commit` re-checks it under the writer lock, so a bank attached or relinked meanwhile aborts
+        # the commit instead of silently missing this maintain's revocations.
+        kv_pinned = (linked_kv if linked_kv is not None else default_kv).resolve()
+        kv_dir = kv_pinned if linked_kv is not None or default_kv.exists() else None
         kv_store: KvBankStore | None = None
         if kv_dir is not None:
             # Fail closed if a linked or default Tier-1 KV bank exists but is unavailable/corrupted
@@ -378,6 +383,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
                 kv_store = KvBankStore.open_existing(kv_dir)
             except Exception as exc:
                 raise SystemExit(f"Linked Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
+        kv_attached = kv_store is not None  # captured with the pin: the fresh-index path never attaches it
         excludes = tuple(p.resolve() for p in (index, kv_dir, default_kv) if p is not None)
         # A fresh index defaults on, except with --salient (its token-state bank has no derived support).
         policy, policy_origin = resolve_container_policy(
@@ -462,11 +468,19 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             # whose live rows were all withdrawn keeps its frozen center and restored moment anchors.
             first = snap._n_active == 0 and snap.epoch_unit_count == 0
             before = (snap.epoch_id, snap.data_version)
+
+            def before_commit() -> None:  # under the Tier-0 writer lock, before any revocation or swap
+                if _tier1_attachment_changed(index, None, kv_pinned, kv_attached):
+                    raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+
             try:
                 report = atlas.maintain(
                     add_or_edit_sources=changed, withdraw_sources=gone, empty_sources=empties,
                     rotate_epoch=first and bool(changed), persist_dir=index, include_containers=policy,
+                    before_commit=before_commit,
                 )
+            except _Tier1AttachmentChanged as exc:
+                raise SystemExit(f"maintain: {exc}") from exc
             except SnapshotConflict as exc:
                 raise SystemExit(f"maintain: {index} changed concurrently; retry ({exc})") from exc
             except ExtractorUnavailableError as exc:

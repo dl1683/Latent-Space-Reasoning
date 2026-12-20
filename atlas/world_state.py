@@ -363,15 +363,19 @@ def snapshot_input_digest(snap: Any, block_rows: int = 4096) -> str:
 
     The pointer digest alone does not cover the vectors the compiler reads, so an embedding
     change with unchanged pointers must still invalidate a bound world-state.
+    Only active rows are decoded, one block at a time (never the full `_raw_x`, retired rows included);
+    a duck-typed stand-in without `_decode_x_rows` has its row array indexed per block instead.
     """
     from atlas.mcp_orient import snapshot_content_digest
 
     ids = np.fromiter(sorted(int(u) for u in snap.active_ids), np.int64)
-    X = snap._raw_x
+    decode = getattr(snap, "_decode_x_rows", None)
     h = hashlib.sha256(f"{FORMAT}:snapshot-input\n{snapshot_content_digest(snap)}\n".encode("utf-8"))
-    h.update(f"rows={ids.size}:dim={X.shape[1]}:<f4\n".encode("utf-8"))
+    h.update(f"rows={ids.size}:dim={int(snap.dim)}:<f4\n".encode("utf-8"))
     for s in range(0, ids.size, block_rows):
-        h.update(np.ascontiguousarray(X[ids[s : s + block_rows]], dtype=np.float32).tobytes())
+        block = ids[s : s + block_rows]
+        rows = decode(block, dtype=np.float32) if decode is not None else snap._raw_x[block]
+        h.update(np.ascontiguousarray(rows, dtype=np.float32).tobytes())
     return h.hexdigest()
 
 

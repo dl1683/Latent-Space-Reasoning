@@ -386,6 +386,8 @@ _TIER1_RECEIPT_FIELDS = {
     "actual_backend", "source_manifest_id", "pin_identity", "admitted_items", "used_items",
     "reader_invocations", "status", "fallback", "raw_source_reads", "latent_steps", "memory_budget",
 }
+# Numeric Tier-1 work a call accumulates over EVERY attempt (discarded stale attempts included).
+_TIER1_WORK_COUNTERS = ("reader_invocations", "raw_source_reads", "latent_steps")
 
 
 def _validate_tier1_backend(backend: Any) -> None:
@@ -961,16 +963,20 @@ class OrientServer:
 
     def _write_stale_abort_receipt(self, *, backend_invocations: int, abort_reason: str,
                                    adopted_before_abort: bool, backend_wall_ms: float,
-                                   raw_source_reads: int = 0) -> None:
+                                   raw_source_reads: int = 0, reader_invocations: int = 0,
+                                   latent_steps: int = 0) -> None:
         """Terminal out-of-prompt record of a discarded stale-generation call; never raises.
 
         Restart-compatible schema-v1 row with no manifest token, discarded path/source/unit ID,
-        backend exception text, query text, or query digest. The call (raw-source reads included)
-        is counted in `_run_totals` even when the row cannot be committed."""
+        backend exception text, query text, or query digest. The numeric work of every discarded
+        attempt (raw-source reads, reader invocations, latent steps) is recorded and counted in
+        `_run_totals` even when the row cannot be committed; no pointer identity is retained."""
+        work = {"raw_source_reads": raw_source_reads, "reader_invocations": reader_invocations,
+                "latent_steps": latent_steps}
         if backend_invocations not in (0, 1, 2) or abort_reason not in (
             "refresh_failed", "manifest_unreadable", "generation_changed", "unpersisted_pin",
             "pin_manifest_mismatch",
-        ) or isinstance(raw_source_reads, bool) or not isinstance(raw_source_reads, int) or raw_source_reads < 0:
+        ) or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in work.values()):
             raise AssertionError("invalid stale-abort receipt fields")
         with self._receipt_lock:
             if self.receipt_path is None:
@@ -990,13 +996,13 @@ class OrientServer:
                     "pin_identity": None,
                     "admitted_items": [],
                     "used_items": [],
-                    "reader_invocations": 0,
+                    "reader_invocations": int(reader_invocations),
                     "memory_status": "raw_source_read_violation" if raw_source_reads else "stale_aborted",
                     "native_memory_success": False,
                     "partial": True,
                     "fallback": False,
                     "raw_source_reads": int(raw_source_reads),
-                    "latent_steps": 0,
+                    "latent_steps": int(latent_steps),
                     "memory_budget": None,
                     "backend_invocations": int(backend_invocations),
                     "abort_reason": abort_reason,
@@ -1006,7 +1012,7 @@ class OrientServer:
 
             try:
                 self._append_counted_row_locked(
-                    lambda t: self._next_run_totals(t, (), (), partial=True, raw_source_reads=raw_source_reads),
+                    lambda t: self._next_run_totals(t, (), (), partial=True, **work),
                     build,
                 )
             except (OSError, ValueError):
@@ -1125,7 +1131,7 @@ class OrientServer:
         abort_reason = ""
         backend_invocations, total_backend_ms = 0, 0.0
         tier1_receipt: dict[str, Any] | None = None
-        raw_source_reads = 0  # accumulated over EVERY attempt, discarded stale attempts included
+        work = dict.fromkeys(_TIER1_WORK_COUNTERS, 0)  # accumulated over EVERY attempt, discarded ones included
         try:
             is_tier1 = getattr(self.backend, "kind", None) == "tier1"  # a raising `kind` still releases the lock
             for _attempt in (1, 2):
@@ -1151,7 +1157,8 @@ class OrientServer:
                     raise ValueError("backend orient() must return (orientation_result, receipt_mapping)")
                 tier1_receipt = self._tier1_receipt(call[1]) if is_tier1 else None
                 if tier1_receipt is not None:
-                    raw_source_reads += tier1_receipt["raw_source_reads"]
+                    for key in _TIER1_WORK_COUNTERS:
+                        work[key] += tier1_receipt[key]
                 # Post-check before any output or receipt: a generation committed mid-query
                 # discards the whole result, then refreshes and retries once.
                 if self._index_dir is not None:
@@ -1170,7 +1177,7 @@ class OrientServer:
                             abort_reason = "unpersisted_pin" if not pin_sha else "pin_manifest_mismatch"
                             call = None  # release the discarded result (never served)
                             break
-                if not stale or raw_source_reads > 0:
+                if not stale or work["raw_source_reads"] > 0:
                     break  # a raw-source read is terminal: never retry it away
                 call = None
             adopted_before_abort = self._adopted_disk_token is not None
@@ -1179,8 +1186,7 @@ class OrientServer:
         if stale:
             self._write_stale_abort_receipt(
                 backend_invocations=backend_invocations, abort_reason=abort_reason,
-                adopted_before_abort=adopted_before_abort, backend_wall_ms=total_backend_ms,
-                raw_source_reads=raw_source_reads,
+                adopted_before_abort=adopted_before_abort, backend_wall_ms=total_backend_ms, **work,
             )
             return self._stale_generation_response()
         res, _ = call
@@ -1190,7 +1196,7 @@ class OrientServer:
         funnel = d.get("funnel") or {}
         result_partial = bool(d.get("partial", getattr(res, "partial", False)))
         if tier1_receipt is not None:
-            tier1_receipt["raw_source_reads"] = raw_source_reads  # every attempt of this call
+            tier1_receipt["raw_source_reads"] = work["raw_source_reads"]  # every attempt of this call
         tier1_memory_status = "not_configured"
         native_success = False
         if tier1_receipt is not None:
@@ -1210,6 +1216,9 @@ class OrientServer:
                 and not tier1_receipt["fallback"] and tier1_receipt["raw_source_reads"] == 0
                 and tier1_memory_status == "ok" and not result_partial
             )
+            # Status above judged the ACCEPTED attempt; the receipt and run totals count every attempt's
+            # reader/latent work, while pointer identities stay the accepted attempt's alone.
+            tier1_receipt.update({key: work[key] for key in ("reader_invocations", "latent_steps")})
         partial = result_partial or tier1_memory_status in (
             "partial_memory", "no_memory", "reader_not_invoked", "fallback", "unavailable", "error",
             "raw_source_read_violation",

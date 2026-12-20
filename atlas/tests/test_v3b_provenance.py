@@ -3112,6 +3112,53 @@ class V3eRev2SystemsTests(unittest.TestCase):
                 shutil.rmtree(custom_kv, ignore_errors=True)
                 (self.idx / "tier1.json").unlink(missing_ok=True)
 
+    def test_cli_maintain_attachment_change_between_scan_and_commit_aborts(self) -> None:
+        from atlas import __main__ as main_mod
+        from atlas.kv_reader import KvBankStore
+
+        idx = self.root / "cli_idx"
+        default_kv, custom_kv = self.root / "cli_idx.kv", self.root / "cli_custom.kv"
+        argv = ["maintain", str(self.corpus), "--index", str(idx), "--encoder", "hashing"]
+
+        def create_default() -> None:
+            KvBankStore(default_kv, fingerprint=self.FP)
+
+        create_default()  # a bank already attached at a fresh index's first maintain is no concurrent change
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_mod.main(argv), 0)
+        shutil.rmtree(default_kv)
+        (self.corpus / "docs" / "victim.md").unlink()
+
+        def link_custom() -> None:
+            KvBankStore(custom_kv, fingerprint=self.FP)
+            main_mod._link_kv_dir(idx, custom_kv)
+
+        real_scan = cli_mod.scan_directory_sources
+        for name, pre, change in (("default_head_created", None, create_default),
+                                  ("attached_bank_relinked", create_default, link_custom)):
+            with self.subTest(change=name):
+                if pre is not None:  # attached when maintain starts: the check must fire before its revocation
+                    pre()
+
+                def scan(root, change=change, **kw):
+                    out = real_scan(root, **kw)
+                    change()  # after the attachment was captured, before the commit
+                    return out
+
+                before = _disk_manifest_token(idx)
+                with mock.patch.object(cli_mod, "scan_directory_sources", side_effect=scan), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(SystemExit, "Tier-1 bank attachment changed concurrently"):
+                    cli_mod.main(argv)
+                self.assertEqual(_disk_manifest_token(idx), before)  # zero manifest swap
+                self.assertIn("docs/victim.md", AtlasSnapshot.load(idx).active_source_ids())
+                for kv in (default_kv, custom_kv):
+                    if (kv / "HEAD").exists():
+                        self.assertEqual(set(KvBankStore.open_existing(kv).revoked()), set())  # zero revocation
+                shutil.rmtree(default_kv, ignore_errors=True)
+                shutil.rmtree(custom_kv, ignore_errors=True)
+                (idx / "tier1.json").unlink(missing_ok=True)
+
     # ------------------------------------------------------------------ Blocker 3
 
     def test_absent_withdraw_is_a_noop_and_takes_the_late_head_check(self) -> None:

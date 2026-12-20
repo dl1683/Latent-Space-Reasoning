@@ -402,6 +402,41 @@ class TestProvenanceAndCustody(unittest.TestCase):
         with self.assertRaisesRegex(StaleWorldStateError, "snapshot_input_sha256"):
             art.validate_against_snapshot(snap)
 
+    def test_input_digest_decodes_active_rows_blockwise_without_full_materialization(self):
+        import hashlib
+
+        enc = HashingEncoder(dim=32)
+        docs = [(f"s{i}.txt", f"distinct body {i} about topic {i * 7}\n".encode()) for i in range(9)]
+        for storage in ("fp32", "int8"):
+            with self.subTest(storage=storage):
+                snap = AtlasSnapshot.build_from_sources(docs, enc, min_bytes=1, dense_storage=storage)
+                snap.maintain(withdraw_sources=["s1.txt", "s4.txt"])  # retired rows stay in the columns
+                ids = np.fromiter(sorted(int(u) for u in snap.active_ids), np.int64)
+                self.assertLess(ids.size, snap._n)
+                X = snap._raw_x  # reference: the full-materialization digest bytes and ordering
+                from atlas.mcp_orient import snapshot_content_digest
+                h = hashlib.sha256(
+                    f"{world_state.FORMAT}:snapshot-input\n{snapshot_content_digest(snap)}\n".encode("utf-8"))
+                h.update(f"rows={ids.size}:dim={X.shape[1]}:<f4\n".encode("utf-8"))
+                for s in range(0, ids.size, 2):
+                    h.update(np.ascontiguousarray(X[ids[s : s + 2]], dtype=np.float32).tobytes())
+                expected = h.hexdigest()
+                art = self._artifact(snap)
+                decoded: list[int] = []
+                real = snap._decode_x_rows
+
+                def spy(idx, **kw):
+                    decoded.append(len(idx))
+                    return real(idx, **kw)
+
+                with mock.patch.object(type(snap), "_raw_x", new_callable=mock.PropertyMock,
+                                       side_effect=AssertionError("full _raw_x materialized")), \
+                        mock.patch.object(snap, "_decode_x_rows", side_effect=spy):
+                    self.assertEqual(snapshot_input_digest(snap, block_rows=2), expected)
+                    art.validate_against_snapshot(snap)
+                self.assertTrue(decoded and max(decoded) <= 4096)
+                self.assertEqual(sum(decoded[: (ids.size + 1) // 2]), ids.size)  # active rows only
+
     def test_save_retries_transient_permission_error(self):
         snap = self._snap()
         art = self._artifact(snap)

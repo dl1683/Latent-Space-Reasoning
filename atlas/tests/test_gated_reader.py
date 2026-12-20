@@ -124,9 +124,10 @@ class GatedReaderTest(unittest.TestCase):
         cls.M_B = LatentMemoryInput(global_slots=torch.randn(4, D_ATLAS, generator=g),
                                     witness_slots=torch.randn(3, D_ATLAS, generator=g))
 
-    def _reader(self, gate: float = 0.0) -> GatedLatentReader:
+    def _reader(self, gate: float = 0.0, donor: torch.nn.Module | None = None) -> GatedLatentReader:
+        """`donor`: wrap this existing donor object (shared donor identity) instead of a fresh copy."""
         torch.manual_seed(5)
-        r = GatedLatentReader(copy.deepcopy(self.ref), d_atlas=D_ATLAS).eval()
+        r = GatedLatentReader(copy.deepcopy(self.ref) if donor is None else donor, d_atlas=D_ATLAS).eval()
         with torch.no_grad():
             for a in r.adapters.values():
                 a.gate.fill_(gate)
@@ -694,7 +695,8 @@ class GatedReaderTest(unittest.TestCase):
                         mock.patch.object(r, "_adapter_state_digest", wraps=r._adapter_state_digest) as dig:
                     fn()
                     self.assertEqual(dig.call_count, n)
-            self.assertEqual(r._kv_bindings[fake.past_key_values][2], r._adapter_state_digest())  # fallback bound
+            self.assertEqual(GR._kv_provenance(fake.past_key_values)[r._owner][2],
+                             r._adapter_state_digest())  # fallback bound
             before = r(input_ids=self.ids, use_cache=False, memory=prepared).logits
             r.adapters[str(r.attach_layers[-1])].bridge.weight.data.add_(0.05)  # no autograd version bump
             with self.assertRaisesRegex(ValueError, "adapter/gate parameter values"):
@@ -1343,6 +1345,231 @@ class GatedReaderTest(unittest.TestCase):
             r(input_ids=nxt, past_key_values=own, use_cache=True, memory=mem)
             self.assertEqual(own.get_seq_length(), PROMPT + 1)
 
+    def test_memory_off_rejects_latent_kv_across_readers_and_tuple_outputs(self):
+        r, other = self._joint_reader(), self._joint_reader()
+        _pre, kv, sel, M = self._prefix(r, B=1)
+        ids, nxt = self.ids[:1], self.ids[:1, -1:]
+        mem = LatentMemoryInput(native_kv=kv, slot_positions=sel[0], prefix_len=M)
+        with torch.no_grad():
+            foreign = DynamicCache()
+            other(input_ids=ids, past_key_values=foreign, use_cache=True, memory=mem)
+            out = other(input_ids=ids, use_cache=True, return_dict=False, memory=mem)  # tuple output, fresh cache
+            self.assertIsInstance(out, tuple)
+            (returned,) = [x for x in out if isinstance(x, DynamicCache)]
+            for name, c in (("passed_in", foreign), ("tuple_returned", returned)):
+                n = c.get_seq_length()
+                for who, reader in (("any_reader", r), ("producer", other)):
+                    with self.subTest(cache=name, reader=who):
+                        _exact_type(self, ValueError, lambda: reader(input_ids=nxt, past_key_values=c,
+                                                                     use_cache=True, memory=None))
+                        self.assertEqual(c.get_seq_length(), n)  # rejected before any cache mutation
+            other(input_ids=nxt, past_key_values=returned, use_cache=True, memory=mem)  # producer still continues
+            self.assertEqual(returned.get_seq_length(), PROMPT + 1)
+            # A second reader continuing a shared cache never erases the first reader's own binding.
+            a = self._reader(gate=2.0)
+            b = self._reader(gate=2.0, donor=a.base_model)  # same donor object: K/V are interchangeable
+            shared, step = DynamicCache(), self.ids[:, -1:]
+            a(input_ids=self.ids, past_key_values=shared, use_cache=True, memory=self.M_A)
+            b(input_ids=step, past_key_values=shared, use_cache=True, memory=self.M_A)
+            n = shared.get_seq_length()
+            _exact_type(self, ValueError, lambda: a(input_ids=step, past_key_values=shared, use_cache=True,
+                                                    memory=self.M_B))
+            self.assertEqual(shared.get_seq_length(), n)
+
+    def test_memory_off_reader_cannot_extend_cache_during_latent_forward(self):
+        r = self._reader(gate=2.0)
+        nxt, n_layers = self.ids[:, -1:], len(r.base_model.model.layers)
+        for who, plain in (("other_reader", self._reader(gate=2.0)), ("same_reader", r)):
+            with self.subTest(reader=who):
+                cache, seen = DynamicCache(), []
+
+                def plain_step_from_another_thread():  # every layer has written its K/V; the call has not returned
+                    def run():
+                        try:
+                            with torch.no_grad():
+                                plain(input_ids=nxt, past_key_values=cache, use_cache=True, memory=None)
+                            seen.append(None)
+                        except BaseException as exc:  # recorded here: never escapes into the latent forward
+                            seen.append(exc)
+                    t = threading.Thread(target=run)
+                    t.start()
+                    t.join(timeout=120)
+                    self.assertFalse(t.is_alive())
+
+                with torch.no_grad(), _during_forward(r.base_model, n_layers, plain_step_from_another_thread):
+                    r(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)
+                self.assertEqual(len(seen), 1)
+                self.assertIs(type(seen[0]), ValueError)
+                self.assertEqual(cache.get_seq_length(), PROMPT)  # never extended by the memory=None reader
+                with torch.no_grad():
+                    _exact_type(self, ValueError, lambda: plain(input_ids=nxt, past_key_values=cache,
+                                                                use_cache=True, memory=None))
+        with torch.no_grad():
+            # Raised before any K/V write: the reservation is rolled back and the cache stays plain.
+            clean = DynamicCache()
+
+            def boom(*_a):
+                raise RuntimeError("embedding failed")
+            h = r.base_model.model.embed_tokens.register_forward_pre_hook(boom)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "embedding failed"):
+                    r(input_ids=self.ids, past_key_values=clean, use_cache=True, memory=self.M_A)
+            finally:
+                h.remove()
+            self.assertIsNone(GR._kv_provenance(clean))
+            r(input_ids=self.ids, past_key_values=clean, use_cache=True, memory=None)
+            self.assertEqual(clean.get_seq_length(), PROMPT)
+            # Raised after K/V writes began: the tokens roll back but the cache stays bound to its latent memory.
+            tainted = DynamicCache()
+            with _during_forward(r.base_model, n_layers // 2, lambda: boom()), \
+                    self.assertRaisesRegex(RuntimeError, "embedding failed"):
+                r(input_ids=self.ids, past_key_values=tainted, use_cache=True, memory=self.M_A)
+            self.assertEqual(tainted.get_seq_length(), 0)
+            self.assertIn(r._owner, GR._kv_provenance(tainted))
+            _exact_type(self, ValueError, lambda: r(input_ids=nxt, past_key_values=tainted, use_cache=True,
+                                                    memory=None))
+
+    def test_additive_reader_rejects_cache_bound_under_other_memory(self):
+        a, b = self._reader(gate=2.0), self._reader(gate=2.0)
+        step = self.ids[:, -1:]
+        with torch.no_grad():
+            shared = DynamicCache()
+            a(input_ids=self.ids, past_key_values=shared, use_cache=True, memory=self.M_A)
+            n = shared.get_seq_length()
+            _exact_type(self, ValueError, lambda: b(input_ids=step, past_key_values=shared, use_cache=True,
+                                                    memory=self.M_B))
+            self.assertEqual(shared.get_seq_length(), n)  # rejected before any cache mutation
+            self.assertNotIn(b._owner, GR._kv_provenance(shared))  # no reservation left behind
+            a(input_ids=step, past_key_values=shared, use_cache=True, memory=self.M_A)  # the producer continues
+            self.assertEqual(shared.get_seq_length(), n + 1)
+
+    def _concurrent_call_on(self, call):
+        """Run `call()` (under no-grad) on another thread; return its outcome (None or the raised exception)."""
+        seen = []
+
+        def run():
+            try:
+                with torch.no_grad():
+                    call()
+                seen.append(None)
+            except BaseException as exc:  # recorded here: never escapes into the in-flight call
+                seen.append(exc)
+        t = threading.Thread(target=run)
+        t.start()
+        t.join(timeout=120)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(seen), 1)
+        return seen[0]
+
+    def _assert_in_use(self, exc) -> None:
+        self.assertIs(type(exc), ValueError)
+        self.assertIn("already in use by another in-flight call", str(exc))
+
+    def test_inflight_plain_and_latent_calls_exclude_each_other(self):
+        r, other = self._reader(gate=2.0), self._reader(gate=2.0)
+        nxt, n_layers = self.ids[:, -1:], len(r.base_model.model.layers)
+        for who, latent in (("same_reader", r), ("other_reader", other)):
+            with self.subTest(direction="plain_in_flight", reader=who), torch.no_grad():
+                # Reverse order: an admitted memory=None call blocks a later latent reservation on its cache.
+                cache, got = DynamicCache(), []
+                late = lambda: latent(input_ids=nxt, past_key_values=cache, use_cache=True, memory=self.M_A)
+                with _during_forward(r.base_model, n_layers, lambda: got.append(self._concurrent_call_on(late))):
+                    r(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=None)
+                self._assert_in_use(got[0])
+                self.assertEqual(cache.get_seq_length(), PROMPT)  # the plain prefill alone
+                self.assertIsNone(GR._kv_provenance(cache))  # no latent reservation was taken
+                self.assertNotIn(id(cache), GR._KV_INFLIGHT)
+                r(input_ids=nxt, past_key_values=cache, use_cache=True, memory=None)  # the plain owner continues
+                self.assertEqual(cache.get_seq_length(), PROMPT + 1)
+            with self.subTest(direction="latent_in_flight", reader=who), torch.no_grad():
+                cache, got = DynamicCache(), []
+                late = lambda: latent(input_ids=nxt, past_key_values=cache, use_cache=True, memory=None)
+                with _during_forward(r.base_model, n_layers, lambda: got.append(self._concurrent_call_on(late))):
+                    r(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)
+                self._assert_in_use(got[0])
+                self.assertEqual(cache.get_seq_length(), PROMPT)
+                self.assertIn(r._owner, GR._kv_provenance(cache))
+                self.assertNotIn(id(cache), GR._KV_INFLIGHT)
+
+    def test_rejected_concurrent_call_never_rolls_back_the_owner(self):
+        a = self._reader(gate=2.0)
+        twin = self._reader(gate=2.0, donor=a.base_model)  # binding-compatible: only in-flight ownership excludes it
+        nxt, n_layers = self.ids[:, -1:], len(a.base_model.model.layers)
+        for who, second in (("same_reader", a), ("other_reader", twin)):
+            for memory in (self.M_A, self.M_B):  # compatible and incompatible memory both fail as "in use"
+                with self.subTest(reader=who, memory="A" if memory is self.M_A else "B"), torch.no_grad():
+                    cache, got = DynamicCache(), []
+                    late = lambda: second(input_ids=nxt, past_key_values=cache, use_cache=True, memory=memory)
+                    with _during_forward(a.base_model, n_layers,
+                                         lambda: got.append(self._concurrent_call_on(late))):
+                        a(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)
+                    self._assert_in_use(got[0])
+                    self.assertEqual(cache.get_seq_length(), PROMPT)  # the owner's tokens survive, none added
+                    self.assertIn(a._owner, GR._kv_provenance(cache))  # the owner's reservation survives
+                    self.assertNotIn(id(cache), GR._KV_INFLIGHT)
+                    a(input_ids=nxt, past_key_values=cache, use_cache=True, memory=self.M_A)  # the owner continues
+                    self.assertEqual(cache.get_seq_length(), PROMPT + 1)
+        with torch.no_grad():
+            # A failing owner rolls back alone and releases ownership; the cache is reusable afterwards.
+            cache = DynamicCache()
+
+            def boom():
+                raise RuntimeError("layer failed")
+            with _during_forward(a.base_model, n_layers // 2, boom), \
+                    self.assertRaisesRegex(RuntimeError, "layer failed"):
+                a(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)
+            self.assertEqual(cache.get_seq_length(), 0)
+            self.assertNotIn(id(cache), GR._KV_INFLIGHT)
+            twin(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)
+            self.assertEqual(cache.get_seq_length(), PROMPT)
+
+    def test_cache_is_bound_to_its_donor_object(self):
+        a, b = self._reader(gate=2.0), self._reader(gate=2.0)  # distinct donor objects, identical weights
+        self.assertNotEqual(GR._donor_identity(a.base_model), GR._donor_identity(b.base_model))
+        self.assertEqual(GR._donor_identity(a.base_model), GR._donor_identity(a.base_model))
+        self.assertEqual(a._adapter_state_digest(), b._adapter_state_digest())  # only the donor differs
+        step = self.ids[:, -1:]
+        with torch.no_grad():
+            for producer, consumer in ((a, b), (b, a)):
+                with self.subTest(producer="a" if producer is a else "b"):
+                    cache = DynamicCache()
+                    producer(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)
+                    with self.assertRaisesRegex(ValueError, "different donor model"):
+                        consumer(input_ids=step, past_key_values=cache, use_cache=True, memory=self.M_A)
+                    self.assertEqual(cache.get_seq_length(), PROMPT)  # rejected before any cache mutation
+                    self.assertNotIn(consumer._owner, GR._kv_provenance(cache))
+                    producer(input_ids=step, past_key_values=cache, use_cache=True, memory=self.M_A)
+                    self.assertEqual(cache.get_seq_length(), PROMPT + 1)
+
+    def test_equal_comparing_donors_keep_distinct_identity(self):
+        class _EqualDonor(type(self.ref)):  # every instance compares and hashes equal to every other
+            def __eq__(self, other):
+                return isinstance(other, _EqualDonor)
+
+            def __hash__(self):
+                return 0
+
+        donors = []
+        for _ in range(2):
+            d = copy.deepcopy(self.ref)
+            d.__class__ = _EqualDonor
+            donors.append(d)
+        self.assertEqual(donors[0], donors[1])
+        self.assertEqual(hash(donors[0]), hash(donors[1]))
+        a, b = (self._reader(gate=2.0, donor=d) for d in donors)
+        self.assertNotEqual(GR._donor_identity(a.base_model), GR._donor_identity(b.base_model))
+        self.assertEqual(GR._donor_identity(a.base_model), GR._donor_identity(a.base_model))
+        self.assertEqual(a._adapter_state_digest(), b._adapter_state_digest())  # only the donor object differs
+        step = self.ids[:, -1:]
+        with torch.no_grad():
+            for producer, consumer in ((a, b), (b, a)):
+                with self.subTest(producer="a" if producer is a else "b"):
+                    cache = DynamicCache()
+                    producer(input_ids=self.ids, past_key_values=cache, use_cache=True, memory=self.M_A)
+                    with self.assertRaisesRegex(ValueError, "different donor model"):
+                        consumer(input_ids=step, past_key_values=cache, use_cache=True, memory=self.M_A)
+                    self.assertEqual(cache.get_seq_length(), PROMPT)  # rejected before any cache mutation
+
     def test_native_kv_finiteness_batched_memoized_and_fail_closed(self):
         r = self._joint_reader()
         _pre, kv, sel, M = self._prefix(r, B=1)
@@ -1959,76 +2186,39 @@ class GatedReaderTest(unittest.TestCase):
         from atlas.benchmarks import eval_gated_reader_swap as S
         S._fused_sdpa_preflight(S._tiny_donor().config, device="cpu")  # GQA shapes + mask build; math backend
 
-    def test_swap_lease_admission_reverifies_and_rolls_back(self):
-        import tempfile
-        from pathlib import Path
-
+    def test_swap_gpu_session_uses_canonical_cuda_admission(self):
+        from atlas import gpu_guard
         from atlas.benchmarks import eval_gated_reader_swap as S
-        with tempfile.TemporaryDirectory() as td:
-            leases, ours = Path(td), Path(td) / S.OUR_LEASE.name
-            peer = leases / "peer_gpu.json"
-            peer.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
-            # Fail-closed when canonical lease file is missing (refuses unverified/empty directory).
-            with mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours, BRIDGE_LEASE_MUTEX=leases / ".gpu_lease.lock",
-                                     LOCAL_GPU_LOCK=leases / ".gpu_job.lock"):
-                with self.assertRaisesRegex(RuntimeError, "canonical project GPU lease file missing"):
-                    S._check_peer_leases()
-            ours.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
-            with mock.patch.dict(os.environ, {"AGENT_BRIDGE_LEASES_DIR": "   "}), \
-                    mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours):
-                with self.assertRaisesRegex(RuntimeError, "blank/whitespace"):
-                    S._check_peer_leases()
-            for bad_peer, pat in (
-                ({}, "missing state/status"),
-                ({"state": 123}, "blank/non-string"),
-                ({"state": "   ", "status": "idle"}, "blank/non-string"),
-                ({"state": "starting"}, "not safely inactive"),
-                ({"state": "idle", "status": "active"}, "conflicting state/status"),
-                ({"state": "idle", "status": "done"}, "conflicting state/status"),
-            ):
-                peer.write_text(json.dumps(bad_peer), encoding="utf-8")
-                with mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours):
-                    with self.assertRaisesRegex(RuntimeError, pat):
-                        S._check_peer_leases()
-            peer.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
-            real_set = S._set_our_lease
+        src = inspect.getsource(S)
+        for gone in ("O_EXCL", "LOCAL_GPU_LOCK", "OUR_LEASE", "_set_our_lease", "_check_peer_leases",
+                     "_bridge_lease_mutex", "_acquire_local_gpu_lock"):
+            self.assertNotIn(gone, src)  # no bespoke lease or lock creation remains
+        events: list[tuple] = []
 
-            def racing_set(state, **kw):  # a peer that ignores the mutex publishes right after we do
-                real_set(state, **kw)
-                if state == "running":
-                    peer.write_text(json.dumps({"state": "running", "task": "peer"}), encoding="utf-8")
+        @contextlib.contextmanager
+        def admission(device, **kw):
+            events.append(("enter", device))
+            try:
+                yield 3  # GPU telemetry index of the admitted device
+            finally:
+                events.append(("exit",))
 
-            with mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours, BRIDGE_LEASE_MUTEX=leases / ".gpu_lease.lock",
-                                     LOCAL_GPU_LOCK=leases / ".gpu_job.lock"), \
-                    mock.patch.object(S, "_set_our_lease", racing_set):
-                with self.assertRaisesRegex(RuntimeError, "peer_gpu.json is running"):
+        tel = {"temp_c": 60.0, "used": 0}
+        telemetry = lambda gpu_index: SimpleNamespace(vram_total_mib=16384, vram_used_mib=tel["used"],
+                                                      ac_online=True, temp_c=tel["temp_c"], gpu_index=gpu_index)
+        with mock.patch.object(gpu_guard, "cuda_admission", admission), \
+                mock.patch.object(gpu_guard, "query_gpu_telemetry", side_effect=telemetry) as q:
+            with S.gpu_session("t") as admit:
+                self.assertEqual(events, [("enter", "cuda")])  # held from entry, before any donor load
+                self.assertEqual(admit(1), 3)
+            self.assertEqual(q.call_args.kwargs, {"gpu_index": 3})
+            self.assertEqual(events[-1], ("exit",))
+            for temp, used, pat in ((90.0, 0, "C > 70"), (60.0, 16000, "free VRAM")):
+                tel.update(temp_c=temp, used=used)
+                with self.subTest(pat=pat), self.assertRaisesRegex(RuntimeError, pat):
                     with S.gpu_session("t") as admit:
                         admit(1)
-                self.assertEqual(json.loads(ours.read_text(encoding="utf-8"))["state"], "idle")  # rolled back
-                self.assertFalse((leases / ".gpu_job.lock").exists())
-                with S._bridge_lease_mutex():  # mutex released after admission, re-acquirable
-                    pass
-                peer.write_text(json.dumps({"state": "idle"}), encoding="utf-8")
-            # The lease is running at session entry (before from_pretrained) and rolls back on any startup failure.
-            from atlas import gpu_guard
-            hot = SimpleNamespace(vram_total_mib=16384, vram_used_mib=0, ac_online=True, temp_c=90.0)
-            with mock.patch.multiple(S, BRIDGE_LEASES=leases, OUR_LEASE=ours, BRIDGE_LEASE_MUTEX=leases / ".gpu_lease.lock",
-                                     LOCAL_GPU_LOCK=leases / ".gpu_job.lock"), \
-                    mock.patch.object(gpu_guard, "resolve_nvidia_smi_index", return_value=0), \
-                    mock.patch.object(gpu_guard, "query_gpu_telemetry", return_value=hot):
-                for fail in ("from_pretrained", "admission"):
-                    with self.subTest(fail=fail), self.assertRaisesRegex(RuntimeError, "from_pretrained|C > 70"):
-                        with S.gpu_session("t") as admit:
-                            self.assertEqual(json.loads(ours.read_text(encoding="utf-8"))["state"], "running")
-                            if fail == "from_pretrained":
-                                raise RuntimeError("from_pretrained failed")
-                            admit(1)  # 90 C > 70 C admission limit
-                    self.assertEqual(json.loads(ours.read_text(encoding="utf-8"))["state"], "idle")
-                    self.assertFalse((leases / ".gpu_job.lock").exists())
-                real_set("running", owner_token="me")
-                S._check_peer_leases(owner_token="me")  # our own running lease passes re-verification
-                with self.assertRaisesRegex(RuntimeError, "is running"):
-                    S._check_peer_leases(owner_token="other")
+                self.assertEqual(events[-1], ("exit",))  # released on any startup failure
 
     def test_swap_clear_exc_chain_frees_cause_and_context_frames(self):
         import gc

@@ -144,6 +144,47 @@ class McpOrientTests(unittest.TestCase):
         self.assertFalse(row["native_memory_success"])
         self.assertEqual(server._run_totals["raw_source_reads"], 1)
 
+    def test_discarded_attempt_work_counters_carry_forward_and_persist_on_stale_abort(self) -> None:
+        atlas, pin = self._atlas(), "a" * 64
+
+        class _ReaderEveryAttempt(_MockTier1Backend):
+            def orient(self, query: str, **kw: Any):
+                attempt = self.calls
+                res, rec = super().orient(query, **kw)
+                rec.update(reader_invocations=2, latent_steps=3)  # discarded or not, this work happened
+                if attempt == 1 and self.accept_without_reader:  # accepted: memory used, its own reader idle
+                    rec.update(admitted_items=["block-9"], used_items=["block-9"], reader_invocations=0,
+                               latent_steps=0)
+                return replace(res, loaded_manifest_sha256=pin), rec
+
+        for name, tokens in (("abort", ["changed", "changed-again"]), ("accepted", ["changed", f"sha256:{pin}"])):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                receipts = Path(tmp) / "r.jsonl"
+                backend = _ReaderEveryAttempt(atlas, _MockNativeReader())
+                backend.accept_without_reader = name == "accepted"
+                server = OrientServer(atlas, backend=backend, receipt_path=receipts, run_id=f"work-{name}")
+                server._index_dir, server._adopted_disk_token = Path(tmp), f"sha256:{pin}"
+                with mock.patch.object(server, "_sync_disk_generation", return_value=True), \
+                        mock.patch.object(server, "_disk_token_now", side_effect=tokens):
+                    server.call_orient({"query": "refund within thirty days", "k": 2})
+                (row,) = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+                restarted = OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),
+                                         receipt_path=receipts, run_id=f"work-{name}")
+                self.assertEqual(backend.calls, 2)
+                if name == "abort":
+                    self.assertEqual((row["event"], row["reader_invocations"], row["latent_steps"]),
+                                     ("stale_aborted", 4, 6))
+                    self.assertEqual((row["admitted_items"], row["used_items"]), ([], []))
+                else:  # only the accepted attempt's pointer identities; its own reader status decides
+                    self.assertEqual((row["reader_invocations"], row["latent_steps"]), (2, 3))
+                    self.assertEqual((row["admitted_items"], row["used_items"]), (["block-9"], ["block-9"]))
+                    self.assertEqual(row["memory_status"], "reader_not_invoked")
+                    self.assertFalse(row["native_memory_success"])
+                for totals in (server._run_totals, restarted._run_totals):
+                    self.assertEqual((totals["reader_invocations"], totals["latent_steps"]),
+                                     (row["reader_invocations"], row["latent_steps"]))
+                self.assertEqual(restarted._run_totals, server._run_totals)
+
     def test_failed_stale_abort_append_still_counts_raw_reads_exactly_once(self) -> None:
         atlas = self._atlas()
         with tempfile.TemporaryDirectory() as tmp:
