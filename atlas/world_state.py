@@ -38,6 +38,9 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 FORMAT = "atlas-world-state-v1"
+# Persisted-artifact migration boundary: only artifacts bound from sealed compile-time provenance carry this
+# recipe. Earlier atlas-world-state-v1 files (FP32 or INT8) lack it and must be recompiled and rebound.
+_CUSTODY_RECIPE = "sealed_compile_v1"
 RECOMPUTE_MASS_FRACTION = 1e-4
 
 
@@ -721,7 +724,7 @@ class WorldStateArtifact:
         G, P_idx, P_val = (t.cpu().float().numpy() if t.dtype == torch.bfloat16 else t.cpu().numpy()
                            for t in (G_t, Pi_t, Pv_t))
         order = np.argsort(ids, kind="stable")
-        meta = {"format": FORMAT, **binding, "compiler_digest": compiler_digest}
+        meta = {"format": FORMAT, "custody_recipe": _CUSTODY_RECIPE, **binding, "compiler_digest": compiler_digest}
         return cls(
             G=G.astype(np.float16), P_idx=P_idx[order].astype(np.uint16), P_val=P_val[order].astype(np.float16),
             unit_ids=ids[order], active_mask=np.ones(ids.size, dtype=np.bool_), meta=meta,
@@ -779,11 +782,15 @@ class WorldStateArtifact:
         return newly
 
     def validate_against_snapshot(self, snap: Any) -> dict[str, Any]:
-        """Fail closed unless bound to exactly this snapshot generation, untombstoned, rows == active set.
+        """Fail closed unless bound to exactly this snapshot generation, untombstoned, rows == active set,
+        and bound under the current custody recipe (artifacts persisted before sealed compile provenance fail).
 
         Returns the snapshot binding it verified (so callers need not re-hash the snapshot).
         """
         problems: list[str] = []
+        if self.meta.get("custody_recipe") != _CUSTODY_RECIPE:
+            problems.append(f"custody_recipe: artifact={self.meta.get('custody_recipe')!r} "
+                            f"required={_CUSTODY_RECIPE!r}; recompile and bind under sealed compile provenance")
         if self.tombstoned_dirty:
             problems.append(f"tombstoned units {self.retired_unit_ids[:8].tolist()} still shape G; "
                             "recompile (G, P) over the active units before binding")

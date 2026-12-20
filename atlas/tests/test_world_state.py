@@ -812,6 +812,47 @@ class TestProvenanceAndCustody(unittest.TestCase):
                     art.save(Path(td) / "never.npz")
             self.assertEqual([p.name for p in Path(td).iterdir()], ["ws.npz"])  # staged file cleaned
 
+    def test_legacy_persisted_artifacts_without_custody_recipe_fail_validation(self):
+        """Pre-sealed-compile v1 files (FP32 digest unchanged, INT8 with the old FP32-decode digest) must recompile."""
+        from atlas.mcp_orient import snapshot_content_digest
+
+        enc = HashingEncoder(dim=32)
+        docs = [(f"s{i}.txt", f"distinct body {i} about topic {i * 7}\n".encode()) for i in range(6)]
+        with tempfile.TemporaryDirectory() as td:
+            for storage in ("fp32", "int8"):
+                with self.subTest(storage=storage):
+                    snap = AtlasSnapshot.build_from_sources(docs, enc, min_bytes=1, dense_storage=storage)
+                    fresh = self._artifact(snap)
+                    self.assertEqual(fresh.meta["custody_recipe"], "sealed_compile_v1")
+                    fresh_path = Path(td) / f"fresh-{storage}.npz"
+                    fresh.save(fresh_path)
+                    WorldStateArtifact.load(fresh_path).validate_against_snapshot(snap)
+                    WorldStateArtifact.load(fresh_path, snapshot=snap)
+
+                    legacy = WorldStateArtifact.load(fresh_path)
+                    del legacy.meta["custody_recipe"]
+                    if storage == "int8":  # the parent recipe hashed INT8 rows through their FP32 decode
+                        ids = np.fromiter(sorted(int(u) for u in snap.active_ids), np.int64)
+                        legacy.meta["snapshot_input_sha256"] = world_state._snapshot_input_digest_from_rows(
+                            snapshot_content_digest(snap), snap._decode_x_rows(ids, dtype=np.float32), int(snap.dim))
+                    legacy_path = Path(td) / f"legacy-{storage}.npz"
+                    legacy.save(legacy_path)
+                    reloaded = WorldStateArtifact.load(legacy_path)  # integrity intact: rejection is at validation
+                    with self.assertRaisesRegex(StaleWorldStateError, "custody_recipe") as ctx:
+                        reloaded.validate_against_snapshot(snap)
+                    if storage == "fp32":  # binding digest still matches: only the recipe boundary rejects it
+                        self.assertNotIn("snapshot_input_sha256", str(ctx.exception))
+                    else:
+                        self.assertIn("snapshot_input_sha256", str(ctx.exception))
+                    with self.assertRaises(StaleWorldStateError):
+                        WorldStateArtifact.load(legacy_path, snapshot=snap)
+                    with self.assertRaises(StaleWorldStateError):
+                        reloaded.bind_detail_bank(snap)
+
+                    reloaded.meta["custody_recipe"] = "sealed_compile_v0"  # mismatched recipe fails the same way
+                    with self.assertRaisesRegex(StaleWorldStateError, "custody_recipe"):
+                        reloaded.validate_against_snapshot(snap)
+
 
 class TestCompilerCheckpointGradients(unittest.TestCase):
     def test_checkpoint_chunks_matches_plain_gradients(self):
@@ -1070,7 +1111,8 @@ class TestBoundLatentBank(unittest.TestCase):
         art = WorldStateArtifact(
             G=np.zeros((4, 16), np.float16), P_idx=np.zeros((0, 2), np.uint16), P_val=np.zeros((0, 2), np.float16),
             unit_ids=np.zeros(0, np.int64), active_mask=np.zeros(0, np.bool_),
-            meta={"format": world_state.FORMAT, **world_state._snapshot_binding(snap), "compiler_digest": "empty"})
+            meta={"format": world_state.FORMAT, "custody_recipe": world_state._CUSTODY_RECIPE,
+                  **world_state._snapshot_binding(snap), "compiler_digest": "empty"})
         self.assertEqual(art.unit_ids.size, 0)
         bank = art.bind_detail_bank(snap)
         self.assertEqual(bank.n, 0)
