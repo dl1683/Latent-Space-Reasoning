@@ -333,6 +333,74 @@ class GpuGuardContractTests(unittest.TestCase):
         g.pace()
         self.assertEqual(r.call_count, 0)
 
+    def test_watchdog_excursions_latch_until_strictly_below_resume(self) -> None:
+        kw = {"max_temp_c": 76.0, "soft_temp_c": 74.0, "resume_temp_c": 72.0}  # RAM: 56 / 52 / 50 GiB defaults
+        mid_read = object()  # a watchdog sample lands while pace() is reading host RAM
+
+        def guard(temps: list[float], rams: list, *, poll_on_sleep: bool):
+            g, q, r = self._guard(**kw)
+            temp_q, ram_q = list(temps), list(rams)
+            q.side_effect = lambda **_: self._tel(temp_q.pop(0))
+
+            def ram() -> float:
+                v = ram_q.pop(0)
+                if v is mid_read:
+                    g._poll_and_record("watchdog")  # records (and latches) before this read returns
+                    v = ram_q.pop(0)
+                return v
+
+            r.side_effect = ram
+            clock = iter(range(100, 10_000, 10))  # every poll is past the 1 s floor: no floor sleeps
+            gg.time.monotonic = lambda: float(next(clock))
+            # Optionally the watchdog takes one sample during every cooldown wait.
+            gg.time.sleep = (lambda s: g._poll_and_record("watchdog")) if poll_on_sleep else (lambda s: None)
+            return g, temp_q, ram_q
+
+        # RAM only: a 53 GiB watchdog sample, then fresh reads 51 (< pace) -> 50.0 (== resume) -> 49.9.
+        g, temp_q, ram_q = guard([60.0], [53.0, 51.0, 50.0, 49.9, 51.0], poll_on_sleep=False)
+        g._poll_and_record("watchdog")
+        g.pace(sleep_s=2.0, max_wait_s=20.0)  # 51 alone would not pace: the latch forces the cooldown
+        self.assertEqual((g.cooldown_pauses, ram_q), (1, [51.0]))  # 50.0 never resumed; 49.9 did
+        self.assertEqual((g._latched_hot, g._latched_full), (False, False))
+        g.pace(sleep_s=2.0, max_wait_s=20.0)  # cleared latch: a fresh 51 GiB below pace no longer pauses
+        self.assertEqual((g.cooldown_pauses, temp_q, ram_q), (1, [], []))
+
+        # Thermal + RAM latched together by one watchdog sample; a later watchdog sample re-latches RAM
+        # while pace() is mid-read, so that check must not clear even though its own reads are cool.
+        temps = [75.0, 73.0, 72.0, 71.9, 71.5, 71.0, 71.0]
+        rams = [53.0,  # watchdog: both latch (75 C >= 74 C soft, 53 GiB >= 52 GiB pace)
+                51.0, 51.0,  # pace_check 75 C / 51 GiB; watchdog 73 C / 51 GiB
+                49.9, 49.0,  # wait 1: 73 C still hot; watchdog 72.0 C
+                49.9, 49.0,  # wait 2: 72.0 C == resume, not cooled; watchdog 71.9 C
+                50.0, 49.0,  # wait 3: 50.0 GiB == resume, not cooled; watchdog 71.5 C
+                mid_read, 53.0, 49.5,  # wait 4: 71.5 C / 49.5 GiB, but a 71.0 C / 53 GiB sample landed mid-read
+                49.0, 49.5]  # watchdog 71.0 C / 49 GiB; wait 5: confirmed strictly below both resumes
+        g, temp_q, ram_q = guard(temps, rams, poll_on_sleep=True)
+        g._poll_and_record("watchdog")
+        self.assertEqual((g._latched_hot, g._latched_full), (True, True))
+        g.pace(sleep_s=2.0, max_wait_s=20.0)
+        self.assertEqual((g.cooldown_pauses, g._latched_hot, g._latched_full), (1, False, False))
+        self.assertEqual((temp_q, ram_q), ([], []))  # cooled only at wait 5, after every scripted read
+        self.assertIsNone(g._trip_reason)
+
+        # RAM 53 -> fresh 49 -> recorded 51 (>= resume, < pace) before the final lock, in BOTH record orders:
+        # mid_read records 51 before pace notes its 49; the cutoff hook records 51 just after that note.
+        for rams, hook in (([53.0, mid_read, 51.0, 49.0, 49.0], False), ([53.0, 49.0, 51.0, 49.0], True)):
+            g, temp_q, ram_q = guard([60.0, 60.0], rams, poll_on_sleep=False)
+            if hook:
+                fire, cutoff = [lambda: g._poll_and_record("watchdog")], g._ram_cutoff
+                g._ram_cutoff = lambda v, label: (cutoff(v, label), label.startswith("pace") and fire and fire.pop()())
+            g._poll_and_record("watchdog")
+            g.pace(sleep_s=2.0, max_wait_s=20.0)  # pace_check must not clear; wait 1 (49.0) confirms
+            self.assertEqual((g.cooldown_pauses, g._latched_full, temp_q, ram_q), (1, False, [], []))
+
+        # A NaN-RAM watchdog trip that lands mid-cooldown (after pace's checkpoint) never lets pace() return.
+        g, temp_q, ram_q = guard([60.0, 60.0], [53.0, 51.0, mid_read, float("nan"), 49.0], poll_on_sleep=False)
+        g._poll_and_record("watchdog")
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped during 'pace_cool_wait'.*Invalid host RAM"):
+            g.pace(sleep_s=2.0, max_wait_s=20.0)
+        self.assertEqual((g._latched_full, temp_q, ram_q), (True, [], []))
+
     # ---- regression: serialized poll transaction + sticky failures ------------------------------
     def test_forced_poll_cannot_overtake_inflight_watchdog_trip(self) -> None:
         g, q, r = self._guard(max_ram_gib=16.0)

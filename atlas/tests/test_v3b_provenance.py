@@ -20,7 +20,7 @@ import numpy as np
 from atlas import cli as cli_mod
 from atlas import snapshot as snap_mod
 from atlas.__main__ import main as atlas_main
-from atlas.chunk import CustodyViolationError, DirectoryScan, scan_directory_sources
+from atlas.chunk import CustodyViolationError, DirectoryScan, reject_protected_eval_path, scan_directory_sources
 from atlas.custody import Pin, Publication
 from atlas.embed import HashingEncoder
 from atlas.chunk import unique_sources
@@ -1584,6 +1584,28 @@ class V3bFixPassTests(unittest.TestCase):
         scan = scan_directory_sources(str(root))
         self.assertEqual([sid for sid, _ in scan.sources], ["src/f.md"])
 
+    def test_protected_evaluator_dirs_never_scanned_or_explicitly_admitted(self) -> None:
+        root = Path(self.tmp.name) / "corpus"  # synthetic temp dirs only
+        for rel in ("keep.md", "sealed_gold/q.md", "Gold_Standard/a.md", "sub/SEALED_GOLD/b.md"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(b"walrus line\n")
+        for ignore in ((), ("node_modules",)):  # unconditional: a caller's ignore_dirs cannot re-admit them
+            scan = scan_directory_sources(str(root), ignore_dirs=ignore)
+            self.assertEqual(([sid for sid, _ in scan.sources], scan.errors), (["keep.md"], []))
+        for inner in (root / "sealed_gold", root / "Gold_Standard", root / "sub" / "SEALED_GOLD"):
+            with self.assertRaisesRegex(ValueError, "protected evaluator directory"):
+                scan_directory_sources(str(inner))
+        for unc in ("\\\\host\\sealed_gold\\q.md", "\\\\?\\UNC\\host\\gold_standard\\q.md"):  # share = anchor
+            with self.subTest(unc=unc), self.assertRaisesRegex(ValueError, "protected evaluator directory"):
+                reject_protected_eval_path(unc)
+        before = _disk_manifest_token(self.dir)
+        for argv in (["--sync", str(root / "sealed_gold")], ["--add", str(root / "Gold_Standard")],
+                     ["--add", str(root / "sealed_gold" / "q.md")], ["--add", str(root / "sub" / "SEALED_GOLD" / "b.md")]):
+            with self.subTest(argv=argv), contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(SystemExit, "protected evaluator directory"):
+                atlas_main(["maintain", str(self.dir), *argv])
+        self.assertEqual(_disk_manifest_token(self.dir), before)
+
     def test_every_directory_entrypoint_uses_the_canonical_scanner(self) -> None:
         root = Path(self.tmp.name) / "corpus"
         for rel, body in (("src/keep.md", b"walrus keep line\n"), (".atlas/manifest.json", b"atlas metadata"),
@@ -2232,6 +2254,42 @@ class Rev2MicroFixTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "repeated source_id"):
             atlas_main(["maintain", str(self.dir), "--add", str(d1), "--add", str(d2)])
         self.assertEqual(_disk_manifest_token(self.dir), before)
+
+    def test_add_cannot_overwrite_an_unchanged_synced_source_by_basename(self) -> None:
+        corpus = self._corpus()
+        (corpus / "notes.md").write_bytes(b"synced notes about orchards\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            atlas_main(["maintain", str(self.dir), "--sync", str(corpus)])  # notes.md is now in the census
+        digest = AtlasSnapshot.load(self.dir).source_census["notes.md"]["content_sha256"]
+        external = self.root / "elsewhere" / "notes.md"  # same basename -> same source_id, other bytes
+        external.parent.mkdir()
+        external.write_bytes(b"foreign notes that must not replace the synced file\n")
+        before = _disk_manifest_token(self.dir)
+        with contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(SystemExit, r"conflict with a different --sync source: \['notes.md'\]"):
+            atlas_main(["maintain", str(self.dir), "--sync", str(corpus), "--add", str(external)])
+        self.assertEqual(_disk_manifest_token(self.dir), before)
+        self.assertEqual(AtlasSnapshot.load(self.dir).source_census["notes.md"]["content_sha256"], digest)
+
+    def test_add_beneath_a_sync_error_directory_fails_closed(self) -> None:
+        import dataclasses
+        from atlas import __main__ as main_mod
+
+        corpus, foreign = self._corpus().resolve(), self.root / "elsewhere"
+        (foreign / "sub").mkdir(parents=True)
+        (foreign / "sub" / "notes.md").write_bytes(b"foreign notes hidden by the sync error\n")
+        real = main_mod.scan_directory_sources
+        for err in ("sub", "."):  # an unreadable directory may hide a different sub/notes.md
+            def scan(root, err=err, **kw):
+                s = real(root, **kw)
+                return dataclasses.replace(s, errors=[(err, "Permission denied")]) if Path(root).resolve() == corpus else s
+
+            before = _disk_manifest_token(self.dir)
+            with self.subTest(err=err), mock.patch.object(main_mod, "scan_directory_sources", side_effect=scan), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(SystemExit, r"conflict with a different --sync source: \['sub/notes.md'\]"):
+                atlas_main(["maintain", str(self.dir), "--sync", str(corpus), "--add", str(foreign)])
+            self.assertEqual(_disk_manifest_token(self.dir), before)
 
 
 

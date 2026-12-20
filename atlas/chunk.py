@@ -1260,6 +1260,29 @@ _IGNORE_DIRS = (
     "data_local",
     ".atlas",  # nested Atlas indexes are never corpus content (matched case-insensitively)
 )
+# Protected evaluator directories: never scanned (whatever `ignore_dirs` a caller passes) and never
+# accepted as, or inside, an explicit corpus root or direct file addition. Matched case-insensitively.
+PROTECTED_EVAL_DIRS = frozenset({"sealed_gold", "gold_standard"})
+
+
+def _path_segments(p: str | Path) -> set[str]:
+    """Every segment of `p` from `Path.parts` AND from splitting its string (extended-length prefixes
+    stripped) on both `\\` and `/`, so a Windows UNC host/share (folded into the `Path` anchor, e.g.
+    `\\\\host\\sealed_gold\\`) is still seen as separate segments."""
+    return {*Path(p).parts, *_strip_extended_prefix(str(p)).replace("\\", "/").split("/")}
+
+
+def reject_protected_eval_path(path: str | Path, what: str = "path") -> None:
+    """Raise ValueError if any segment of raw or resolved `path` is a protected evaluator directory.
+
+    The raw spelling is checked first, before `resolve()` may touch a (possibly remote) filesystem."""
+    def _check(p: str | Path) -> None:
+        hit = next((s for s in sorted(_path_segments(p)) if s.lower() in PROTECTED_EVAL_DIRS), None)
+        if hit is not None:
+            raise ValueError(f"{what} {p} is inside protected evaluator directory {hit!r} (fail-closed)")
+
+    _check(path)
+    _check(Path(path).resolve())
 
 
 _WIN_EXTENDED_UNC, _WIN_EXTENDED = "\\\\?\\UNC\\", "\\\\?\\"
@@ -1681,8 +1704,9 @@ def scan_directory_sources(
     Fails closed on a missing root (`FileNotFoundError`) or a non-directory root
     (`NotADirectoryError`), so a typo can never be mistaken for "every file was deleted".
     Never follows symlinks or Windows junctions (files or directories) nor anything resolving
-    outside the root, prunes `ignore_dirs` names plus `.atlas` (always, even for `ignore_dirs=()`;
-    case-insensitively, on every platform) and the
+    outside the root, prunes `ignore_dirs` names plus `.atlas` and `PROTECTED_EVAL_DIRS` (always,
+    even for `ignore_dirs=()`; case-insensitively, on every platform; a root at or inside a protected
+    evaluator directory raises `ValueError`) and the
     absolute `exclude_paths` subtrees BEFORE reading any byte, and classifies every other
     regular file as a source, an observed empty file, a policy exclusion (oversized /
     binary: NUL in the first 4 KB, or for `.txt` anything but stray NULs in real text, see
@@ -1718,11 +1742,13 @@ def scan_directory_sources(
     dedupe them by `DirectoryScan.excluded_records`.
     """
     root_p = Path(root).resolve()
+    reject_protected_eval_path(root_p, "corpus root")
     if not root_p.exists():
         raise FileNotFoundError(f"corpus root {root_p} does not exist")
     if not root_p.is_dir():
         raise NotADirectoryError(f"corpus root {root_p} is not a directory")
-    skip = {d.lower() for d in ignore_dirs} | {".atlas"}  # a nested Atlas index is never corpus content
+    # A nested Atlas index is never corpus content; protected evaluator dirs are never scanned.
+    skip = {d.lower() for d in ignore_dirs} | {".atlas"} | PROTECTED_EVAL_DIRS
     excludes = tuple(Path(e).resolve() for e in exclude_paths)
     for ex in excludes:
         if _within(root_p, ex):

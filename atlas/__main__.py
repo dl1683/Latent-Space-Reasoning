@@ -35,7 +35,8 @@ import sys
 from typing import Any
 
 from .chunk import (
-    _canonical_compare_str, _is_link_or_junction, container_kind, scan_directory_sources, unique_sources,
+    _canonical_compare_str, _is_link_or_junction, container_kind, reject_protected_eval_path, scan_directory_sources,
+    unique_sources,
 )
 from .embed import (
     Encoder,
@@ -555,6 +556,10 @@ def _validated_target(p: Path, protected: tuple[Path, ...], what: str) -> Path:
     rp = p.resolve()
     if _within_any(rp, protected):
         raise SystemExit(f"maintain {what}: {rp} is inside the Atlas or Tier-1 KV directory")
+    try:
+        reject_protected_eval_path(rp, what)
+    except ValueError as exc:
+        raise SystemExit(f"maintain {exc}") from exc
     return rp
 
 
@@ -1149,6 +1154,28 @@ def main(argv: list[str] | None = None) -> int:
                 regular_gone = gone - protected_gone
                 gone = protected_gone | (regular_gone - _error_protected(regular_gone, read_errors))
                 withdraws.extend(sorted(gone - set(withdraws)))
+                # An --add may only repeat a synced source with identical content. Checked against the
+                # WHOLE synced namespace (read, streamed-unchanged, empty, unreadable), not just the delta:
+                # an unchanged synced file is absent from `adds`, so a same-id --add (e.g. an external
+                # file sharing its basename) would otherwise silently replace it.
+                unchanged_ids, empty_ids = set(scan.unchanged), set(scan.empty)
+
+                def _collides(sid: str, raw: bytes) -> bool:
+                    if sid in live_sources:
+                        return live_sources[sid] != raw
+                    if sid in unchanged_ids:  # streamed: its sha256 equals the census record
+                        return not source_unchanged(snap, sid, sha256_bytes(raw), include_containers=policy)
+                    if sid in empty_ids:
+                        return bool(raw)
+                    # At or under an unreadable path (a directory error such as `sub` or `.` hides every
+                    # file beneath it): identity cannot be confirmed.
+                    return bool(_error_protected({sid}, read_errors))
+
+                collisions = sorted({sid for sid, raw in added if _collides(sid, raw)}
+                                    | {sid for sid in added_empty if _collides(sid, b"")})
+                if collisions:
+                    raise SystemExit(f"maintain: --add source_id(s) conflict with a different --sync source: "
+                                     f"{collisions[:3]} (fail-closed)")
             adds.extend(added)
             empties = list(dict.fromkeys([*empties, *added_empty]))
             try:  # --add may repeat a --sync edit (identical bytes collapse; conflicts fail closed)
