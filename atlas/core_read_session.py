@@ -128,7 +128,7 @@ def bounded_receipts(
 
 
 class StaleCoreGeneration(RuntimeError):
-    """The Atlas pin changed after the orientation used to start this read session."""
+    """The Atlas pin changed (or is disk-commit fenced) after the orientation that started this session."""
 
 
 class CoreReadSession:
@@ -140,7 +140,9 @@ class CoreReadSession:
     re-derives the span from the container: `extract.verify_derived_span` /
     `_verify_admitted_pdf_span`). The session re-checks every returned span's length and digest. Only
     pointers returned by the initial or subsequent session orientations may be opened. All turns
-    share the same pin, receipts, and read budget.
+    share the same pin, receipts, and read budget. `atlas.head_state()` must return the published pin
+    and its disk-commit fence atomically: a fenced head never starts a session, releases bytes or
+    yields receipts, and the orientation's manifest identity must match the pinned head.
     """
 
     def __init__(
@@ -162,15 +164,19 @@ class CoreReadSession:
             raise ValueError("read call and byte budgets must be nonnegative integers")
         if not hasattr(orientation, "epoch_id") or not hasattr(orientation, "data_version"):
             raise ValueError("orientation must be a core Atlas OrientationResult")
+        if not callable(getattr(atlas, "head_state", None)):
+            raise ValueError("atlas must expose an atomic head_state() -> (pin, fenced)")
 
         self._atlas = atlas
         self.epoch_id = int(orientation.epoch_id)
         self.data_version = int(orientation.data_version)
-        self._pin = atlas.head()
+        self._pin = self._unfenced_head()
         state = self._pin.payload
         if (state.epoch_id, state.data_version) != (self.epoch_id, self.data_version):
             raise StaleCoreGeneration("orientation result no longer matches the active Atlas generation")
-        self._pin_version = int(self._pin.version)
+        if str(getattr(orientation, "loaded_manifest_sha256", "")) != str(
+                getattr(state, "loaded_manifest_sha256", "")):
+            raise StaleCoreGeneration("orientation manifest does not match the pinned Atlas generation")
         self._fetch_range = fetch_range
         self._verified_reader = verified_reader
         self._max_calls = calls
@@ -203,14 +209,15 @@ class CoreReadSession:
         self._require_current()
         self._pointers.update(offered)
 
+    def _unfenced_head(self) -> Any:
+        """The published pin, sampled atomically with its disk-commit fence (fenced -> stale)."""
+        head, fenced = self._atlas.head_state()
+        if fenced:
+            raise StaleCoreGeneration("Atlas publication is fenced by an unresolved disk commit")
+        return head
+
     def _require_current(self) -> None:
-        head = self._atlas.head()
-        state = head.payload
-        if (
-            int(head.version) != self._pin_version
-            or int(state.epoch_id) != self.epoch_id
-            or int(state.data_version) != self.data_version
-        ):
+        if self._unfenced_head() is not self._pin:
             raise StaleCoreGeneration("Atlas generation changed during the read session")
 
     @property
@@ -281,7 +288,7 @@ class CoreReadSession:
 
     def read(self, pointer: Any) -> tuple[int, bytes] | None:
         """Fetch and verify one exact pointer; failed bytes never produce a receipt."""
-        self._require_current()
+        self._require_current()  # pin + fence before host I/O (nothing below touches Atlas until the read)
         unit_id = getattr(pointer, "unit_id", None)
         if type(unit_id) is not int or unit_id not in self._pointers:
             raise ValueError("pointer was not returned by the bound orientation")
@@ -311,6 +318,7 @@ class CoreReadSession:
                 start,
                 end,
             )
+        self._require_current()  # check pin & fence immediately after host I/O before validating bytes
         if type(raw) is not bytes:
             raise ValueError("expected range bytes")
         self._spent += len(raw)
@@ -319,7 +327,6 @@ class CoreReadSession:
         digest = sha256(raw).hexdigest()
         if digest != want:
             raise ValueError("unverified pointer range")
-        self._require_current()
         self._read_units[unit_id] = len(self._opened)
 
         if derived:

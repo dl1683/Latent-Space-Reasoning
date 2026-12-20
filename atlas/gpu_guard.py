@@ -3,11 +3,12 @@
 - Rejects invalid config (max_temp_c > 76.0, max_burst_seconds <= 0, non-finite temps, bad poll/RAM thresholds).
 - Every physical poll (nvidia-smi + Win32 AC status + host RAM) is one serialized <= 1 Hz transaction that
   records its sample and publishes any trip atomically; every safety failure latches a sticky trip.
-- Requires AC online and temp < max_temp_c at admission and every checkpoint; optional host-RAM cutoff and
-  pacing hysteresis (ctor args or ATLAS_GPU_*_RAM_GIB env vars). Tracks power, peaks, and estimated joules.
-- Owns the cross-process exclusive GPU job lock (`GPU_LOCK`, `_exclusive_gpu_lock`), optionally coordinated
-  with a shared lease directory (ATLAS_GPU_BRIDGE_LEASES_DIR + ATLAS_GPU_LEASE_NAME); bridge mode also refuses
-  to start while any foreign process holds a GPU compute context.
+- Requires AC online and temp < max_temp_c at admission and every checkpoint; host-RAM cutoff and pacing
+  hysteresis are always on: ctor args or ATLAS_GPU_*_RAM_GIB env vars, else the workstation defaults
+  (56 GiB abort / 52 GiB pace / 50 GiB resume). Tracks power, peaks, and estimated joules.
+- Owns the cross-process exclusive GPU job lock (`GPU_LOCK`, `_exclusive_gpu_lock`), coordinated by default
+  with the shared lease directory (ATLAS_GPU_BRIDGE_LEASES_DIR + ATLAS_GPU_LEASE_NAME; missing config fails
+  closed); bridge mode also refuses to start while any foreign process holds a GPU compute context.
 """
 from __future__ import annotations
 
@@ -30,6 +31,8 @@ import uuid
 GPU_LOCK = Path(__file__).resolve().parents[1] / "data_local" / ".gpu_job.lock"
 _PROC_MEMINFO = "/proc/meminfo"
 _RAM_ENV = {"max": "ATLAS_GPU_MAX_RAM_GIB", "pace": "ATLAS_GPU_PACE_RAM_GIB", "resume": "ATLAS_GPU_RESUME_RAM_GIB"}
+# Workstation host-RAM thresholds (GiB) used when no ctor arg or env var sets any of them.
+WORKSTATION_RAM_GIB = {"max": 56.0, "pace": 52.0, "resume": 50.0}
 _BRIDGE_DIR_ENV = "ATLAS_GPU_BRIDGE_LEASES_DIR"
 _LEASE_NAME_ENV = "ATLAS_GPU_LEASE_NAME"
 _YIELD_FILE = "yield_request.json"
@@ -181,6 +184,15 @@ class GpuThermalGuard:
         self.max_ram_gib = _resolve_gib(max_ram_gib, _RAM_ENV["max"])
         self.pace_ram_gib = _resolve_gib(pace_ram_gib, _RAM_ENV["pace"])
         self.resume_ram_gib = _resolve_gib(resume_ram_gib, _RAM_ENV["resume"])
+        if self.max_ram_gib is None and self.pace_ram_gib is None and self.resume_ram_gib is None:
+            # Unset never disables RAM protection: fall back to the workstation thresholds.
+            self.max_ram_gib, self.pace_ram_gib, self.resume_ram_gib = (
+                WORKSTATION_RAM_GIB["max"], WORKSTATION_RAM_GIB["pace"], WORKSTATION_RAM_GIB["resume"])
+        elif (self.pace_ram_gib is None and self.resume_ram_gib is None
+              and self.max_ram_gib is not None and self.max_ram_gib > WORKSTATION_RAM_GIB["pace"]):
+            # Setting a high hard cutoff (e.g. 56 GiB) alone must not silently disable 52/50 GiB pacing.
+            self.pace_ram_gib = WORKSTATION_RAM_GIB["pace"]
+            self.resume_ram_gib = WORKSTATION_RAM_GIB["resume"]
         if (self.pace_ram_gib is None) != (self.resume_ram_gib is None) or (
                 self.pace_ram_gib is not None and self.max_ram_gib is None):
             raise ValueError("RAM pacing needs max, pace, and resume thresholds together (or max alone)")
@@ -219,10 +231,8 @@ class GpuThermalGuard:
         if ram_gib is not None and ram_gib >= self.max_ram_gib:
             raise RuntimeError(f"Host RAM cutoff at {label!r}: {ram_gib:.2f} GiB >= {self.max_ram_gib:.2f} GiB.")
 
-    def _read_ram(self, label: str) -> float | None:
-        """Validated host-RAM sample; None (and zero reader calls) when RAM protection is disabled."""
-        if self.max_ram_gib is None:
-            return None
+    def _read_ram(self, label: str) -> float:
+        """Validated host-RAM sample (RAM protection is always on; missing telemetry fails closed)."""
         try:
             v = float(_host_ram_used_gib())
         except Exception as exc:
@@ -336,12 +346,16 @@ class GpuThermalGuard:
             self._latch(f"GPU watchdog failed (fail-closed): {exc!r}")
 
     def admit(self) -> GpuTelemetry:
-        """Fail-closed admission check (thermal, AC, optional RAM) + start the independent watchdog thread."""
+        """Fail-closed admission check (thermal, AC, host RAM) + start the independent watchdog thread."""
         with self._poll_lock:  # same _poll_lock -> _lock transaction as every other physical poll
             try:
                 t = self._poll_telemetry_locked()
                 ram = self._read_ram("admission")
                 self._validate(t, "admission", ram)
+                if self.pace_ram_gib is not None and ram >= self.pace_ram_gib:
+                    raise RuntimeError(
+                        f"Host RAM admission blocked: {ram:.2f} GiB >= {self.pace_ram_gib:.2f} GiB."
+                    )
             except BaseException as exc:
                 self._latch(str(exc) or repr(exc))
                 raise
@@ -729,17 +743,23 @@ def _verify_no_foreign_compute_apps() -> None:
 
 
 @contextlib.contextmanager
-def _exclusive_gpu_lock(path: Path) -> Iterator[None]:
+def _exclusive_gpu_lock(path: Path, *, require_bridge: bool = True) -> Iterator[None]:
     """Cross-process, non-blocking exclusive lock on `path`; fails closed if another job holds it.
 
-    With ATLAS_GPU_BRIDGE_LEASES_DIR / ATLAS_GPU_LEASE_NAME set, also holds `<leases>/gpu_lease.lock` and a
+    Also holds `<leases>/gpu_lease.lock` (ATLAS_GPU_BRIDGE_LEASES_DIR / ATLAS_GPU_LEASE_NAME) and a
     token-owned busy lease for the whole body (verify -> no foreign GPU compute process -> publish -> re-verify,
-    token-safe idle on every exit).
+    token-safe idle on every exit). Missing bridge config fails closed unless the caller explicitly passes
+    `require_bridge=False` (local-lock-only mode).
     Also fails closed on an active foreign `yield_request.json` or `queue/*.json` head. Projects match by slug
     (`_norm_project`) of the own lease's `project`/`agent`/file stem (`lease` == our filename also matches); queue
     head = smallest int `enqueued_ns`, else earliest `created_utc`/`enqueued_at`/`created_at`, then filename.
     """
+    if type(require_bridge) is not bool:
+        raise TypeError(f"require_bridge must be a bool, got {require_bridge!r}")
     bridge = _bridge_config()
+    if bridge is None and require_bridge:
+        raise RuntimeError(f"GPU bridge lease coordination required: set {_BRIDGE_DIR_ENV} and {_LEASE_NAME_ENV} "
+                           "(fail-closed).")
     with _os_file_lock(path):
         if bridge is None:
             yield

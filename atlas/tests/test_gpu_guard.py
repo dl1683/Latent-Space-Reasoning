@@ -35,7 +35,7 @@ class GpuGuardContractTests(unittest.TestCase):
         return gg.GpuTelemetry(timestamp=perf_counter(), gpu_index=0, name="mock", temp_c=temp, power_w=30.0,
                                 vram_used_mib=100.0, vram_total_mib=8192.0, ac_online=True)
 
-    def _guard(self, ram=None, **kw) -> tuple["gg.GpuThermalGuard", Mock, Mock]:
+    def _guard(self, ram=8.0, **kw) -> tuple["gg.GpuThermalGuard", Mock, Mock]:
         """Guard with mocked telemetry, RAM reader, and module clock sleep (no nvidia-smi, no real waits)."""
         q = Mock(return_value=self._tel())
         r = Mock(side_effect=ram) if isinstance(ram, list) else Mock(return_value=ram)
@@ -82,15 +82,18 @@ class GpuGuardContractTests(unittest.TestCase):
         self.assertEqual(q.call_count, 4)
 
     # ---- host RAM -----------------------------------------------------------------------------
-    def test_ram_disabled_env_precedence_and_invalid_config(self) -> None:
+    def test_ram_workstation_defaults_env_precedence_and_invalid_config(self) -> None:
         g, _, r = self._guard(ram=8.0)
-        self.assertIsNone(g.max_ram_gib)
+        self.assertEqual((g.max_ram_gib, g.pace_ram_gib, g.resume_ram_gib), (56.0, 52.0, 50.0))  # unset != off
         g.admit()
         g.checkpoint("f", force_poll=True)
         g.pace(sleep_s=0.0, max_wait_s=0.0)
         g.stop(raise_on_trip=True)
-        self.assertEqual(r.call_count, 0)  # disabled => zero host-RAM reads
-        self.assertNotIn("peak_ram_gib", g.summary())
+        self.assertEqual(r.call_count, 3)  # admission + forced poll + pace all read host RAM
+        self.assertEqual(g.summary()["peak_ram_gib"], 8.0)
+        g, _, _ = self._guard(ram=[OSError("no telemetry")])
+        with self.assertRaisesRegex(RuntimeError, "RAM telemetry unavailable at 'admission'"):
+            g.admit()  # missing telemetry fails closed under the defaults
         os.environ.update({"ATLAS_GPU_MAX_RAM_GIB": "16", "ATLAS_GPU_PACE_RAM_GIB": "12",
                             "ATLAS_GPU_RESUME_RAM_GIB": "10"})
         g = gg.GpuThermalGuard()
@@ -284,10 +287,14 @@ class GpuGuardContractTests(unittest.TestCase):
 
     def test_bridge_disabled_and_invalid_configuration(self) -> None:
         lock = self.tmp / "local" / ".gpu_job.lock"
-        for _ in range(2):  # local-only mode: exclusive, then re-acquirable
-            with gg._exclusive_gpu_lock(lock):
+        with self.assertRaisesRegex(RuntimeError, "bridge lease coordination required.*fail-closed"):
+            with gg._exclusive_gpu_lock(lock):  # missing bridge config never silently bypasses the lease
+                self.fail("body must not run")
+        self.assertEqual(list(self.tmp.rglob("*")), [])  # refused before touching the local lock
+        for _ in range(2):  # explicit local-only mode: exclusive, then re-acquirable
+            with gg._exclusive_gpu_lock(lock, require_bridge=False):
                 with self.assertRaisesRegex(RuntimeError, "Another GPU job already holds"):
-                    with gg._exclusive_gpu_lock(lock):
+                    with gg._exclusive_gpu_lock(lock, require_bridge=False):
                         pass
         self.assertEqual(sorted(p.name for p in self.tmp.rglob("*")), [".gpu_job.lock", "local"])
         leases, own, _ = self._bridge()
@@ -458,7 +465,7 @@ class GpuGuardContractTests(unittest.TestCase):
         self._assert_idle(own)
         for k in _GG_ENV[3:]:
             os.environ.pop(k)
-        with gg._exclusive_gpu_lock(lock):  # bridge disabled: local-only lock never queries compute apps
+        with gg._exclusive_gpu_lock(lock, require_bridge=False):  # explicit local-only: never queries compute apps
             pass
         self.assertEqual(self.compute_apps.call_count, 1)
 

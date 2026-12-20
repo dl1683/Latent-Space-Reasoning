@@ -221,6 +221,8 @@ class PreRopeBackendTests(unittest.TestCase):
         loads: list[int] = []
         guard = mock.MagicMock()
         guard.checkpoint.return_value = types.SimpleNamespace(ac_online=True, temp_c=50.0)
+        guard._read_ram.return_value = 8.0
+        guard.pace_ram_gib = 52.0
         guard.__enter__.return_value = guard
 
         @contextlib.contextmanager
@@ -234,6 +236,30 @@ class PreRopeBackendTests(unittest.TestCase):
         self.assertIsNone(backend._reader)
         self.assertEqual((receipt["status"], receipt["reader_invocations"]), ("fallback", 0))
         self.assertIn("VRAM", receipt["memory_budget"]["reason"])
+        self.assertEqual([c[0] for c in guard.method_calls[:2]], ["pace", "checkpoint"])  # paced before load
+
+    def test_cpu_default_and_cuda_without_bridge_lease_fails_closed(self) -> None:
+        import atlas.gpu_guard as gg
+        import atlas.prerope_backend as prb
+
+        guard_env = ("ATLAS_GPU_MAX_RAM_GIB", "ATLAS_GPU_PACE_RAM_GIB", "ATLAS_GPU_RESUME_RAM_GIB",
+                     "ATLAS_GPU_BRIDGE_LEASES_DIR", "ATLAS_GPU_LEASE_NAME", "ATLAS_PREROPE_DEVICE")
+        with mock.patch.dict(os.environ, {"ATLAS_PREROPE_BANK_DIR": str(self.bank_dir)}):
+            for k in guard_env:
+                os.environ.pop(k, None)
+            with mock.patch("torch.cuda.is_available", return_value=True), \
+                    mock.patch.object(prb, "PreRopeBackend") as cls:
+                make_backend(atlas=self.atlas, index=None, encoder=None)
+            self.assertEqual(cls.call_args.kwargs["device"], "cpu")  # CUDA present is never auto-selected
+            g = gg.GpuThermalGuard()
+            self.assertEqual((g.max_ram_gib, g.pace_ram_gib, g.resume_ram_gib), (56.0, 52.0, 50.0))
+            loads: list[int] = []
+            backend = self._backend(device="cuda:0", factory=lambda: loads.append(1) or self.reader)
+            with mock.patch("atlas.gpu_guard.resolve_nvidia_smi_index") as smi:
+                _, receipt = backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
+        self.assertEqual((loads, smi.call_count), ([], 0))  # refused before nvidia-smi or any model load
+        self.assertEqual((receipt["status"], receipt["reader_invocations"]), ("fallback", 0))
+        self.assertIn("bridge lease coordination required", receipt["memory_budget"]["reason"])
 
 
 class OutputGuardTests(unittest.TestCase):

@@ -6,7 +6,8 @@
 Zero raw corpus reads: startup recomputes the build identity from the snapshot pointer table and the local
 model config (never the corpus) and refuses a bank that does not match it. Every call runs Tier-0 first
 (immutable leads), then ONE composed-bank pass over the top blocks; any failure returns the Tier-0 result
-with a fallback receipt. Env: ATLAS_PREROPE_BANK_DIR (required), ATLAS_PREROPE_DEVICE, ATLAS_PREROPE_TOP_BLOCKS,
+with a fallback receipt. Env: ATLAS_PREROPE_BANK_DIR (required), ATLAS_PREROPE_DEVICE (default cpu; CUDA also
+needs the GPU bridge lease and runs under gpu_guard's thermal + host-RAM guard), ATLAS_PREROPE_TOP_BLOCKS,
 ATLAS_PREROPE_MAX_NEW_TOKENS, ATLAS_PREROPE_MAX_TOTAL_TOKENS.
 """
 from __future__ import annotations
@@ -273,10 +274,17 @@ class PreRopeBackend:
                     torch.cuda.empty_cache()
 
     def _preload_gate(self, guard: Any) -> None:
-        """Refuse BEFORE any model load unless AC is online, temp < 75.5C and >= 10500 MiB VRAM is free."""
+        """Pace host RAM / thermals, then refuse BEFORE any model load unless AC is online, temp < 75.5C and
+        >= 10500 MiB VRAM is free."""
+        guard.pace()  # pre-allocation pacing (52/50 GiB host-RAM hysteresis, 56 GiB hard abort)
         t = guard.checkpoint("before_model_load", force_poll=True)
         if t.ac_online is not True or not t.temp_c < MAX_START_TEMP_C:
             raise RuntimeError(f"GPU not ready (ac_online={t.ac_online}, temp={t.temp_c}C); refusing model load")
+        ram = guard._read_ram("before_model_load")
+        if guard.pace_ram_gib is not None and ram >= guard.pace_ram_gib:
+            raise RuntimeError(
+                f"Host RAM {ram:.2f} GiB >= {guard.pace_ram_gib:.2f} GiB before model load; refusing CUDA allocation"
+            )
         free = torch.cuda.mem_get_info(torch.device(self.device))[0] / 2**20
         if free < MIN_FREE_VRAM_MIB:
             raise RuntimeError(f"free VRAM {free:.0f} MiB < {MIN_FREE_VRAM_MIB:.0f} MiB; refusing model load")
@@ -504,7 +512,7 @@ def make_backend(*, atlas: Any, index: Any, encoder: Any) -> PreRopeBackend:
     bank_dir = os.environ.get("ATLAS_PREROPE_BANK_DIR", "").strip()
     if not bank_dir:
         raise ValueError("ATLAS_PREROPE_BANK_DIR is required")
-    device = os.environ.get("ATLAS_PREROPE_DEVICE", "").strip() or ("cuda:0" if torch.cuda.is_available() else "cpu")
+    device = os.environ.get("ATLAS_PREROPE_DEVICE", "").strip() or "cpu"  # CUDA only when explicitly requested
     return PreRopeBackend(
         atlas, bank_dir, device=device, index=index,
         top_blocks=_env_int("ATLAS_PREROPE_TOP_BLOCKS", 4, 1),

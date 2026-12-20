@@ -1,6 +1,7 @@
 """End-to-end tests for core-pinned verified range reads."""
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 
 from atlas import Atlas, HashingEncoder
@@ -179,6 +180,30 @@ class CoreReadSessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sess_w.read(a_e2)
 
+
+    def test_fenced_head_and_manifest_mismatch_are_rejected(self):
+        """A failed competing disk commit leaves the old head fenced: no session, bytes or receipts."""
+        publication = self.atlas._publication
+        initial = self.atlas.orient("regional planning", k=2, n_seeds=4, steps=0)
+        selected = initial.pointers[0]
+
+        def fence_during_io(source_id, source_version, start, end):
+            publication.begin_commit()  # rival commit fences the SAME head mid-read; it never lands
+            return self.raw[start:end]
+
+        session = CoreReadSession(self.atlas, initial, fence_during_io)
+        with self.assertRaisesRegex(StaleCoreGeneration, "fenced"):
+            session.read(selected)
+        self.assertIs(self.atlas.head(), session._pin)  # head unchanged: only the fence blocks it
+        with self.assertRaisesRegex(StaleCoreGeneration, "fenced"):
+            _ = session.core_opened
+        with self.assertRaisesRegex(StaleCoreGeneration, "fenced"):
+            CoreReadSession(self.atlas, initial, lambda s, v, a, b: self.raw[a:b])
+        self.assertTrue(publication.lift_fence(self.atlas.head()))
+        self.assertEqual(session.core_opened, [])  # the fenced read never produced a receipt
+        forged = replace(initial, loaded_manifest_sha256="f" * 64)
+        with self.assertRaisesRegex(StaleCoreGeneration, "manifest"):
+            CoreReadSession(self.atlas, forged, lambda s, v, a, b: self.raw[a:b])
 
 if __name__ == "__main__":
     unittest.main()

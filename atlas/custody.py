@@ -54,6 +54,11 @@ class Publication(Generic[T]):
         with self._lock:
             return self._head
 
+    def head_state(self) -> tuple[Pin[T], bool]:
+        """`(head, fenced)` sampled atomically under one lock acquisition."""
+        with self._lock:
+            return self._head, self._commit_fenced
+
     @property
     def is_fenced(self) -> bool:
         """True while a disk-commit fence blocks every read (read-only view)."""

@@ -4382,6 +4382,10 @@ class Atlas:
         """Return the currently published immutable orientation pin."""
         return self._publication.head()
 
+    def head_state(self) -> tuple[Pin[_EnginePinState], bool]:
+        """Atomic `(published pin, disk-commit fenced)`: a fenced head must not release reads."""
+        return self._publication.head_state()
+
     def _require_writable(self, op: str) -> None:
         """Fail closed before any mutation, whitening or persist by a read-only reader: an
         encoderless (BM25-only) reader or a dense-free (`load_dense=False`) snapshot."""

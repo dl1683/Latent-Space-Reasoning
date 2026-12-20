@@ -25,7 +25,7 @@ class MultiHopTests(unittest.TestCase):
         self.pin = SimpleNamespace(version=3, payload=SimpleNamespace(
             epoch_id=1, data_version=2, active_set={0, 1, 2}, pointers=self.p))
         self.fetches = []
-        self.atlas = SimpleNamespace(head=lambda: self.pin, orient=self.orient)
+        self.atlas = SimpleNamespace(head_state=lambda: (self.pin, False), orient=self.orient)
         self.next_result = self.result(self.p[1])
         self.session = CoreReadSession(self.atlas, self.result(self.p[0]), self.fetch,
                                        calls=3, max_bytes=11)
