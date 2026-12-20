@@ -678,6 +678,14 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
             d["pointers"] = [p.to_dict() | {"epoch_id": d["epoch_id"], "data_version": d["data_version"]} for p in ptrs]
             d["pointer_roles"] = list(roles)
             d["pointer_scores"] = [round(float(s), 6) for s in scores]
+            if tuple(ptrs) != h1.pointers:
+                # Salient merging changes ordinal positions; never attribute another pointer's diagnostics.
+                for name in (
+                    "pointer_terms", "pointer_dup_counts", "sibling_sources", "pointer_matched_terms",
+                    "pointer_other_spans", "pointer_hot_bands", "pointer_indexed_lines", "pointer_lanes",
+                    "pointer_q_overlap", "pointer_obs", "pointer_edited_lines", "pointer_delta_status", "pointer_adds",
+                ):
+                    d.pop(name, None)
             d["salient"] = {"r_slots": bank.r_slots, "g_fenced": bool(sal["g_fenced"]), "hop2_added": int(added),
                             "n_admitted": int(sal["n_admitted"]), "n_excluded": int(sal["n_excluded"]),
                             "elapsed_ms": sal["elapsed_ms"]}

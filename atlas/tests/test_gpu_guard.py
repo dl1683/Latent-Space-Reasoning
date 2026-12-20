@@ -1,6 +1,8 @@
 """CPU-only contract tests for atlas.gpu_guard (no nvidia-smi, no real waits, no GPU)."""
 from __future__ import annotations
 
+import contextlib
+import gc
 import json
 import os
 from pathlib import Path
@@ -11,11 +13,137 @@ from time import perf_counter
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import weakref
 
 import atlas.gpu_guard as gg
 
 _GG_ENV = ("ATLAS_GPU_MAX_RAM_GIB", "ATLAS_GPU_PACE_RAM_GIB", "ATLAS_GPU_RESUME_RAM_GIB",
            "ATLAS_GPU_BRIDGE_LEASES_DIR", "ATLAS_GPU_LEASE_NAME")
+
+
+class _FakeTensor:
+    def to(self, device):
+        return self
+
+    def __getitem__(self, key):
+        return self
+
+    def float(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self
+
+    def astype(self, *args, **kwargs):
+        return self
+
+
+class _FakeAttentionMask(_FakeTensor):
+    def __init__(self, refs=None):
+        self.refs = refs
+
+    def unsqueeze(self, dim):
+        return self
+
+    def float(self):
+        if self.refs is not None:
+            self.refs.append(weakref.ref(self))
+        return self
+
+
+class _FakeBatch(dict):
+    def to(self, device):
+        return self
+
+
+class _FakeTokenizer:
+    pad_token_id = 0
+
+    def __init__(self, mask_refs=None):
+        self.mask_refs = mask_refs
+
+    def __call__(self, batch, **kwargs):
+        if kwargs.get("return_tensors") == "pt":
+            return _FakeBatch(input_ids=_FakeTensor(), attention_mask=_FakeAttentionMask(self.mask_refs))
+        return {"input_ids": [[1] for _ in batch]}
+
+
+class _FakeProduct:
+    def sum(self, dim):
+        raise RuntimeError("mock pooling failure")
+
+
+class _FakeGateHidden:
+    def __mul__(self, other):
+        return _FakeProduct()
+
+
+class _FakeModel:
+    def __init__(self, *, gate1=False, forward_refs=None):
+        self.gate1 = gate1
+        self.forward_refs = forward_refs
+        self.calls = 0
+        self.config = SimpleNamespace(_commit_hash=None)
+
+    def to(self, device):
+        return self
+
+    def eval(self):
+        return self
+
+    def __call__(self, **encoded):
+        self.calls += 1
+        hidden = _FakeGateHidden() if self.gate1 else _FakeTensor()
+        if self.forward_refs is not None:
+            input_refs, hidden_refs = self.forward_refs
+            input_refs.append(weakref.ref(encoded["input_ids"]))
+            hidden_refs.append(weakref.ref(hidden))
+            raise RuntimeError("mock forward failure")
+        return SimpleNamespace(last_hidden_state=hidden)
+
+
+class _FakeGuard:
+    def __init__(self, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def checkpoint(self, *args, **kwargs):
+        return None
+
+    def pace(self):
+        return None
+
+
+def _fake_torch(*, normalize_fails=False):
+    def normalize(pooled, **kwargs):
+        if normalize_fails:
+            raise RuntimeError("mock normalize failure")
+        return pooled
+
+    return SimpleNamespace(
+        bfloat16=object(),
+        float16=object(),
+        inference_mode=contextlib.nullcontext,
+        nn=SimpleNamespace(functional=SimpleNamespace(normalize=normalize)),
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            is_bf16_supported=lambda: False,
+            reset_peak_memory_stats=lambda: None,
+            empty_cache=lambda: None,
+            get_device_name=lambda index: "mock",
+            max_memory_allocated=lambda: 0,
+        ),
+        version=SimpleNamespace(cuda=None),
+        __version__="mock",
+    )
 
 
 class GpuGuardContractTests(unittest.TestCase):
@@ -114,6 +242,13 @@ class GpuGuardContractTests(unittest.TestCase):
                    {"max_ram_gib": 16.0, "pace_ram_gib": 10.0, "resume_ram_gib": 12.0},
                    {"max_ram_gib": 12.0, "pace_ram_gib": 12.0, "resume_ram_gib": 10.0}):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
+                gg.GpuThermalGuard(**kw)
+
+    def test_ram_overrides_cannot_exceed_workstation_limits(self) -> None:
+        for name, ceiling in gg.WORKSTATION_RAM_GIB.items():
+            kw = {"max_ram_gib": 56.0, "pace_ram_gib": 52.0, "resume_ram_gib": 50.0}
+            kw[f"{name}_ram_gib"] = ceiling + 0.1
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "workstation limit"):
                 gg.GpuThermalGuard(**kw)
 
     def test_ram_platform_readers_and_invalid_samples(self) -> None:
@@ -606,6 +741,183 @@ class GpuGuardContractTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "became non-idle before claim"):
                 gg._write_lease(own, base, "our_tok", expect_idle=True)
         self.assertEqual(json.loads(own.read_text(encoding="utf-8"))["owner_token"], "ext")
+
+
+    def test_qwen_embedding_watchdog_trip_stops_remaining_batches(self) -> None:
+        from atlas.benchmarks.qwen_embedding import embed_texts
+
+        model = _FakeModel()
+        model_ref = weakref.ref(model)
+        checks = []
+
+        def on_batch():
+            checks.append(model.calls)
+            raise RuntimeError("mock watchdog trip")
+
+        caught = None
+        try:
+            embed_texts(
+                ["one", "two", "three"],
+                tokenizer=_FakeTokenizer(),
+                model=model,
+                torch=_fake_torch(),
+                device="cpu",
+                batch_size=1,
+                max_length=8,
+                query_side=False,
+                query_instruction="test",
+                progress_label="mock",
+                on_batch=on_batch,
+            )
+        except RuntimeError as exc:
+            caught = exc
+        self.assertIsNotNone(caught)
+        self.assertEqual(str(caught), "mock watchdog trip")
+        self.assertEqual((model.calls, checks), (1, [1]))  # batches two and three never execute
+
+        del model
+        gc.collect()
+        self.assertIsNotNone(caught.__traceback__)
+        self.assertIsNone(model_ref())  # the live embed_texts traceback holds no model
+
+    def _fake_benchmark_modules(self, model_refs, mask_refs=None, *, gate1=False, forward_refs=None):
+        def from_pretrained(*args, **kwargs):
+            model = _FakeModel(gate1=gate1, forward_refs=forward_refs)
+            model_refs.append(weakref.ref(model))
+            return model
+
+        transformers = SimpleNamespace(
+            AutoModel=SimpleNamespace(from_pretrained=from_pretrained),
+            AutoTokenizer=SimpleNamespace(
+                from_pretrained=lambda *args, **kwargs: _FakeTokenizer(mask_refs)
+            ),
+            __version__="mock",
+        )
+        return _fake_torch(normalize_fails=not gate1), transformers
+
+    def _asserting_admission(self, model_refs, mask_refs=(), input_refs=(), hidden_refs=()):
+        @contextlib.contextmanager
+        def admission(device):
+            try:
+                yield 0
+            finally:
+                gc.collect()
+                self.assertTrue(model_refs)
+                for ref in (*model_refs, *mask_refs, *input_refs, *hidden_refs):
+                    self.assertIsNone(ref())  # checked before cuda_admission releases its lock
+
+        return admission
+
+    def test_musique_builders_release_model_before_cuda_unlock(self) -> None:
+        from atlas.benchmarks import embed_musique, embed_musique_train_corpus
+
+        input_path = self.tmp / "input.jsonl"
+        input_path.write_text("", encoding="utf-8")
+        cases = (
+            (
+                "dev",
+                embed_musique,
+                patch.object(
+                    embed_musique,
+                    "_prepare_records",
+                    return_value=(["doc"], ["text"], ["query"], ["question"], {}),
+                ),
+            ),
+            (
+                "train",
+                embed_musique_train_corpus,
+                patch.object(
+                    embed_musique_train_corpus,
+                    "_prepare_train_corpus",
+                    return_value=(["doc"], ["text"], {}),
+                ),
+            ),
+        )
+        for name, module, preparer in cases:
+            with self.subTest(name=name):
+                model_refs = []
+                torch, transformers = self._fake_benchmark_modules(model_refs)
+                with preparer, patch.object(gg, "GpuThermalGuard", _FakeGuard), \
+                        patch.object(gg, "cuda_admission", self._asserting_admission(model_refs)), \
+                        patch.dict(sys.modules, {"torch": torch, "transformers": transformers}):
+                    with self.assertRaisesRegex(RuntimeError, "mock normalize failure"):
+                        module.build_cache(
+                            input_path,
+                            self.tmp / f"{name}.npz",
+                            device="cuda",
+                            batch_size=1,
+                        )
+
+    def test_nested_forward_releases_model_and_tensors_before_cuda_unlock(self) -> None:
+        from atlas.benchmarks import embed_musique, embed_musique_train_corpus, gate1_multidomain
+
+        input_path = self.tmp / "forward-input.jsonl"
+        input_path.write_text("", encoding="utf-8")
+        cases = (
+            (
+                "dev",
+                embed_musique,
+                patch.object(
+                    embed_musique,
+                    "_prepare_records",
+                    return_value=(["doc"], ["text"], ["query"], ["question"], {}),
+                ),
+                False,
+            ),
+            (
+                "train",
+                embed_musique_train_corpus,
+                patch.object(
+                    embed_musique_train_corpus,
+                    "_prepare_train_corpus",
+                    return_value=(["doc"], ["text"], {}),
+                ),
+                False,
+            ),
+            ("gate1", gate1_multidomain, contextlib.nullcontext(), True),
+        )
+        for name, module, preparer, gate1 in cases:
+            with self.subTest(name=name):
+                model_refs, input_refs, hidden_refs = [], [], []
+                torch, transformers = self._fake_benchmark_modules(
+                    model_refs, gate1=gate1, forward_refs=(input_refs, hidden_refs)
+                )
+                with preparer, patch.object(gg, "GpuThermalGuard", _FakeGuard), \
+                        patch.object(
+                            gg,
+                            "cuda_admission",
+                            self._asserting_admission(model_refs, input_refs=input_refs, hidden_refs=hidden_refs),
+                        ), patch.dict(sys.modules, {"torch": torch, "transformers": transformers}):
+                    with self.assertRaisesRegex(RuntimeError, "mock forward failure"):
+                        if gate1:
+                            module._encode_musique_queries(
+                                [{"question": "mock"}], Path("unused"), 2, "cuda"
+                            )
+                        else:
+                            module.build_cache(
+                                input_path,
+                                self.tmp / f"forward-{name}.npz",
+                                device="cuda",
+                                batch_size=1,
+                            )
+                self.assertEqual(
+                    (len(model_refs), len(input_refs), len(hidden_refs)),
+                    (1, 1, 1),
+                )
+
+    def test_gate1_releases_model_and_mask_before_cuda_unlock(self) -> None:
+        from atlas.benchmarks import gate1_multidomain
+
+        model_refs, mask_refs = [], []
+        torch, transformers = self._fake_benchmark_modules(model_refs, mask_refs, gate1=True)
+        with patch.object(gg, "GpuThermalGuard", _FakeGuard), \
+                patch.object(gg, "cuda_admission", self._asserting_admission(model_refs, mask_refs)), \
+                patch.dict(sys.modules, {"torch": torch, "transformers": transformers}):
+            with self.assertRaisesRegex(RuntimeError, "mock pooling failure"):
+                gate1_multidomain._encode_musique_queries(
+                    [{"question": "mock"}], Path("unused"), 2, "cuda"
+                )
+        self.assertEqual(len(mask_refs), 1)
 
 
 if __name__ == "__main__":

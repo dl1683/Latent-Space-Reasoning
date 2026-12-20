@@ -185,6 +185,11 @@ class GpuThermalGuard:
         self.max_ram_gib = _resolve_gib(max_ram_gib, _RAM_ENV["max"])
         self.pace_ram_gib = _resolve_gib(pace_ram_gib, _RAM_ENV["pace"])
         self.resume_ram_gib = _resolve_gib(resume_ram_gib, _RAM_ENV["resume"])
+        for name, value in (("max", self.max_ram_gib), ("pace", self.pace_ram_gib),
+                            ("resume", self.resume_ram_gib)):
+            if value is not None and value > WORKSTATION_RAM_GIB[name]:
+                raise ValueError(f"{name}_ram_gib exceeds the workstation limit of "
+                                 f"{WORKSTATION_RAM_GIB[name]:.1f} GiB")
         if self.max_ram_gib is None and self.pace_ram_gib is None and self.resume_ram_gib is None:
             # Unset never disables RAM protection: fall back to the workstation thresholds.
             self.max_ram_gib, self.pace_ram_gib, self.resume_ram_gib = (

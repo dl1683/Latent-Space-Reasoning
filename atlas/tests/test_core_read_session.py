@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import threading
 import unittest
 
 from atlas import Atlas, HashingEncoder
@@ -180,6 +181,111 @@ class CoreReadSessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sess_w.read(a_e2)
 
+
+    def test_concurrent_read_reserves_unit_and_byte_budget_atomically(self):
+        initial = self.atlas.orient("regional planning incident timeline", k=2, n_seeds=4, steps=0)
+        selected = initial.pointers[0]
+        size = selected.byte_end - selected.byte_start
+        entered = threading.Event()
+        release = threading.Event()
+        fetch_calls = []
+        outcomes = []
+
+        def fetch(source_id, source_version, start, end):
+            fetch_calls.append((source_id, start, end))
+            entered.set()
+            release.wait(2.0)
+            return self.raw[start:end]
+
+        session = CoreReadSession(self.atlas, initial, fetch, calls=2, max_bytes=size)
+
+        def read():
+            try:
+                outcomes.append(("ok", session.read(selected)))
+            except ValueError as exc:
+                outcomes.append(("error", exc))
+
+        first = threading.Thread(target=read)
+        second = threading.Thread(target=read)
+        first.start()
+        self.assertTrue(entered.wait(2.0))
+        second.start()
+        second.join(0.1)  # the loser is rejected before host I/O; the original race also reaches fetch()
+        release.set()
+        first.join(2.0)
+        second.join(2.0)
+
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertEqual(session.spent, size)
+        self.assertEqual(session.calls, 1)
+        self.assertEqual(len(session.core_opened), 1)
+        self.assertEqual(sum(kind == "ok" for kind, _ in outcomes), 1)
+        self.assertEqual(sum(kind == "error" for kind, _ in outcomes), 1)
+
+    def test_concurrent_distinct_units_cannot_exceed_byte_budget(self):
+        initial = self.atlas.orient("regional planning incident timeline", k=2, n_seeds=4, steps=0)
+        first_pointer, second_pointer = initial.pointers[:2]
+        self.assertNotEqual(first_pointer.unit_id, second_pointer.unit_id)
+        sizes = [p.byte_end - p.byte_start for p in (first_pointer, second_pointer)]
+        sources = {"src/a.txt": self.raw, "src/b.txt": b"unrelated notes " * 40}
+        entered = threading.Event()
+        release = threading.Event()
+        fetch_calls = []
+        outcomes = []
+
+        def fetch(source_id, source_version, start, end):
+            fetch_calls.append((source_id, start, end))
+            entered.set()
+            release.wait(2.0)
+            return sources[source_id][start:end]
+
+        session = CoreReadSession(self.atlas, initial, fetch, calls=2, max_bytes=min(sizes))
+
+        def read(pointer):
+            outcomes.append(session.read(pointer))
+
+        first = threading.Thread(target=read, args=(first_pointer,))
+        second = threading.Thread(target=read, args=(second_pointer,))
+        first.start()
+        self.assertTrue(entered.wait(2.0))
+        second.start()
+        second.join(2.0)
+        self.assertFalse(second.is_alive())  # distinct unit is budget-rejected before host I/O
+        release.set()
+        first.join(2.0)
+        second.join(2.0)
+
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertEqual(sum(result is not None for result in outcomes), 1)
+        self.assertEqual(sum(result is None for result in outcomes), 1)
+        self.assertEqual(session.calls, 1)
+        self.assertEqual(session.spent, sizes[0])
+        self.assertEqual(len(session.core_opened), 1)
+
+    def test_failed_read_rolls_back_reservation_for_subsequent_read(self):
+        initial = self.atlas.orient("regional planning incident timeline", k=2, n_seeds=4, steps=0)
+        failed_pointer, next_pointer = initial.pointers[:2]
+        sizes = [p.byte_end - p.byte_start for p in (failed_pointer, next_pointer)]
+        sources = {"src/a.txt": self.raw, "src/b.txt": b"unrelated notes " * 40}
+        fail = True
+
+        def fetch(source_id, source_version, start, end):
+            if fail:
+                return b"?" * (end - start)
+            return sources[source_id][start:end]
+
+        session = CoreReadSession(self.atlas, initial, fetch, calls=1, max_bytes=max(sizes))
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            session.read(failed_pointer)
+        self.assertEqual((session.calls, session.spent), (0, 0))
+        self.assertEqual(session.remaining_calls, 1)
+        self.assertEqual(session.remaining_bytes, max(sizes))
+        self.assertEqual(session.core_opened, [])
+
+        fail = False
+        self.assertIsNotNone(session.read(next_pointer))
+        self.assertEqual((session.calls, session.spent), (1, sizes[1]))
+        self.assertEqual(session.core_opened[0]["source_id"], next_pointer.source_id)
 
     def test_fenced_head_and_manifest_mismatch_are_rejected(self):
         """A failed competing disk commit leaves the old head fenced: no session, bytes or receipts."""

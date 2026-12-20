@@ -28,6 +28,7 @@ import tempfile
 import threading
 import sys
 import time
+import traceback
 from typing import Any
 
 import numpy as np
@@ -36,6 +37,7 @@ if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
+from atlas.benchmarks.embed_musique import _device_guard
 from atlas import Atlas, AtlasSnapshot, RawUnit, mean_multivector_value, tokenize_generic
 from atlas.embed import discover_default_nomic_snapshot
 from atlas.moments import MomentForest
@@ -145,8 +147,66 @@ def _load_enc_corpus(enc_dir: Path, doc_indices: list[int], dim: int = 256, pool
     return docs, raw_units, routing, multivecs
 
 
+def _encode_musique_queries(
+    questions: list[dict[str, Any]], nomic_snap: Path, dim: int, device: str
+) -> np.ndarray:
+    """Encode Gate1 questions and release all model/tensor locals before GPU admission exits."""
+    import torch
+    from transformers import AutoModel, AutoTokenizer
+
+    with _device_guard(device) as guard:
+        if device.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested, but torch cannot access a CUDA device")
+        if guard is not None:
+            guard.checkpoint("before_model_load", force_poll=True)
+        try:
+            tok_m = AutoTokenizer.from_pretrained(str(nomic_snap), local_files_only=True, trust_remote_code=True)
+            model = AutoModel.from_pretrained(
+                str(nomic_snap), local_files_only=True, trust_remote_code=True
+            ).to(device).eval()
+            if guard is not None:
+                guard.checkpoint("after_model_load", force_poll=True)
+
+            def encode_batches() -> np.ndarray:
+                q_texts = ["search_query: " + q["question"] for q in questions]
+                Q_chunks = []
+                with torch.inference_mode():
+                    for i in range(0, len(q_texts), 32):
+                        if guard is not None:
+                            guard.pace()
+                        enc = tok_m(
+                            q_texts[i : i + 32], padding=True, truncation=True, max_length=256, return_tensors="pt"
+                        ).to(device)
+                        hs = model(**enc).last_hidden_state
+                        mask = enc["attention_mask"].unsqueeze(-1).float()
+                        pooled = (hs * mask).sum(1) / mask.sum(1).clamp(min=1e-9)
+                        arr = pooled[:, :dim].detach().cpu().numpy().astype(np.float32)
+                        arr /= np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-12)
+                        Q_chunks.append(arr)
+                return np.vstack(Q_chunks)
+
+            Q = encode_batches()
+            if guard is not None:
+                guard.checkpoint("after_query_embedding", force_poll=True)
+            return Q
+        except BaseException as exc:
+            # This handler's frame is still executing; clear its outer model explicitly.
+            model = hs = pooled = enc = mask = arr = None
+            traceback.clear_frames(exc.__traceback__)
+            gc.collect()
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            raise
+        finally:
+            # Clear this frame even while its exception traceback remains alive in the caller.
+            model = hs = pooled = enc = mask = arr = None
+            gc.collect()
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+
+
 def run_musique_gate1(
-    n_questions: int = 100, pool_size: int = 8192, dim: int = 256, *, whiten: bool = False
+    n_questions: int = 100, pool_size: int = 8192, dim: int = 256, *, whiten: bool = False, device: str = "cpu"
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     enc_dir = ENC_ROOT / "musique_dev_full"
@@ -205,29 +265,9 @@ def run_musique_gate1(
     _, raw_units, routing, multivecs = _load_enc_corpus(enc_dir, pool_docs, dim=dim)
 
     # Encode queries using cached local nomic-embed-text-v1.5 (Matryoshka dim=256)
-    import torch
-    from transformers import AutoModel, AutoTokenizer
-
     nomic_snap = discover_default_nomic_snapshot()
     assert nomic_snap is not None, "Cached nomic-embed-text-v1.5 snapshot missing"
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    tok_m = AutoTokenizer.from_pretrained(str(nomic_snap), local_files_only=True, trust_remote_code=True)
-    model = AutoModel.from_pretrained(str(nomic_snap), local_files_only=True, trust_remote_code=True).to(device).eval()
-    q_texts = ["search_query: " + q["question"] for q in questions]
-    Q_chunks = []
-    with torch.inference_mode():
-        for i in range(0, len(q_texts), 32):
-            enc = tok_m(q_texts[i : i + 32], padding=True, truncation=True, max_length=256, return_tensors="pt").to(device)
-            hs = model(**enc).last_hidden_state
-            mask = enc["attention_mask"].unsqueeze(-1).float()
-            pooled = (hs * mask).sum(1) / mask.sum(1).clamp(min=1e-9)
-            arr = pooled[:, :dim].detach().cpu().numpy().astype(np.float32)
-            arr /= np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-12)
-            Q_chunks.append(arr)
-    Q = np.vstack(Q_chunks)
-    del model
-    if device == "cuda":
-        torch.cuda.empty_cache()
+    Q = _encode_musique_queries(questions, nomic_snap, dim, device)
 
     q_map = {q["question"]: Q[i] for i, q in enumerate(questions)}
     q_enc = _PrecomputedQueryEncoder(dim, q_map, f"nomic-v1.5:d={dim}")
@@ -942,6 +982,7 @@ def main() -> int:
     parser.add_argument("--n-questions", type=int, default=100)
     parser.add_argument("--pool-size", type=int, default=8192)
     parser.add_argument("--dim", type=int, default=256)
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cpu")
     parser.add_argument(
         "--scale-bench",
         type=str,
@@ -1007,7 +1048,9 @@ def main() -> int:
             }
             for arm, w in (("centered", False), ("oas_whitened", True)):
                 print(f"=== MuSiQue ({arm}) ===", flush=True)
-                m_res = run_musique_gate1(args.n_questions, args.pool_size, args.dim, whiten=w)
+                m_res = run_musique_gate1(
+                    args.n_questions, args.pool_size, args.dim, whiten=w, device=args.device
+                )
                 receipt["musique"][arm] = m_res
                 print(json.dumps(m_res["arms"]["atlas_orient_q6"], indent=2), flush=True)
                 print(f"=== Code ({arm}) ===", flush=True)
@@ -1016,7 +1059,7 @@ def main() -> int:
                 print(json.dumps(c_res["atlas_bridge_at_16"]), flush=True)
         else:
             print("=== Running Gate 1 (MuSiQue multi-hop) ===", flush=True)
-            m_res = run_musique_gate1(args.n_questions, args.pool_size, args.dim)
+            m_res = run_musique_gate1(args.n_questions, args.pool_size, args.dim, device=args.device)
             print(json.dumps(m_res, indent=2), flush=True)
 
             print("\n=== Running Gate 1 & 2 (Codebase cross-file bridges) ===", flush=True)

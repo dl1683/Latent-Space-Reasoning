@@ -259,7 +259,9 @@ class PreRopeBackend:
             if not self.index_dir.exists():
                 raise SnapshotWithdrawn(WITHDRAWN_MSG)
             try:
-                on_disk = _snapshot_pointer_digest(AtlasSnapshot.load(self.index_dir))
+                on_disk = _snapshot_pointer_digest(
+                    AtlasSnapshot.load(self.index_dir, mmap=True, load_dense=False)
+                )
             except Exception as exc:
                 raise SnapshotWithdrawn(WITHDRAWN_MSG) from exc
             if on_disk != self.snapshot_digest:

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from hashlib import sha256
 import re
+import threading
 from typing import Any, Callable, Sequence
 
 MAX_FORWARDED_RECEIPTS = 16  # the bounded `opened` view forwarded to Atlas.orient (MCP maxItems)
@@ -186,6 +187,8 @@ class CoreReadSession:
         self._opened: list[dict[str, Any]] = []
         self._pointers: dict[int, Any] = {}
         self._read_units: dict[int, int] = {}  # unit_id -> index of its verified receipt in _opened
+        self._reading_units: set[int] = set()
+        self._lock = threading.Lock()
 
         self._register_orientation(orientation)
 
@@ -206,8 +209,9 @@ class CoreReadSession:
             if unit_id in offered:
                 raise ValueError("orientation contains a duplicate pointer unit")
             offered[unit_id] = pinned_pointer
-        self._require_current()
-        self._pointers.update(offered)
+        with self._lock:
+            self._require_current()
+            self._pointers.update(offered)
 
     def _unfenced_head(self) -> Any:
         """The published pin, sampled atomically with its disk-commit fence (fenced -> stale)."""
@@ -223,9 +227,10 @@ class CoreReadSession:
     @property
     def core_opened(self) -> list[dict[str, Any]]:
         """Defensive copies of verified receipts for Atlas.orient(opened=...)."""
-        self._require_current()
-        return [dict(row, chunk_sha256s=list(row["chunk_sha256s"])) if "chunk_sha256s" in row else dict(row)
-                for row in self._opened]
+        with self._lock:
+            self._require_current()
+            return [dict(row, chunk_sha256s=list(row["chunk_sha256s"])) if "chunk_sha256s" in row else dict(row)
+                    for row in self._opened]
 
     def _offered_unit(self, obj: Any) -> int | None:
         """unit_id when `obj` is exactly a pointer this session offered, else None.
@@ -240,12 +245,13 @@ class CoreReadSession:
 
     def receipt_index(self, pointer_or_receipt: Any) -> int | None:
         """Index of a verified receipt in the full session receipt list (None = never read)."""
-        self._require_current()
-        uid = self._offered_unit(pointer_or_receipt)
-        if uid is not None:
-            return self._read_units.get(uid)
-        values = receipt_key(pointer_or_receipt)
-        return next((i for i, row in enumerate(self._opened) if receipt_key(row) == values), None)
+        with self._lock:
+            self._require_current()
+            uid = self._offered_unit(pointer_or_receipt)
+            if uid is not None:
+                return self._read_units.get(uid)
+            values = receipt_key(pointer_or_receipt)
+            return next((i for i, row in enumerate(self._opened) if receipt_key(row) == values), None)
 
     def forwarded_receipts(self, follow_id: Any = None) -> tuple[list[dict[str, Any]], int | None]:
         """Bounded `opened` view (see `bounded_receipts`) and the follow_id rebased onto it.
@@ -270,72 +276,78 @@ class CoreReadSession:
 
     @property
     def calls(self) -> int:
-        return self._calls
+        with self._lock:
+            return self._calls
 
     @property
     def spent(self) -> int:
-        return self._spent
+        with self._lock:
+            return self._spent
 
     @property
     def remaining_calls(self) -> int:
         """Read calls still available in this pinned session."""
-        return max(0, self._max_calls - self._calls)
+        return max(0, self._max_calls - self.calls)
 
     @property
     def remaining_bytes(self) -> int:
         """Verified source bytes still available in this pinned session."""
-        return max(0, self._max_bytes - self._spent)
+        return max(0, self._max_bytes - self.spent)
 
     def read(self, pointer: Any) -> tuple[int, bytes] | None:
         """Fetch and verify one exact pointer; failed bytes never produce a receipt."""
-        self._require_current()  # pin + fence before host I/O (nothing below touches Atlas until the read)
         unit_id = getattr(pointer, "unit_id", None)
-        if type(unit_id) is not int or unit_id not in self._pointers:
-            raise ValueError("pointer was not returned by the bound orientation")
-        pinned = self._pointers[unit_id]
-        if pointer != pinned:
-            raise ValueError("pointer fields do not match the bound Atlas unit")
-        if unit_id in self._read_units:
-            raise ValueError("pointer has already been read in this session")
-        derived = _is_derived(pinned)
-        if derived:
-            start, end, want = int(pinned.utf8_start), int(pinned.utf8_end), pinned.derived_span_sha256
-            if self._verified_reader is None:
-                raise ValueError("derived (PDF/DOCX) pointers need a verified_reader, not a raw fetch_range")
-        else:
-            start, end, want = int(pinned.byte_start), int(pinned.byte_end), pinned.sha256
-        expected_size = end - start
-        if self._calls >= self._max_calls or self._spent + expected_size > self._max_bytes:
-            return None
+        with self._lock:
+            self._require_current()  # pin + fence before reserving or starting host I/O
+            if type(unit_id) is not int or unit_id not in self._pointers:
+                raise ValueError("pointer was not returned by the bound orientation")
+            pinned = self._pointers[unit_id]
+            if pointer != pinned:
+                raise ValueError("pointer fields do not match the bound Atlas unit")
+            if unit_id in self._read_units:
+                raise ValueError("pointer has already been read in this session")
+            if unit_id in self._reading_units:
+                raise ValueError("pointer is already being read in this session")
+            derived = _is_derived(pinned)
+            if derived:
+                start, end, want = int(pinned.utf8_start), int(pinned.utf8_end), pinned.derived_span_sha256
+                if self._verified_reader is None:
+                    raise ValueError("derived (PDF/DOCX) pointers need a verified_reader, not a raw fetch_range")
+            else:
+                start, end, want = int(pinned.byte_start), int(pinned.byte_end), pinned.sha256
+            expected_size = end - start
+            if self._calls >= self._max_calls or self._spent + expected_size > self._max_bytes:
+                return None
+            # Reserve atomically before host I/O; every failure below releases this reservation.
+            self._reading_units.add(unit_id)
+            self._calls += 1
+            self._spent += expected_size
 
-        self._calls += 1
-        if self._verified_reader is not None:
-            raw = self._verified_reader(pinned)
-        else:
-            raw = self._fetch_range(
-                str(pinned.source_id),
-                str(pinned.source_version),
-                start,
-                end,
-            )
-        self._require_current()  # check pin & fence immediately after host I/O before validating bytes
-        if type(raw) is not bytes:
-            raise ValueError("expected range bytes")
-        self._spent += len(raw)
-        if len(raw) != expected_size:
-            raise ValueError("wrong range length")
-        digest = sha256(raw).hexdigest()
-        if digest != want:
-            raise ValueError("unverified pointer range")
-        self._read_units[unit_id] = len(self._opened)
+        committed = False
+        try:
+            if self._verified_reader is not None:
+                raw = self._verified_reader(pinned)
+            else:
+                raw = self._fetch_range(
+                    str(pinned.source_id),
+                    str(pinned.source_version),
+                    start,
+                    end,
+                )
+            self._require_current()  # check pin & fence immediately after host I/O before validating bytes
+            if type(raw) is not bytes:
+                raise ValueError("expected range bytes")
+            if len(raw) != expected_size:
+                raise ValueError("wrong range length")
+            digest = sha256(raw).hexdigest()
+            if digest != want:
+                raise ValueError("unverified pointer range")
 
-        if derived:
-            row = {k: getattr(pinned, k) for k in _DERIVED_RECEIPT_FIELDS}
-            row.update(epoch_id=self.epoch_id, data_version=self.data_version)
-            self._opened.append(row)
-        else:
-            self._opened.append(
-                {
+            if derived:
+                row = {k: getattr(pinned, k) for k in _DERIVED_RECEIPT_FIELDS}
+                row.update(epoch_id=self.epoch_id, data_version=self.data_version)
+            else:
+                row = {
                     "source_id": pinned.source_id,
                     "byte_start": start,
                     "byte_end": end,
@@ -344,8 +356,19 @@ class CoreReadSession:
                     "data_version": self.data_version,
                     "chunk_sha256s": [digest],
                 }
-            )
-        return start, raw
+            with self._lock:
+                self._require_current()
+                self._read_units[unit_id] = len(self._opened)
+                self._opened.append(row)
+                self._reading_units.discard(unit_id)
+                committed = True
+            return start, raw
+        finally:
+            if not committed:
+                with self._lock:
+                    self._reading_units.discard(unit_id)
+                    self._calls -= 1
+                    self._spent -= expected_size
 
     def orient(
         self,

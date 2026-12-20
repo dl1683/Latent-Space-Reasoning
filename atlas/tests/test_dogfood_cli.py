@@ -679,6 +679,37 @@ class CliTests(unittest.TestCase):
             self.assertRegex(lines[1], r"^\[hop2\] \d\.\d{3} s01\.txt:L\d+-L\d+ bytes=\[\d+:\d+\] sha=[0-9a-f]{12}$")
 
     @_salient_cli
+    def test_salient_rerank_clears_ordinal_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, idx = _salient_setup(tmp)
+            real_load = cli_mod.Atlas.load
+
+            def load_with_provenance(*args, **kwargs):
+                atlas = real_load(*args, **kwargs)
+                real_orient = atlas.orient
+
+                def orient_with_provenance(*orient_args, **orient_kwargs):
+                    res = real_orient(*orient_args, **orient_kwargs)
+                    return replace(
+                        res,
+                        pointer_terms=(("qent",),) * len(res.pointers),
+                        pointer_dup_counts=(1,) * len(res.pointers),
+                    )
+
+                atlas.orient = orient_with_provenance
+                return atlas
+
+            with mock.patch("atlas.cli.Atlas.load", side_effect=load_with_provenance):
+                out = _cli("orient", "qent", "--index", str(idx), "--k", "2", "--salient", "--json")
+            self.assertEqual([p["source_id"] for p in out["pointers"]], ["s01.txt", "s00.txt"])
+            for field in (
+                "pointer_terms", "pointer_dup_counts", "sibling_sources", "pointer_matched_terms",
+                "pointer_other_spans", "pointer_hot_bands", "pointer_indexed_lines", "pointer_lanes",
+                "pointer_q_overlap", "pointer_obs", "pointer_edited_lines", "pointer_delta_status", "pointer_adds",
+            ):
+                self.assertNotIn(field, out, field)
+
+    @_salient_cli
     def test_salient_fail_closed_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             corpus, idx = _salient_setup(tmp)
