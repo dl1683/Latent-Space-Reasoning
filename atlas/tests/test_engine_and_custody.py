@@ -892,6 +892,8 @@ class TestSaveReloadParity(unittest.TestCase):
         for degree, expect_scan in ((16, True), (0, False)):
             with self.subTest(max_degree=degree):
                 snap = AtlasSnapshot.build_from_sources(_corpus(12), enc, max_degree=degree)
+                if degree > 0:
+                    self.assertTrue(any(snap.get_row(uid) for uid in snap.active_ids))
                 with patch.object(
                     AtlasSnapshot, "_z_views", autospec=True, side_effect=AtlasSnapshot._z_views
                 ) as zv:
@@ -902,6 +904,56 @@ class TestSaveReloadParity(unittest.TestCase):
                     self.assertTrue(all(not snap.get_row(u) for u in snap.active_ids))
                     res = Atlas(snap, enc).orient("ledger subsystem beta_1", k=3)
                     self.assertEqual(len(res.pointers), 3)
+
+    def test_zero_degree_graph_skips_empty_build_and_maintenance_work(self) -> None:
+        enc = HashingEncoder(dim=64, seed=6)
+        with (
+            patch.object(
+                AtlasSnapshot, "_build_edges_for_units", autospec=True,
+                side_effect=AssertionError("zero-width graph build should be skipped"),
+            ),
+        ):
+            snap = AtlasSnapshot.build_from_sources(_corpus(12), enc, max_degree=0)
+
+        self.assertGreaterEqual(snap._adj_dst.shape[0], snap._n)
+        self.assertEqual(snap._adj_dst.shape[1], 0)
+        self.assertEqual(snap._adj_w.shape, snap._adj_dst.shape)
+        self.assertEqual(snap._adj_len.shape, (snap._adj_dst.shape[0],))
+        self.assertEqual(int(np.count_nonzero(snap._adj_len)), 0)
+        self.assertFalse(snap._delta_adj)
+
+        atlas = Atlas(snap, enc)
+        start_version = atlas.snapshot.data_version
+        start_epoch = atlas.snapshot.epoch_id
+        with (
+            patch.object(
+                AtlasSnapshot, "_build_edges_for_units", autospec=True,
+                side_effect=AssertionError("zero-width graph maintenance should be skipped"),
+            ),
+            patch.object(
+                AtlasSnapshot, "_incoming_rows", autospec=True,
+                side_effect=AssertionError("zero-width graph has no incoming rows"),
+            ),
+            patch.object(
+                AtlasSnapshot, "_clear_row", autospec=True,
+                side_effect=AssertionError("zero-width graph has no rows to clear"),
+            ),
+        ):
+            atlas.maintain(add_or_edit_sources=[("new.txt", b"new ledger marker\n")])
+            atlas.maintain(withdraw_sources=["doc_00.txt"])
+            atlas.maintain(enrich=True)
+            atlas.maintain(rotate_epoch=True)
+
+        state = atlas.snapshot
+        self.assertEqual(state.max_degree, 0)
+        self.assertGreater(state.data_version, start_version)
+        self.assertEqual(state.epoch_id, start_epoch + 1)
+        self.assertGreaterEqual(state._adj_dst.shape[0], state._n)
+        self.assertEqual(state._adj_dst.shape[1], 0)
+        self.assertEqual(state._adj_w.shape, state._adj_dst.shape)
+        self.assertEqual(state._adj_len.shape, (state._adj_dst.shape[0],))
+        self.assertFalse(state._delta_adj)
+        self.assertTrue(all(not state.get_row(uid) for uid in state.active_ids))
 
     def test_max_per_source_diversifies_orient(self) -> None:
         enc = HashingEncoder(dim=64, seed=3)

@@ -1,0 +1,253 @@
+"""Measure the bounded graph-build cost with graph rows enabled and disabled.
+
+The corpus is synthetic and intentionally repeats a small vocabulary so the
+candidate graph has both shared-term and dense-neighbor work. No model weights
+or external data are used. The zero-degree arm also records the cost of calling
+the old empty-row builder directly, which isolates the Python row-loop removed
+by the structural zero-width fast path.
+
+Run with::
+
+    python -m atlas.benchmarks.graph_build_scaling --repeats 2
+
+Use ``--self-test-only`` for the small instrumentation/control check.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from time import perf_counter
+from unittest.mock import patch
+
+import numpy as np
+
+from atlas import AtlasSnapshot, HashingEncoder
+from atlas.chunk import redact_path_v3
+
+
+def _sources(n: int) -> list[tuple[str, bytes]]:
+    topics = ("ledger", "vault", "routing", "telemetry", "refund", "quota", "index", "policy")
+    teams = ("north", "south", "east", "west", "core", "edge", "ops", "research")
+    out: list[tuple[str, bytes]] = []
+    for i in range(n):
+        body = (
+            f"Record {i} covers {topics[i % len(topics)]} subsystem "
+            f"team_{teams[(i // 3) % len(teams)]} queue_{i % 97} "
+            f"shared_index marker_{i % 31} source_{i % 211}.\n"
+        ).encode("utf-8")
+        out.append((f"docs/unit-{i:06d}.txt", body))
+    return out
+
+
+def _input_digest(sources: list[tuple[str, bytes]]) -> str:
+    h = hashlib.sha256()
+    for source_id, body in sources:
+        h.update(source_id.encode("utf-8"))
+        h.update(b"\0")
+        h.update(body)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) -> dict[str, object]:
+    redact_path_v3.cache_clear()
+    cache_at_build_start = redact_path_v3.cache_info()
+    cache_empty_at_build_start = (
+        cache_at_build_start.hits == 0
+        and cache_at_build_start.misses == 0
+        and cache_at_build_start.currsize == 0
+    )
+    encoder = HashingEncoder(dim=64, seed=20261220)
+    edge_seconds: list[float] = []
+    edge_calls = 0
+    original = AtlasSnapshot._build_edges_for_units
+
+    def timed_builder(snapshot: AtlasSnapshot, target_uids, *, to_base=False, _force_lexical_csr=None):
+        nonlocal edge_calls
+        edge_calls += 1
+        start = perf_counter()
+        result = original(
+            snapshot,
+            target_uids,
+            to_base=to_base,
+            _force_lexical_csr=_force_lexical_csr,
+        )
+        edge_seconds.append(perf_counter() - start)
+        return result
+
+    start = perf_counter()
+    with patch.object(AtlasSnapshot, "_build_edges_for_units", new=timed_builder):
+        snapshot = AtlasSnapshot.build_from_sources(
+            sources,
+            encoder,
+            max_degree=degree,
+            dense_candidates=32,
+            lex_candidates=32,
+            enable_moments=False,
+            min_bytes=1,
+            max_bytes=256,
+            max_subspans=1,
+            overlap_bytes=0,
+        )
+    wall_seconds = perf_counter() - start
+
+    nonempty_rows = sum(bool(snapshot.get_row(uid)) for uid in snapshot.active_ids)
+    row_lengths = [len(snapshot.get_row(uid)) for uid in snapshot.active_ids]
+    edge_count = sum(row_lengths)
+    max_row_degree = max(row_lengths, default=0)
+    if snapshot._n_active != len(sources) or snapshot._n != len(sources):
+        raise RuntimeError("active-unit count differs from the synthetic input count")
+    if degree == 0:
+        if edge_calls != 0 or edge_count != 0 or snapshot._delta_adj:
+            raise RuntimeError("zero-degree graph control retained work or edges")
+    elif edge_calls != 1 or max_row_degree > degree or snapshot._delta_adj:
+        raise RuntimeError("positive-degree graph control violated its bounded-row invariants")
+    legacy_zero_seconds = (
+        _legacy_zero_builder_seconds(snapshot) if degree == 0 else None
+    )
+    path_cache = redact_path_v3.cache_info()
+    return {
+        "max_degree": degree,
+        "wall_seconds": wall_seconds,
+        "edge_builder_calls": edge_calls,
+        "edge_builder_seconds": sum(edge_seconds),
+        "active_units": snapshot._n_active,
+        "nonempty_rows": nonempty_rows,
+        "edge_count": edge_count,
+        "max_row_degree": max_row_degree,
+        "graph_array_bytes": int(snapshot._adj_dst.nbytes + snapshot._adj_w.nbytes + snapshot._adj_len.nbytes),
+        "delta_row_count": len(snapshot._delta_adj),
+        "structurally_graph_disabled": snapshot._graph_storage_is_disabled(),
+        "path_cache": {
+            "empty_at_build_start": cache_empty_at_build_start,
+            "hits": path_cache.hits,
+            "misses": path_cache.misses,
+            "current_size": path_cache.currsize,
+        },
+        "legacy_zero_builder_seconds": legacy_zero_seconds,
+        "self_test": self_test,
+    }
+
+
+def _legacy_zero_builder_seconds(snapshot: AtlasSnapshot) -> float:
+    """Time the previous zero-degree call-site work without changing semantics."""
+    started = perf_counter()
+    snapshot._build_edges_for_units(list(range(snapshot._n)), to_base=True)
+    return perf_counter() - started
+
+
+def run(sizes: list[int], repeats: int, *, self_test: bool) -> dict[str, object]:
+    if repeats < 1:
+        raise ValueError("repeats must be at least one")
+    import scipy
+    from scipy.sparse import csr_matrix as _csr_matrix  # preload lazy graph dependency before timings
+
+    cases: list[dict[str, object]] = []
+    for n in sizes:
+        sources = _sources(n)
+        by_degree: dict[str, list[dict[str, object]]] = {"0": [], "16": []}
+        for repetition in range(repeats):
+            order = (0, 16) if repetition % 2 == 0 else (16, 0)
+            for degree in order:
+                result = _build(sources, degree, self_test=self_test)
+                by_degree[str(degree)].append(result)
+        cases.append({
+            "units": n,
+            "input_sha256": _input_digest(sources),
+            "by_degree": by_degree,
+        })
+    script_path = Path(__file__).resolve()
+    atlas_dir = script_path.parents[1]
+    cache_clear_verified = all(
+        build["path_cache"]["empty_at_build_start"]
+        and build["path_cache"]["misses"] >= case["units"]
+        for case in cases
+        for builds in case["by_degree"].values()
+        for build in builds
+    )
+    return {
+        "schema": "lsr-graph-build-scaling-v1",
+        "git_head": os.environ.get("LSR_GIT_HEAD", "not-pinned"),
+        "source_sha256": {
+            "atlas/snapshot.py": _file_digest(atlas_dir / "snapshot.py"),
+            "atlas/benchmarks/graph_build_scaling.py": _file_digest(script_path),
+        },
+        "python": sys.version.split()[0],
+        "numpy": np.__version__,
+        "scipy": scipy.__version__,
+        "platform": platform.platform(),
+        "cpu_count": os.cpu_count(),
+        "thread_environment": {
+            name: os.environ.get(name)
+            for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+        },
+        "path_cache_cleared_before_every_build": cache_clear_verified,
+        "preloaded_scipy_sparse_before_timings": True,
+        "repeats": repeats,
+        "sizes": sizes,
+        "cases": cases,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sizes", nargs="+", type=int, default=[25_000, 50_000, 100_000])
+    parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--self-test-only", action="store_true")
+    parser.add_argument("--output", type=Path, help="write the compact JSON receipt to this path")
+    args = parser.parse_args()
+    sizes = [12] if args.self_test_only else args.sizes
+    started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    started = perf_counter()
+    result = run(sizes, 1 if args.self_test_only else args.repeats, self_test=args.self_test_only)
+    result["run_capture"] = {
+        "started_utc": started_utc,
+        "completed_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "elapsed_seconds": round(perf_counter() - started, 3),
+        "pid": os.getpid(),
+    }
+    if args.self_test_only:
+        arms = result["cases"][0]["by_degree"]
+        zero = arms["0"][0]
+        full = arms["16"][0]
+        if not result["path_cache_cleared_before_every_build"] or not result["preloaded_scipy_sparse_before_timings"]:
+            raise SystemExit("timing-control metadata failed")
+        if not zero["path_cache"]["empty_at_build_start"] or not full["path_cache"]["empty_at_build_start"]:
+            raise SystemExit("path-cache isolation failed")
+        if zero["path_cache"]["misses"] < len(_sources(sizes[0])) or full["path_cache"]["misses"] < len(_sources(sizes[0])):
+            raise SystemExit("path-cache did not produce cold misses for both arms")
+        if (zero["path_cache"]["hits"], zero["path_cache"]["misses"]) != (
+            full["path_cache"]["hits"], full["path_cache"]["misses"]
+        ):
+            raise SystemExit("path-cache counters differ across arms")
+        if zero["edge_builder_calls"] != 0 or not zero["structurally_graph_disabled"] or zero["max_row_degree"] != 0:
+            raise SystemExit("zero-degree control failed: graph builder was called")
+        if full["edge_builder_calls"] != 1 or full["edge_count"] <= 0 or full["max_row_degree"] > 16:
+            raise SystemExit("positive-degree control failed: graph edges were not built")
+        print("graph-build-scaling self-test: PASS")
+        return 0
+    output = json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n"
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(output, encoding="utf-8")
+    else:
+        print(output, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

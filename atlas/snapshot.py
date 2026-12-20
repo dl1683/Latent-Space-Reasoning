@@ -2449,6 +2449,24 @@ class AtlasSnapshot:
             if len(self._delta_adj) > self._delta_limit():
                 self._compact_delta()
 
+    def _graph_storage_is_disabled(self) -> bool:
+        """Whether this snapshot has a structurally empty, zero-degree graph.
+
+        Checking stored row widths as well as ``max_degree`` avoids skipping
+        cleanup if a populated snapshot's configuration was changed in memory.
+        Requiring an empty delta keeps the fast path away from legacy or
+        otherwise inconsistent snapshots that still carry row overrides.
+        """
+        row_capacity = int(self._adj_dst.shape[0]) if self._adj_dst.ndim == 2 else -1
+        return (
+            self.max_degree == 0
+            and row_capacity >= self._n
+            and self._adj_dst.shape == (row_capacity, 0)
+            and self._adj_w.shape == (row_capacity, 0)
+            and self._adj_len.shape == (row_capacity,)
+            and not self._delta_adj
+        )
+
     def _clear_row(self, uid: int) -> None:
         self._own("_delta_adj", "_adj_dst", "_adj_w", "_adj_len")
         self._delta_adj.pop(uid, None)
@@ -3046,7 +3064,8 @@ class AtlasSnapshot:
 
         # Build decoupled sparse co-inspection base graph
         t = time.perf_counter()
-        snap._build_edges_for_units(list(range(n)), to_base=True)
+        if not snap._graph_storage_is_disabled():
+            snap._build_edges_for_units(list(range(n)), to_base=True)
         timings["edges_s"] = time.perf_counter() - t
         return snap
 
@@ -3078,9 +3097,7 @@ class AtlasSnapshot:
             candidate = self._fork_mutable()
             candidate.whiten = True
             candidate.whiten_shrinkage = shrinkage
-            candidate._rotate_epoch_locked(
-                rebuild_graph=rebuild_graph and candidate.max_degree > 0
-            )
+            candidate._rotate_epoch_locked(rebuild_graph=rebuild_graph)
             self._adopt_mutable(candidate)
 
     def maintain(
@@ -3346,7 +3363,7 @@ class AtlasSnapshot:
                 self._live_x_sum.fill(0.0)  # no live rows: drop accumulated rounding residue exactly
 
             # Track incoming neighbors for bounded local refill (vectorized reverse scan)
-            if retired_uids:
+            if retired_uids and not self._graph_storage_is_disabled():
                 affected_neighbors.update(self._incoming_rows(retired_uids))
                 for uid in retired_uids:
                     self._clear_row(uid)
@@ -3408,16 +3425,17 @@ class AtlasSnapshot:
 
             # 4. Bounded local adjacency repair (or full enrich / scorer refresh);
             #    skipped under rotation, which rebuilds every active row anyway.
-            if rotate_epoch:
-                pass
-            elif enrich or new_edge_scorer is not None:
-                self._build_edges_for_units(sorted(self.active_ids), to_base=True)
-            else:
-                repair_targets = list(added_uids) + [
-                    u for u in sorted(affected_neighbors) if self._is_active(u)
-                ]
-                if repair_targets:
-                    self._build_edges_for_units(repair_targets, to_base=False)
+            if not self._graph_storage_is_disabled():
+                if rotate_epoch:
+                    pass
+                elif enrich or new_edge_scorer is not None:
+                    self._build_edges_for_units(sorted(self.active_ids), to_base=True)
+                else:
+                    repair_targets = list(added_uids) + [
+                        u for u in sorted(affected_neighbors) if self._is_active(u)
+                    ]
+                    if repair_targets:
+                        self._build_edges_for_units(repair_targets, to_base=False)
 
             # 5. Optional epoch rotation (re-centers mu_e, refreshes IDF, compacts base graph)
             if rotate_epoch:
@@ -3709,7 +3727,7 @@ class AtlasSnapshot:
             for u in active:
                 self._moment_add(u)
 
-        if rebuild_graph:
+        if rebuild_graph and not self._graph_storage_is_disabled():
             self._build_edges_for_units(active, to_base=True)
 
     def drift_report(
