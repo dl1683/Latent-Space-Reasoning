@@ -4243,15 +4243,25 @@ class V4aTrashOwnershipTests(unittest.TestCase):
             self.assertFalse((out / first).exists())
 
     def test_owner_marker_with_wrong_token_or_legacy_list_is_never_deleted(self) -> None:
-        from atlas.snapshot import _TRASH_OWNER_MARKER, _parse_retained_trash, _remove_owned_trash
+        from atlas.snapshot import (
+            _ARRAYS_OWNER_MARKER, _TRASH_OWNER_MARKER, _parse_retained_trash,
+            _remove_owned_trash, _write_owner_marker,
+        )
 
         with tempfile.TemporaryDirectory() as d:
             trash = Path(d) / ".trash_arrays_e1_v1_feedcafe_0badf00d"
-            keep = self._unowned(trash)
+            trash.mkdir()
+            source_name = "arrays_e1_v1_feedcafe"
+            keep = self._unowned(trash / source_name)
+            self.assertTrue(_write_owner_marker(keep.parent, _ARRAYS_OWNER_MARKER, "f" * 32))
             (trash / _TRASH_OWNER_MARKER).write_text("f" * 32, encoding="utf-8")
             self.assertFalse(_remove_owned_trash(trash, "0" * 32))
             self.assertTrue(keep.exists())
-            self.assertTrue(_remove_owned_trash(trash, "f" * 32))
+            self.assertFalse(_remove_owned_trash(trash, "f" * 32))  # outer marker alone is insufficient
+            self.assertTrue(keep.exists())
+            self.assertTrue(_remove_owned_trash(
+                trash, "f" * 32, source_name=source_name, expected_generation_token="f" * 32,
+            ))
             self.assertFalse(trash.exists())
         name = ".trash_arrays_e1_v1_feedcafe_0badf00d"
         self.assertEqual(_parse_retained_trash(json.dumps({"retained_trash": [name]}).encode()), {})

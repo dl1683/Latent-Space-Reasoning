@@ -1233,6 +1233,188 @@ class V3bFixPassTests(unittest.TestCase):
         self.assertFalse((self.dir / first).exists())  # expired set pruned whole, sidecar included
         self.assertEqual(len(list(self.dir.glob("arrays_*"))), 2)  # live + immediate predecessor
 
+    def test_deferred_generation_collection_preserves_manifest_pin_and_binding(self) -> None:
+        from atlas.mcp_orient import snapshot_content_digest
+        from atlas.world_state import snapshot_input_digest
+
+        first = _manifest(self.dir)["arrays_dir"]
+        Atlas.load(self.dir, ENC).maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
+        meta = _manifest(self.dir)
+        current = meta["arrays_dir"]
+        self.assertNotEqual(first, current)
+        self.assertIn(first, meta["retained_arrays"])
+        ticket_names = [
+            name for name in meta.get("retained_trash", {})
+            if snap_mod._trash_source_arrays_name(name) == first
+        ]
+        self.assertEqual(len(ticket_names), 1)  # ordinary publication preauthorized exact cleanup
+
+        old_stamp = 1_700_000_000.0
+        meta["retained_arrays"][first] = old_stamp
+        meta["superseded_dir"] = first
+        manifest = self.dir / "manifest.json"
+        manifest.write_bytes(json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+        os.utime(self.dir / first, (old_stamp, old_stamp))
+        os.utime(manifest, (old_stamp, old_stamp))
+        exact_manifest = manifest.read_bytes()
+        before_manifest_token = _disk_manifest_token(self.dir)
+
+        live = Atlas.load(self.dir, ENC)
+        before_head = live.head()
+        before_manifest_sha = live.snapshot._loaded_manifest_sha256
+        before_content = snapshot_content_digest(live.snapshot)
+        before_input = snapshot_input_digest(live.snapshot)
+        before_ids = tuple(sorted(int(uid) for uid in live.snapshot.active_ids))
+        current_tree = hashlib.sha256()
+        for path in sorted((self.dir / current).rglob("*")):
+            if path.is_file():
+                current_tree.update(path.relative_to(self.dir / current).as_posix().encode("utf-8"))
+                current_tree.update(path.read_bytes())
+        current_tree_sha = current_tree.hexdigest()
+
+        with mock.patch.object(snap_mod.time, "time", return_value=old_stamp + 119.9):
+            early = live.snapshot.collect_expired_generations(self.dir)
+        self.assertEqual(early["expired_generations"], 0)
+        self.assertTrue((self.dir / first).is_dir())
+        self.assertEqual(manifest.read_bytes(), exact_manifest)
+
+        with mock.patch.object(snap_mod.time, "time", return_value=old_stamp + 120.1):
+            collected = live.snapshot.collect_expired_generations(self.dir)
+        self.assertEqual(collected["expired_generations"], 1)
+        self.assertEqual(collected["moved_generations"], 1)
+        self.assertEqual(collected["removed_generations"], 1)
+        self.assertFalse((self.dir / first).exists())
+        self.assertTrue((self.dir / current).is_dir())
+        self.assertEqual(manifest.read_bytes(), exact_manifest)  # same exact serving/CAS pin
+        self.assertEqual(_disk_manifest_token(self.dir), before_manifest_token)
+        self.assertFalse(live.refresh(self.dir))
+        self.assertIs(live.head(), before_head)
+        self.assertEqual(live.snapshot._loaded_manifest_sha256, before_manifest_sha)
+        self.assertEqual(snapshot_content_digest(live.snapshot), before_content)
+        self.assertEqual(snapshot_input_digest(live.snapshot), before_input)
+        self.assertEqual(tuple(sorted(int(uid) for uid in live.snapshot.active_ids)), before_ids)
+        self.assertNotIn("c/gamma.md", AtlasSnapshot.load(self.dir).active_source_ids())
+        after_tree = hashlib.sha256()
+        for path in sorted((self.dir / current).rglob("*")):
+            if path.is_file():
+                after_tree.update(path.relative_to(self.dir / current).as_posix().encode("utf-8"))
+                after_tree.update(path.read_bytes())
+        self.assertEqual(after_tree.hexdigest(), current_tree_sha)
+
+        replacement = self.dir / first
+        replacement.mkdir()
+        (replacement / "unrelated.txt").write_text("replacement must survive", encoding="utf-8")
+        os.utime(replacement, (old_stamp, old_stamp))
+        with mock.patch.object(snap_mod.time, "time", return_value=old_stamp + 121.0):
+            replaced = live.snapshot.collect_expired_generations(self.dir)
+        self.assertEqual(replaced["source_identity_mismatches"], 1)
+        self.assertEqual((replacement / "unrelated.txt").read_text(encoding="utf-8"),
+                         "replacement must survive")
+
+    def test_deferred_generation_collection_retries_owned_trash_after_delete_failure(self) -> None:
+        first = _manifest(self.dir)["arrays_dir"]
+        Atlas.load(self.dir, ENC).maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
+        meta = _manifest(self.dir)
+        old_stamp = 1_700_000_000.0
+        meta["retained_arrays"][first] = old_stamp
+        meta["superseded_dir"] = first
+        manifest = self.dir / "manifest.json"
+        manifest.write_bytes(json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+        os.utime(self.dir / first, (old_stamp, old_stamp))
+        os.utime(manifest, (old_stamp, old_stamp))
+        exact_manifest = manifest.read_bytes()
+        live = Atlas.load(self.dir, ENC)
+
+        with mock.patch.object(snap_mod.time, "time", return_value=old_stamp + 121.0), \
+                mock.patch.object(snap_mod, "_remove_owned_trash", return_value=False):
+            failed = live.snapshot.collect_expired_generations(self.dir)
+        self.assertEqual(failed["moved_generations"], 1)
+        self.assertEqual(failed["removed_generations"], 0)
+        self.assertFalse((self.dir / first).exists())
+        retry_names = [
+            name for name in _manifest(self.dir).get("retained_trash", {})
+            if snap_mod._trash_source_arrays_name(name) == first and (self.dir / name).is_dir()
+        ]
+        self.assertEqual(len(retry_names), 1)
+        self.assertEqual(manifest.read_bytes(), exact_manifest)
+
+        with mock.patch.object(snap_mod.time, "time", return_value=old_stamp + 122.0):
+            retried = live.snapshot.collect_expired_generations(self.dir)
+        self.assertEqual(retried["removed_retry_trash"], 1)
+        self.assertFalse((self.dir / retry_names[0]).exists())
+        self.assertEqual(manifest.read_bytes(), exact_manifest)
+
+    def test_deferred_generation_retry_rejects_replaced_child(self) -> None:
+        first = _manifest(self.dir)["arrays_dir"]
+        Atlas.load(self.dir, ENC).maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
+        meta = _manifest(self.dir)
+        generation_token = meta["generation_owner_tokens"][first]
+        old_stamp = 1_700_000_000.0
+        meta["retained_arrays"][first] = old_stamp
+        meta["superseded_dir"] = first
+        manifest = self.dir / "manifest.json"
+        manifest.write_bytes(json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+        os.utime(self.dir / first, (old_stamp, old_stamp))
+        os.utime(manifest, (old_stamp, old_stamp))
+        live = Atlas.load(self.dir, ENC)
+
+        with mock.patch.object(snap_mod.time, "time", return_value=old_stamp + 121.0), \
+                mock.patch.object(snap_mod, "_remove_owned_trash", return_value=False):
+            moved = live.snapshot.collect_expired_generations(self.dir)
+        self.assertEqual(moved["moved_generations"], 1)
+        trash_name = next(
+            name for name in _manifest(self.dir)["retained_trash"]
+            if snap_mod._trash_source_arrays_name(name) == first
+        )
+        trash = self.dir / trash_name
+        child = trash / first
+        self.assertEqual(snap_mod._arrays_owner_token(child), generation_token)
+        self.assertEqual(_manifest(self.dir)["generation_owner_tokens"][first], generation_token)
+
+        shutil.rmtree(child)
+        child.mkdir()
+        (child / "unrelated.txt").write_text("must survive retries", encoding="utf-8")
+        with mock.patch.object(snap_mod.time, "time", return_value=old_stamp + 122.0):
+            retried = live.snapshot.collect_expired_generations(self.dir)
+        self.assertEqual(retried["removed_retry_trash"], 0)
+        self.assertGreaterEqual(retried["failed_moves_or_deletes"], 1)
+        self.assertEqual((child / "unrelated.txt").read_text(encoding="utf-8"), "must survive retries")
+
+        live.snapshot.save(self.dir)  # ordinary save retries the ticket under the same identity gate
+        self.assertEqual((child / "unrelated.txt").read_text(encoding="utf-8"), "must survive retries")
+        self.assertEqual(_manifest(self.dir)["generation_owner_tokens"][first], generation_token)
+
+    def test_deferred_generation_collection_fails_closed_without_ticket(self) -> None:
+        first = _manifest(self.dir)["arrays_dir"]
+        Atlas.load(self.dir, ENC).maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
+        meta = _manifest(self.dir)
+        old_stamp = 1_700_000_000.0
+        meta["retained_arrays"][first] = old_stamp
+        meta["superseded_dir"] = first
+        meta.pop("retained_trash", None)
+        manifest = self.dir / "manifest.json"
+        manifest.write_bytes(json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+        os.utime(self.dir / first, (old_stamp, old_stamp))
+        os.utime(manifest, (old_stamp, old_stamp))
+        exact_manifest = manifest.read_bytes()
+        live = Atlas.load(self.dir, ENC)
+
+        with mock.patch.object(snap_mod.time, "time", return_value=old_stamp + 121.0):
+            result = live.snapshot.collect_expired_generations(self.dir)
+        self.assertEqual(result["expired_generations"], 1)
+        self.assertEqual(result["expired_without_ticket"], 1)
+        self.assertTrue((self.dir / first).is_dir())
+        self.assertEqual(manifest.read_bytes(), exact_manifest)
+
+    def test_deferred_generation_collection_rejects_stale_manifest_token(self) -> None:
+        first = _manifest(self.dir)["arrays_dir"]
+        stale = AtlasSnapshot.load(self.dir)
+        Atlas.load(self.dir, ENC).maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
+        self.assertTrue((self.dir / first).is_dir())
+        with self.assertRaises(SnapshotConflict):
+            stale.collect_expired_generations(self.dir)
+        self.assertTrue((self.dir / first).is_dir())
+
     # 3. lineage ------------------------------------------------------------------------
     def test_lineage_minted_on_build_and_preserved(self) -> None:
         snap = AtlasSnapshot.load(self.dir)
@@ -1593,6 +1775,28 @@ class Rev2MicroFixTests(unittest.TestCase):
                 _build().snapshot.save(fresh)  # manifest absent
         self.assertEqual(self._arrays(), before)
         self.assertEqual(self._arrays(fresh), set())
+
+    def test_fix2_rollback_preserves_same_name_replacement(self) -> None:
+        snap = AtlasSnapshot.load(self.dir)
+        moved = self.root / "moved-owned-stage"
+        replacement_file = "unrelated replacement"
+        replacement_path: list[Path] = []
+
+        def replace_stage_then_fail(_token: str) -> None:
+            (tmp_manifest,) = self.dir.glob("manifest.*.tmp")
+            staged_name = json.loads(tmp_manifest.read_text(encoding="utf-8"))["arrays_dir"]
+            staged = self.dir / staged_name
+            staged.rename(moved)
+            staged.mkdir()
+            replacement_path.append(staged)
+            (staged / "keep.txt").write_text(replacement_file, encoding="utf-8")
+            raise RuntimeError("interrupt after staging replacement")
+
+        with mock.patch("atlas.snapshot._ARRAYS_GRACE_S", 0.0), self.assertRaises(RuntimeError):
+            snap.save(self.dir, before_replace=replace_stage_then_fail)
+        (replacement,) = replacement_path
+        self.assertEqual((replacement / "keep.txt").read_text(encoding="utf-8"), replacement_file)
+        self.assertTrue(moved.is_dir())  # the original staged set was not deleted through the replacement
 
     # Fix 3: predecessor from the CAS read; grace measured from after the swap -------------
     def test_fix3_predecessor_retained_from_the_authoritative_read(self) -> None:
@@ -3637,7 +3841,10 @@ class EncoderReuseProvenanceTests(unittest.TestCase):
     """CLI maintain with encoder reuse publishes exactly what it publishes without reuse: every column,
     pointer, binding, census entry and retirement; only lineage and generation names differ."""
 
-    _VOLATILE = ("lineage_id", "arrays_dir", "retained_arrays", "superseded_dir", "retained_trash")
+    _VOLATILE = (
+        "lineage_id", "arrays_dir", "retained_arrays", "superseded_dir", "retained_trash",
+        "generation_owner_tokens",
+    )
 
     @staticmethod
     def _write(root: Path, files: dict[str, bytes]) -> None:
@@ -3657,7 +3864,10 @@ class EncoderReuseProvenanceTests(unittest.TestCase):
 
     def _published(self, idx: Path) -> tuple[dict, dict[str, bytes]]:
         meta = json.loads((idx / "manifest.json").read_text(encoding="utf-8"))
-        cols = {p.name: p.read_bytes() for p in sorted((idx / meta["arrays_dir"]).iterdir())}
+        cols = {
+            p.name: p.read_bytes() for p in sorted((idx / meta["arrays_dir"]).iterdir())
+            if p.name != snap_mod._ARRAYS_OWNER_MARKER
+        }
         return {k: v for k, v in meta.items() if k not in self._VOLATILE}, cols
 
     def test_cli_maintain_with_reuse_publishes_identical_generations(self) -> None:

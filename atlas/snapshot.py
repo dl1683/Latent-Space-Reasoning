@@ -355,6 +355,7 @@ def _unit_reuse_keys(
 
 _TRASH_TOKEN_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _TRASH_OWNER_MARKER = ".atlas_trash_owner"
+_ARRAYS_OWNER_MARKER = ".atlas_generation_owner"
 
 
 def _parse_retained_trash(raw: bytes | None) -> dict[str, str]:
@@ -381,11 +382,41 @@ def _parse_retained_trash(raw: bytes | None) -> dict[str, str]:
     }
 
 
-def _write_trash_owner(directory: Path, token: str) -> bool:
+def _parse_generation_owner_tokens(raw: bytes | None) -> dict[str, str]:
+    """Read exact writer-created generation markers from one published manifest."""
+    if raw is None:
+        return {}
+    try:
+        meta = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return {}
+    entries = meta.get("generation_owner_tokens") if isinstance(meta, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        name: token for name, token in sorted(entries.items())
+        if isinstance(name, str) and _V3_ARRAYS_DIR_RE.fullmatch(name)
+        and isinstance(token, str) and _TRASH_TOKEN_RE.fullmatch(token)
+    }
+
+
+def _trash_source_arrays_name(trash_name: str) -> str | None:
+    """Return the exact source generation named by a writer-minted trash ticket."""
+    if _V3_TRASH_ARRAYS_DIR_RE.fullmatch(trash_name) is None:
+        return None
+    source, separator, nonce = trash_name[len(".trash_"):].rpartition("_")
+    if separator and re.fullmatch(r"[0-9a-f]{8}", nonce, re.ASCII) and _V3_ARRAYS_DIR_RE.fullmatch(source):
+        return source
+    return None
+
+
+def _write_owner_marker(directory: Path, marker_name: str, token: str) -> bool:
     """Create a fresh owner marker holding `token` inside `directory`; False if any entry (a file,
     link, or hard link to another file) already occupies the marker name, which is never overwritten.
     A marker this call created but failed to fill is unlinked, so no partial marker blocks rmdir."""
-    marker = directory / _TRASH_OWNER_MARKER
+    if _TRASH_TOKEN_RE.fullmatch(token) is None:
+        return False
+    marker = directory / marker_name
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     created = False
     try:
@@ -411,6 +442,32 @@ def _write_trash_owner(directory: Path, token: str) -> bool:
     return True
 
 
+def _write_trash_owner(directory: Path, token: str) -> bool:
+    return _write_owner_marker(directory, _TRASH_OWNER_MARKER, token)
+
+
+def _arrays_owner_token(directory: Path) -> str | None:
+    """Read an exact generation identity marker without following a link or junction."""
+    marker = directory / _ARRAYS_OWNER_MARKER
+    try:
+        if (_is_link_or_junction(directory) or not directory.is_dir()
+                or _is_link_or_junction(marker) or not marker.is_file()):
+            return None
+        raw = marker.read_bytes()
+    except OSError:
+        return None
+    try:
+        token = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    return token if _TRASH_TOKEN_RE.fullmatch(token) else None
+
+
+def _arrays_has_owner_token(directory: Path, expected_token: str | None) -> bool:
+    return (isinstance(expected_token, str) and _TRASH_TOKEN_RE.fullmatch(expected_token) is not None
+            and _arrays_owner_token(directory) == expected_token)
+
+
 def _trash_has_owner_token(trash: Path, expected_token: str) -> bool:
     """True iff `trash` holds a regular, non-link owner marker whose exact content is the token."""
     marker = trash / _TRASH_OWNER_MARKER
@@ -422,16 +479,17 @@ def _trash_has_owner_token(trash: Path, expected_token: str) -> bool:
         return False
 
 
-def _purge_dir_entries(directory: Path, *, keep: str | None = None) -> bool:
+def _purge_dir_entries(directory: Path, *, keep: str | set[str] | None = None) -> bool:
     """Delete every entry under `directory` except `keep`, removing links/junctions themselves and
     never following them. True iff nothing but `keep` remains."""
+    keep_names = ({keep} if isinstance(keep, str) else (set(keep) if keep is not None else set()))
     try:
         entries = list(os.scandir(directory))
     except OSError:
         return False
     clean = True
     for entry in entries:
-        if entry.name == keep:
+        if entry.name in keep_names:
             continue
         p = Path(entry.path)
         try:
@@ -447,11 +505,16 @@ def _purge_dir_entries(directory: Path, *, keep: str | None = None) -> bool:
     return clean
 
 
-def _remove_owned_trash(trash: Path, expected_token: str) -> bool:
-    """Delete a trash directory this writer moved, proven by its owner marker; True iff removed.
+def _remove_owned_trash(
+    trash: Path, expected_token: str, *, source_name: str | None = None,
+    expected_generation_token: str | None = None,
+) -> bool:
+    """Delete an owned trash directory without trusting its outer marker alone.
 
-    The marker is removed LAST, only once every other entry is gone, so a partial delete (a
-    still-mapped file on Windows) leaves the proof intact for the next save's retry.
+    For new generations the exact moved child must retain its generation marker. That marker is
+    kept until every other child entry is gone, so a partial delete remains attributable on retry.
+    Legacy trash without a generation token can be removed only after its source child is absent.
+    Unexpected siblings or a replaced child fail closed.
     """
     try:
         if _is_link_or_junction(trash) or not trash.is_dir():
@@ -460,19 +523,69 @@ def _remove_owned_trash(trash: Path, expected_token: str) -> bool:
         return False
     if not _trash_has_owner_token(trash, expected_token):
         return False
-    if not _purge_dir_entries(trash, keep=_TRASH_OWNER_MARKER):
+    ticket_source = _trash_source_arrays_name(trash.name)
+    if source_name is None:
+        source_name = ticket_source
+    elif source_name != ticket_source:
         return False
+    if source_name is None:
+        return False
+    child = trash / source_name
+    try:
+        entries = list(os.scandir(trash))
+    except OSError:
+        return False
+    if any(entry.name not in (source_name, _TRASH_OWNER_MARKER) for entry in entries):
+        return False
+    if os.path.lexists(child):
+        if not _arrays_has_owner_token(child, expected_generation_token):
+            return False
+        if not _purge_dir_entries(child, keep=_ARRAYS_OWNER_MARKER):
+            return False
+        if not _arrays_has_owner_token(child, expected_generation_token):
+            return False
+        try:
+            child_stat = child.stat()
+            child_identity = (child_stat.st_dev, child_stat.st_ino) if child_stat.st_ino else None
+        except OSError:
+            child_identity = None
+        try:
+            os.unlink(child / _ARRAYS_OWNER_MARKER)
+            os.rmdir(child)
+        except OSError:
+            # Restore the marker only if this is still the exact emptied directory we inspected.
+            if child_identity is not None:
+                with contextlib.suppress(OSError):
+                    current_stat = child.stat()
+                    with os.scandir(child) as entries:
+                        child_empty = not any(entries)
+                    if (not _is_link_or_junction(child)
+                            and (current_stat.st_dev, current_stat.st_ino) == child_identity
+                            and child_empty):
+                        _write_owner_marker(child, _ARRAYS_OWNER_MARKER, expected_generation_token)
+            return False
     try:
         if any(e.name != _TRASH_OWNER_MARKER for e in os.scandir(trash)):
             return False
+        trash_stat = trash.stat()
+        trash_identity = (trash_stat.st_dev, trash_stat.st_ino) if trash_stat.st_ino else None
         os.unlink(trash / _TRASH_OWNER_MARKER)
     except OSError:
         return False
     try:
         os.rmdir(trash)
     except OSError:
-        # The marker is already gone: restore it so the next save still proves ownership.
-        _write_trash_owner(trash, expected_token)
+        # Restore only on the exact emptied outer directory inspected above. A replacement or
+        # late sibling remains unowned and is never swept by a later retry.
+        if trash_identity is not None:
+            with contextlib.suppress(OSError):
+                current_stat = trash.stat()
+                with os.scandir(trash) as entries:
+                    trash_empty = not any(entries)
+                if (not _is_link_or_junction(trash)
+                        and (current_stat.st_dev, current_stat.st_ino) == trash_identity
+                        and trash_empty):
+                    _write_trash_owner(trash, expected_token)
         return False
     return True
 
@@ -1266,6 +1379,179 @@ def _superseded_at(out: Path, d: str, ts: float, *, swap_mtime: float | None = N
         return max(eff, (out / d).stat().st_mtime)
     except OSError:
         return eff
+
+
+def _collect_expired_array_generations(
+    directory: str | Path, *, expected_manifest_token: str,
+) -> dict[str, int]:
+    """Collect only expired, manifest-recorded array generations without rewriting the manifest.
+
+    A normal save preauthorizes one exact trash basename/token per retained generation before its
+    manifest swap. This sweep consumes those tickets only after the existing reader grace period.
+    Older manifests without a ticket remain untouched; this method never guesses ownership from a
+    directory-name prefix. The caller's exact manifest token is checked under the writer lock.
+    """
+    out = Path(directory)
+    if not out.is_dir() or _is_link_or_junction(out):
+        raise SnapshotConflict(f"cannot collect arrays from a missing or linked Atlas directory: {out}")
+    if not isinstance(expected_manifest_token, str) or not expected_manifest_token:
+        raise SnapshotConflict("expired-array collection requires an exact loaded manifest token")
+
+    stats = {
+        "expired_generations": 0,
+        "expired_without_ticket": 0,
+        "source_identity_mismatches": 0,
+        "moved_generations": 0,
+        "removed_generations": 0,
+        "removed_retry_trash": 0,
+        "skipped_unowned_trash": 0,
+        "failed_moves_or_deletes": 0,
+    }
+    final = out / "manifest.json"
+    with _save_lock(out):
+        raw = _read_manifest_bytes(final)
+        if raw is None:
+            raise SnapshotConflict(f"cannot collect arrays without a published manifest: {out}")
+        token = _manifest_token_from_bytes(raw)
+        if token != expected_manifest_token:
+            raise SnapshotConflict(
+                f"{out} was republished (on disk {token!r}, expected {expected_manifest_token!r})"
+            )
+        try:
+            meta = json.loads(raw.decode("utf-8"))
+            fmt, _tv = validate_manifest_format_and_tokenizer(meta)
+        except (ValueError, TypeError):
+            raise SnapshotConflict(f"cannot collect arrays from an unreadable manifest: {out}") from None
+        current, retained, superseded_dir, readable = _parse_published_arrays(raw)
+        generation_owners = _parse_generation_owner_tokens(raw)
+        if (not readable or fmt not in _MINTED_ARRAYS_FORMATS or current is None
+                or _V3_ARRAYS_DIR_RE.fullmatch(current) is None):
+            raise SnapshotConflict(f"expired-array collection requires a readable V3 manifest: {out}")
+        current_path = out / current
+        if _is_link_or_junction(current_path) or not current_path.is_dir():
+            raise SnapshotConflict(f"published arrays are not a regular directory: {current}")
+        try:
+            manifest_mtime = final.stat().st_mtime
+        except OSError as exc:
+            raise SnapshotConflict(f"cannot stat published manifest for retention check: {out}") from exc
+
+        now = time.time()
+        current_key = os.path.normcase(current)
+        expired: dict[str, float] = {}
+        for name, stamp in retained.items():
+            if os.path.normcase(name) == current_key or _V3_ARRAYS_DIR_RE.fullmatch(name) is None:
+                continue
+            source = out / name
+            if _is_link_or_junction(source) or not source.is_dir():
+                continue
+            try:
+                source_mtime = source.stat().st_mtime
+            except OSError:
+                continue  # an unverified timestamp never grants deletion authority
+            effective = max(
+                stamp,
+                source_mtime,
+                manifest_mtime if name == superseded_dir else float("-inf"),
+            )
+            if not math.isfinite(effective):
+                continue
+            if now - effective >= _ARRAYS_GRACE_S:
+                expired[name] = effective
+        stats["expired_generations"] = len(expired)
+
+        tickets_by_source: dict[str, list[tuple[str, str]]] = {}
+        for trash_name, owner_token in _parse_retained_trash(raw).items():
+            source_name = _trash_source_arrays_name(trash_name)
+            if source_name is not None:
+                tickets_by_source.setdefault(source_name, []).append((trash_name, owner_token))
+        for entries in tickets_by_source.values():
+            entries.sort()
+
+        # An owned trash directory proves a prior, already-grace-eligible move. Retry it even when
+        # its source name has since disappeared from retained_arrays. A ticket for a still-retained
+        # source is consumed only when that source is expired in this exact manifest.
+        for source_name, entries in tickets_by_source.items():
+            if os.path.normcase(source_name) == current_key:
+                continue
+            source_path = out / source_name
+            source_is_expired = source_name in expired
+            if source_path.exists() and not source_is_expired:
+                continue
+            for trash_name, owner_token in entries:
+                trash = out / trash_name
+                if not os.path.lexists(trash):
+                    continue
+                if not _trash_has_owner_token(trash, owner_token):
+                    stats["skipped_unowned_trash"] += 1
+                    continue
+                if _remove_owned_trash(
+                    trash, owner_token, source_name=source_name,
+                    expected_generation_token=generation_owners.get(source_name),
+                ):
+                    stats["removed_retry_trash"] += 1
+                else:
+                    stats["failed_moves_or_deletes"] += 1
+
+        for source_name in sorted(expired):
+            source = out / source_name
+            if _is_link_or_junction(source) or not source.is_dir():
+                continue
+            entries = tickets_by_source.get(source_name, ())
+            if not entries:
+                stats["expired_without_ticket"] += 1
+                continue
+            expected_generation_token = generation_owners.get(source_name)
+            if not _arrays_has_owner_token(source, expected_generation_token):
+                stats["source_identity_mismatches"] += 1
+                continue
+            for trash_name, owner_token in entries:
+                trash = out / trash_name
+                if os.path.lexists(trash):
+                    # The previous pass may have removed an owned retry directory. Any remaining
+                    # entry, owned or not, is never replaced; another reserved ticket may be used.
+                    continue
+                try:
+                    os.mkdir(trash, 0o700)  # atomic no-replace reservation
+                except OSError:
+                    continue
+                if not _write_trash_owner(trash, owner_token):
+                    with contextlib.suppress(OSError):
+                        os.rmdir(trash)
+                    continue
+                try:
+                    os.rename(source, trash / source_name)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.unlink(trash / _TRASH_OWNER_MARKER)
+                    with contextlib.suppress(OSError):
+                        os.rmdir(trash)
+                    stats["failed_moves_or_deletes"] += 1
+                    continue
+                moved_source = trash / source_name
+                if not _arrays_has_owner_token(moved_source, expected_generation_token):
+                    # The path changed after the pre-move identity check. Preserve the moved data:
+                    # restore it when the original name is still free, and always withdraw our
+                    # outer trash marker so a later retry cannot delete an unverified generation.
+                    if not os.path.lexists(source):
+                        with contextlib.suppress(OSError):
+                            os.rename(moved_source, source)
+                    with contextlib.suppress(OSError):
+                        os.unlink(trash / _TRASH_OWNER_MARKER)
+                    with contextlib.suppress(OSError):
+                        os.rmdir(trash)
+                    stats["source_identity_mismatches"] += 1
+                    stats["failed_moves_or_deletes"] += 1
+                    continue
+                stats["moved_generations"] += 1
+                if _remove_owned_trash(
+                    trash, owner_token, source_name=source_name,
+                    expected_generation_token=expected_generation_token,
+                ):
+                    stats["removed_generations"] += 1
+                else:
+                    stats["failed_moves_or_deletes"] += 1
+                break
+    return stats
 
 
 def _census_entry(
@@ -4056,6 +4342,7 @@ class AtlasSnapshot:
                     "sha256": hashlib.sha256(payload).hexdigest(),
                 }
             arrays_dir = f"arrays_e{self.epoch_id}_v{self.data_version}_{secrets.token_hex(4)}"
+            generation_owner_token = uuid.uuid4().hex
             # A v1-tokenizer lineage keeps writing bit-compatible v2 manifests (no tokenizer key); a
             # v2 or v3 lineage writes v3 with its exact tokenizer, which every pre-v3 reader refuses.
             fmt_fields = _manifest_format_fields(self.tokenizer_version, self.dense_storage, derived=derived_format)
@@ -4113,10 +4400,12 @@ class AtlasSnapshot:
                     read_failed = True
                     on_disk, prev_mtime, (prev_dir, retained, prev_sup_dir, readable) = None, None, (None, {}, None, False)
                     prev_trash: dict[str, str] = {}
+                    prev_generation_owners: dict[str, str] = {}
                 else:
                     on_disk = None if prev_raw is None else _manifest_token_from_bytes(prev_raw)
                     prev_dir, retained, prev_sup_dir, readable = _parse_published_arrays(prev_raw)
                     prev_trash = _parse_retained_trash(prev_raw) if readable else {}
+                    prev_generation_owners = _parse_generation_owner_tokens(prev_raw) if readable else {}
                 # CAS against the manifest token this instance loaded or last saved: a stale
                 # instance must never roll back another writer's publication (e.g. restore
                 # a withdrawn source). A fresh build (no lineage here) is an explicit rebuild.
@@ -4138,6 +4427,15 @@ class AtlasSnapshot:
                 adir = out / arrays_dir
                 tmp = out / f"manifest.{os.getpid()}.{uuid.uuid4().hex}.tmp"
                 adir.mkdir()
+                staged_stat = adir.stat()
+                staged_identity = (staged_stat.st_dev, staged_stat.st_ino)
+                if not _write_owner_marker(adir, _ARRAYS_OWNER_MARKER, generation_owner_token):
+                    with contextlib.suppress(OSError):
+                        current_stat = adir.stat()
+                        if (not _is_link_or_junction(adir) and staged_stat.st_ino
+                                and (current_stat.st_dev, current_stat.st_ino) == staged_identity):
+                            adir.rmdir()  # empty-only cleanup of the exact directory this save created
+                    raise OSError(f"cannot write generation owner marker in {adir}")
                 replaced = False
                 try:
                     for name, arr in arrays.items():
@@ -4177,29 +4475,49 @@ class AtlasSnapshot:
                     for d in (arrays_dir, *retained):
                         expired.pop(d, None)
                     meta["retained_arrays"] = {**expired, **retained}
-                    # Trash names (plus a per-move owner token) are minted BEFORE the swap and
-                    # recorded in the new manifest, so a delete that fails after the rename is retried
-                    # by exact name, never by prefix. A recorded name is carried forward only while it
-                    # still holds this writer's owner marker, so an unowned directory occupying it is
-                    # neither carried nor deleted; an occupied candidate is never minted at all.
+                    generation_owners: dict[str, str] = {arrays_dir: generation_owner_token}
+                    prior_trash_sources = {
+                        source for trash_name in prev_trash
+                        if (source := _trash_source_arrays_name(trash_name)) is not None
+                    }
+                    for d in sorted(set(retained) | set(expired) | prior_trash_sources):
+                        owner_token = prev_generation_owners.get(d)
+                        if owner_token is not None:
+                            # Keep the bound token even after its source is moved to trash; a later
+                            # save needs it to retry a partial delete without trusting the outer marker.
+                            generation_owners[d] = owner_token
+                    meta["generation_owner_tokens"] = dict(sorted(generation_owners.items()))
+                    # Trash names (plus per-move owner tokens) are minted BEFORE the swap and
+                    # recorded in the new manifest. Retained generations receive a deferred ticket
+                    # while they are still inside the reader grace period; a later collector can then
+                    # reclaim them without rewriting the manifest or changing a live reader pin.
+                    # Only expired sets enter `pending_trash` and are moved in the immediate post-swap
+                    # loop below. A recorded name for already-moved trash is carried forward only while
+                    # it still holds this writer's owner marker; unowned occupied names are never touched.
                     live_trash = {
                         t: tok for t, tok in prev_trash.items()
                         if os.path.lexists(out / t) and _trash_has_owner_token(out / t, tok)
                     }
-                    pending_trash: dict[str, tuple[str, str]] = {}
+                    trash_tickets: dict[str, tuple[str, str]] = {}
                     if readable:
                         used_trash = set(live_trash)
-                        for d in sorted(expired):
+                        for d in sorted(set(retained) | set(expired)):
+                            generation_token = generation_owners.get(d)
+                            if not _arrays_has_owner_token(out / d, generation_token):
+                                continue  # old or replaced generations have no bound cleanup authority
                             for _attempt in range(16):
                                 cand = f".trash_{d}_{uuid.uuid4().hex[:8]}"
                                 if cand not in used_trash and not os.path.lexists(out / cand):
                                     used_trash.add(cand)
-                                    pending_trash[d] = (cand, uuid.uuid4().hex)
+                                    trash_tickets[d] = (cand, uuid.uuid4().hex)
                                     break
-                            # Every candidate occupied: `d` stays recorded in `expired`, retried later.
-                    recorded_trash = {**live_trash, **dict(pending_trash.values())}
+                            # If all names collide, leave `d` recorded and fail closed at collection.
+                    pending_trash = {d: ticket for d, ticket in trash_tickets.items() if d in expired}
+                    recorded_trash = {**live_trash, **dict(trash_tickets.values())}
                     if recorded_trash:
                         meta["retained_trash"] = dict(sorted(recorded_trash.items()))
+                    else:
+                        meta.pop("retained_trash", None)
                     raw_meta = json.dumps(meta, separators=(",", ":")).encode("utf-8")
                     with open(tmp, "wb") as fh:
                         fh.write(raw_meta)
@@ -4229,7 +4547,7 @@ class AtlasSnapshot:
                                     published is None
                                     or (out / published).resolve() != adir.resolve()
                                 )
-                    if unpublished:
+                    if unpublished and _arrays_has_owner_token(adir, generation_owner_token):
                         shutil.rmtree(adir, ignore_errors=True)
                     raise
                 bases[key] = new_token
@@ -4256,7 +4574,10 @@ class AtlasSnapshot:
                 if readable:
                     for name, (trash_name, token) in pending_trash.items():
                         old, trash = out / name, out / trash_name
-                        if _is_link_or_junction(old) or not old.is_dir() or os.path.lexists(trash):
+                        generation_token = generation_owners.get(name)
+                        if (_is_link_or_junction(old) or not old.is_dir()
+                                or not _arrays_has_owner_token(old, generation_token)
+                                or os.path.lexists(trash)):
                             continue  # an occupied destination is never renamed onto or deleted
                         # mkdir is an atomic no-replace claim on POSIX and Windows alike: any entry
                         # appearing at `trash` after the lexists check fails it, and the set is then
@@ -4277,9 +4598,27 @@ class AtlasSnapshot:
                             with contextlib.suppress(OSError):
                                 os.rmdir(trash)
                             continue
-                        _remove_owned_trash(trash, token)
+                        if not _arrays_has_owner_token(trash / name, generation_token):
+                            # The source changed after the pre-move check. Restore it when possible;
+                            # either way, withdraw our outer marker so a future retry cannot delete it.
+                            if not os.path.lexists(old):
+                                with contextlib.suppress(OSError):
+                                    os.rename(trash / name, old)
+                            with contextlib.suppress(OSError):
+                                os.unlink(trash / _TRASH_OWNER_MARKER)
+                            with contextlib.suppress(OSError):
+                                os.rmdir(trash)
+                            continue
+                        _remove_owned_trash(
+                            trash, token, source_name=name, expected_generation_token=generation_token,
+                        )
                     for trash_name, token in live_trash.items():  # retries of moves an earlier writer proved
-                        _remove_owned_trash(out / trash_name, token)
+                        source_name = _trash_source_arrays_name(trash_name)
+                        _remove_owned_trash(
+                            out / trash_name, token, source_name=source_name,
+                            expected_generation_token=(None if source_name is None
+                                                       else generation_owners.get(source_name)),
+                        )
                 # Every saver holds the lock, so any other tmp manifest is a crashed leftover.
                 for stale in (*out.glob("manifest.*.tmp"), out / "manifest.json.tmp"):
                     with contextlib.suppress(OSError):
@@ -4291,6 +4630,22 @@ class AtlasSnapshot:
                     except OSError:
                         pass
             return final
+
+    def collect_expired_generations(self, directory: str | Path) -> dict[str, int]:
+        """Physically collect manifest-ticketed generations older than the reader grace period.
+
+        This sweep never edits `manifest.json`, so its exact serving/CAS pin remains unchanged.
+        It succeeds only when this snapshot's loaded token still names the directory's published
+        manifest. Retained generations produced by older writers without deferred trash tickets are
+        reported as unreserved and left alone.
+        """
+        out = Path(directory)
+        token = self.__dict__.get("_disk_bases", {}).get(_disk_key(out))
+        if token is None:
+            raise SnapshotConflict(
+                f"this snapshot has no loaded manifest token for {out}; reload before collecting"
+            )
+        return _collect_expired_array_generations(out, expected_manifest_token=token)
 
     @classmethod
     def load(
