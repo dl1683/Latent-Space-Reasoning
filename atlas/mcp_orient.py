@@ -181,6 +181,11 @@ _RECEIPT_SCAN_CHUNK = 65_536
 # calls all survive replay.
 _MONOTONIC_RUN_TOTALS = ("calls", "reader_invocations", "partial_calls", "no_memory_calls",
                          "fallback_calls", "raw_source_reads", "latent_steps")
+# Meaning of a schema-1 row's work counters: every attempt that returned within the call, discarded
+# stale-generation attempts included. Rows lacking this marker (or carrying another value) have
+# unverified or incompatible accounting semantics; replay refuses to fold them into this run, so
+# resuming across the boundary must use a fresh run_id or receipt path.
+_ACCOUNTING_SEMANTICS = "all_returned_attempts"
 
 
 def _last_newline_end(stream: Any, start: int, end: int) -> int:
@@ -620,6 +625,11 @@ class OrientServer:
             return call_index, totals
         if record.get("schema_version") != 1:
             raise ValueError(f"unsupported receipt schema for run {self.run_id!r} at line {line_no}")
+        if record.get("accounting_semantics") != _ACCOUNTING_SEMANTICS:
+            raise ValueError(
+                f"incompatible receipt accounting_semantics for run {self.run_id!r} at line {line_no}; "
+                "resume with a fresh run_id or receipt path"
+            )
         index = record.get("call_index")
         if isinstance(index, bool) or not isinstance(index, int) or index < 1:
             raise ValueError(f"invalid call_index for run {self.run_id!r} at line {line_no}")
@@ -882,6 +892,7 @@ class OrientServer:
         def build(next_index: int, totals: Mapping[str, Any]) -> dict[str, Any]:
             return {
                 "schema_version": 1,
+                "accounting_semantics": _ACCOUNTING_SEMANTICS,
                 "run_id": self.run_id,
                 "call_index": next_index,
                 "query_sha256": hashlib.sha256(query.encode("utf-8", "replace")).hexdigest(),
@@ -987,6 +998,7 @@ class OrientServer:
                 name = getattr(self.backend, "name", "tier0")
                 return {
                     "schema_version": 1,
+                    "accounting_semantics": _ACCOUNTING_SEMANTICS,
                     "run_id": self.run_id,
                     "call_index": next_index,
                     "event": "stale_aborted",

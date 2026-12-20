@@ -449,6 +449,43 @@ class McpOrientTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, msg):
                         make()
 
+    def test_replay_fails_closed_across_accounting_semantics_boundary(self) -> None:
+        atlas = self._atlas()
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            make = lambda run: OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),  # noqa: E731
+                                            receipt_path=receipts, run_id=run)
+            writer = make("current")
+            writer.call_orient({"query": "refund within thirty days", "k": 2})
+            writer._write_stale_abort_receipt(backend_invocations=1, abort_reason="generation_changed",
+                                              adopted_before_abort=True, backend_wall_ms=1.0, raw_source_reads=1)
+            normal, aborted = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(aborted["event"], "stale_aborted")
+            for row in (normal, aborted):
+                self.assertEqual(row["accounting_semantics"], "all_returned_attempts")
+            restarted = make("current")
+            self.assertEqual((restarted._call_index, restarted._run_totals), (2, writer._run_totals))
+
+            for patch in ({"accounting_semantics": None}, {"accounting_semantics": "accepted_attempts"}):
+                with self.subTest(patch=patch):
+                    legacy = [{**row, "run_id": "legacy", **patch} for row in (normal, aborted)]
+                    for row in legacy:
+                        if row["accounting_semantics"] is None:
+                            del row["accounting_semantics"]
+                    receipts.write_text("".join(json.dumps(r) + "\n" for r in legacy), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "incompatible receipt accounting_semantics"):
+                        make("legacy")  # resuming the legacy run never mixes the two meanings
+                    fresh = make("fresh")  # other runs' legacy rows never block a fresh run_id
+                    self.assertEqual((fresh._call_index, fresh._run_totals["calls"]), (0, 0))
+                    fresh.call_orient({"query": "refund within thirty days", "k": 2})
+                    fresh._write_stale_abort_receipt(backend_invocations=1, abort_reason="generation_changed",
+                                                     adopted_before_abort=True, backend_wall_ms=1.0)
+                    resumed = make("fresh")
+                    self.assertEqual((resumed._call_index, resumed._run_totals), (2, fresh._run_totals))
+                    self.assertEqual(resumed._run_totals["calls"], 2)
+                    with self.assertRaisesRegex(ValueError, "incompatible receipt accounting_semantics"):
+                        make("legacy")
+
     def test_snapshot_digest_changes_after_median_ridge_whitening(self) -> None:
         atlas = self._atlas()
         before = mcp_orient.snapshot_content_digest(atlas.snapshot)

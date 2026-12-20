@@ -738,7 +738,7 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
         self.assertEqual(row["call_index"], 1)
 
     _ABORT_KEYS = {
-        "schema_version", "run_id", "call_index", "event", "requested_backend", "actual_backend",
+        "schema_version", "accounting_semantics", "run_id", "call_index", "event", "requested_backend", "actual_backend",
         "source_manifest_id", "pin_identity", "admitted_items", "used_items", "reader_invocations",
         "memory_status", "native_memory_success", "partial", "fallback", "raw_source_reads", "latent_steps",
         "memory_budget", "backend_invocations", "abort_reason", "adopted_before_abort", "backend_wall_ms",
@@ -3438,7 +3438,8 @@ class V3eReceiptReplayTests(unittest.TestCase):
 
     @staticmethod
     def _row(run: str, index: int, **kw) -> bytes:
-        rec = {"schema_version": 1, "run_id": run, "call_index": index,
+        rec = {"schema_version": 1, "accounting_semantics": "all_returned_attempts", "run_id": run,
+               "call_index": index,
                "admitted_items": [f"i{index}", f"i{index % 7}"], "used_items": [f"i{index % 7}"],
                "reader_invocations": 1, "raw_source_reads": 0, "latent_steps": 2,
                "partial": index % 5 == 0, "memory_status": "no_memory" if index % 3 == 0 else "ok",
