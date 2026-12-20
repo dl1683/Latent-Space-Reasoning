@@ -667,7 +667,8 @@ def _bridge_verify(leases: Path, name: str, token: str | None) -> dict[str, Any]
                     raise RuntimeError(f"GPU bridge lease {name} is not busy under our owner_token/pid after claim "
                                        "(fail-closed).")
                 continue
-        if not (rec.get("state") == "idle" and rec.get("status") == "idle"):
+        states = [rec[k] for k in ("state", "status") if k in rec]
+        if not states or any(v != "idle" for v in states):
             raise RuntimeError(f"GPU bridge lease {p.name} is not idle (state={rec.get('state')!r}, "
                                f"status={rec.get('status')!r}; fail-closed).")
     if own is None:

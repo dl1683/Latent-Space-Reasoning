@@ -505,12 +505,15 @@ class GpuGuardContractTests(unittest.TestCase):
         yreq = leases / "yield_request.json"
         blocked = [
             (peer, {"project": "Peer", "state": "busy", "status": "busy"}),
-            (peer, {"project": "Peer", "state": "idle"}),  # missing status is not idle
+            (peer, {"project": "Peer", "state": "idle", "status": "busy"}),
+            (peer, {"project": "Peer", "state": "idle", "status": None}),
+            (peer, {"project": "Peer"}),
             (peer, "{not json"), (peer, "[]"),
             (yreq, {"project": "Peer", "state": "active"}), (yreq, "{"),
             (queue / "a.json", {"project": "Peer", "enqueued_at": "2026-01-01T00:00:00Z"}),
         ]
         allowed = [
+            (peer, {"project": "Peer", "state": "idle"}),
             (yreq, {"project": "Own", "state": "active"}), (yreq, {"project": "Peer", "state": "idle"}),
             (queue / "a.json", {"project": "Peer", "state": "done", "enqueued_at": "2026-01-01T00:00:00Z"}),
             (queue / "a.json", {"project": "Own", "enqueued_at": "2026-01-01T00:00:00Z"}),
