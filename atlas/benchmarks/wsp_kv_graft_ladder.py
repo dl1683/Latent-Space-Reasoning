@@ -367,8 +367,12 @@ def main() -> int:
         required=True,
         help="Fresh receipt path (must not exist; never under tracked atlas/benchmarks/results/)",
     )
-    args = parser.parse_args()
-    args.output = fresh_untracked_output_path(args.output)
+    parser.parse_args()
+    parser.exit(
+        2,
+        "wsp_kv_graft_ladder: disabled because this 4B BF16 CUDA script bypasses the "
+        "atlas/gpu_guard.py lease / thermal / RAM guard. Migrate it to GpuThermalGuard before running.\n",
+    )
 
     t0 = time.perf_counter()
     import torch

@@ -179,7 +179,7 @@ class CoreReadSession:
         self._calls = 0
         self._opened: list[dict[str, Any]] = []
         self._pointers: dict[int, Any] = {}
-        self._read_units: set[int] = set()
+        self._read_units: dict[int, int] = {}  # unit_id -> index of its verified receipt in _opened
 
         self._register_orientation(orientation)
 
@@ -220,9 +220,23 @@ class CoreReadSession:
         return [dict(row, chunk_sha256s=list(row["chunk_sha256s"])) if "chunk_sha256s" in row else dict(row)
                 for row in self._opened]
 
+    def _offered_unit(self, obj: Any) -> int | None:
+        """unit_id when `obj` is exactly a pointer this session offered, else None.
+
+        An unchanged unit keeps its first-observed `data_version` after an incremental maintain,
+        while its receipt is bound to the session generation; an offered pointer therefore resolves
+        by unit identity (span custody already matched the pin). Receipt mappings stay exact."""
+        if isinstance(obj, Mapping):
+            return None
+        uid = getattr(obj, "unit_id", None)
+        return uid if type(uid) is int and uid in self._pointers and self._pointers[uid] == obj else None
+
     def receipt_index(self, pointer_or_receipt: Any) -> int | None:
         """Index of a verified receipt in the full session receipt list (None = never read)."""
         self._require_current()
+        uid = self._offered_unit(pointer_or_receipt)
+        if uid is not None:
+            return self._read_units.get(uid)
         values = receipt_key(pointer_or_receipt)
         return next((i for i, row in enumerate(self._opened) if receipt_key(row) == values), None)
 
@@ -238,6 +252,11 @@ class CoreReadSession:
         receipts = self.core_opened
         if follow_id is None or isinstance(follow_id, int):
             return bounded_receipts(receipts, follow_id)
+        uid = self._offered_unit(follow_id)
+        if uid is not None:
+            if uid not in self._read_units:
+                raise ValueError("follow_id pointer has no verified receipt in this session")
+            return bounded_receipts(receipts, self._read_units[uid])
         from .engine import follow_receipt_index  # lazy: the session stays importable without engine
 
         return bounded_receipts(receipts, follow_receipt_index(self._pin.payload, receipts, follow_id))
@@ -301,7 +320,7 @@ class CoreReadSession:
         if digest != want:
             raise ValueError("unverified pointer range")
         self._require_current()
-        self._read_units.add(unit_id)
+        self._read_units[unit_id] = len(self._opened)
 
         if derived:
             row = {k: getattr(pinned, k) for k in _DERIVED_RECEIPT_FIELDS}

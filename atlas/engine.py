@@ -915,7 +915,10 @@ class OrientationResult:
         return {
             "query": self.query,
             "orientation_text": self.orientation_text,
-            "pointers": [p.to_dict() for p in self.pointers],
+            # Receipt binding = this result's generation (CoreReadSession / MCP parity): an unchanged
+            # unit keeps its first-observed data_version, which `opened` would reject as stale.
+            "pointers": [p.to_dict() | {"epoch_id": self.epoch_id, "data_version": self.data_version}
+                         for p in self.pointers],
             "pointer_roles": list(self.pointer_roles),
             "pointer_scores": [round(float(s), 6) for s in self.pointer_scores],
             "sufficiency_score": round(float(self.sufficiency_score), 4),

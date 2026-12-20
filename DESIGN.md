@@ -74,6 +74,7 @@ At $k = 18, u = 1$, a 50% shared exact prefix already matches the idealized sour
 - **518-document PDF/DOCX library.** Total tokens fell 30.8–38.0% across two coding-agent harnesses, and most of that reduction was cached input.
 - **`ripgrep`, an unfamiliar multi-crate Rust repository.** Tokens also fell, with accuracy tied or slightly higher.
 - **Arm E (rejected).** This variant pre-baked verified excerpts into the first turn. Agents stopped early and answer completeness dropped, so plans stay pointer-only and the harness opens raw spans itself.
+- **Harness-instruction caveat (Review #34).** The historical Phase-1 harness driver gave Atlas-arm sessions extra parallel-reading and follow-up-search prompt guidance not identically matched in Blind Search, so the Phase-1 token drops above require matched-instruction confirmation in any future live test.
 - **Flat-chunk ceiling.** On `pytest`, reference documentation and the changelog made up 24.5% of the flat index and crowded out implementation code. On the small, familiar `httpx`, the Atlas gave no gain.
 
 **Phase 2 — active direction: a self-maintaining predictive world state.** The state is the $W_t = (D_t, Z_t, R_t)$ of §2:

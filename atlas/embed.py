@@ -377,7 +377,9 @@ class LocalTransformerEncoder:
             if bound is not None and not _torch_cpu_fp32_clean():
                 raise ValueError(_REDUCED_PRECISION_MSG)
             self._torch = torch
-            self._device = self._device_arg or ("cuda" if torch.cuda.is_available() else "cpu")
+            # CPU unless the caller explicitly asks for CUDA: an implicit GPU pick would bypass the
+            # workstation GPU lease / thermal / RAM guard (atlas/gpu_guard.py).
+            self._device = self._device_arg or "cpu"
             tok_kw: dict[str, Any] = {
                 "local_files_only": True,
                 "trust_remote_code": self._trust_remote_code,

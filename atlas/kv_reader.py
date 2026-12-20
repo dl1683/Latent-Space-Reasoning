@@ -755,7 +755,7 @@ class NativeKvReader:
         self,
         snapshot_path: str | Path,
         *,
-        device: str = "cuda",
+        device: str = "cpu",
         sink_prefix: str = SINK_PREFIX,
     ) -> None:
         import torch

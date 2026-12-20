@@ -115,6 +115,70 @@ class CoreReadSessionTests(unittest.TestCase):
         self.assertEqual(session.remaining_calls, 0)
         self.assertEqual(len(session.core_opened), 1)
 
+    def test_unchanged_pointer_follows_after_incremental_maintain(self):
+        old_b = next(
+            p for p in self.atlas.orient("unrelated notes", k=4, n_seeds=8, steps=0).pointers
+            if p.source_id == "src/b.txt"
+        )
+        new_b = b"revised unrelated notes " * 30
+        self.atlas.maintain(add_or_edit_sources=[("src/b.txt", new_b)], max_subspans=1, min_bytes=1,
+                            max_bytes=512, overlap_bytes=0)  # incremental: src/a.txt is untouched
+        query = "regional planning incident timeline"
+        result = self.atlas.orient(query, k=4, n_seeds=8, steps=0)
+        a = next(p for p in result.pointers if p.source_id == "src/a.txt")
+        self.assertEqual((result.data_version, a.data_version), (2, 1))
+        wire = next(p for p in result.to_dict()["pointers"] if p["unit_id"] == a.unit_id)  # CLI --json parity
+        self.assertEqual((wire["data_version"], wire["sha256"]), (2, a.sha256))
+        receipt = {k: wire[k] for k in ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")}
+        self.atlas.orient(query, opened=[receipt], follow_id=0, k=4, n_seeds=8, steps=0)  # wire receipt accepted
+        session = CoreReadSession(self.atlas, result, lambda s, v, start, end: self.raw[start:end])
+        self.assertIsNone(session.receipt_index(a))
+        with self.assertRaisesRegex(ValueError, "follow_id"):
+            session.orient(query, follow_id=a, k=4, n_seeds=8, steps=0)  # pointer offered but never read
+        self.assertIsNotNone(session.read(a))
+        self.assertEqual(session.receipt_index(a), 0)
+        self.assertEqual(session.core_opened[0]["data_version"], 2)
+        followed = session.orient(query, follow_id=a, k=4, n_seeds=8, steps=0)
+        self.assertEqual(followed.data_version, 2)
+        self.assertEqual(session.orient_after_read(query, follow_id=a, k=4, n_seeds=8, steps=0).data_version, 2)
+        stale = dict(session.core_opened[0], data_version=1)  # a v1 receipt dict stays unmatched / rejected
+        self.assertIsNone(session.receipt_index(stale))
+        with self.assertRaises(ValueError):
+            session.orient(query, follow_id=stale, k=4, n_seeds=8, steps=0)
+        self.assertIsNone(session.receipt_index(old_b))  # the edited source's old pointer never matches
+        with self.assertRaises(ValueError):
+            session.read(old_b)
+
+        # Edit preserving original span bytes at [a.byte_start:a.byte_end] must retire old unit a.
+        edited_a = self.raw + b" appended revision note."
+        self.atlas.maintain(add_or_edit_sources=[("src/a.txt", edited_a)], max_subspans=1, min_bytes=1,
+                            max_bytes=512, overlap_bytes=0)
+        res_v3 = self.atlas.orient(query, k=4, n_seeds=8, steps=0)
+        sess_v3 = CoreReadSession(self.atlas, res_v3, lambda s, v, start, end: edited_a[start:end])
+        with self.assertRaises(ValueError):
+            sess_v3.read(a)
+        a_v3 = next(p for p in res_v3.pointers if p.source_id == "src/a.txt")
+        self.assertIsNotNone(sess_v3.read(a_v3))
+        receipt_v3 = sess_v3.core_opened[0]
+
+        # Epoch rotation must reject prior-epoch receipt and prior-epoch pointer.
+        self.atlas.maintain(rotate_epoch=True, max_subspans=1, min_bytes=1, max_bytes=512, overlap_bytes=0)
+        res_e2 = self.atlas.orient(query, k=4, n_seeds=8, steps=0)
+        self.assertNotEqual(res_e2.epoch_id, res_v3.epoch_id)
+        sess_e2 = CoreReadSession(self.atlas, res_e2, lambda s, v, start, end: edited_a[start:end])
+        with self.assertRaises(ValueError):
+            sess_e2.read(a_v3)
+        with self.assertRaises(ValueError):
+            self.atlas.orient(query, opened=[receipt_v3], follow_id=0, k=4, n_seeds=8, steps=0)
+
+        # Withdrawal must reject prior pointer to withdrawn source.
+        a_e2 = next(p for p in res_e2.pointers if p.source_id == "src/a.txt")
+        self.atlas.maintain(withdraw_sources=["src/a.txt"], max_subspans=1, min_bytes=1, max_bytes=512, overlap_bytes=0)
+        res_w = self.atlas.orient(query, k=4, n_seeds=8, steps=0)
+        sess_w = CoreReadSession(self.atlas, res_w, lambda s, v, start, end: edited_a[start:end])
+        with self.assertRaises(ValueError):
+            sess_w.read(a_e2)
+
 
 if __name__ == "__main__":
     unittest.main()

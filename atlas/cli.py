@@ -675,7 +675,7 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
         if args.json:
             d = h1.to_dict()
             d["orientation_text"] = text
-            d["pointers"] = [p.to_dict() for p in ptrs]
+            d["pointers"] = [p.to_dict() | {"epoch_id": d["epoch_id"], "data_version": d["data_version"]} for p in ptrs]
             d["pointer_roles"] = list(roles)
             d["pointer_scores"] = [round(float(s), 6) for s in scores]
             d["salient"] = {"r_slots": bank.r_slots, "g_fenced": bool(sal["g_fenced"]), "hop2_added": int(added),
