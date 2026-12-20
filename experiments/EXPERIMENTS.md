@@ -11,6 +11,19 @@ corpora are reported as anonymized aggregates only.
 
 ---
 
+## 2026-12-20 - Guarded expired-generation collection after synthetic churn (storage/custody)
+
+**Question.** After deterministic 30-batch append-only churn, does collection reclaim superseded generation files only after the 120-second reader grace while preserving active byte-span custody?
+
+**Setup.** A synthetic 1,536-source corpus used `HashingEncoder` (256 dimensions), 30 maintained batches, 708 replacements, 30 same-ID edits, and 30 byte-identical renames. One CPU worker and one BLAS thread were used; the runner waited 121.69 real seconds before the grace collection. No private G4 corpus, QA panel, model, or GPU was used. The full harness and receipt are pinned in [the receipt](../atlas/benchmarks/results/heavy_churn_compaction_2026-12-20.json).
+
+**Result.** The immediate collection retained its predecessor and removed no generation. After grace, collection removed all 30 expired generation directories (960 files, 480,853,729 bytes), with zero failed deletes or source-identity mismatches. The active pointer multiset, all raw pointer spans, current generation, source integrity, and manifest bytes remained unchanged; a repeat collection was idempotent. Total index bytes fell from 500,921,894 before collection to 20,068,165 afterward. The current generation still held 2,304 retired rows: its 19,454,032 array bytes were unchanged by collection, versus 13,143,526 array bytes in a fresh rebuild.
+
+The 30 maintain-and-save calls took 14.16 s; grace collection took 0.45 s. A fresh final build plus save took 3.03 s, so the synthetic maintain-plus-collection path was 4.82x slower. This result is not directly comparable to the historical G4 0.57x timing because the encoder, source loading, corpus, and harness differ.
+
+**What we learned.** Post-grace generation collection reclaims superseded disk copies without changing active pointer custody. It does not compact retired rows out of the current generation or reduce work already spent on foreground updates. This is a bounded storage result, not a speedup or retrieval-quality result; the G4 lifecycle-time hurdle remains open.
+
+
 ## 2026-12-16 — Phase 2A.0 15-arm scoring and 1024 B `--fast-cpu` ablation on 12 paired coding tasks
 
 **Question.** Can a scoring change locate edits from behavior alone? Can shorter chunks reduce truncation without losing verified evidence?
