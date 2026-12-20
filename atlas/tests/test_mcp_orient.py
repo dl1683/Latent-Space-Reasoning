@@ -94,11 +94,319 @@ def mock_tier1_backend_factory(*, atlas: Atlas, index: Path, encoder: HashingEnc
     return _MockTier1Backend(atlas, _MockNativeReader())
 
 
+class _FlushFails:  # the whole receipt row reaches the file, then flush() reports failure
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def __enter__(self) -> "_FlushFails":
+        self.stream = open(self.path, "ab")
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self.stream.close()
+        return False
+
+    def write(self, data: bytes) -> int:
+        return self.stream.write(data)
+
+    def flush(self) -> None:
+        self.stream.flush()
+        raise OSError("flush failed")
+
+
 class McpOrientTests(unittest.TestCase):
     def _atlas(self) -> Atlas:
         atlas = Atlas(encoder=HashingEncoder(dim=64))
         atlas.maintain(add_or_edit_sources=sorted(FILES.items()), withdraw_sources=[], rotate_epoch=True)
         return atlas
+
+    def test_stale_attempt_raw_read_cannot_be_hidden_by_clean_retry(self) -> None:
+        atlas, pin = self._atlas(), "a" * 64
+
+        class _StaleRawThenClean(_MockTier1Backend):
+            def orient(self, query: str, **kw: Any):
+                self.raw_source_reads = 1 if self.calls == 0 else 0  # attempt 1 reads raw, attempt 2 clean
+                res, rec = super().orient(query, **kw)
+                return replace(res, loaded_manifest_sha256=pin), rec
+
+        backend = _StaleRawThenClean(atlas, _MockNativeReader())
+        with tempfile.TemporaryDirectory() as tmp:
+            server = OrientServer(atlas, backend=backend, receipt_path=Path(tmp) / "r.jsonl", run_id="raw-retry")
+            server._index_dir, server._adopted_disk_token = Path(tmp), f"sha256:{pin}"
+            with mock.patch.object(server, "_sync_disk_generation", return_value=True), \
+                    mock.patch.object(server, "_disk_token_now", side_effect=["changed", f"sha256:{pin}"]):
+                resp = server.call_orient({"query": "refund within thirty days", "k": 2})
+            row = json.loads((Path(tmp) / "r.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(backend.calls, 1)  # never retried past a raw read
+        self.assertEqual(resp["structuredContent"]["pointers"], [])  # nothing served
+        self.assertEqual((row["event"], row["abort_reason"]), ("stale_aborted", "generation_changed"))
+        self.assertEqual((row["memory_status"], row["raw_source_reads"]), ("raw_source_read_violation", 1))
+        self.assertFalse(row["native_memory_success"])
+        self.assertEqual(server._run_totals["raw_source_reads"], 1)
+
+    def test_failed_stale_abort_append_still_counts_raw_reads_exactly_once(self) -> None:
+        atlas = self._atlas()
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            server = OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),
+                                  receipt_path=receipts, run_id="raw-append-fail")
+            with mock.patch.object(server, "_open_receipt_append", side_effect=OSError("disk full")):
+                server._write_stale_abort_receipt(backend_invocations=1, abort_reason="generation_changed",
+                                                  adopted_before_abort=True, backend_wall_ms=1.0, raw_source_reads=2)
+            self.assertFalse(receipts.exists() and receipts.read_bytes())  # nothing committed (rolled back)
+            self.assertEqual((server._call_index, server._run_totals["raw_source_reads"]), (0, 2))
+            server.call_orient({"query": "refund within thirty days", "k": 2})
+            (row,) = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+            restarted = OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),
+                                     receipt_path=receipts, run_id="raw-append-fail")
+        self.assertEqual(row["call_index"], 1)  # committed indices stay gap-free
+        self.assertEqual(row["run_totals"]["raw_source_reads"], 2)  # the lost violation is visible, never doubled
+        self.assertEqual(server._run_totals["raw_source_reads"], 2)
+        # Replay folds the committed row's cumulative run_totals, so the lost row's counts survive restart.
+        self.assertEqual(restarted._call_index, 1)
+        self.assertEqual({k: restarted._run_totals[k] for k in ("calls", "partial_calls", "raw_source_reads")},
+                         {"calls": 2, "partial_calls": 1, "raw_source_reads": 2})
+        self.assertEqual(restarted._run_totals, server._run_totals)
+
+    def test_failed_call_receipt_append_still_counts_raw_reads_across_restart(self) -> None:
+        atlas = self._atlas()
+        q = {"query": "refund within thirty days", "k": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            backend = _MockTier1Backend(atlas, _MockNativeReader())
+            server = OrientServer(atlas, backend=backend, receipt_path=receipts, run_id="call-append-fail")
+            backend.raw_source_reads = 3
+            with mock.patch.object(server, "_open_receipt_append", side_effect=OSError("disk full")), \
+                    self.assertRaisesRegex(OSError, "disk full"):
+                server.call_orient(q)  # the receipt fails closed, but the raw reads are not discarded
+            self.assertEqual((server._call_index, server._run_totals["calls"],
+                              server._run_totals["raw_source_reads"]), (0, 1, 3))
+            # A txn that fails before its body (receipt lock busy) still counts the call exactly once.
+            with mock.patch.object(server, "_receipt_file_lock", side_effect=TimeoutError("busy")):
+                server._write_stale_abort_receipt(backend_invocations=1, abort_reason="generation_changed",
+                                                  adopted_before_abort=True, backend_wall_ms=1.0)
+            self.assertEqual((server._call_index, server._run_totals["calls"]), (0, 2))
+            backend.raw_source_reads = 0
+            server.call_orient(q)
+            (row,) = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+            restarted = OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),
+                                     receipt_path=receipts, run_id="call-append-fail")
+        self.assertEqual((row["call_index"], row["raw_source_reads"]), (1, 0))
+        self.assertEqual((row["run_totals"]["calls"], row["run_totals"]["raw_source_reads"]), (3, 3))
+        self.assertEqual((server._run_totals["calls"], server._run_totals["raw_source_reads"]), (3, 3))
+        self.assertEqual(restarted._call_index, 1)
+        self.assertEqual(restarted._run_totals, server._run_totals)
+
+    def test_lock_exit_failure_after_commit_is_not_carried_over(self) -> None:
+        atlas = self._atlas()
+        q = {"query": "refund within thirty days", "k": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            backend = _MockTier1Backend(atlas, _MockNativeReader())
+            backend.raw_source_reads = 2
+            make = lambda: OrientServer(atlas, backend=backend, receipt_path=receipts, run_id="lock-exit")  # noqa: E731
+            server = make()
+            real_lock = server._receipt_file_lock
+
+            @contextlib.contextmanager
+            def lock_exit_fails(*args: Any, **kwargs: Any):
+                with real_lock(*args, **kwargs):
+                    yield
+                raise OSError("lock cleanup failed")
+
+            with mock.patch.object(server, "_receipt_file_lock", side_effect=lock_exit_fails), \
+                    self.assertRaisesRegex(OSError, "lock cleanup failed"):
+                server.call_orient(q)
+            self.assertEqual(set(server._unpersisted_totals.values()), {0})
+            server.call_orient(q)
+            rows = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+            restarted = make()
+        self.assertNotIn("carryover_totals", rows[1])
+        self.assertEqual([row["run_totals"]["calls"] for row in rows], [1, 2])
+        self.assertEqual([row["run_totals"]["raw_source_reads"] for row in rows], [2, 4])
+        self.assertEqual((restarted._run_totals["calls"], restarted._run_totals["raw_source_reads"]), (2, 4))
+        self.assertEqual(restarted._run_totals, server._run_totals)
+
+    def test_unverified_complete_row_is_adopted_never_double_counted(self) -> None:
+        atlas = self._atlas()
+        q = {"query": "refund within thirty days", "k": 2}
+        for other_writer in (False, True):
+            with self.subTest(other_writer=other_writer), tempfile.TemporaryDirectory() as tmp:
+                receipts = Path(tmp) / "r.jsonl"
+                make = lambda: OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),  # noqa: E731
+                                            receipt_path=receipts, run_id="adopt")
+                server = make()
+                real_size, seen = server._receipt_size, {"n": 0}
+
+                def size() -> int:  # the pre-append size read works; the post-failure verify stat fails
+                    seen["n"] += 1
+                    if seen["n"] == 1:
+                        return real_size()
+                    raise OSError("stat failed")
+
+                with mock.patch.object(server, "_open_receipt_append", side_effect=lambda: _FlushFails(receipts)), \
+                        mock.patch.object(server, "_truncate_receipt", side_effect=OSError("locked")), \
+                        mock.patch.object(server, "_receipt_size", side_effect=size):
+                    server._write_stale_abort_receipt(backend_invocations=1, abort_reason="generation_changed",
+                                                      adopted_before_abort=True, backend_wall_ms=1.0,
+                                                      raw_source_reads=2)
+                self.assertEqual(server._receipt_tainted_offset, 0)  # the exact row is on disk, unverified
+                self.assertEqual((server._call_index, server._run_totals["raw_source_reads"]), (0, 2))
+                if other_writer:  # another writer adopts the committed row and appends after it
+                    make().call_orient(q)
+                server.call_orient(q)
+                rows = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+                restarted = make()
+                n = 3 if other_writer else 2
+                self.assertEqual([r["call_index"] for r in rows], list(range(1, n + 1)))
+                self.assertIsNone(server._receipt_tainted_offset)
+                self.assertIsNone(server._tainted_counted_row)
+                self.assertEqual((server._call_index, server._run_totals["calls"],
+                                  server._run_totals["raw_source_reads"]), (n, n, 2))  # 2, never 4
+                self.assertEqual(rows[-1]["run_totals"]["raw_source_reads"], 2)
+                self.assertEqual((restarted._call_index, restarted._run_totals), (n, server._run_totals))
+
+    def test_torn_row_is_never_adopted_over_another_writers_identical_row(self) -> None:
+        class _Torn:  # 20 bytes of the row reach the file, then the write fails
+            def __init__(self, path: Path) -> None:
+                self.path = path
+
+            def __enter__(self) -> "_Torn":
+                self.stream = open(self.path, "ab")
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                self.stream.close()
+                return False
+
+            def write(self, data: bytes) -> int:
+                self.stream.write(bytes(data[:20]))
+                self.stream.flush()
+                raise OSError("disk full")
+
+        atlas = self._atlas()
+        abort = dict(backend_invocations=1, abort_reason="generation_changed", adopted_before_abort=True,
+                     backend_wall_ms=1.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            make = lambda: OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),  # noqa: E731
+                                        receipt_path=receipts, run_id="torn")
+            a, b = make(), make()
+            with mock.patch.object(a, "_open_receipt_append", side_effect=lambda: _Torn(receipts)), \
+                    mock.patch.object(a, "_truncate_receipt", side_effect=OSError("locked")):
+                a._write_stale_abort_receipt(**abort)
+            self.assertEqual(a._receipt_tainted_offset, 0)
+            self.assertIsNone(a._tainted_counted_row)  # a torn row is never a candidate for adoption
+            b._write_stale_abort_receipt(**abort)  # truncates A's torn tail; commits identical bytes
+            a.call_orient({"query": "refund within thirty days", "k": 2})
+            rows = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["call_index"] for r in rows], [1, 2])
+        self.assertEqual((a._call_index, a._run_totals["calls"]), (2, 3))  # A's lost abort + B's abort + call
+
+    def test_independent_writers_failed_calls_are_added_on_replay(self) -> None:
+        atlas = self._atlas()
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            make = lambda: OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),  # noqa: E731
+                                        receipt_path=receipts, run_id="carry")
+            a, b = make(), make()
+            for writer in (a, b):  # each writer loses its own stale abort (2 raw reads) independently
+                with mock.patch.object(writer, "_open_receipt_append", side_effect=OSError("disk full")):
+                    writer._write_stale_abort_receipt(backend_invocations=1, abort_reason="generation_changed",
+                                                      adopted_before_abort=True, backend_wall_ms=1.0,
+                                                      raw_source_reads=2)
+            a.call_orient({"query": "refund within thirty days", "k": 2})
+            b.call_orient({"query": "refund within thirty days", "k": 2})
+            rows = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+            restarted = make()
+        lost = {"calls": 1, "partial_calls": 1, "raw_source_reads": 2}
+        self.assertEqual([r.get("carryover_totals") for r in rows], [lost, lost])
+        self.assertEqual([r["run_totals"]["calls"] for r in rows], [2, 4])  # max alone would replay 3
+        for server in (b, restarted):
+            self.assertEqual((server._run_totals["calls"], server._run_totals["raw_source_reads"]), (4, 4))
+        self.assertEqual(restarted._run_totals, b._run_totals)
+        self.assertEqual(set(a._unpersisted_totals.values()) | set(b._unpersisted_totals.values()), {0})
+
+    def test_adopted_unverified_row_settles_its_baked_carryover_once(self) -> None:
+        atlas = self._atlas()
+        q = {"query": "refund within thirty days", "k": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            make = lambda: OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),  # noqa: E731
+                                        receipt_path=receipts, run_id="carry-adopt")
+            server = make()
+            with mock.patch.object(server, "_open_receipt_append", side_effect=OSError("disk full")):
+                server._write_stale_abort_receipt(backend_invocations=1, abort_reason="generation_changed",
+                                                  adopted_before_abort=True, backend_wall_ms=1.0, raw_source_reads=2)
+            real_size = server._receipt_size
+
+            def size() -> int:  # stat works until the row reaches the file, then the verify stat fails
+                if real_size() > 0:
+                    raise OSError("stat failed")
+                return 0
+
+            with mock.patch.object(server, "_open_receipt_append", side_effect=lambda: _FlushFails(receipts)), \
+                    mock.patch.object(server, "_truncate_receipt", side_effect=OSError("locked")), \
+                    mock.patch.object(server, "_receipt_size", side_effect=size), \
+                    self.assertRaisesRegex(OSError, "flush failed"):
+                server.call_orient(q)  # the carryover row is fully on disk, unverified
+            self.assertIsNotNone(server._tainted_counted_row)
+            server.call_orient(q)  # repair adopts the row and settles its deltas + baked carryover
+            rows = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+            restarted = make()
+        self.assertEqual(rows[0]["carryover_totals"], {"calls": 1, "partial_calls": 1, "raw_source_reads": 2})
+        self.assertNotIn("carryover_totals", rows[1])
+        self.assertEqual(set(server._unpersisted_totals.values()), {0})
+        self.assertEqual((server._call_index, server._run_totals["calls"], server._run_totals["raw_source_reads"]),
+                         (2, 3, 2))
+        self.assertEqual((restarted._call_index, restarted._run_totals), (2, server._run_totals))
+
+    def test_rolled_back_row_with_failed_stat_never_adopts_another_writers_identical_row(self) -> None:
+        atlas = self._atlas()
+        abort = dict(backend_invocations=1, abort_reason="generation_changed", adopted_before_abort=True,
+                     backend_wall_ms=1.0, raw_source_reads=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            make = lambda: OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),  # noqa: E731
+                                        receipt_path=receipts, run_id="rollback-stat")
+            a, b = make(), make()
+            real_size, seen = a._receipt_size, {"n": 0}
+
+            def size() -> int:  # pre-append size works; the post-rollback verify stat fails
+                seen["n"] += 1
+                if seen["n"] == 1:
+                    return real_size()
+                raise OSError("stat failed")
+
+            with mock.patch.object(a, "_open_receipt_append", side_effect=lambda: _FlushFails(receipts)), \
+                    mock.patch.object(a, "_receipt_size", side_effect=size):
+                a._write_stale_abort_receipt(**abort)  # full row written, rolled back, rollback unverified
+            self.assertEqual(a._receipt_tainted_offset, 0)
+            self.assertIsNone(a._tainted_counted_row)  # truncated: never a candidate for adoption
+            b._write_stale_abort_receipt(**abort)  # commits byte-identical bytes at offset 0
+            a.call_orient({"query": "refund within thirty days", "k": 2})
+            restarted = make()
+        # A's lost abort + B's abort + A's call: 3 calls / 4 raw reads (adoption would give 2 / 2).
+        self.assertEqual((a._call_index, a._run_totals["calls"], a._run_totals["raw_source_reads"]), (2, 3, 4))
+        self.assertEqual(restarted._run_totals, a._run_totals)
+
+    def test_replay_rejects_null_run_totals_and_invalid_carryover(self) -> None:
+        atlas = self._atlas()
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "r.jsonl"
+            make = lambda: OrientServer(atlas, backend=_MockTier1Backend(atlas, _MockNativeReader()),  # noqa: E731
+                                        receipt_path=receipts, run_id="strict")
+            make().call_orient({"query": "refund within thirty days", "k": 2})
+            row = json.loads(receipts.read_text(encoding="utf-8"))
+            for patch, msg in (({"run_totals": None}, "invalid run_totals"),
+                               ({"carryover_totals": None}, "invalid carryover_totals"),
+                               ({"carryover_totals": {"admitted_item_ids": 1}}, "invalid carryover_totals"),
+                               ({"carryover_totals": {"calls": -1}}, r"invalid carryover_totals\.calls"),
+                               ({"carryover_totals": {"calls": True}}, r"invalid carryover_totals\.calls")):
+                with self.subTest(patch=patch):
+                    receipts.write_text(json.dumps({**row, **patch}) + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, msg):
+                        make()
 
     def test_snapshot_digest_changes_after_median_ridge_whitening(self) -> None:
         atlas = self._atlas()

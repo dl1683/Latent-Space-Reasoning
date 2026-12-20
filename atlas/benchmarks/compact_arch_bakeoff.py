@@ -11,6 +11,7 @@ Granite Mamba-2 and naive RWKV fallbacks are explicitly excluded.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import os
@@ -31,7 +32,7 @@ from atlas.benchmarks.wsp_kv_graft_ladder import (
     MULTI_UNIT_COMPOSITION,
     SINGLE_UNIT_SWAPS,
 )
-from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+from atlas.gpu_guard import GpuThermalGuard, cuda_admission
 from atlas.kv_reader import NativeKvReader, PackedUnitKV
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -62,22 +63,21 @@ def run_compact_model(
     if not snap.exists():
         raise FileNotFoundError(f"Local snapshot missing: {snap}")
 
-    cuda_ordinal = 0
-    smi_index = resolve_nvidia_smi_index(cuda_ordinal)
-    device_str = f"cuda:{cuda_ordinal}"
-    guard = GpuThermalGuard(
-        gpu_index=smi_index,
-        max_temp_c=min(float(max_temp_c), 76.0),
-        soft_temp_c=70.0,
-        resume_temp_c=65.0,
-        max_burst_seconds=max_burst_s,
-        require_ac=True,
-    )
-
+    device_str = "cuda:0"
     t0 = time.perf_counter()
     reader: NativeKvReader | None = None
     unit_bank: dict[str, PackedUnitKV] = {}
     failed_exc: BaseException | None = None
+    with contextlib.ExitStack() as stack:  # exclusive GPU lease, held through teardown (released last)
+        guard = GpuThermalGuard(
+            gpu_index=stack.enter_context(cuda_admission(device_str)),
+            max_temp_c=min(float(max_temp_c), 76.0),
+            soft_temp_c=70.0,
+            resume_temp_c=65.0,
+            max_burst_seconds=max_burst_s,
+            require_ac=True,
+        )
+        admission = stack.pop_all()
 
     try:
         guard.admit()
@@ -305,7 +305,10 @@ def run_compact_model(
             except Exception:
                 pass
         finally:
-            guard.stop()
+            try:
+                guard.stop()
+            finally:
+                admission.close()
 
 
 def main() -> int:

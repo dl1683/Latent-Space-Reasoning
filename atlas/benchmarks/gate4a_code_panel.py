@@ -21,6 +21,7 @@ Follows the exact Gate 4a scientific & custody contract (DESIGN.md & Issue #6 #7
 from __future__ import annotations
 
 import argparse
+import contextlib
 from collections import Counter, defaultdict
 import hashlib
 import json
@@ -47,7 +48,7 @@ from atlas.embed import (
     discover_default_nomic_snapshot,
 )
 from atlas.engine import Atlas
-from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+from atlas.gpu_guard import GpuThermalGuard, cuda_admission
 from atlas.snapshot import AtlasSnapshot
 
 
@@ -210,6 +211,7 @@ def run_code_panel(
     guard: GpuThermalGuard | None = None
     raw_enc: Encoder | None = None
     enc: _CachedQueryEncoder | None = None
+    admission = contextlib.ExitStack()  # exclusive GPU lease on CUDA, released only after encoder teardown
     try:
         if encoder_kind == "hash":
             raw_enc = HashingEncoder(dim=dim, seed=20261202)
@@ -221,8 +223,8 @@ def run_code_panel(
             )
             if snap_path is None:
                 raise RuntimeError(f"Local {encoder_kind} snapshot not found.")
-            if device.startswith("cuda"):
-                smi_idx = resolve_nvidia_smi_index(0)
+            smi_idx = admission.enter_context(cuda_admission(device))  # requested ordinal, not 0
+            if smi_idx is not None:
                 guard = GpuThermalGuard(
                     gpu_index=smi_idx,
                     max_temp_c=74.0,
@@ -531,12 +533,17 @@ def run_code_panel(
             out["hardware_telemetry"] = guard.summary()
         return out
     finally:
-        if guard is not None:
-            guard.stop()
-        if enc is not None:
-            enc.close()
-        elif raw_enc is not None and hasattr(raw_enc, "close"):
-            raw_enc.close()
+        try:
+            try:
+                if guard is not None:
+                    guard.stop()
+            finally:  # encoder teardown even if guard.stop() raises, always before the lease is released
+                if enc is not None:
+                    enc.close()
+                elif raw_enc is not None and hasattr(raw_enc, "close"):
+                    raw_enc.close()
+        finally:
+            admission.close()
 
 
 def main() -> int:

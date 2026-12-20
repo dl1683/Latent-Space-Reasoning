@@ -544,7 +544,7 @@ class Session:
             labels.append(label)
             facts = "".join(" " + f for f in _pointer_facts(result, i - 1, safe_terms))
             digest = p.derived_span_sha256 if getattr(p, "kind", "raw") == "derived" else p.sha256
-            print(f"{label} sha256={digest} epoch={p.epoch_id} version={p.data_version}{facts}")
+            print(f"{label} sha256={digest} epoch={result.epoch_id} version={result.data_version}{facts}")
         if chat:
             if not labels:
                 raise ValueError("no evidence to open")

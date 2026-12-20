@@ -6,7 +6,8 @@
 - Requires AC online and temp < max_temp_c at admission and every checkpoint; host-RAM cutoff and pacing
   hysteresis are always on: ctor args or ATLAS_GPU_*_RAM_GIB env vars, else the workstation defaults
   (56 GiB abort / 52 GiB pace / 50 GiB resume). Tracks power, peaks, and estimated joules.
-- Owns the cross-process exclusive GPU job lock (`GPU_LOCK`, `_exclusive_gpu_lock`), coordinated by default
+- Owns the cross-process exclusive GPU job lock (`GPU_LOCK`, `_exclusive_gpu_lock`; launchers enter it via
+  `cuda_admission(device)`, which also resolves the requested ordinal), coordinated by default
   with the shared lease directory (ATLAS_GPU_BRIDGE_LEASES_DIR + ATLAS_GPU_LEASE_NAME; missing config fails
   closed); bridge mode also refuses to start while any foreign process holds a GPU compute context.
 """
@@ -781,3 +782,40 @@ def _exclusive_gpu_lock(path: Path, *, require_bridge: bool = True) -> Iterator[
             err = _bridge_release(leases, name, token)
             if err is not None:
                 raise RuntimeError(err)
+
+
+def _parse_cuda_device(device: Any) -> tuple[bool, int | None]:
+    """Pure parse (no torch): (is_cuda, explicit ordinal or None for bare "cuda"); malformed CUDA fails closed."""
+    s = str(device).strip().lower()
+    m = re.fullmatch(r"cuda(?::(\d+))?", s)
+    if m is None:
+        if s.startswith("cuda"):
+            raise ValueError(f"Malformed CUDA device {device!r} (fail-closed).")
+        return False, None
+    return True, None if m.group(1) is None else int(m.group(1))
+
+
+def _current_cuda_ordinal() -> int:
+    """PyTorch's current CUDA device for a bare "cuda"; 0 when torch is absent or CUDA is unavailable.
+    May initialize CUDA, so `cuda_admission` calls it only once the exclusive lock is held."""
+    try:
+        import torch
+    except ImportError:
+        return 0
+    if not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.current_device())
+
+
+@contextlib.contextmanager
+def cuda_admission(device: Any, *, lock_path: Path | None = None) -> Iterator[int | None]:
+    """Canonical CUDA admission: hold `_exclusive_gpu_lock(GPU_LOCK)` for the whole body and yield the
+    nvidia-smi index of the REQUESTED device ("cuda:N" -> N; bare "cuda" -> torch's current device), resolved
+    only once the lock is held, so no CUDA context exists before admission. CPU devices yield None without
+    touching the lock, torch or nvidia-smi."""
+    is_cuda, ordinal = _parse_cuda_device(device)
+    if not is_cuda:
+        yield None
+        return
+    with _exclusive_gpu_lock(GPU_LOCK if lock_path is None else lock_path):
+        yield resolve_nvidia_smi_index(_current_cuda_ordinal() if ordinal is None else ordinal)

@@ -79,7 +79,7 @@ from atlas.benchmarks.wsp_retrieval_head_pilot import (
     mcnemar,
     procedural_cases,
 )
-from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+from atlas.gpu_guard import GpuThermalGuard, cuda_admission
 from atlas.kv_reader import BankRevokedError, KvBankStore, NativeKvReader
 from atlas.native_generate import generate_from_bank
 
@@ -241,10 +241,6 @@ def run_pilot(
     withdraw_arms = [a for a in selected if a in ("raw_text", "full_int8", ck_bl, ck_gl)]
     latent = [a for a in selected if a in ("full_int8", ck_bl, ck_gl)]
 
-    guard = GpuThermalGuard(
-        gpu_index=resolve_nvidia_smi_index(0), max_temp_c=min(float(max_temp_c), 74.0), soft_temp_c=70.0,
-        resume_temp_c=65.0, max_burst_seconds=max_burst_s, require_ac=True,
-    )
     tmp_ctx = tempfile.TemporaryDirectory(prefix="wsp_ckpt_joint_")
     roots = {"full": Path(tmp_ctx.name) / "full", "ckpt": Path(tmp_ctx.name) / "ckpt"}
     bursts: list[dict[str, Any]] = []
@@ -260,6 +256,16 @@ def run_pilot(
         return generate_from_bank(reader, bank, prompt, max_new_tokens=MAX_NEW_TOKENS, stop_at_newline=True,
                                   checkpoint_fn=pace)["text"]
 
+    with contextlib.ExitStack() as stack:  # exclusive GPU lease, held through teardown (released last)
+        guard = GpuThermalGuard(
+            gpu_index=stack.enter_context(cuda_admission(device)), max_temp_c=min(float(max_temp_c), 74.0),
+            soft_temp_c=70.0, resume_temp_c=65.0, max_burst_seconds=max_burst_s, require_ac=True,
+        )
+        admission = stack.pop_all()
+
+    # CUDA-holding locals of THIS (executing) frame: traceback.clear_frames cannot clear it, so `finally`
+    # drops them explicitly before the GPU lease is released.
+    u = bank = None
     try:
         raw_texts: dict[str, str] | None = _texts(cases)
         raw_texts.update({f"d{j}": d for j, d in enumerate(DISTRACTORS)})
@@ -522,27 +528,31 @@ def run_pilot(
         raise
     finally:
         try:
-            if failed is not None:
-                cur: BaseException | None = failed
-                seen: set[int] = set()
-                while cur is not None and id(cur) not in seen:
-                    seen.add(id(cur))
-                    if cur.__traceback__ is not None:
-                        traceback.clear_frames(cur.__traceback__)
-                    cur = cur.__cause__ or cur.__context__
-            if reader is not None:
-                reader.close()
+            try:
+                u = bank = None
+                if failed is not None:
+                    cur: BaseException | None = failed
+                    seen: set[int] = set()
+                    while cur is not None and id(cur) not in seen:
+                        seen.add(id(cur))
+                        if cur.__traceback__ is not None:
+                            traceback.clear_frames(cur.__traceback__)
+                        cur = cur.__cause__ or cur.__context__
+                if reader is not None:
+                    reader.close()
+            finally:
                 reader = None
-            gc.collect()
-            with contextlib.suppress(Exception):
-                import torch
+                gc.collect()
+                with contextlib.suppress(Exception):
+                    import torch
 
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
         finally:
             try:
                 guard.stop()
             finally:
+                admission.close()
                 with contextlib.suppress(OSError):
                     tmp_ctx.cleanup()
 

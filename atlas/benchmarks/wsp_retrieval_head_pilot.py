@@ -50,7 +50,7 @@ from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_te
 from atlas.benchmarks.compact_arch_bakeoff import MODEL_SNAPSHOTS
 from atlas.benchmarks.native_kv_audit import audit_arm, audit_withdrawn, normalize
 from atlas.benchmarks.native_kv_corpus_pilot import CASES, DISTRACTORS, _burst, _variant_y
-from atlas.gpu_guard import GpuThermalGuard, resolve_nvidia_smi_index
+from atlas.gpu_guard import GpuThermalGuard, cuda_admission
 from atlas.kv_reader import (
     BankRevokedError,
     KvBankStore,
@@ -344,10 +344,6 @@ def run_pilot(
     assert_disjoint(cal, list(cases) + [DISTRACTORS])
     n_cases = len(cases)
     answers = [(c[4], c[5]) for c in cases]
-    guard = GpuThermalGuard(
-        gpu_index=resolve_nvidia_smi_index(0), max_temp_c=74.0, soft_temp_c=70.0, resume_temp_c=65.0,
-        max_burst_seconds=max_burst_s, require_ac=True,
-    )
     tmp_ctx = tempfile.TemporaryDirectory(prefix="kv_headmask_pilot_") if bank_dir is None else None
     root = Path(tmp_ctx.name) if tmp_ctx is not None else Path(bank_dir)
     bursts: list[dict[str, Any]] = []
@@ -363,6 +359,16 @@ def run_pilot(
         return generate_from_bank(reader, bank, prompt, max_new_tokens=MAX_NEW_TOKENS,
                                   stop_at_newline=True, checkpoint_fn=pace, **kw)
 
+    with contextlib.ExitStack() as stack:  # exclusive GPU lease, held through teardown (released last)
+        guard = GpuThermalGuard(
+            gpu_index=stack.enter_context(cuda_admission(device)), max_temp_c=74.0, soft_temp_c=70.0,
+            resume_temp_c=65.0, max_burst_seconds=max_burst_s, require_ac=True,
+        )
+        admission = stack.pop_all()
+
+    # CUDA-holding locals of THIS (executing) frame: traceback.clear_frames cannot clear it, so `finally`
+    # drops them explicitly before the GPU lease is released.
+    probe = u = bank = corpus = r = None
     try:
         raw_texts: dict[str, str] | None = _texts(cases)
         raw_texts.update({f"d{j}": d for j, d in enumerate(DISTRACTORS)})
@@ -585,28 +591,34 @@ def run_pilot(
         raise
     finally:
         try:
-            if failed is not None:
-                cur: BaseException | None = failed
-                seen: set[int] = set()
-                while cur is not None and id(cur) not in seen:
-                    seen.add(id(cur))
-                    if cur.__traceback__ is not None:
-                        traceback.clear_frames(cur.__traceback__)
-                    cur = cur.__cause__ or cur.__context__
-            if reader is not None:
-                reader.close()
+            try:
+                probe = u = bank = corpus = r = None
+                if failed is not None:
+                    cur: BaseException | None = failed
+                    seen: set[int] = set()
+                    while cur is not None and id(cur) not in seen:
+                        seen.add(id(cur))
+                        if cur.__traceback__ is not None:
+                            traceback.clear_frames(cur.__traceback__)
+                        cur = cur.__cause__ or cur.__context__
+                if reader is not None:
+                    reader.close()
+            finally:
                 reader = None
-            gc.collect()
-            with contextlib.suppress(Exception):
-                import torch
+                gc.collect()
+                with contextlib.suppress(Exception):
+                    import torch
 
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
         finally:
-            guard.stop()
-            if tmp_ctx is not None:
-                with contextlib.suppress(OSError):
-                    tmp_ctx.cleanup()
+            try:
+                guard.stop()
+            finally:
+                admission.close()
+                if tmp_ctx is not None:
+                    with contextlib.suppress(OSError):
+                        tmp_ctx.cleanup()
 
 
 def main() -> int:

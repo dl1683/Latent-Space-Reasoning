@@ -14,6 +14,7 @@ from unittest import mock
 import torch
 
 from atlas import Atlas, HashingEncoder
+from atlas.gpu_guard import WORKSTATION_RAM_GIB
 from atlas.mcp_orient import OrientServer
 from atlas.prerope_backend import PreRopeBackend, _build_identity, make_backend
 from atlas.tests.test_block_compose import block_reader
@@ -33,6 +34,7 @@ def _call(server: OrientServer, rid: int, query: str, k: int) -> dict:
 
 class PreRopeBackendTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=8.0))  # host-independent
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         corpus = self.tmp / "corpus"
@@ -168,6 +170,18 @@ class PreRopeBackendTests(unittest.TestCase):
         (self.stage / "blk_0001.pt").unlink()
         with self.assertRaises(FileNotFoundError):
             self._backend()
+
+    def test_projected_host_ram_refuses_block_deserialization(self) -> None:
+        backend = self._backend()
+        just_below = WORKSTATION_RAM_GIB["pace"] - 1e-9  # admits alone; the block's own bytes push it over
+        with mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=just_below), \
+                mock.patch("torch.load", side_effect=AssertionError("deserialized past the RAM guard")) as load:
+            _, receipt = backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
+            with self.assertRaisesRegex(RuntimeError, "projected host RAM"):
+                self._backend()  # startup validation is guarded too
+        load.assert_not_called()
+        self.assertEqual(receipt["status"], "fallback")
+        self.assertIn("projected host RAM", receipt["memory_budget"]["reason"])
 
     def test_post_startup_block_loss_falls_back_to_tier0(self) -> None:
         receipts = self.tmp / "receipts.jsonl"

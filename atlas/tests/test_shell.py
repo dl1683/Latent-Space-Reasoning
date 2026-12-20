@@ -6,6 +6,7 @@ from email.message import Message
 from io import BytesIO, StringIO
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import unittest
@@ -478,6 +479,19 @@ class ShellTest(unittest.TestCase):
         self.assertFalse(s.last_pointers or s.session_receipts)
         s.execute("cider")
         self.assertIn("orchard cider", s.read(s.last_pointers))
+
+    def test_unchanged_pointer_prints_accepted_generation_after_maintain(self):
+        s = self.session()
+        (self.root / "apple").write_bytes(b"orchard cider")
+        s.execute("/maintain")
+        self.out.seek(0)
+        self.out.truncate()
+        s.execute("orchard harvest")
+        result = s.last_result
+        self.assertTrue(any(p.data_version != result.data_version for p in result.pointers))  # first-observed
+        printed = re.findall(r" epoch=(\d+) version=(\d+)", self.out.getvalue())
+        self.assertEqual(len(printed), len(result.pointers))
+        self.assertEqual(set(printed), {(str(result.epoch_id), str(result.data_version))})
 
     def test_onnx_mismatch(self):
         with patch.object(shell.Atlas, "load") as load:

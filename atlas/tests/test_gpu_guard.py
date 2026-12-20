@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from time import perf_counter
@@ -284,6 +285,42 @@ class GpuGuardContractTests(unittest.TestCase):
         rec = json.loads(lease.read_text(encoding="utf-8"))
         self.assertEqual((rec["state"], rec["status"], rec.get("owner_token")), ("idle", "idle", None))
         return rec
+
+    def test_cuda_admission_requires_free_lease_and_resolves_requested_ordinal(self) -> None:
+        lock = self.tmp / "local" / ".gpu_job.lock"
+        resolve = Mock(return_value=3)
+        current = Mock(return_value=1)  # torch's current CUDA device is NOT 0
+        fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True, current_device=current))
+        with patch.object(gg, "GPU_LOCK", lock), patch.object(gg, "resolve_nvidia_smi_index", resolve), \
+                patch.dict(sys.modules, {"torch": fake_torch}):
+            with gg.cuda_admission("cpu") as idx:  # CPU never touches the lease, torch or nvidia-smi
+                self.assertIsNone(idx)
+            self.assertFalse(lock.exists())
+            with self.assertRaisesRegex(RuntimeError, "bridge lease coordination required"):
+                with gg.cuda_admission("cuda:1"):  # absent lease config
+                    self.fail("body must not run")
+            self._bridge()
+            with gg._exclusive_gpu_lock(lock):
+                with self.assertRaisesRegex(RuntimeError, "Another GPU job already holds"):
+                    with gg.cuda_admission("cuda:1"):  # occupied lease
+                        self.fail("body must not run")
+            resolve.assert_not_called()  # no CUDA context before admission
+            with gg.cuda_admission("cuda:1") as idx:
+                self.assertEqual(idx, 3)
+            resolve.assert_called_once_with(1)  # the requested ordinal, never a hardcoded 0
+            with self.assertRaisesRegex(RuntimeError, "Another GPU job already holds"):
+                with gg._exclusive_gpu_lock(lock), gg.cuda_admission("cuda"):
+                    self.fail("body must not run")
+            current.assert_not_called()  # bare "cuda" never queries torch before admission
+            with gg.cuda_admission("cuda") as idx:
+                self.assertEqual(idx, 3)
+            resolve.assert_called_with(1)  # bare "cuda" follows torch.cuda.current_device(), not a hardcoded 0
+            with gg.cuda_admission("cuda:0"):
+                pass
+            resolve.assert_called_with(0)  # an explicit cuda:0 stays 0
+            with self.assertRaises(ValueError):
+                with gg.cuda_admission("cuda:x"):
+                    self.fail("body must not run")
 
     def test_bridge_disabled_and_invalid_configuration(self) -> None:
         lock = self.tmp / "local" / ".gpu_job.lock"

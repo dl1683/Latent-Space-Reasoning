@@ -1058,7 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
             for p, role, sc in zip(res.pointers, res.pointer_roles, res.pointer_scores):
                 where = (f"[{p.locator}] utf8[{p.utf8_start}:{p.utf8_end}] sha256={p.derived_span_sha256[:12]}"
                          if p.kind == "derived" else f"bytes[{p.byte_start}:{p.byte_end}] sha256={p.sha256[:12]}")
-                print(f"  [{role:6s} {sc:.3f}] {p.source_id} {where} (e{p.epoch_id}.v{p.data_version})")
+                print(f"  [{role:6s} {sc:.3f}] {p.source_id} {where} (e{res.epoch_id}.v{res.data_version})")
         return 0
 
     if args.cmd == "maintain":

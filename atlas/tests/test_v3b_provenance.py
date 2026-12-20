@@ -860,7 +860,9 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
         self.assertIn("disk full", err_buf.getvalue())
         self.assertEqual(self.receipts.read_bytes(), committed)  # rolled back to the previous size
         self.assertIsNone(srv._receipt_tainted_offset)
-        self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 1))
+        # Both failed writers still count in run totals (never hidden), but neither allocates a
+        # call_index, so committed indices stay gap-free.
+        self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 3))
         srv.call_orient(self._Q)
         self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])
         self.assertEqual(self._server()._call_index, 2)
@@ -959,7 +961,7 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
         self.assertIn("short write", err_buf.getvalue())
         self.assertEqual(self.receipts.read_bytes(), committed)  # rolled back: no delimiter-less row
         self.assertIsNone(srv._receipt_tainted_offset)
-        self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 1))
+        self.assertEqual((srv._call_index, srv._run_totals["calls"]), (1, 2))  # counted, never committed
         srv.call_orient(self._Q)
         self.assertEqual([r["call_index"] for r in self._receipts()], [1, 2])
 
@@ -1001,7 +1003,8 @@ class WarmMcpDiskSyncTests(unittest.TestCase):
         self.assertEqual(indices[-1], 8)
         self.assertTrue(self.receipts.read_bytes().startswith(after_a))
         restarted = self._server()
-        self.assertEqual((restarted._call_index, restarted._run_totals["calls"]), (8, 8))
+        # B's two failed tool calls ride in its row-8 run_totals: 8 committed rows, 10 counted calls.
+        self.assertEqual((restarted._call_index, restarted._run_totals["calls"]), (8, 10))
         self.assertEqual((a._call_index, b._call_index), (7, 8))
 
     def test_interleaved_failed_append_never_erases_another_writers_row(self) -> None:

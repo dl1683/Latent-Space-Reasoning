@@ -93,14 +93,30 @@ def _build_identity(*, snap: Any, model_dir: Path, mean_keep: int, max_per_head:
     return ident, hashlib.sha256(json.dumps(ident, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _admit_host_bytes(nbytes: int, label: str) -> None:
+    """Fail closed BEFORE host allocation: live host RAM (which already counts every block loaded so far)
+    plus `nbytes` must stay below the workstation RAM admit ceiling (52 GiB pacing threshold)."""
+    from atlas.gpu_guard import WORKSTATION_RAM_GIB, _host_ram_used_gib
+
+    ceiling = WORKSTATION_RAM_GIB["pace"]
+    projected = _host_ram_used_gib() + int(nbytes) / 2**30
+    if not projected < ceiling:
+        raise RuntimeError(f"projected host RAM {projected:.2f} GiB >= {ceiling:.2f} GiB before {label}; refusing")
+
+
 def _load_and_validate_block(pt_path: Path, *, blk: dict[str, Any], build_identity_sha256: str,
                              source_manifest_sha256: str) -> dict[str, Any] | None:
-    if not pt_path.exists():
-        return None
+    # Size, RAM admission and deserialization all go through ONE open handle (no exists/stat/load TOCTOU).
     try:
-        packed = torch.load(pt_path, map_location="cpu", weights_only=True)
-    except Exception:
+        fh = open(pt_path, "rb")
+    except OSError:
         return None
+    with fh:
+        _admit_host_bytes(os.fstat(fh.fileno()).st_size, f"deserializing block {blk['block_id']}")  # raises
+        try:
+            packed = torch.load(fh, map_location="cpu", weights_only=True)
+        except Exception:
+            return None
     if not isinstance(packed, dict) or packed.get("build_identity_sha256") != build_identity_sha256:
         return None
     if packed.get("source_manifest_sha256") != source_manifest_sha256:
@@ -260,10 +276,9 @@ class PreRopeBackend:
         if not self.device.startswith("cuda"):
             yield None
             return
-        from atlas.gpu_guard import GPU_LOCK, GpuThermalGuard, _exclusive_gpu_lock, resolve_nvidia_smi_index
+        from atlas.gpu_guard import GpuThermalGuard, cuda_admission
 
-        with _exclusive_gpu_lock(GPU_LOCK):
-            idx = resolve_nvidia_smi_index(torch.device(self.device).index or 0)  # only once the lock is held
+        with cuda_admission(self.device) as idx:  # exclusive lease; ordinal resolved only once it is held
             with GpuThermalGuard(
                 gpu_index=idx, max_temp_c=MAX_START_TEMP_C, soft_temp_c=71.0, resume_temp_c=68.5,
                 max_burst_seconds=360.0, require_ac=True,
