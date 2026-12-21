@@ -311,9 +311,56 @@ def run(
     for n in sizes:
         sources = _sources(n)
         by_degree: dict[str, list[dict[str, object]]] = {"0": [], "16": []}
+        profile_overhead_control: list[dict[str, object]] = []
         for repetition in range(repeats):
             order = (0, 16) if repetition % 2 == 0 else (16, 0)
             for degree in order:
+                if degree == 16 and profile_dense:
+                    # The detail hook adds tie histograms and timing calls only to the
+                    # positive-degree build. Pair it against an unprofiled build of the
+                    # same source list, alternating order to reduce cache/order bias.
+                    profiled_first = repetition % 2 == 1
+                    build_modes = (True, False) if profiled_first else (False, True)
+                    pair: dict[bool, dict[str, object]] = {}
+                    for with_profile in build_modes:
+                        pair[with_profile] = _build(
+                            sources,
+                            degree,
+                            self_test=self_test,
+                            dense_storage=dense_storage,
+                            profile_dense=with_profile,
+                        )
+                    profiled = pair[True]
+                    unprofiled = pair[False]
+                    edge_rows_match = (
+                        profiled["edge_rows_sha256"] == unprofiled["edge_rows_sha256"]
+                    )
+                    if not edge_rows_match:
+                        raise RuntimeError("profiled and unprofiled graph rows differ")
+                    profiled_dense = profiled.get("edge_phase_seconds", {}).get("dense_topk")
+                    unprofiled_dense = unprofiled.get("edge_phase_seconds", {}).get("dense_topk")
+                    profile_overhead_control.append({
+                        "repetition": repetition,
+                        "profiled_first": profiled_first,
+                        "input_sha256": _input_digest(sources),
+                        "edge_rows_sha256_match": True,
+                        "edge_rows_sha256": profiled["edge_rows_sha256"],
+                        "profiled_wall_seconds": profiled["wall_seconds"],
+                        "unprofiled_wall_seconds": unprofiled["wall_seconds"],
+                        "profiled_edge_builder_seconds": profiled["edge_builder_seconds"],
+                        "unprofiled_edge_builder_seconds": unprofiled["edge_builder_seconds"],
+                        "profiled_dense_topk_outer_seconds": profiled_dense,
+                        "unprofiled_dense_topk_outer_seconds": unprofiled_dense,
+                        "dense_topk_outer_delta_seconds": float(profiled_dense)
+                        - float(unprofiled_dense),
+                        "wall_delta_seconds": float(profiled["wall_seconds"])
+                        - float(unprofiled["wall_seconds"]),
+                        "edge_builder_delta_seconds": float(profiled["edge_builder_seconds"])
+                        - float(unprofiled["edge_builder_seconds"]),
+                        "unprofiled_path_cache": unprofiled["path_cache"],
+                    })
+                    by_degree[str(degree)].append(profiled)
+                    continue
                 result = _build(
                     sources,
                     degree,
@@ -326,18 +373,26 @@ def run(
             "units": n,
             "input_sha256": _input_digest(sources),
             "by_degree": by_degree,
+            "profile_overhead_control": profile_overhead_control,
         })
     script_path = Path(__file__).resolve()
     atlas_dir = script_path.parents[1]
-    cache_clear_verified = all(
-        build["path_cache"]["empty_at_build_start"]
-        and build["path_cache"]["misses"] >= case["units"]
+    cache_checks = [
+        (case["units"], build["path_cache"])
         for case in cases
         for builds in case["by_degree"].values()
         for build in builds
+    ] + [
+        (case["units"], control["unprofiled_path_cache"])
+        for case in cases
+        for control in case["profile_overhead_control"]
+    ]
+    cache_clear_verified = all(
+        cache["empty_at_build_start"] and cache["misses"] >= units
+        for units, cache in cache_checks
     )
     return {
-        "schema": "lsr-graph-build-scaling-v2",
+        "schema": "lsr-graph-build-scaling-v3",
         "git_head": os.environ.get("LSR_GIT_HEAD", "not-pinned"),
         "source_sha256": {
             "atlas/snapshot.py": _file_digest(atlas_dir / "snapshot.py"),
@@ -357,6 +412,11 @@ def run(
         "repeats": repeats,
         "dense_storage": dense_storage,
         "dense_detail_enabled": profile_dense,
+        "profile_overhead_control_scope": (
+            "When dense detail is enabled, every positive-degree profiled build is paired with an unprofiled build "
+            "on the same source list; pair order alternates across repetitions and exact edge-row parity is required. "
+            "Use unprofiled wall times for build comparisons and profiled times for phase attribution."
+        ) if profile_dense else None,
         "sizes": sizes,
         "cases": cases,
     }
@@ -378,7 +438,7 @@ def main() -> int:
     started = perf_counter()
     result = run(
         sizes,
-        1 if args.self_test_only else args.repeats,
+        2 if args.self_test_only else args.repeats,
         self_test=args.self_test_only,
         dense_storage=args.dense_storage,
         profile_dense=args.dense_detail or args.self_test_only,
@@ -393,15 +453,37 @@ def main() -> int:
         arms = result["cases"][0]["by_degree"]
         zero = arms["0"][0]
         full = arms["16"][0]
-        unprofiled_full = _build(
-            _sources(sizes[0]),
-            16,
-            self_test=True,
-            dense_storage=args.dense_storage,
-            profile_dense=False,
-        )
-        if full["edge_rows_sha256"] != unprofiled_full["edge_rows_sha256"]:
-            raise SystemExit("dense profiling changed the final graph edge rows")
+        overhead_control = result["cases"][0]["profile_overhead_control"]
+        if len(overhead_control) != 2 or any(
+            not control["edge_rows_sha256_match"] for control in overhead_control
+        ):
+            raise SystemExit("profiled/unprofiled positive-degree controls failed parity")
+        if [control["profiled_first"] for control in overhead_control] != [False, True]:
+            raise SystemExit("profiled/unprofiled control order did not alternate")
+        if any(
+            float(control["profiled_wall_seconds"]) <= 0
+            or float(control["unprofiled_wall_seconds"]) <= 0
+            or float(control["profiled_dense_topk_outer_seconds"]) <= 0
+            or float(control["unprofiled_dense_topk_outer_seconds"]) <= 0
+            for control in overhead_control
+        ):
+            raise SystemExit("profiled/unprofiled control missed a build timing")
+        for control in overhead_control:
+            for delta_name, left_name, right_name in (
+                ("wall_delta_seconds", "profiled_wall_seconds", "unprofiled_wall_seconds"),
+                ("edge_builder_delta_seconds", "profiled_edge_builder_seconds", "unprofiled_edge_builder_seconds"),
+                (
+                    "dense_topk_outer_delta_seconds",
+                    "profiled_dense_topk_outer_seconds",
+                    "unprofiled_dense_topk_outer_seconds",
+                ),
+            ):
+                expected_delta = float(control[left_name]) - float(control[right_name])
+                if abs(float(control[delta_name]) - expected_delta) > 1e-12:
+                    raise SystemExit(f"profiled/unprofiled {delta_name} is inconsistent")
+            cache = control["unprofiled_path_cache"]
+            if not cache["empty_at_build_start"] or cache["misses"] < sizes[0]:
+                raise SystemExit("unprofiled profile-control path-cache isolation failed")
         if not result["path_cache_cleared_before_every_build"] or not result["preloaded_scipy_sparse_before_timings"]:
             raise SystemExit("timing-control metadata failed")
         if not zero["path_cache"]["empty_at_build_start"] or not full["path_cache"]["empty_at_build_start"]:
