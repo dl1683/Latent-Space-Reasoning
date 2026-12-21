@@ -658,6 +658,7 @@ class FingerprintAndAdmissionTests(_TinyModelCase):
                       mock.patch("transformers.AutoModelForCausalLM.from_pretrained", side_effect=lambda *a, **k:
                                  nk.tiny_donor()),
                       mock.patch.object(nk, "build_panel", side_effect=partial(real_build, n_eval=4, n_calib=2)),
+                      mock.patch("atlas.benchmarks.eval_gated_reader_swap._host_ram_gb", return_value=(0.0, 64.0)),
                       mock.patch.object(nk, "_host_ram_gb", return_value=(0.0, 64.0))]
             argv = ["--split", "eval120", "--model-dir", str(md), "--musique-jsonl", str(mj), "--max-new-tokens", "4",
                     "--limit", "1"]
