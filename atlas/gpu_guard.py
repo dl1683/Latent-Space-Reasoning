@@ -26,7 +26,7 @@ import re
 import subprocess
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 import uuid
 
 GPU_LOCK = Path(__file__).resolve().parents[1] / "data_local" / ".gpu_job.lock"
@@ -449,6 +449,67 @@ class GpuThermalGuard:
             raise RuntimeError(f"GPU telemetry stale at {label!r}: age={age:.1f}s (fail-closed).")
         return last
 
+    def _cooled_check(self, label: str, soft: float, deadline: float | None = None,
+                      clock: Callable[[], float] | None = None) -> tuple[bool, float, float | None, bool]:
+        """One non-sleeping sticky-latch check -> (cooled, temp_c, ram_gib, ram_latched); clears the latches only
+        when confirmed. Trips (and RAM read / hard-cutoff failures, latched first) raise RuntimeError. With a
+        `deadline` in the domain of `clock` (default time.perf_counter), no GPU or RAM read starts at/after it: the
+        check returns not-cooled (newest recorded values) so the caller fails closed."""
+        def expired(temp: float | None) -> tuple[bool, float, float | None, bool] | None:
+            if deadline is None or (time.perf_counter if clock is None else clock)() < deadline:
+                return None
+            with self._lock:
+                last = self.samples[-1].temp_c if self.samples else math.nan
+                return False, last if temp is None else temp, self._last_ram_gib, self._latched_full
+        with self._lock:
+            seq0 = self._latch_seq
+        if (out := expired(None)) is not None:
+            return out
+        t = self.checkpoint(label)
+        ram: float | None = None
+        if self.pace_ram_gib is not None:
+            if (out := expired(t.temp_c)) is not None:
+                return out
+            try:  # RAM read failure or hard cutoff latches the sticky trip before raising
+                ram = self._read_ram(label)
+                with self._lock:
+                    self._note_ram_locked(ram)  # latches RAM at/over pace
+                self._ram_cutoff(ram, label)
+            except BaseException as exc:
+                self._latch(str(exc) or repr(exc))
+                raise
+        with self._lock:  # one transaction: trip check, latch, decide on the newest reads, clear
+            trip = self._trip_reason  # a watchdog trip (e.g. NaN) landed mid-check: never return
+            if trip is None:
+                if not (math.isfinite(t.temp_c) and t.temp_c < soft):
+                    self._latched_hot = True
+                hot, full = self._latched_hot, self._latched_full
+                # Fresh reads AND the newest recorded samples (a watchdog sample may have landed after
+                # this check's own read without re-latching, e.g. RAM 53 -> fresh 49 -> recorded 51).
+                last_temp_c = self.samples[-1].temp_c if self.samples else None
+                temps = [t.temp_c] + ([last_temp_c] if last_temp_c is not None else [])
+                rams = [ram, self._last_ram_gib]
+                cooled = (
+                    self._latch_seq == seq0  # a sample that landed mid-check re-latched: not confirmed
+                    and (not hot or all(math.isfinite(x) and x < self.resume_temp_c for x in temps))
+                    and (not full or all(x is not None and math.isfinite(x) and x < self.resume_ram_gib
+                                         for x in rams))
+                )
+                if cooled:
+                    self._latched_hot = self._latched_full = False
+        if trip is not None:
+            raise RuntimeError(f"Watchdog tripped during {label!r}: {trip}")
+        return cooled, t.temp_c, ram, full
+
+    def latch_cooled(self, label: str = "latch_check", *, deadline: float | None = None,
+                     clock: Callable[[], float] | None = None) -> bool:
+        """Non-sleeping form of pace()'s cooldown check, for callers that run their own deadline-bounded wait
+        loop: True only when no thermal / host-RAM latch is set (or every latched resource is confirmed strictly
+        below resume, which clears it) and the fresh reads are below the pause thresholds. Never sleeps and
+        never latches a timeout trip; a watchdog trip or RAM cutoff raises RuntimeError. With the caller's
+        `deadline` (in the domain of `clock`, default time.perf_counter), no read starts at/after it: False."""
+        return self._cooled_check(label, self.soft_temp_c, deadline=deadline, clock=clock)[0]
+
     def pace(self, *, soft_temp_c: float | None = None, sleep_s: float = 1.5, duty_sleep_s: float = 0.0,
              max_wait_s: float = 25.0) -> None:
         """Duty-cycle pacing: optional micro-breather + fail-closed cooldown when temp >= soft or RAM >= pace.
@@ -456,67 +517,45 @@ class GpuThermalGuard:
         Thermal and RAM triggers are tracked independently by the sticky latches, which any watchdog,
         forced, admission or pacing sample can set. Cooldown exits only once every latched resource is
         strictly below its resume threshold (never equal) in the newest reads, with no new excursion
-        recorded since that check began; else it fails closed after `max_wait_s`. A per-call `soft_temp_c`
-        applies to this call's own read only: recorded samples latch at the constructor's `soft_temp_c`,
-        so an override can lower the pause threshold but never raise it past a latched excursion.
+        recorded since that check began; else it fails closed after `max_wait_s`, measured as elapsed
+        wall time (perf_counter, so telemetry-read overhead counts against the budget) or, if larger, the
+        requested sleep total. After the initial check, no check starts and no success returns once the
+        elapsed wall time reaches `max_wait_s` (a check that straddles it fails closed). A per-call
+        `soft_temp_c` applies to this call's own read only: recorded samples latch at the constructor's
+        `soft_temp_c`, so an override can lower the pause threshold but never raise it past a latched
+        excursion.
         """
+        if (not isinstance(max_wait_s, (int, float)) or isinstance(max_wait_s, bool) or not math.isfinite(max_wait_s)
+                or max_wait_s < 0):
+            raise ValueError(f"max_wait_s must be a finite number >= 0, got {max_wait_s!r}")
         if duty_sleep_s > 0.0:
             time.sleep(float(duty_sleep_s))
         soft = self.soft_temp_c if soft_temp_c is None else float(soft_temp_c)
         if not math.isfinite(soft):
             raise ValueError(f"soft_temp_c must be finite, got {soft_temp_c}")
-
-        def _cooled(label: str) -> tuple[bool, float, float | None, bool]:
-            with self._lock:
-                seq0 = self._latch_seq
-            t = self.checkpoint(label)
-            ram: float | None = None
-            if self.pace_ram_gib is not None:
-                try:  # RAM read failure or hard cutoff latches the sticky trip before raising
-                    ram = self._read_ram(label)
-                    with self._lock:
-                        self._note_ram_locked(ram)  # latches RAM at/over pace
-                    self._ram_cutoff(ram, label)
-                except BaseException as exc:
-                    self._latch(str(exc) or repr(exc))
-                    raise
-            with self._lock:  # one transaction: trip check, latch, decide on the newest reads, clear
-                trip = self._trip_reason  # a watchdog trip (e.g. NaN) landed mid-check: never return
-                if trip is None:
-                    if not (math.isfinite(t.temp_c) and t.temp_c < soft):
-                        self._latched_hot = True
-                    hot, full = self._latched_hot, self._latched_full
-                    # Fresh reads AND the newest recorded samples (a watchdog sample may have landed after
-                    # this check's own read without re-latching, e.g. RAM 53 -> fresh 49 -> recorded 51).
-                    last_temp_c = self.samples[-1].temp_c if self.samples else None
-                    temps = [t.temp_c] + ([last_temp_c] if last_temp_c is not None else [])
-                    rams = [ram, self._last_ram_gib]
-                    cooled = (
-                        self._latch_seq == seq0  # a sample that landed mid-check re-latched: not confirmed
-                        and (not hot or all(math.isfinite(x) and x < self.resume_temp_c for x in temps))
-                        and (not full or all(x is not None and math.isfinite(x) and x < self.resume_ram_gib
-                                             for x in rams))
-                    )
-                    if cooled:
-                        self._latched_hot = self._latched_full = False
-            if trip is not None:
-                raise RuntimeError(f"Watchdog tripped during {label!r}: {trip}")
-            return cooled, t.temp_c, ram, full
-
-        if _cooled("pace_check")[0]:  # untriggered, or latched resources already strictly below resume
+        cooled, temp, ram, full = self._cooled_check("pace_check", soft)
+        if cooled:  # untriggered, or latched resources already below resume (max_wait_s == 0 included)
             return
         self.cooldown_pauses += 1
-        waited = 0.0
-        while waited < max_wait_s:
-            step = min(float(sleep_s), max_wait_s - waited)
+        t0 = time.perf_counter()
+        end = t0 + max_wait_s  # absolute bound: after it, no further check runs and no success returns
+        slept = 0.0
+        while True:
+            # Elapsed wall time bounds the wait; the requested-sleep total is a floor for frozen test clocks.
+            step = min(float(sleep_s), max_wait_s - max(slept, time.perf_counter() - t0))
             if step <= 0.0:
                 break
             time.sleep(step)
-            waited += step
-            if _cooled("pace_cool_wait")[0]:
-                return
-        cooled, temp, ram, full = _cooled("pace_cool_timeout")
-        if not cooled:
+            slept += step
+            if time.perf_counter() >= end:  # the sleep reached the bound: no check past it
+                break
+            cooled, temp, ram, full = self._cooled_check("pace_cool_wait", soft, deadline=end)
+            if cooled:  # a check that straddled the bound never returns success (falls to the raise)
+                break
+        if not cooled and time.perf_counter() < end:  # loop left on the requested-sleep floor only
+            cooled, temp, ram, full = self._cooled_check("pace_cool_timeout", soft, deadline=end)
+        if not (cooled and time.perf_counter() < end):
+            waited = max(slept, time.perf_counter() - t0)
             ram_note = f" / < {self.resume_ram_gib:.2f} GiB RAM (still {ram:.2f} GiB)" if full else ""
             msg = (f"GPU failed to cool to < {self.resume_temp_c:.1f}C{ram_note} after {waited:.1f}s "
                    f"(still {temp:.1f}C; fail-closed).")

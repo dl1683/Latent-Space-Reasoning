@@ -2484,6 +2484,63 @@ class GatedReaderTest(unittest.TestCase):
         self.assertEqual(m, S.shuffled_memory_map([f"f{i}" for i in range(18)]))  # seeded, reproducible
         self.assertEqual(S.shuffled_memory_map(["only"]), {})
 
+    def test_ridge_never_qualifies_below_the_random_bridge_paired_accuracy(self):
+        """A ridge bridge solving 9/18 never qualifies over a random bridge solving 17/18, even when it beats the
+        random control on flips (18 > 17) and margin shift and clears the 0.50 floor and the shuffled control."""
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        # 18 flips, only 9 paired hits: 9 pairs (+1, -1) and 9 pairs (-0.5, -1) (a > b, but both prefer B).
+        ridge = S.score_arm([1.0] * 9 + [-0.5] * 9, [-1.0] * 18)
+        rnd = S.score_arm([0.01] * 17 + [-0.01], [-0.01] * 17 + [0.01])  # 17 tiny paired hits, 1 anti-flip
+        self.assertEqual((ridge["flips"], rnd["flips"]), (18, 17))
+        self.assertAlmostEqual(ridge["paired_acc"], 9 / 18)
+        self.assertAlmostEqual(rnd["paired_acc"], 17 / 18)
+        self.assertGreater(ridge["mean_margin_shift"], rnd["mean_margin_shift"])
+        fams = [f"f{i}" for i in range(18)]
+        smap = S.shuffled_memory_map(fams)
+        ctrl = {**S.score_arm([-1.0] * 18, [-1.0] * 18), "shuffle_map": dict(smap)}  # 0/18 shuffled control
+        none = S.score_arm([0.0] * 18, [0.0] * 18)
+        arms = {"memory_none": none, "random_bridge_control": rnd, "native_kv_matched": none,
+                "native_kv_shuffled_memory": ctrl, "ridge_512d_matched": ridge, "ridge_512d_shuffled_memory": ctrl}
+        v = S.verdict(arms, 18, 18, heldout_families=fams)
+        q = v["qualification"]["ridge_512d_matched"]
+        self.assertTrue(v["directional_pass"]["ridge_512d_matched"])  # every pre-existing gate passes...
+        self.assertTrue(q["paired_floor_pass"] and q["shuffled_control_pass"])
+        self.assertFalse(q["random_bridge_control_pass"])  # ...but 9/18 <= 17/18 random
+        self.assertAlmostEqual(q["random_bridge_paired_acc"], 17 / 18)
+        self.assertEqual((v["qualification_pass"]["ridge_512d_matched"], v["promote"]), (False, False))
+        # The same ridge arm promotes once it beats the random bridge's paired accuracy.
+        weak_rnd = S.score_arm([0.01] * 8 + [-0.01] * 10, [-0.01] * 8 + [0.01] * 10)  # 8/18 paired
+        v = S.verdict({**arms, "random_bridge_control": weak_rnd}, 18, 18, heldout_families=fams)
+        self.assertEqual((v["qualification_pass"]["ridge_512d_matched"], v["promote"]), (True, True))
+
+    def test_donor_load_refuses_without_host_ram_headroom(self):
+        """Both donor loads go through load_donor_with_headroom: at 49 GB used + an 8.5 GB BF16 donor estimate the
+        loader is never called; a post-load reading over the ceiling drops the donor and fails closed."""
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        calls: list[str] = []
+
+        def load():
+            calls.append("load")
+            return torch.nn.Linear(2, 2)
+
+        with tempfile.TemporaryDirectory() as d:  # no weight files: HOST_LOAD_FALLBACK_GB (8.5 GB) on CUDA
+            with mock.patch.object(S, "_host_ram_gb", return_value=(49.0, 10.0)):
+                with self.assertRaisesRegex(RuntimeError, "fail-closed before from_pretrained"):
+                    S.load_donor_with_headroom(load, d, "cuda", torch.bfloat16)
+            self.assertEqual(calls, [])  # refused BEFORE the load
+            readings = iter([(10.0, 40.0), (50.5, 4.0)])  # admitted before, over the ceiling right after
+            with mock.patch.object(S, "_host_ram_gb", side_effect=lambda: next(readings)):
+                with self.assertRaisesRegex(RuntimeError, "host RAM 50.5 GB used"):
+                    S.load_donor_with_headroom(load, d, "cuda", torch.bfloat16)
+            self.assertEqual(calls, ["load"])
+            with mock.patch.object(S, "_host_ram_gb", side_effect=[(10.0, 40.0), (12.0, 38.0)]):
+                base, ram = S.load_donor_with_headroom(load, d, "cuda", torch.bfloat16)
+            self.assertIsInstance(base, torch.nn.Linear)
+            self.assertEqual((ram["host_ram_before_load_gb"], ram["host_ram_after_load_gb"]), (10.0, 12.0))
+        src = inspect.getsource(S.main) + inspect.getsource(S._main_ladder)
+        self.assertEqual(src.count("load_donor_with_headroom("), 2)  # both donor loads are RAM-admitted
+        self.assertEqual(src.count("from_pretrained(str(model_dir), dtype="), 2)  # ...and no other donor load
+
     def test_ladder_pass2_non_finite_margin_fails_closed(self):
         from atlas.benchmarks import eval_gated_reader_swap as S
         tok = S.WordHashTokenizer(4096)

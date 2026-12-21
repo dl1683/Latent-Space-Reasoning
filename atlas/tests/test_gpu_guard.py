@@ -333,6 +333,52 @@ class GpuGuardContractTests(unittest.TestCase):
         g.pace()
         self.assertEqual(r.call_count, 0)
 
+    def test_pace_never_checks_or_succeeds_past_its_absolute_bound(self) -> None:
+        # Slow telemetry on one fake clock: each cooldown check = checkpoint + host-RAM read. A 53 GiB sample
+        # latches RAM; later reads are 51 (latched) or 49 (would clear). Cases: (checkpoint_s, ram_s, sleep_s,
+        # rams). (a) 0.25 + 0.25 s, 1.5 s sleeps: a check at the bound would have cooled and returned at +3.55 s.
+        # (b) 0.25 + 0.5 s, 1.0 s sleeps: the last check starts before the bound and cools only after it.
+        # (c) as (b), never cooling: the timeout check would have started past the bound.
+        # (d) 0.25 + 0.25 s, 1.25 s sleeps: the last check starts before the bound, its RAM read would not (+3.25 s).
+        cases = [(0.25, 0.25, 1.5, [53.0, 51.0, 49.0]), (0.25, 0.5, 1.0, [53.0, 51.0, 49.0]),
+                 (0.25, 0.5, 1.0, [53.0, 51.0]), (0.25, 0.25, 1.25, [53.0, 51.0])]
+        for ck_s, ram_s, sleep_s, rams in cases:
+            with self.subTest(ck_s=ck_s, ram_s=ram_s, sleep_s=sleep_s, rams=rams):
+                g, _, r = self._guard()
+                now = [0.0]
+                tick = lambda s: now.__setitem__(0, now[0] + max(0.0, float(s)))
+                p = patch.object(gg, "time", SimpleNamespace(perf_counter=lambda: now[0],
+                                                             monotonic=lambda: now[0], sleep=tick))
+                p.start()
+                self.addCleanup(p.stop)
+                ram_q, ram_starts = list(rams), []
+
+                def ram() -> float:
+                    ram_starts.append(now[0])
+                    tick(ram_s)
+                    return ram_q.pop(0) if len(ram_q) > 1 else ram_q[0]
+
+                r.side_effect = ram
+                g.checkpoint = lambda label="", **kw: (tick(ck_s), self._tel(60.0))[1]
+                starts, check = [], g._cooled_check
+                g._cooled_check = lambda label, soft, **kw: (starts.append(now[0]), check(label, soft, **kw))[1]
+                with self.assertRaisesRegex(RuntimeError, "failed to cool"):
+                    g.pace(sleep_s=sleep_s, max_wait_s=3.05)
+                end = (ck_s + ram_s) + 3.05  # the wait starts after the initial (non-waiting) pace_check
+                self.assertTrue(all(s < end for s in starts), (starts, end))  # no check starts past the bound
+                self.assertTrue(all(s < end for s in ram_starts), (ram_starts, end))  # nor a fresh RAM read
+                self.assertLessEqual(now[0], end + ck_s + ram_s + 1e-9)  # at most the one check in flight
+                self.assertIsNotNone(g._trip_reason)
+
+    def test_pace_rejects_nonfinite_or_negative_max_wait(self) -> None:
+        g, _, r = self._guard(max_ram_gib=16.0, pace_ram_gib=12.0, resume_ram_gib=10.0)
+        sleeps = []
+        with patch.object(gg, "time", SimpleNamespace(perf_counter=perf_counter, sleep=sleeps.append)):
+            for bad in (float("nan"), float("inf"), -1.0, True, "1"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    g.pace(max_wait_s=bad, duty_sleep_s=0.5)
+        self.assertEqual((sleeps, r.call_count), ([], 0))
+
     def test_watchdog_excursions_latch_until_strictly_below_resume(self) -> None:
         kw = {"max_temp_c": 76.0, "soft_temp_c": 74.0, "resume_temp_c": 72.0}  # RAM: 56 / 52 / 50 GiB defaults
         mid_read = object()  # a watchdog sample lands while pace() is reading host RAM

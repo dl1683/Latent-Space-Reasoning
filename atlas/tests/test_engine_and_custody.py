@@ -3934,6 +3934,54 @@ class V3eExecReviewV2FixTests(unittest.TestCase):
         self.assertEqual(tokenize_generic("sk_live_abcdefgh rk_test_abcdefgh sk_learn pk_id rk_step_size", version=2),
                          ["sk_learn", "pk_id", "rk_step_size"])
 
+    def test_cross_directory_maintain_rebinds_the_serving_digest_to_the_destination(self) -> None:
+        """maintain(persist_dir=dest) on an Atlas loaded from A durably commits to dest and serves from dest: the
+        live pin carries sha256(dest/manifest.json) (never an empty digest) and MCP serves it; A is untouched."""
+        from atlas.mcp_orient import OrientServer
+
+        def sha(p: Path) -> str:
+            return hashlib.sha256((p / "manifest.json").read_bytes()).hexdigest()
+
+        query = {"query": "shared marker beacon", "k": 4}
+        with tempfile.TemporaryDirectory() as d:
+            dir_a, dest = Path(d) / "a", Path(d) / "dest"
+            _v3e_atlas(_v3e_sources()).save(dir_a)
+            a_bytes = (dir_a / "manifest.json").read_bytes()
+            loaded = Atlas.load(dir_a, HashingEncoder(dim=64))
+            bound_to_a = OrientServer(loaded, evidence_set=True, hybrid_bm25=True)  # index dir fixed at A
+            loaded.maintain(add_or_edit_sources=[("late/a.md", b"walrus harbor late addition\n")], persist_dir=dest)
+            sha_dest = sha(dest)
+            self.assertEqual((dir_a / "manifest.json").read_bytes(), a_bytes)  # A is never written
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_dest)
+            self.assertEqual(loaded.snapshot._loaded_manifest_sha256, sha_dest)
+            self.assertEqual(Path(loaded.snapshot._loaded_dir), dest.resolve())
+            self.assertEqual(loaded.orient("walrus harbor", k=4).loaded_manifest_sha256, sha_dest)
+            for server in (OrientServer(loaded, evidence_set=True, hybrid_bm25=True),  # follows the loaded dir
+                           OrientServer(loaded, index_dir=dest, evidence_set=True, hybrid_bm25=True)):
+                self.assertEqual(server._index_dir, dest.resolve())
+                resp = server.call_orient(query)
+                self.assertTrue(resp["structuredContent"]["pointers"])
+                self.assertNotIn("ORIENTATION_ABORTED", json.dumps(resp))
+            # A server that vouches only for A's manifest fails closed on the dest pin (never serves it).
+            self.assertEqual(bound_to_a.call_orient(query)["structuredContent"]["pointers"], [])
+            # A second maintain into dest re-stamps; a later save back to A is an export and keeps dest's digest.
+            loaded.maintain(add_or_edit_sources=[("late/b.md", b"walrus harbor second addition\n")], persist_dir=dest)
+            sha_dest2 = sha(dest)
+            self.assertNotEqual(sha_dest2, sha_dest)
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_dest2)
+            loaded.save(dir_a)
+            self.assertNotEqual(sha(dir_a), sha_dest2)
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_dest2)
+            self.assertEqual(loaded.snapshot._loaded_manifest_sha256, sha_dest2)
+            self.assertTrue(OrientServer(loaded, evidence_set=True, hybrid_bm25=True).call_orient(query)
+                            ["structuredContent"]["pointers"])
+            # A never-loaded (in-memory) Atlas stamps dest's digest but stays in-memory: no loaded dir appears.
+            mem = _v3e_atlas(_v3e_sources())
+            mem.maintain(add_or_edit_sources=[("late/m.md", b"walrus harbor memory\n")], persist_dir=Path(d) / "m")
+            self.assertEqual(mem.head().payload.loaded_manifest_sha256, sha(Path(d) / "m"))
+            self.assertIsNone(getattr(mem.snapshot, "_loaded_dir", None))
+            self.assertIsNone(OrientServer(mem, evidence_set=True, hybrid_bm25=True)._index_dir)
+
     def test_save_to_a_second_dir_keeps_the_loaded_dirs_serving_digest(self) -> None:
         from atlas.mcp_orient import OrientServer
 
@@ -3965,10 +4013,12 @@ class V3eExecReviewV2FixTests(unittest.TestCase):
             loaded.save(dir_a)
             sha_a2 = hashlib.sha256((dir_a / "manifest.json").read_bytes()).hexdigest()
             self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_a2)
-            # maintain(persist_dir=C) from an A-loaded atlas binds to no manifest (fail closed): never A's
-            # now-stale digest, and never C's (the serving directory is still A).
+            # maintain(persist_dir=C) from an A-loaded atlas commits to C and serves from C: the pin binds C's
+            # committed manifest, never A's now-stale digest and never an empty one (see the cross-directory test).
             loaded.maintain(add_or_edit_sources=[("late/c.md", b"walrus harbor elsewhere\n")], persist_dir=dir_c)
-            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, "")
+            sha_c = hashlib.sha256((dir_c / "manifest.json").read_bytes()).hexdigest()
+            self.assertNotEqual(sha_c, sha_a2)
+            self.assertEqual(loaded.head().payload.loaded_manifest_sha256, sha_c)
 
     def test_nanosecond_iso_timestamp_before_punctuation_keeps_its_fraction_in_linear_time(self) -> None:
         from atlas.chunk import tokenize_generic

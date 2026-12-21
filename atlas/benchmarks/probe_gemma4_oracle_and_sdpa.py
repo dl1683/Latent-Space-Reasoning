@@ -28,11 +28,12 @@ Safety: --smoke-tiny never touches CUDA. --device cuda takes gpu_session (local 
 AC / <= 70 C / free VRAM >= 13000 MB (byte-based; the Qwen parameter-class cap is bypassed and the lease advertises the
 10 GB class), < 50 GB SI (46.566 GiB) host RAM at admission, before from_pretrained and before every burst, 72 / 68 / 76
 C thermal + 140 W -> 110 W power hysteresis before every burst, bursts of 8 probes, a full admission (deadline +
-watchdog + AC / thermal / power hysteresis) before every forward, a stop check after every decoded token, breathe every
-4 decode steps (duty <= 70%: rest owed = active * 3/7 minus duty sleep and cooldown waits, active = in-burst compute
-only, cooldown waits never active), a CUDA drain before the watchdog stops on a failed burst, and a --max-seconds wall
-deadline (clock starts at launch, model load included) enforced through deadline-aware cooldowns. The receipt is an
-atomic JSON written per stage with completed / incomplete_reason kept apart from accuracy.
+watchdog + AC check, then ONE absolute-deadline admission loop that waits until thermal / power hysteresis and
+the guard's sticky thermal / host-RAM latches are all clear in the same pass) before every forward, a stop check
+after every decoded token, breathe every 4 decode steps (duty <= 70%: rest owed = active * 3/7 minus duty sleep and
+cooldown waits, active = in-burst compute only, cooldown waits never active), a CUDA drain before the watchdog stops
+on a failed burst, and a --max-seconds wall deadline (clock starts at launch, model load included) enforced through
+deadline-aware cooldowns. The receipt is an atomic JSON written per stage with completed / incomplete_reason kept apart from accuracy.
 
 Stage 0 (--stage0-global-gate, same pinned N=16 world / chat template / stop IDs / hybrid cache / guards): joint-mode
 GatedLatentReader on every global layer of the stock donor (native producer KV only, fixed_joint_bias=0.0,
@@ -83,8 +84,9 @@ import torch
 import torch.nn.functional as F
 from transformers import DynamicCache
 
-from atlas.benchmarks.eval_distilled_kv_compose import (COOL_MAX_WAIT_S, COOL_POLL_S, DECODE_BREATHE_EVERY,
-                                                        PACE_MAX_WAIT_S, POWER_HIGH_W, POWER_RESUME_W, PREFILL_CHUNK,
+from atlas.benchmarks.eval_distilled_kv_compose import (COOL_MAX_WAIT_S, COOL_POLL_IN_BURST_S, COOL_POLL_S,
+                                                        DECODE_BREATHE_EVERY, PACE_MAX_WAIT_S, POWER_HIGH_W,
+                                                        POWER_RESUME_W, PREFILL_CHUNK,
                                                         SYSTEM_PROMPT, ThermalAbortError, _check, _cut,
                                                         _guard_errors, _hard_check, _release, _sample, _sdpa_ctx,
                                                         answer_em, build_world, doc_block, doc_text, fork_cache,
@@ -288,9 +290,157 @@ def deadline_breathe(rt: Any, label: str, deadline: Deadline) -> None:
     deadline.check(label)
 
 
+def _admission_wait(rt: Any, g: Any, label: str, deadline: Deadline, *, poll_s: float = COOL_POLL_IN_BURST_S) -> Any:
+    """ONE admission loop over every cooldown condition, bounded by an absolute monotonic deadline
+    (end_mono = min(start + PACE_MAX_WAIT_S, start + wall budget left), compared against time.monotonic(), so
+    telemetry-read overhead counts against it). Each pass re-reads everything: watchdog trip, the latest
+    telemetry (hard AC / temperature limit, valid power), every watchdog sample recorded since the previous pass,
+    then the guard's sticky thermal / host-RAM latches (guard.latch_cooled(), non-sleeping). Local latches:
+    power (>= POWER_HIGH_W latches, released only at <= POWER_RESUME_W) and temperature (>= soft latches, released
+    only at <= resume) live on the runtime (rt._admit_state) together with the guard-sample cursor, so they
+    survive across passes AND across admissions: an excursion recorded by the watchdog during the previous forward
+    is replayed in order, and neither a thermal wait nor a cooler later read erases it. Once any wait has begun,
+    release also needs temperature <= resume AND power <= POWER_RESUME_W together. A forward is admitted only on a
+    pass where every condition holds at once and no watchdog sample landed after the latch check (one that did
+    forces a fresh pass); any condition that re-asserts during a wait (RAM 53 -> 51 GiB, 73 -> 68 C,
+    150 -> 130 W) keeps the loop waiting. Both bounds are re-checked before every telemetry read and right before
+    admitting, a wait never eats the room one more pass of reads needs, and admission also requires (read together
+    under the guard lock) no sticky watchdog trip and no sample newer than the cursor. The wait is
+    never active time (rt.thermal_wait_s, rt._mark shifted past it). Expiry raises DeadlineExceeded when the
+    wall budget was the binding bound, else ThermalAbortError (latched on the guard as a sticky trip)."""
+    confirm = getattr(g, "latch_cooled", None)
+    if not callable(confirm):
+        raise ThermalAbortError(f"{label}: guard exposes no sticky-latch check (fail-closed)")
+    start = time.monotonic()
+    wall_left = max(0.0, deadline.remaining())
+    wall_bound = wall_left <= PACE_MAX_WAIT_S
+    end_mono = start + min(PACE_MAX_WAIT_S, wall_left)
+    st = _admit_state(rt, g)
+    causes: set[str] = set()
+    cost = 0.0  # longest admission pass so far (its telemetry reads): a sleep never eats the room for one more
+    t0 = time.perf_counter()
+
+    def note(s: Any) -> None:  # hysteresis update from one telemetry sample, in recorded order
+        _validate_power(s, f"{label}_admit")
+        if s.power_w >= POWER_HIGH_W:
+            st["power"] = True
+        elif s.power_w <= POWER_RESUME_W:
+            st["power"] = False
+        if not (math.isfinite(s.temp_c) and s.temp_c < g.soft_temp_c):
+            st["hot"] = True
+        elif s.temp_c <= g.resume_temp_c:
+            st["hot"] = False
+
+    def since() -> list[Any]:
+        new = _samples_since(g, st["seq"], f"{label}_admit_wd")
+        st["seq"] += len(new)
+        return new
+
+    def expire(t: Any) -> None:
+        now = time.monotonic()
+        if wall_bound:
+            deadline.check(f"{label}_admit_cool")
+            raise DeadlineExceeded(f"{label}: wall deadline {deadline.max_seconds:.0f} s spent during the "
+                                   f"admission cooldown ({now - start:.2f} s)")
+        read = "no reading" if t is None else f"{t.temp_c:.1f} C, {t.power_w:.0f} W"
+        msg = (f"{label}: GPU failed to cool for admission after {now - start:.1f} s ({read}, "
+               f"latches {sorted(causes)}; fail-closed)")
+        latch = getattr(g, "_latch", None)
+        if callable(latch):
+            latch(msg)
+        raise ThermalAbortError(msg)
+
+    def gate() -> None:  # before every telemetry read and before admitting: wall deadline AND the absolute bound
+        deadline.check(f"{label}_admit")
+        if time.monotonic() >= end_mono:
+            expire(t)
+
+    def retry() -> None:  # an immediate re-pass needs room for one full pass of reads: else wait out, fail closed
+        left = end_mono - time.monotonic()
+        if left < cost:
+            time.sleep(max(0.0, left))
+            gate()
+            expire(t)
+
+    t: Any = None
+    try:
+        while True:
+            gate()
+            p0 = time.monotonic()
+            _check(rt, f"{label}_admit")  # watchdog trip
+            for s in since():
+                note(s)
+            gate()
+            t = _sampled(g, f"{label}_admit", True)
+            note(t)
+            gate()
+            with _guard_errors(f"{label}_admit_latch"):  # no guard read starts at/after end_mono (same clock)
+                guard_ok = bool(confirm(f"{label}_admit_latch", deadline=end_mono, clock=time.monotonic))
+            gate()  # an expired latch check is the bound, never a latch cooldown cause
+            late = since()  # a watchdog sample that landed during the latch check
+            for s in late:
+                note(s)
+            cost = max(cost, time.monotonic() - p0)
+            joint = not causes or (t.temp_c <= g.resume_temp_c and t.power_w <= POWER_RESUME_W)
+            ok = guard_ok and not st["hot"] and not st["power"] and joint
+            if ok and not late:
+                gate()  # a pass that straddled either bound never admits
+                with g._lock:  # sticky trip, sample sequence AND both bounds read together (lock wait counts)
+                    trip, seq = getattr(g, "_trip_reason", None), int(g._life_agg["count"])
+                    late_lock = deadline.remaining() <= 0 or time.monotonic() >= end_mono
+                if trip is not None:
+                    raise ThermalAbortError(f"{label}: watchdog tripped during admission (fail-closed): {trip}")
+                if late_lock:  # acted on after release: expire() latches via g._lock (non-reentrant)
+                    gate()
+                    expire(t)
+                if seq == st["seq"]:
+                    return t
+                retry()
+                continue  # a sample landed after the last audit: re-verify in a fresh pass
+            if ok:
+                retry()
+                continue  # not one verified snapshot: re-verify every condition in a fresh pass (no sleep)
+            new_causes = {c for c, on in (("thermal", st["hot"]), ("power", st["power"]),
+                                         ("latch", not guard_ok)) if on} - causes
+            if not causes:
+                g.cooldown_pauses = int(getattr(g, "cooldown_pauses", 0)) + 1
+            for c in ("thermal", "power", "latch"):  # counted once per episode, by cause
+                attr = f"{c}_cooldown_pauses"
+                setattr(rt, attr, int(getattr(rt, attr, 0)) + int(c in new_causes))
+            causes |= new_causes or {"joint"}
+            now = time.monotonic()
+            if now >= end_mono:
+                expire(t)
+            nap = min(poll_s, end_mono - now - cost)
+            if nap <= 0.0:  # no full pass of reads fits before the bound: wait it out, then fail closed (no reads)
+                time.sleep(end_mono - now)
+                expire(t)
+            time.sleep(nap)
+    finally:
+        if causes:
+            waited = time.perf_counter() - t0
+            rt.thermal_wait_s = float(getattr(rt, "thermal_wait_s", 0.0)) + waited
+            if getattr(rt, "_mark", None) is not None:
+                rt._mark += waited
+
+
+def _admit_state(rt: Any, g: Any, seq0: int | None = None) -> dict[str, Any]:
+    """The runtime's admission hysteresis state for guard `g` (power / thermal latches + guard-sample cursor). A new
+    state's cursor starts at `seq0` (guarded_burst passes its pre-admission sequence, so the burst's own admission
+    and entry samples are replayed on the first forward) or, for a direct caller, at the oldest retained sample."""
+    st = getattr(rt, "_admit_state", None)
+    if not isinstance(st, dict) or st.get("guard") is not g:
+        if seq0 is None:
+            seq, snap = _sample_snapshot(g)
+            seq0 = seq - len(snap)
+        st = rt._admit_state = {"guard": g, "seq": int(seq0), "power": False, "hot": False}
+    return st
+
+
 def deadline_admit(rt: Any, label: str, deadline: Deadline) -> None:
-    """Pre-forward admission (before EVERY forward submission): deadline + watchdog + AC / hard-limit check + thermal /
-    power hysteresis, all deadline-capped; the cooldown wait is excluded from active time."""
+    """Pre-forward admission (before EVERY forward submission): deadline + watchdog + AC / hard-limit check, then
+    ONE deadline-bounded loop (_admission_wait) that admits only when thermal / power hysteresis and the guard's
+    sticky thermal / host-RAM latches are all clear together; cooldown waits are excluded from active time."""
     deadline.check(label)
     _check(rt, label)
     g = getattr(rt, "guard", None)
@@ -298,8 +448,7 @@ def deadline_admit(rt: Any, label: str, deadline: Deadline) -> None:
         return
     if _is_cuda(rt):
         torch.cuda.synchronize()  # drain the prior async forward before sampling telemetry or crediting a cooldown
-    _cool_wait(rt, g, _sampled(g, label, True), f"{label}_admit", deadline, in_burst=True, poll_s=0.5,
-               max_wait_s=min(PACE_MAX_WAIT_S, max(0.0, deadline.remaining())))
+    _admission_wait(rt, g, label, deadline)
     deadline.check(label)
 
 
@@ -354,6 +503,8 @@ def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
     # Captured BEFORE admission: the guard records its admission sample inside cm.__enter__(), and that sample
     # belongs to this burst's power audit (a 0 W admission reading must fail it, not escape it).
     start_seq = _sample_snapshot(g)[0] if g is not None else 0
+    if g is not None:  # a first forward's admission also replays this burst's admission / entry samples
+        _admit_state(rt, g, start_seq)
     with _guard_errors(label):
         cm = rt.burst()
         cm.__enter__()
@@ -589,6 +740,7 @@ def run_sdpa_preflight(configs: Mapping[str, Mapping[str, Any]], *, device: str,
 
 def _in_burst(rt: Any, label: str, deadline: Deadline, f: Callable[[], Any]) -> Any:
     with guarded_burst(rt, label, deadline):
+        deadline_admit(rt, f"{label}_fwd", deadline)  # the latched cooldown gates preflight kernels too
         return f()
 
 
@@ -1296,10 +1448,10 @@ def _world_summary(worlds: Mapping[int, Mapping[str, Any]], plan: Mapping[str, M
 
 
 def pacing_telemetry(rt: Any) -> dict[str, Any]:
-    """Cooldown accounting kept on the runtime by _cool_wait (thermal / power waits are never active time)."""
+    """Cooldown accounting kept on the runtime by _cool_wait / _admission_wait (waits are never active time)."""
     th, pw = int(getattr(rt, "thermal_cooldown_pauses", 0)), int(getattr(rt, "power_cooldown_pauses", 0))
     return {"thermal_wait_s": float(getattr(rt, "thermal_wait_s", 0.0)), "thermal_cooldown_pauses": th,
-            "power_cooldown_pauses": pw}
+            "power_cooldown_pauses": pw, "latch_cooldown_pauses": int(getattr(rt, "latch_cooldown_pauses", 0))}
 
 
 def _finish(receipt: dict[str, Any], rt: Any, deadline: Deadline, save: Callable[[], None]) -> None:

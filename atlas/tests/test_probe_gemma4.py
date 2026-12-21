@@ -738,12 +738,14 @@ class _FakeClock:
 
 
 def _fake_guard(**kw):
-    """Guard stand-in with the real guard's sample-custody surface: a bounded deque, its lock and lifetime count."""
+    """Guard stand-in with the real guard's sample-custody surface: a bounded deque, its lock and lifetime count, and
+    an unlatched (always cooled) sticky-latch check."""
+    kw.setdefault("latch_cooled", lambda label="", **_: True)
     return SimpleNamespace(samples=deque(maxlen=4096), _lock=threading.Lock(), _life_agg={"count": 0}, **kw)
 
 
-def _tel(power_w: float, ts: float) -> GpuTelemetry:
-    return GpuTelemetry(timestamp=ts, gpu_index=0, name="fake", temp_c=60.0, power_w=power_w, vram_used_mib=1.0,
+def _tel(power_w: float, ts: float, temp_c: float = 60.0) -> GpuTelemetry:
+    return GpuTelemetry(timestamp=ts, gpu_index=0, name="fake", temp_c=temp_c, power_w=power_w, vram_used_mib=1.0,
                         vram_total_mib=8.0, ac_online=True)
 
 
@@ -954,6 +956,353 @@ def test_admit_drains_cuda_before_sampling_and_cooldown_sleep(monkeypatch):
     assert "sleep" in order and order[0] == "sync"
     assert order.index("sync") < order.index("sample") < order.index("sleep")
     assert rt.thermal_wait_s == pytest.approx(0.5, abs=0.05)
+
+
+def _latch_rig(monkeypatch, script, *, read_s: float = 0.0, ram_s: float | None = None):
+    """A real GpuThermalGuard (76 / 72 / 68 C, 56 / 52 / 50 GiB) and runtime on ONE fake clock shared by the probe,
+    the guard and the Deadline. `script` = [(temp_c, power_w, ram_gib), ...]: the first entry is the watchdog sample
+    already recorded when admission starts; every cooldown sleep records the next one (the last repeats), which is
+    also the fresh host-RAM read. Every guard telemetry / host-RAM read costs `read_s` of fake time (host-RAM reads
+    `ram_s` instead, when given), and host RAM is always the scripted value (never the machine's own)."""
+    import atlas.gpu_guard as GG
+
+    clk = _FakeClock()
+    sleeps: list[tuple[float, float]] = []  # (start, end) of every cooldown sleep
+    state = {"i": 0, "ram": script[0][2]}
+    g = GpuThermalGuard(max_temp_c=76.0, soft_temp_c=72.0, resume_temp_c=68.0, max_ram_gib=56.0,
+                        pace_ram_gib=52.0, resume_ram_gib=50.0)
+
+    def record():
+        temp_c, power_w, ram = script[min(state["i"], len(script) - 1)]
+        state["ram"] = ram
+        with g._lock:
+            g._append_sample_locked(_tel(power_w, clk.now(), temp_c), ram)
+
+    def read_ram():
+        clk.sleep(read_s if ram_s is None else ram_s)
+        return state["ram"]
+
+    def sleep(s):
+        t = clk.now()
+        clk.sleep(s)
+        sleeps.append((t, clk.now()))
+        state["i"] += 1
+        record()
+
+    ns = SimpleNamespace(perf_counter=clk.now, monotonic=clk.now, sleep=sleep)
+    monkeypatch.setattr(P, "time", ns)
+    monkeypatch.setattr(GG, "time", ns)
+    monkeypatch.setattr(GG, "_host_ram_used_gib", read_ram)
+    checkpoint = g.checkpoint
+
+    def slow_checkpoint(label="", **kw):
+        clk.sleep(read_s)
+        return checkpoint(label, **kw)
+
+    g.checkpoint = slow_checkpoint
+    record()
+    rt = SimpleNamespace(guard=g, device="cpu", active_s=0.0, idle_s=0.0, _mark=clk.now(),
+                         checkpoint=lambda label: g.checkpoint(label))  # the runtime's watchdog check is a read too
+    return g, rt, clk, sleeps, state
+
+
+@pytest.mark.parametrize("script,cause", [
+    # RAM 40 -> 53 -> 51 GiB during a 150 -> 100 W power cooldown: power releases at 100 W, but the host-RAM latch
+    # still holds at 51 GiB (>= the 50 GiB resume); admitted only once RAM is strictly below resume.
+    ([(60.0, 150.0, 40.0), (60.0, 130.0, 53.0), (60.0, 100.0, 51.0), (60.0, 100.0, 51.0), (60.0, 100.0, 49.0)],
+     "latch"),
+    # 60 -> 73 -> 68 C during the same power cooldown: never admitted at 68 C (== resume, still latched hot), only
+    # strictly below it.
+    ([(60.0, 150.0, 40.0), (73.0, 130.0, 40.0), (68.0, 100.0, 40.0), (68.0, 100.0, 40.0), (67.5, 100.0, 40.0)],
+     "thermal"),
+    # 73 C / 150 W -> 67 C / 130 W: thermal cools first, but the power excursion survives it; admitted only at
+    # <= 110 W (never at 130 W or 115 W).
+    ([(73.0, 150.0, 40.0), (67.0, 130.0, 40.0), (67.0, 130.0, 40.0), (66.0, 115.0, 40.0), (66.0, 110.0, 40.0)],
+     "power"),
+])
+def test_admission_waits_until_every_cooldown_condition_clears_together(monkeypatch, script, cause):
+    g, rt, clk, sleeps, state = _latch_rig(monkeypatch, script)
+    held: list[tuple[bool, bool]] = []
+    sleep = P.time.sleep
+    P.time.sleep = lambda s: (held.append((g._latched_hot, g._latched_full)), sleep(s))
+    order: list[str] = []
+    P.deadline_admit(rt, "fwd", P.Deadline(10_000, clock=clk.now))
+    order.append("forward")
+    # Admitted on the first pass after the LAST scripted sample (the only one clearing every condition at once).
+    assert state["i"] == len(script) - 1 == len(sleeps) and order == ["forward"]
+    assert not g._latched_hot and not g._latched_full and g._trip_reason is None
+    assert g.cooldown_pauses == 1 and rt.power_cooldown_pauses == 1
+    assert rt.thermal_wait_s == pytest.approx(0.5 * len(sleeps))
+    if cause == "latch":  # every wait at 51 GiB happened with the host-RAM latch still set
+        assert rt.latch_cooldown_pauses == 1 and all(full for _, full in held[1:])
+    if cause == "thermal":  # every wait at 68 C happened with the thermal latch still set
+        assert all(hot for hot, _ in held[1:])
+    if cause == "power":  # thermal pacing (73 -> 67 C) never erased the 150 W excursion
+        assert rt.thermal_cooldown_pauses == 1
+
+
+def test_power_excursion_during_the_previous_forward_survives_into_the_next_admission(monkeypatch):
+    """The watchdog records 73 C / 150 W then 67 C / 130 W during a forward, so the latest sample already reads
+    130 W at the next admission. The latches and sample cursor live on the runtime, so both samples are replayed in
+    order: never admitted at 130 W or 120 W, only at <= 110 W. Exactly 140 W also latches (>= POWER_HIGH_W)."""
+    g, rt, clk, sleeps, _ = _latch_rig(monkeypatch, [(60.0, 50.0, 40.0), (66.0, 120.0, 40.0), (66.0, 110.0, 40.0)])
+    dl = P.Deadline(10_000, clock=clk.now)
+    P.deadline_admit(rt, "fwd0", dl)
+    assert sleeps == []  # clean: admitted at once
+    with g._lock:  # the forward runs; the watchdog records the excursion after that admission
+        g._append_sample_locked(_tel(150.0, clk.now(), 73.0), 40.0)
+        g._append_sample_locked(_tel(130.0, clk.now(), 67.0), 40.0)
+    P.deadline_admit(rt, "fwd1", dl)
+    assert len(sleeps) == 2 and rt.power_cooldown_pauses == 1 and g.cooldown_pauses == 1
+    g, rt, clk, sleeps, _ = _latch_rig(monkeypatch, [(60.0, P.POWER_HIGH_W, 40.0), (60.0, 110.0, 40.0)])
+    P.deadline_admit(rt, "fwd", P.Deadline(10_000, clock=clk.now))
+    assert len(sleeps) == 1 and rt.power_cooldown_pauses == 1
+
+
+def test_a_sample_landing_during_the_latch_check_forces_a_fresh_pass(monkeypatch):
+    """A 53 GiB watchdog sample lands right after guard.latch_cooled() confirmed: that pass is not one verified
+    snapshot, so it never admits; the fresh pass sees the RAM latch and waits until RAM is below resume."""
+    g, rt, clk, sleeps, state = _latch_rig(monkeypatch, [(60.0, 50.0, 40.0), (60.0, 50.0, 49.0)])
+    confirm, fired = g.latch_cooled, []
+
+    def racy(label="", **kw):
+        ok = confirm(label, **kw)
+        if not fired:
+            fired.append(ok)
+            state["ram"] = 53.0
+            with g._lock:
+                g._append_sample_locked(_tel(50.0, clk.now()), 53.0)
+        return ok
+
+    g.latch_cooled = racy
+    P.deadline_admit(rt, "fwd", P.Deadline(10_000, clock=clk.now))
+    assert fired == [True] and len(sleeps) == 1 and state["ram"] == 49.0
+    assert not g._latched_full and rt.latch_cooldown_pauses == 1
+
+
+def test_admission_fails_closed_when_a_latch_never_clears(monkeypatch):
+    """RAM stuck at 51 GiB after a 53 GiB excursion (power long released): the forward is never reached, the guard
+    latches a sticky trip and the wait ends exactly at the PACE_MAX_WAIT_S absolute bound."""
+    g, rt, clk, sleeps, _ = _latch_rig(monkeypatch, [(60.0, 150.0, 40.0), (60.0, 100.0, 53.0), (60.0, 100.0, 51.0)])
+    t0, reached = clk.now(), []
+    with pytest.raises(P.ThermalAbortError, match="failed to cool"):
+        P.deadline_admit(rt, "fwd", P.Deadline(10_000, clock=clk.now))
+        reached.append("forward")
+    assert reached == [] and g._latched_full and g._trip_reason is not None
+    assert clk.now() - t0 == pytest.approx(P.PACE_MAX_WAIT_S)
+    assert max(end for _, end in sleeps) <= t0 + P.PACE_MAX_WAIT_S + 1e-9
+
+
+def test_admission_cooldown_is_bounded_by_an_absolute_monotonic_deadline(monkeypatch):
+    """Slow telemetry (0.25 s per guard read) under a 3.05 s wall budget, power never cooling: no sleep ever runs
+    past the absolute deadline (waits are clipped to end_mono - time.monotonic(), not summed from requested sleeps),
+    DeadlineExceeded is raised and the forward is never reached. Here the last wait must be clipped to 0.3 s (a full
+    0.5 s poll would end at 3.25 s) and the raise lands exactly at 3.05 s; a wait never eats the room one more pass
+    of reads needs, so only a read slower than every earlier pass can overrun. guard.pace(), still used by other
+    callers, is bounded the same way."""
+    g, rt, clk, sleeps, _ = _latch_rig(monkeypatch, [(60.0, 150.0, 40.0)], read_s=0.25)
+    t0, reached = clk.now(), []
+    with pytest.raises(P.DeadlineExceeded):
+        P.deadline_admit(rt, "fwd", P.Deadline(3.05, clock=clk.now))
+        reached.append("forward")
+    assert reached == [] and sleeps
+    assert max(end for _, end in sleeps) <= t0 + 3.05 + 1e-9
+    assert sleeps[-1][1] - sleeps[-1][0] == pytest.approx(0.3)
+    assert clk.now() - t0 == pytest.approx(3.05)  # summed requested sleeps overran to 3.30 s
+    # guard.pace(): a RAM latch stuck at 51 GiB, 0.5 s per cooldown check (checkpoint + RAM read).
+    g, _, clk, sleeps, _ = _latch_rig(monkeypatch, [(60.0, 50.0, 53.0), (60.0, 50.0, 51.0)], read_s=0.25)
+    t0 = clk.now()
+    with pytest.raises(RuntimeError, match="failed to cool"):
+        g.pace(sleep_s=1.5, max_wait_s=3.05)
+    wait_start = t0 + 0.5  # after the initial (non-waiting) pace_check
+    assert max(end for _, end in sleeps) <= wait_start + 3.05 + 1e-9  # summed sleeps would end at +3.55
+    assert clk.now() - wait_start <= 3.05 + 1e-9  # no check starts (and no success returns) past the bound
+
+
+def test_first_forward_replays_the_bursts_own_admission_samples(monkeypatch):
+    """The burst's admission / watchdog samples read 73 C / 150 W then 67 C / 130 W before the FIRST forward of a
+    fresh runtime: the admission cursor starts at the pre-admission sequence, so the 150 W excursion is replayed
+    and the forward waits through 120 W, running only once power reads <= 110 W."""
+    import atlas.gpu_guard as GG
+
+    g, rt, clk, sleeps, _ = _latch_rig(monkeypatch, [(60.0, 50.0, 40.0), (66.0, 120.0, 40.0), (66.0, 110.0, 40.0)])
+    monkeypatch.setattr(GG, "query_gpu_telemetry", lambda **_: _tel(50.0, clk.now()))  # pre-burst cooldown read
+
+    @contextlib.contextmanager
+    def burst():  # guard admission + watchdog: the excursion is recorded inside cm.__enter__()
+        with g._lock:
+            g._append_sample_locked(_tel(150.0, clk.now(), 73.0), 40.0)
+            g._append_sample_locked(_tel(130.0, clk.now(), 67.0), 40.0)
+        yield
+
+    rt.burst, rt.check_ram = burst, lambda: 10.0
+    ran: list[int] = []
+    P._in_burst(rt, "b", P.Deadline(10_000, clock=clk.now), lambda: ran.append(len(sleeps)))
+    assert ran == [2] and rt.power_cooldown_pauses == 1  # blocked at 130 W and 120 W; ran at 110 W
+
+
+def test_watchdog_trip_without_a_sample_blocks_admission(monkeypatch):
+    """A watchdog failure right after the latch check publishes a sticky trip WITHOUT recording a sample: no late
+    sample exists, but the trip is read together with the sample sequence under the guard lock, so admission fails
+    closed instead of returning."""
+    g, rt, clk, _, _ = _latch_rig(monkeypatch, [(60.0, 50.0, 40.0)])
+    confirm = g.latch_cooled
+
+    def tripping(label="", **kw):
+        ok = confirm(label, **kw)
+        g._latch("GPU watchdog failed (fail-closed): telemetry error")
+        return ok
+
+    g.latch_cooled = tripping
+    reached = []
+    with pytest.raises(P.ThermalAbortError, match="watchdog tripped during admission"):
+        P.deadline_admit(rt, "fwd", P.Deadline(10_000, clock=clk.now))
+        reached.append("forward")
+    assert reached == [] and g._life_agg["count"] == 1
+
+
+def test_admission_never_runs_past_either_absolute_bound(monkeypatch):
+    """(a) 0.25 s host-RAM reads alone under a 3.05 s wall budget, power never cooling: a wait never eats the room
+    one more pass needs, so DeadlineExceeded lands at 3.05 s, never 3.25 s. (b) Power cools at 59.5 s, but that
+    pass's RAM read stalls 1.1 s: the cooled pass completes 60.6 s into the 60 s cooldown cap and is NOT admitted
+    (sticky ThermalAbortError), since both bounds are re-checked right before a successful admission."""
+    import atlas.gpu_guard as GG
+
+    g, rt, clk, sleeps, _ = _latch_rig(monkeypatch, [(60.0, 150.0, 40.0)], ram_s=0.25)
+    t0 = clk.now()
+    with pytest.raises(P.DeadlineExceeded):
+        P.deadline_admit(rt, "fwd", P.Deadline(3.05, clock=clk.now))
+    assert clk.now() - t0 <= 3.05 + 1e-9 and max(end for _, end in sleeps) <= t0 + 3.05 + 1e-9
+    n = 119  # 119 polls of 0.5 s: the 100 W sample lands at 59.5 s
+    g, rt, clk, sleeps, state = _latch_rig(monkeypatch, [(60.0, 150.0, 40.0)] * n + [(60.0, 100.0, 40.0)])
+
+    def stalling_ram():
+        clk.sleep(1.1 if state["i"] >= n else 0.0)
+        return state["ram"]
+
+    monkeypatch.setattr(GG, "_host_ram_used_gib", stalling_ram)
+    t0, reached = clk.now(), []
+    with pytest.raises(P.ThermalAbortError, match="failed to cool"):
+        P.deadline_admit(rt, "fwd", P.Deadline(10_000, clock=clk.now))
+        reached.append("forward")
+    assert reached == [] and len(sleeps) == n and g._trip_reason is not None
+    assert clk.now() - t0 == pytest.approx(P.PACE_MAX_WAIT_S + 0.6)
+
+
+def test_admission_rechecks_both_bounds_under_the_final_lock(monkeypatch):
+    """Power cools at 59.5 s and that pass's RAM read ends at 59.999 s, so the pre-lock check passes; waiting 2 ms
+    for the guard lock carries the decision to 60.001 s, past the 60 s cap: not admitted, sticky trip."""
+    import atlas.gpu_guard as GG
+
+    n = 119  # 119 polls of 0.5 s: the 100 W sample lands at 59.5 s
+    g, rt, clk, _, state = _latch_rig(monkeypatch, [(60.0, 150.0, 40.0)] * n + [(60.0, 100.0, 40.0)])
+    stalled, armed, samples_since = [], [], P._samples_since
+
+    def stalling_ram():
+        if state["i"] >= n and not stalled:
+            stalled.append(clk.sleep(0.499))
+        return state["ram"]
+
+    def spy(*a, **kw):  # the post-latch-check audit of the stalled pass arms one contended lock wait
+        out = samples_since(*a, **kw)
+        if stalled and not armed:
+            armed.append(True)
+        return out
+
+    class _Contended:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def __enter__(self):
+            if armed == [True]:
+                armed.append(clk.sleep(0.002))
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self.lock.__exit__(*exc)
+
+    monkeypatch.setattr(GG, "_host_ram_used_gib", stalling_ram)
+    monkeypatch.setattr(P, "_samples_since", spy)
+    g._lock = _Contended(g._lock)
+    t0, reached = clk.now(), []
+    with pytest.raises(P.ThermalAbortError, match="failed to cool"):
+        P.deadline_admit(rt, "fwd", P.Deadline(10_000, clock=clk.now))
+        reached.append("forward")
+    assert reached == [] and len(armed) == 2 and g._trip_reason is not None
+    assert clk.now() - t0 == pytest.approx(P.PACE_MAX_WAIT_S + 0.001)
+
+
+def test_a_late_watchdog_sample_retry_never_starts_a_pass_that_cannot_finish(monkeypatch):
+    """A watchdog sample lands during every latch check (0.32 s of host-RAM reads per pass) under a 3.05 s wall
+    budget: the pass ending at 2.78 s has 0.27 s left, less than one pass, so admission waits out the remainder and
+    raises DeadlineExceeded at 3.05 s instead of starting a re-pass that would end at 3.10 s."""
+    g, rt, clk, sleeps, _ = _latch_rig(monkeypatch, [(60.0, 50.0, 40.0)], ram_s=0.32)
+    confirm = g.latch_cooled
+
+    def racy(label="", **kw):
+        ok = confirm(label, **kw)
+        with g._lock:
+            g._append_sample_locked(_tel(50.0, clk.now()), 40.0)
+        return ok
+
+    g.latch_cooled = racy
+    dl, t0 = P.Deadline(3.05, clock=clk.now), clk.now()
+    clk.sleep(0.22)  # passes then end at 0.54, 0.86, ..., 2.78 s
+    with pytest.raises(P.DeadlineExceeded):
+        P.deadline_admit(rt, "fwd", dl)
+    assert sleeps and sleeps[-1][0] - t0 == pytest.approx(2.78)
+    assert clk.now() - t0 == pytest.approx(3.05)
+
+
+def test_admission_latch_check_starts_no_read_past_the_wall_deadline(monkeypatch):
+    """3.05 s wall budget: the guard latch check is entered at 3.049 s and waits 2 ms for the guard lock (to
+    3.051 s). The admission bound is propagated into latch_cooled(), so neither its GPU check nor its host-RAM
+    read starts past 3.05 s; admission raises DeadlineExceeded with no forward."""
+    import atlas.gpu_guard as GG
+
+    g, rt, clk, sleeps, state = _latch_rig(monkeypatch, [(60.0, 150.0, 40.0)])
+    reads: list[tuple[str, float]] = []  # (kind, start) of every guard GPU check / host-RAM read
+    armed: list[bool] = []
+    confirm, checkpoint = g.latch_cooled, g.checkpoint
+
+    def ram():
+        reads.append(("ram", clk.now()))
+        return state["ram"]
+
+    def spy_checkpoint(label="", **kw):
+        reads.append(("gpu", clk.now()))
+        return checkpoint(label, **kw)
+
+    def latch(label="", **kw):
+        armed.append(True)  # the latch check's first guard-lock acquisition is contended
+        try:
+            return confirm(label, **kw)
+        finally:
+            armed.clear()
+
+    class _Contended:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def __enter__(self):
+            if armed == [True]:
+                armed.append(clk.sleep(0.002))
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self.lock.__exit__(*exc)
+
+    monkeypatch.setattr(GG, "_host_ram_used_gib", ram)
+    g.checkpoint, g.latch_cooled, g._lock = spy_checkpoint, latch, _Contended(g._lock)
+    dl, t0 = P.Deadline(3.05, clock=clk.now), clk.now()
+    clk.sleep(3.049)  # admission (and its latch check) starts at 3.049 s
+    reached = []
+    with pytest.raises(P.DeadlineExceeded):
+        P.deadline_admit(rt, "fwd", dl)
+        reached.append("forward")
+    assert reached == [] and sleeps == [] and clk.now() - t0 == pytest.approx(3.051)
+    assert reads and all(start - t0 < 3.05 for _, start in reads), reads
+    assert not any(kind == "ram" and start - t0 > 3.05 - 1e-9 for kind, start in reads)
 
 
 def test_host_ram_ceiling_is_50_si_gb_and_fails_closed(monkeypatch):

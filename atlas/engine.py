@@ -4627,7 +4627,8 @@ class Atlas:
         still absent (CAS), so a concurrently created index is never clobbered either. The destination's
         resolved identity and its CAS base are pinned ONCE at entry and passed explicitly to `save()`: a
         destination that resolves elsewhere later, or a manifest appearing at a first-time destination,
-        fails closed before any column is staged.
+        fails closed before any column is staged. After a commit `persist_dir` is the serving directory: the
+        live pin carries its committed manifest digest, even when the Atlas was loaded from another directory.
 
         Omitted (None) `max_subspans` / `min_bytes` / `max_bytes` / `overlap_bytes` inherit the snapshot's
         persisted settings; explicit values are call-local and never change the persisted ones.
@@ -4751,8 +4752,18 @@ class Atlas:
         live_base = self.snapshot.__dict__.get("_disk_bases", {}).get(dest_key)
         seq = publication.begin_commit()
         try:
+            # rebind_serving_dir: the committed candidate goes live, so `persist_dir` becomes its serving
+            # directory even when the Atlas was loaded from another one (else the pin would carry an empty
+            # digest that a disk-backed MCP server rejects).
             candidate.save(persist_dir, before_replace=lambda _token: before_replace(),
-                           expected_manifest_token=cas_base, expected_disk_key=dest_key)
+                           expected_manifest_token=cas_base, expected_disk_key=dest_key, rebind_serving_dir=True)
+            digest = str(candidate._loaded_manifest_sha256)
+            committed = candidate.__dict__.get("_disk_bases", {}).get(dest_key)
+            if not digest or committed != f"sha256:{digest}":  # the unified manifest CAS token format
+                raise RuntimeError(
+                    f"{persist_dir}: committed manifest digest {digest!r} does not match the recorded "
+                    f"generation {committed!r} (fail-closed; reads stay fenced until refresh())"
+                )
         except BaseException:
             try:
                 disk_now = _disk_manifest_token(persist_dir)

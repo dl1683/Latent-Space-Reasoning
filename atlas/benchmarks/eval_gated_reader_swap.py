@@ -335,7 +335,8 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
     `promote`: directional AND paired_acc >= min_paired_accuracy (never below the preregistered 0.50: a lower floor
     raises ValueError) AND paired_acc > the arm's shuffled-memory control, which must carry valid derangement
     provenance (`shuffle_map`, see derangement_ok, over n_heldout items = the arm's n, and exactly
-    `heldout_families` when given); missing or invalid provenance never promotes."""
+    `heldout_families` when given); missing or invalid provenance never promotes. The ridge arm must also beat
+    `random_bridge_control` on paired_acc (a worse learned bridge never qualifies over the random one)."""
     floor = float(min_paired_accuracy)
     if not _PREREGISTERED_MIN_PAIRED_ACCURACY <= floor <= 1.0:
         raise ValueError(f"min_paired_accuracy must be in [{_PREREGISTERED_MIN_PAIRED_ACCURACY}, 1] (the "
@@ -361,17 +362,23 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         prov_ok = bool(ctrl is not None and s["n"] == n_heldout
                        and derangement_ok(ctrl.get("shuffle_map"), int(n_heldout), heldout_families))
         ctrl_ok = bool(prov_ok and ctrl.get("n") == s["n"] and s["paired_acc"] > ctrl["paired_acc"])
-        directional[name], qualified[name] = bool(ok), bool(ok and floor_ok and ctrl_ok)
+        # A learned bridge must also beat the random bridge on paired accuracy: flips + margin alone let a
+        # 9/18 ridge qualify over a 17/18 random control.
+        rnd_ok = bool(not name.startswith("ridge") or s["paired_acc"] > rnd["paired_acc"])
+        directional[name], qualified[name] = bool(ok), bool(ok and floor_ok and ctrl_ok and rnd_ok)
         detail[name] = {"paired_acc": s["paired_acc"], "paired_floor_pass": floor_ok,
                         "shuffled_memory_paired_acc": None if ctrl is None else ctrl["paired_acc"],
                         "shuffle_provenance_pass": prov_ok, "shuffled_control_pass": ctrl_ok}
+        if name.startswith("ridge"):
+            detail[name].update(random_bridge_paired_acc=rnd["paired_acc"], random_bridge_control_pass=rnd_ok)
     return {"overall": "ADVANCE" if "ADVANCE" in per.values() else "KILL", "per_arm": per,
             "k_star": min_significant_flips(arms["native_kv_matched"]["n"]),
             "advance_rule": "flips >= k_star of fixed n (ties are non-flips)",
             "directional_pass": directional, "qualification_pass": qualified, "qualification": detail,
             "promote": any(qualified.values()), "min_paired_accuracy": floor,
             "promotion_rule": "directional_pass and paired_acc >= min_paired_accuracy (>= 0.50) and "
-                              "paired_acc > {arm}_shuffled_memory paired_acc with a valid derangement shuffle_map"}
+                              "paired_acc > {arm}_shuffled_memory paired_acc with a valid derangement shuffle_map "
+                              "(ridge: also paired_acc > random_bridge_control paired_acc)"}
 
 
 # --------------------------------------------------------------------------- model-side helpers
@@ -431,6 +438,25 @@ def _check_host_ram(max_used_gb: float = HOST_RAM_MAX_USED_GB, min_avail_gb: flo
         raise RuntimeError(f"host RAM {used:.1f} GB used / {avail:.1f} GB available exceeds the safety limit "
                            f"(< {max_used_gb:.0f} GB used, >= {min_avail_gb:.0f} GB available)")
     return used
+
+
+def load_donor_with_headroom(load: Callable[[], torch.nn.Module], model_dir: str | Path, device: str,
+                             dtype: torch.dtype) -> tuple[torch.nn.Module, dict[str, float]]:
+    """RAM-admitted donor load: the shared pre-load check (eval_neighbor_ctx_kv.check_load_headroom: used +
+    estimated load < HOST_RAM_MAX_USED_GB) BEFORE `load()` runs, then an immediate post-load recheck; both fail
+    closed (RuntimeError), and a refused post-load recheck drops the loaded donor before raising."""
+    from atlas.benchmarks.eval_neighbor_ctx_kv import check_load_headroom  # lazy: that module imports this one
+
+    used0, est = check_load_headroom(model_dir, device, dtype)
+    base: torch.nn.Module | None = load()
+    try:
+        used1 = _check_host_ram()
+    except BaseException:
+        base = None
+        gc.collect()
+        raise
+    return base, {"host_ram_before_load_gb": float(used0), "est_cpu_load_gb": float(est),
+                  "host_ram_after_load_gb": float(used1)}
 
 
 class _Runtime:
@@ -1325,7 +1351,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         def _donor_work() -> dict[str, Any]:
             """All donor/CUDA references live only in this frame (and the frames it calls)."""
-            base = AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=dtype, local_files_only=True).eval()
+            base, host_ram = load_donor_with_headroom(  # fail closed on RAM before AND right after the load
+                lambda: AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=dtype,
+                                                             local_files_only=True).eval(),
+                model_dir, args.device, dtype)
             reader = None
             try:
                 n_params = sum(p.numel() for p in base.parameters())
@@ -1340,7 +1369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res["config"] = {"model_dir": str(model_dir), "encoder_dir": str(enc_dir), "encoder_id": encoder_id,
                                  "encoder_device": "cpu", "n_precomputed_texts": n_texts, "device": args.device,
                                  "keep_slots": args.keep_slots, "ridge_lambda": args.ridge_lambda,
-                                 "dtype": str(dtype), "n_params": int(n_params),
+                                 "dtype": str(dtype), "n_params": int(n_params), **host_ram,
                                  "attach_layers": list(reader.attach_layers), "seconds": time.perf_counter() - t0}
                 return res
             except BaseException as exc:
@@ -1410,12 +1439,15 @@ def _main_ladder(args: argparse.Namespace) -> int:
         dtype = torch.bfloat16 if args.device == "cuda" else torch.float32
 
         def _donor_work() -> dict[str, Any]:
-            ram0 = _check_host_ram()  # fail closed before the donor loads
-            base = AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=dtype, local_files_only=True).eval()
+            base, host_ram = load_donor_with_headroom(  # fail closed on RAM before AND right after the load
+                lambda: AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=dtype,
+                                                             local_files_only=True).eval(),
+                model_dir, args.device, dtype)
             try:
                 n_params = sum(p.numel() for p in base.parameters())
                 runtime = _Runtime(args.device, None if admit is None else admit(n_params))
-                runtime.peak_host_ram_used_gb = ram0
+                runtime.peak_host_ram_used_gb = max(host_ram["host_ram_before_load_gb"],
+                                                    host_ram["host_ram_after_load_gb"])
                 runtime.check_ram()
                 backends = LADDER_SDPA_BACKENDS if args.device == "cuda" else None
                 if args.device == "cuda":

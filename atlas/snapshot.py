@@ -4407,9 +4407,16 @@ class AtlasSnapshot:
     def save(
         self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
         compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
-        expected_disk_key: str | None = None,
+        expected_disk_key: str | None = None, rebind_serving_dir: bool = False,
     ) -> Path:
         """Persist the snapshot as versioned column .npy files; the manifest swap is the commit.
+
+        `rebind_serving_dir=True` (only `Atlas.maintain(persist_dir=...)`, whose committed candidate
+        becomes the live serving state): the committed manifest becomes this snapshot's serving
+        manifest even when it was loaded from another directory; its digest is stamped from the exact
+        committed bytes and `_serving_digest_dir` (plus `_loaded_dir`, when the snapshot was loaded from
+        disk) is rebound to `directory`. A plain save to another directory (backup/export) never rebinds
+        or re-stamps.
 
         Never mutates the snapshot (name tables are sliced, not interned), so a frozen
         view can be saved lock-free while the live snapshot keeps maintaining.
@@ -4884,8 +4891,14 @@ class AtlasSnapshot:
                 # This snapshot now IS the generation just committed: its exact manifest bytes. A
                 # snapshot loaded from directory A keeps A's serving digest when it is saved to a
                 # different directory B (a backup/export); only a save to its own loaded directory
-                # (or of a never-loaded snapshot) re-stamps it.
-                if _owns_serving_digest(self, out):
+                # (or of a never-loaded snapshot) re-stamps it, unless `rebind_serving_dir` makes B
+                # the serving directory (a maintain(persist_dir=B) candidate about to go live).
+                if rebind_serving_dir:
+                    self._loaded_manifest_sha256 = hashlib.sha256(raw_meta).hexdigest()
+                    self._serving_digest_dir = str(out.resolve())
+                    if getattr(self, "_loaded_dir", None) is not None:  # a never-loaded atlas stays in-memory
+                        self._loaded_dir = self._serving_digest_dir
+                elif _owns_serving_digest(self, out):
                     self._loaded_manifest_sha256 = hashlib.sha256(raw_meta).hexdigest()
                     if getattr(self, "_serving_digest_dir", None) is None and getattr(self, "_loaded_dir", None) is None:
                         self._serving_digest_dir = str(out.resolve())
