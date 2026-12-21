@@ -23,6 +23,7 @@ import hmac
 import json
 import math
 import os
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Sequence
@@ -41,6 +42,9 @@ FORMAT = "atlas-world-state-v1"
 # Persisted-artifact migration boundary: only artifacts bound from sealed compile-time provenance carry this
 # recipe. Earlier atlas-world-state-v1 files (FP32 or INT8) lack it and must be recompiled and rebound.
 _CUSTODY_RECIPE = "sealed_compile_v1"
+# meta key sealing meta + G + P + unit_ids + active_mask at bind()/withdraw_units(): reassembling an artifact from
+# a bound one's meta with other arrays (or other meta) fails construction; custody requires it under the recipe.
+_SEAL_KEY = "compiled_content_sha256"
 RECOMPUTE_MASS_FRACTION = 1e-4
 
 
@@ -494,6 +498,100 @@ _ARRAYS: dict[str, tuple[type, int]] = {
 }
 _BINDING_KEYS = ("epoch_id", "data_version", "snapshot_sha256", "snapshot_input_sha256", "encoder_id")
 _REPLACE_ATTEMPTS = 12  # capped exponential backoff: ~2.5 s worst case before giving up
+_BANK_BLOCK_ROWS = 4096  # detail-bank rows decoded, hashed and normalized per block
+_BANK_RAM_RESERVE_BYTES = 2 * 2**30  # host RAM that must stay free after the projected bank peak
+_BANK_MAX_BYTES_ENV = "ATLAS_DETAIL_BANK_MAX_BYTES"
+_BANK_RAM_USED_CEILING_BYTES = int(52.0 * (1024 ** 3))  # workstation soft admission ceiling on host RAM in use
+_BANK_RAM_CEILING_ENV = "ATLAS_DETAIL_BANK_RAM_CEILING_BYTES"
+
+
+def _host_ram_bytes() -> tuple[int, int]:
+    """(used, available) host physical RAM in bytes, used = total - available (psutil, else Win32 /
+    /proc/meminfo / sysconf); raises if unknown."""
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        vm = psutil.virtual_memory()
+        return int(vm.total) - int(vm.available), int(vm.available)
+    if os.name == "nt":
+        import ctypes
+
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+                (f, ctypes.c_ulonglong) for f in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                                  "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                                  "ullAvailExtendedVirtual")]
+
+        st = _MemStatus()
+        st.dwLength = ctypes.sizeof(_MemStatus)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            raise OSError("GlobalMemoryStatusEx failed")
+        return int(st.ullTotalPhys) - int(st.ullAvailPhys), int(st.ullAvailPhys)
+    try:
+        info: dict[str, int] = {}
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    info[key] = int(rest.split()[0]) * 1024
+        if len(info) == 2:
+            return info["MemTotal"] - info["MemAvailable"], info["MemAvailable"]
+    except OSError:
+        pass
+    page = int(os.sysconf("SC_PAGE_SIZE"))
+    avail = int(os.sysconf("SC_AVPHYS_PAGES")) * page
+    return int(os.sysconf("SC_PHYS_PAGES")) * page - avail, avail
+
+
+def _available_ram_bytes() -> int:
+    """Available host physical RAM in bytes (thin wrapper over _host_ram_bytes); raises if unknown."""
+    return _host_ram_bytes()[1]
+
+
+def _bank_transient_bytes(rows: int, d: int, decode_itemsize: int) -> int:
+    """One decode block's transients: decoder output + _read_rows' private copy in the decode dtype, plus
+    float32 cast, fp16 round trip and quotient."""
+    return rows * d * (2 * int(decode_itemsize) + 3 * 4)
+
+
+def _check_bank_ram_headroom(need: int, ctx: str) -> None:
+    """Fail closed (MemoryError) unless `need` more bytes fit BOTH available host RAM minus
+    _BANK_RAM_RESERVE_BYTES AND the host used-RAM ceiling (_BANK_RAM_USED_CEILING_BYTES, overridable via
+    $ATLAS_DETAIL_BANK_RAM_CEILING_BYTES): used + need <= ceiling. Unreadable telemetry fails closed."""
+    try:
+        available = int(_available_ram_bytes())
+        used = int(_host_ram_bytes()[0])
+    except Exception as e:
+        raise MemoryError(f"host RAM telemetry unavailable for detail-bank admission (fail-closed): {e}") from e
+    if need > available - _BANK_RAM_RESERVE_BYTES:
+        raise MemoryError(f"detail bank needs ~{need} bytes but only {available} available with a "
+                          f"{_BANK_RAM_RESERVE_BYTES}-byte reserve ({ctx}; fail-closed)")
+    env = os.environ.get(_BANK_RAM_CEILING_ENV)
+    ceiling = int(env) if env else _BANK_RAM_USED_CEILING_BYTES
+    if used + need > ceiling:
+        raise MemoryError(f"detail bank needs ~{need} bytes with {used} host RAM in use > used-RAM ceiling "
+                          f"{ceiling} ({ctx}; fail-closed)")
+
+
+def _admit_bank_ram(n: int, d: int, decode_itemsize: int, block_rows: int, max_bytes: int | None) -> int:
+    """Fail closed (MemoryError) before allocating a detail bank whose projected peak does not fit.
+
+    Peak = float32 destination [n, d] + its immutable `bytes` freeze copy + one block of transients
+    (_bank_transient_bytes). Checked against `max_bytes` (else $ATLAS_DETAIL_BANK_MAX_BYTES, when set) and
+    by _check_bank_ram_headroom (available minus reserve AND the host used-RAM ceiling, whichever is
+    stricter); unreadable RAM telemetry also fails closed. Returns the projected bytes.
+    """
+    projected = 2 * n * d * 4 + _bank_transient_bytes(min(n, block_rows), d, decode_itemsize)
+    if projected == 0:
+        return 0
+    if max_bytes is None and os.environ.get(_BANK_MAX_BYTES_ENV):
+        max_bytes = int(os.environ[_BANK_MAX_BYTES_ENV])
+    if max_bytes is not None and projected > int(max_bytes):
+        raise MemoryError(f"detail bank needs ~{projected} bytes > cap {int(max_bytes)} (n={n}, d={d}; fail-closed)")
+    _check_bank_ram_headroom(projected, f"n={n}, d={d}")
+    return projected
 
 
 class _SnapshotInputDigest:
@@ -566,9 +664,23 @@ def snapshot_input_digest(snap: Any, block_rows: int = 4096) -> str:
     from atlas.mcp_orient import snapshot_content_digest
 
     ids = np.fromiter(sorted(int(u) for u in snap.active_ids), np.int64)
-    h = _SnapshotInputDigest(snapshot_content_digest(snap), ids.size, int(snap.dim))
-    for s in range(0, ids.size, block_rows):
-        h.update(_snapshot_rows(snap, _read_rows(snap, ids[s : s + block_rows], _snapshot_row_dtype(snap))))
+    content_sha = snapshot_content_digest(snap)
+    return _stream_snapshot_input_digest(snap, ids, _snapshot_row_dtype(snap), block_rows, content_sha)
+
+
+def _stream_snapshot_input_digest(
+    snap: Any, ids: np.ndarray, row_dtype: np.dtype, block_rows: int, snapshot_sha256: str,
+    headroom_bytes: Any = None,
+) -> str:
+    """snapshot_input_sha256 over rows `ids` (ascending), decoded `block_rows` at a time: O(block_rows * d) RAM,
+    never a full-bank allocation. `headroom_bytes(rows)` (optional) gives the bytes to admit via
+    _check_bank_ram_headroom before each block of `rows` rows is read."""
+    n, d = int(ids.size), int(snap.dim)
+    h = _SnapshotInputDigest(snapshot_sha256, n, d)
+    for s in range(0, n, block_rows):
+        if headroom_bytes is not None:
+            _check_bank_ram_headroom(headroom_bytes(min(block_rows, n - s)), f"n={n}, d={d}, verify block at row {s}")
+        h.update(_snapshot_rows(snap, _read_rows(snap, ids[s : s + block_rows], row_dtype)))
     return h.hexdigest()
 
 
@@ -641,12 +753,41 @@ def _bind_read(
     return binding, digest.hexdigest()
 
 
-def _snapshot_binding(snap: Any) -> dict[str, Any]:
+def _snapshot_header(snap: Any) -> dict[str, Any]:
+    """Every binding key except snapshot_input_sha256: pointer-side only, never decodes an embedding row."""
     from atlas.mcp_orient import snapshot_content_digest
 
     return {"epoch_id": int(snap.epoch_id), "data_version": int(snap.data_version),
-            "snapshot_sha256": snapshot_content_digest(snap), "snapshot_input_sha256": snapshot_input_digest(snap),
-            "encoder_id": str(snap.encoder_id)}
+            "snapshot_sha256": snapshot_content_digest(snap), "encoder_id": str(snap.encoder_id)}
+
+
+def _snapshot_binding(snap: Any) -> dict[str, Any]:
+    """Full binding: the header plus snapshot_input_sha256 (decodes every active row, blockwise)."""
+    return {**_snapshot_header(snap), "snapshot_input_sha256": snapshot_input_digest(snap)}
+
+
+def _is_sha256_hex(v: Any) -> bool:
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+
+
+def _seal_problem(meta: dict[str, Any]) -> str | None:
+    """Under _CUSTODY_RECIPE the seal must be a 64-hex SHA-256 string (never None or missing); else None."""
+    if meta.get("custody_recipe") == _CUSTODY_RECIPE and not _is_sha256_hex(meta.get(_SEAL_KEY)):
+        return (f"custody seal: {_CUSTODY_RECIPE} artifact lacks a valid meta {_SEAL_KEY} (not minted by bind(); "
+                "rebind)")
+    return None
+
+
+def _seal_body(meta: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in meta.items() if k != _SEAL_KEY}
+
+
+def _sealed_meta(meta: dict[str, Any], arrays: dict[str, np.ndarray]) -> dict[str, Any]:
+    """`meta` with _SEAL_KEY set to the content digest of (meta without the seal) + `arrays`. Minted only by
+    bind() and withdraw_units(); a direct or dataclasses.replace() construction whose arrays or meta differ
+    from the sealed ones fails closed in __post_init__."""
+    body = _seal_body(meta)
+    return {**body, _SEAL_KEY: _content_digest(body, arrays)}
 
 
 def _replace_with_backoff(src: Path, dst: Path) -> None:
@@ -663,7 +804,20 @@ def _replace_with_backoff(src: Path, dst: Path) -> None:
 
 @dataclass(eq=False)
 class WorldStateArtifact:
-    """(G, P) bound to one AtlasSnapshot generation. Rows = active units, ascending unit_id."""
+    """(G, P) bound to one AtlasSnapshot generation. Rows = active units, ascending unit_id.
+
+    Construction (bind(), load(), or direct) freezes every array as a read-only view over a private immutable
+    `bytes` copy (setflags(write=True) raises) and pins `bound_state_sha256`, the content_sha256 of meta + G + P +
+    unit_ids + active_mask at that moment. Only withdraw_units() moves the pin (a recorded withdrawal). Detail-bank
+    extraction, latent-memory extraction and save() fail closed (StaleWorldStateError) when the live content no
+    longer hashes to the pin: a rebound G, an edited meta, or an unrecorded active_mask swap.
+
+    bind() and withdraw_units() also seal meta[_SEAL_KEY] over (meta without the seal) + every array, so a
+    construction (direct or dataclasses.replace) from a sealed meta with other arrays or meta fails here, and so
+    does a _CUSTODY_RECIPE meta with the seal missing (construction and load()). The seal is a digest, not a
+    MAC: it stops reassembly, while a deliberate re-mint through the private _sealed_meta stays possible (as does
+    any in-process forgery).
+    """
 
     G: np.ndarray
     P_idx: np.ndarray
@@ -672,12 +826,19 @@ class WorldStateArtifact:
     active_mask: np.ndarray
     meta: dict[str, Any]
     _csr: csr_matrix | None = field(default=None, init=False, repr=False)
+    _bound_state_sha256: str = field(default="", init=False, repr=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "_bound_state_sha256" and getattr(self, "_bound_state_sha256", ""):
+            raise AttributeError("bound_state_sha256 is pinned at construction; only withdraw_units() moves it")
+        super().__setattr__(name, value)
 
     def __post_init__(self) -> None:
         for name, (dtype, ndim) in _ARRAYS.items():
             a = getattr(self, name)
-            if a.dtype != dtype or a.ndim != ndim:
+            if not isinstance(a, np.ndarray) or a.dtype != dtype or a.ndim != ndim:
                 raise ValueError(f"{name} must be {np.dtype(dtype)} with ndim {ndim}")
+            object.__setattr__(self, name, _bytes_backed(a, dtype))  # private, never re-writeable
         n = self.unit_ids.shape[0]
         if self.P_idx.shape != self.P_val.shape or self.P_idx.shape[0] != n or self.active_mask.shape != (n,):
             raise ValueError("P_idx, P_val, unit_ids, active_mask row counts disagree")
@@ -685,6 +846,38 @@ class WorldStateArtifact:
             raise ValueError("unit_ids must strictly increase and P_idx must index G slots")
         if not np.all(np.isfinite(self.G)) or not np.all(np.isfinite(self.P_val)) or np.any(self.P_val < 0):
             raise ValueError("G must be finite and P_val finite nonnegative")
+        object.__setattr__(self, "meta", json.loads(json.dumps(self.meta)))  # private copy: caller edits cannot reach it
+        if _SEAL_KEY in self.meta:  # a present seal (None included) must be the digest of exactly these arrays + meta
+            seal = self.meta[_SEAL_KEY]
+            want = _content_digest(_seal_body(self.meta), {k: getattr(self, k) for k in _ARRAYS})
+            if not (_is_sha256_hex(seal) and hmac.compare_digest(seal, want)):
+                raise StaleWorldStateError(f"meta {_SEAL_KEY} SHA-256 seal does not match these arrays + meta (an "
+                                           "artifact reassembled from sealed meta; rebind or withdraw_units instead)")
+        if problem := _seal_problem(self.meta):  # a _CUSTODY_RECIPE meta with no seal fails here, not just at use
+            raise StaleWorldStateError("stale world-state: " + problem)
+        # Serializes withdraw_units() (snapshot -> compute -> verify -> commit); not a dataclass field.
+        object.__setattr__(self, "_withdraw_lock", threading.RLock())
+        object.__setattr__(self, "_bound_state_sha256", self.content_sha256())
+
+    @property
+    def bound_state_sha256(self) -> str:
+        """content_sha256 pinned at construction (moved only by a recorded withdraw_units())."""
+        return self._bound_state_sha256
+
+    def _require_pinned(self, sha: str) -> str:
+        """Fail closed unless `sha` (a content digest the caller just computed) equals the pin; returns it."""
+        if not hmac.compare_digest(sha, self._bound_state_sha256):
+            raise StaleWorldStateError("world-state content no longer matches its pinned bound_state_sha256 "
+                                       "(G, P, unit_ids, meta or active_mask changed outside withdraw_units)")
+        return sha
+
+    def verify_bound_state(self) -> str:
+        """Re-hash the live content and fail closed unless it equals bound_state_sha256 and, under _CUSTODY_RECIPE,
+        meta carries a 64-hex seal; returns the digest."""
+        sha = self._require_pinned(self.content_sha256())
+        if problem := _seal_problem(self.meta):
+            raise StaleWorldStateError("stale world-state: " + problem)
+        return sha
 
     @classmethod
     def bind(
@@ -725,10 +918,11 @@ class WorldStateArtifact:
                            for t in (G_t, Pi_t, Pv_t))
         order = np.argsort(ids, kind="stable")
         meta = {"format": FORMAT, "custody_recipe": _CUSTODY_RECIPE, **binding, "compiler_digest": compiler_digest}
-        return cls(
-            G=G.astype(np.float16), P_idx=P_idx[order].astype(np.uint16), P_val=P_val[order].astype(np.float16),
-            unit_ids=ids[order], active_mask=np.ones(ids.size, dtype=np.bool_), meta=meta,
-        )
+        arrays = {"G": G.astype(np.float16), "P_idx": P_idx[order].astype(np.uint16),
+                  "P_val": P_val[order].astype(np.float16), "unit_ids": ids[order],
+                  "active_mask": np.ones(ids.size, dtype=np.bool_)}
+        arrays = {k: _bytes_backed(a, _ARRAYS[k][0]) for k, a in arrays.items()}  # the exact bytes sealed + stored
+        return cls(meta=_sealed_meta(meta, arrays), **arrays)
 
     @property
     def n_active(self) -> int:
@@ -761,32 +955,65 @@ class WorldStateArtifact:
             )
         return self._csr
 
-    def _rows(self, unit_ids: Sequence[int]) -> np.ndarray:
-        ids = np.asarray(unit_ids, dtype=np.int64).reshape(-1)
-        pos = np.searchsorted(self.unit_ids, ids)
-        ok = pos < self.unit_ids.size
-        if not np.all(ok) or not np.array_equal(self.unit_ids[pos], ids):
-            raise KeyError(f"unknown unit ids: {sorted(set(ids.tolist()) - set(self.unit_ids.tolist()))}")
+    @staticmethod
+    def _rows(table: np.ndarray, unit_ids: Sequence[int]) -> np.ndarray:
+        """Row positions of `unit_ids` in the ascending `table` (KeyError on any unknown id)."""
+        ids = np.array(unit_ids, dtype=np.int64, copy=True).reshape(-1)
+        pos = np.searchsorted(table, ids)
+        ok = pos < table.size
+        if not np.all(ok) or not np.array_equal(table[pos], ids):
+            raise KeyError(f"unknown unit ids: {sorted(set(ids.tolist()) - set(table.tolist()))}")
         return pos
 
     def withdraw_units(self, unit_ids: Sequence[int]) -> int:
-        """Tombstone units (O(1) mask flip per unit after an O(log N) row lookup). Returns newly withdrawn.
+        """Tombstone units (O(log N) row lookup per unit, plus four O(artifact) content hashes and one mask copy
+        for the pin check, the old-seal check, the seal/re-pin and the commit fence). Returns newly withdrawn.
 
         Retired handles are never emitted again, but the artifact becomes tombstoned_dirty and
         validate_against_snapshot rejects it for every generation; recompile (G, P) over the
         surviving units and bind afresh.
+
+        This is the only recorded mutation, and it is atomic: meta and the array refs are snapshotted and checked
+        against the pin first (a withdrawal never launders earlier tampering), the new mask, seal and pin are
+        derived from that snapshot only, and the commit happens only if the live meta, arrays and content are
+        still exactly the snapshot (any mutation while `unit_ids` is read or rows are looked up fails closed,
+        empty withdrawals included). Concurrent calls serialize on a per-artifact lock held across the whole
+        snapshot -> compute -> verify -> commit section, so no retirement is lost. A seal is re-minted only over
+        content its current seal already covers (a 64-hex digest; a None or missing seal under _CUSTODY_RECIPE
+        fails closed).
         """
-        rows = self._rows(unit_ids)
-        newly = int(self.active_mask[rows].sum())
-        self.active_mask[rows] = False
-        return newly
+        with self._withdraw_lock:
+            meta0 = copy.deepcopy(self.meta)
+            arrays0 = {k: getattr(self, k) for k in _ARRAYS}
+            sha0 = self._require_pinned(_content_digest(meta0, arrays0))
+            if problem := _seal_problem(meta0):
+                raise StaleWorldStateError("stale world-state: " + problem + "; nothing withdrawn")
+            if _SEAL_KEY in meta0 and not (
+                    _is_sha256_hex(meta0[_SEAL_KEY])
+                    and hmac.compare_digest(meta0[_SEAL_KEY], _content_digest(_seal_body(meta0), arrays0))):
+                raise StaleWorldStateError(f"meta {_SEAL_KEY} does not seal the current content; nothing withdrawn")
+            rows = self._rows(arrays0["unit_ids"], unit_ids)  # reads only the snapshotted ids
+            mask = np.array(arrays0["active_mask"], dtype=np.bool_, copy=True)
+            newly = int(mask[rows].sum())
+            mask[rows] = False
+            arrays1 = {**arrays0, "active_mask": _bytes_backed(mask, np.bool_)}
+            meta1 = _sealed_meta(meta0, arrays1) if _SEAL_KEY in meta0 else meta0
+            sha1 = _content_digest(meta1, arrays1)
+            # Commit fence: nothing between this check and the commit calls foreign code.
+            if (self.meta != meta0 or any(getattr(self, k) is not arrays0[k] for k in _ARRAYS)
+                    or self.content_sha256() != sha0 or self._bound_state_sha256 != sha0):
+                raise StaleWorldStateError("world-state changed during withdraw_units; nothing withdrawn")
+            object.__setattr__(self, "meta", meta1)
+            object.__setattr__(self, "active_mask", arrays1["active_mask"])
+            object.__setattr__(self, "_bound_state_sha256", sha1)
+            return newly
 
     def _custody_recipe_problem(self) -> str | None:
         recipe = self.meta.get("custody_recipe")
-        if recipe == _CUSTODY_RECIPE:
-            return None
-        return (f"custody_recipe: artifact={recipe!r} required={_CUSTODY_RECIPE!r}; "
-                "recompile and bind under sealed compile provenance")
+        if recipe != _CUSTODY_RECIPE:
+            return (f"custody_recipe: artifact={recipe!r} required={_CUSTODY_RECIPE!r}; "
+                    "recompile and bind under sealed compile provenance")
+        return _seal_problem(self.meta)
 
     def validate_custody_recipe(self) -> None:
         """Fail closed unless bound under the current custody recipe; needs no snapshot, so readers that
@@ -801,6 +1028,14 @@ class WorldStateArtifact:
 
         Returns the snapshot binding it verified (so callers need not re-hash the snapshot).
         """
+        problems, now = self._snapshot_problems(snap, decode_rows=True)
+        if problems:
+            raise StaleWorldStateError("stale world-state: " + "; ".join(problems))
+        return now
+
+    def _snapshot_problems(self, snap: Any, *, decode_rows: bool) -> tuple[list[str], dict[str, Any]]:
+        """(problems, snapshot binding read). decode_rows=False is the header-only check: every
+        validate_against_snapshot condition except snapshot_input_sha256, with zero embedding rows decoded."""
         problems: list[str] = []
         recipe_problem = self._custody_recipe_problem()
         if recipe_problem:
@@ -808,9 +1043,9 @@ class WorldStateArtifact:
         if self.tombstoned_dirty:
             problems.append(f"tombstoned units {self.retired_unit_ids[:8].tolist()} still shape G; "
                             "recompile (G, P) over the active units before binding")
-        now = _snapshot_binding(snap)
+        now = _snapshot_binding(snap) if decode_rows else _snapshot_header(snap)
         problems += [f"{k}: artifact={self.meta.get(k)!r} snapshot={now[k]!r}"
-                     for k in _BINDING_KEYS if self.meta.get(k) != now[k]]
+                     for k in _BINDING_KEYS if k in now and self.meta.get(k) != now[k]]
         live = self.unit_ids[self.active_mask]
         active = np.fromiter((int(u) for u in snap.active_ids), np.int64)
         retired = live[~np.isin(live, active)]
@@ -819,43 +1054,85 @@ class WorldStateArtifact:
         missing = active[~np.isin(active, self.unit_ids)]
         if missing.size:
             problems.append(f"snapshot units missing from world-state: {np.sort(missing)[:8].tolist()}")
-        if problems:
-            raise StaleWorldStateError("stale world-state: " + "; ".join(problems))
-        return now
+        return problems, now
 
-    def bind_detail_bank(self, snap: Any, *, fp16_quantize: bool = False) -> "BoundLatentBank":
+    def bind_detail_bank(
+        self, snap: Any, *, fp16_quantize: bool = False, block_rows: int = _BANK_BLOCK_ROWS,
+        max_bank_bytes: int | None = None,
+    ) -> "BoundLatentBank":
         """Immutable unit-normalized detail bank D_norm [N, d] in exact artifact row (unit_id) order.
 
-        The snapshot binding, artifact SHA-256, and a private copy of unit_ids are captured before
-        extraction (which reads only that copy); afterwards the artifact must be untombstoned, its
-        content and unit_ids unchanged, and the snapshot binding identical, else StaleWorldStateError.
-        The bank is built from the captured values only. N = 0 yields an empty (0, d) bank.
-        fp16_quantize rounds raw vectors through float16 first.
+        The artifact must still hash to its pinned bound_state_sha256. The header-only snapshot check (every
+        validate_against_snapshot condition except snapshot_input_sha256; no row decoded), that digest, the bound
+        snapshot_input_sha256 and a private copy of unit_ids are captured before extraction (which reads only that
+        copy). The guarded blockwise decode below IS the snapshot_input_sha256 check: its streaming digest of the
+        rows actually extracted must equal the artifact's bound value; a second guarded blockwise pass (RAM headroom
+        checked before each block, O(block_rows * d)) re-hashes the snapshot rows after extraction and must match it
+        too, so a row mutated after it was decoded fails closed. Afterwards the snapshot header must be
+        identical and then, last before freezing (no snapshot call after it), the artifact must be untombstoned,
+        still pinned to the same digest, with unchanged unit_ids, else StaleWorldStateError. N = 0 yields an empty
+        (0, d) bank. fp16_quantize rounds raw vectors through float16 first.
+
+        Extraction is bounded: before any row is read (and with zero rows decoded so far), the projected peak (the
+        float32 destination, its immutable `bytes` freeze copy, and one block of decode transients) must fit
+        `max_bank_bytes` (or $ATLAS_DETAIL_BANK_MAX_BYTES), the available host RAM minus a reserve, and the host
+        used-RAM ceiling, else MemoryError. Rows are then decoded `block_rows` at a time (RAM headroom rechecked
+        before every later block), streamed into the snapshot_input_sha256 check, cast/normalized, and written into
+        one preallocated float32 array (no whole-bank FP64 intermediate or extra private copy).
         """
-        before_binding = self.validate_against_snapshot(snap)
-        artifact_sha = self.content_sha256()
+        if type(block_rows) is not int or block_rows < 1:
+            raise ValueError("block_rows must be a positive integer")
+        artifact_sha = self.verify_bound_state()  # tamper fails closed before any snapshot or row read
+        # Captured from the just-verified state, before any foreign (snapshot) code runs: an edit made inside the
+        # snapshot reads and restored before the final fence can never steer the digest target or the rows read.
+        bound_input_sha = self.meta.get("snapshot_input_sha256")
         ids_copy = np.array(self.unit_ids, dtype=np.int64, copy=True)
-        d = int(self.G.shape[1])
-        if ids_copy.size:
-            raw = _snapshot_rows(snap, _read_rows(snap, ids_copy, _snapshot_row_dtype(snap)))  # hashed as bound
-        else:
-            raw = np.zeros((0, d), dtype=np.float32)
+        n, d = int(ids_copy.size), int(self.G.shape[1])
+        problems, header = self._snapshot_problems(snap, decode_rows=False)  # pointer-side only: zero rows decoded
+        if problems:
+            raise StaleWorldStateError("stale world-state: " + "; ".join(problems))
+        row_dtype = _snapshot_row_dtype(snap)
+        _admit_bank_ram(n, d, row_dtype.itemsize, block_rows, max_bank_bytes)
+        dest = np.empty((n, d), dtype=np.float32)
         # The rows actually extracted must hash to the bound input digest: a transient swap of
         # _raw_x restored before the re-check below (ABA) would otherwise slip through.
-        if (_snapshot_input_digest_from_rows(before_binding["snapshot_sha256"], raw, d)
-                != before_binding["snapshot_input_sha256"]):
+        digest = _SnapshotInputDigest(header["snapshot_sha256"], n, d)
+        for s in range(0, n, block_rows):
+            if s:  # host RAM may spike mid-decode: recheck the rest of the peak (untouched dest rows,
+                # the freeze copy, this block's transients) before each later block
+                _check_bank_ram_headroom(
+                    (n - s) * d * 4 + n * d * 4 + _bank_transient_bytes(min(block_rows, n - s), d, row_dtype.itemsize),
+                    f"n={n}, d={d}, block at row {s}")
+            raw = _snapshot_rows(snap, _read_rows(snap, ids_copy[s : s + block_rows], row_dtype))  # hashed as bound
+            digest.update(raw)
+            blk = np.asarray(raw, dtype=np.float32)
+            if fp16_quantize:
+                blk = blk.astype(np.float16).astype(np.float32)
+            norms = np.linalg.norm(blk, axis=-1, keepdims=True)
+            np.divide(blk, np.maximum(norms, np.float32(1e-8)), out=dest[s : s + blk.shape[0]])
+            del raw, blk, norms
+        if not (isinstance(bound_input_sha, str) and hmac.compare_digest(digest.hexdigest(), bound_input_sha)):
             raise StaleWorldStateError("extracted detail rows do not match bound snapshot_input_sha256")
-        raw = np.ascontiguousarray(raw, dtype=np.float32)
-        if (self.tombstoned_dirty or self.content_sha256() != artifact_sha
-                or not np.array_equal(self.unit_ids, ids_copy)
-                or self.validate_against_snapshot(snap) != before_binding):
+        # Post-extraction verification pass (blockwise, guarded like the decode): a snapshot row mutated after it
+        # was decoded no longer hashes to the bound digest. Headroom per block: the freeze copy still to come plus
+        # this block's transients (dest is already allocated), never above the admitted projection.
+        post_sha = _stream_snapshot_input_digest(
+            snap, ids_copy, row_dtype, block_rows, header["snapshot_sha256"],
+            headroom_bytes=lambda rows: n * d * 4 + _bank_transient_bytes(rows, d, row_dtype.itemsize))
+        if not hmac.compare_digest(post_sha, bound_input_sha):
+            raise StaleWorldStateError("snapshot rows changed during detail-bank extraction "
+                                       "(post-extraction snapshot_input_sha256 mismatch)")
+        if self._snapshot_problems(snap, decode_rows=False) != ([], header):  # header only: no unguarded decode
             raise StaleWorldStateError("artifact or snapshot changed while binding the detail bank")
-        if fp16_quantize:
-            raw = raw.astype(np.float16).astype(np.float32)
-        norms = np.linalg.norm(raw, axis=-1, keepdims=True)
-        D_norm = _bytes_backed(raw / np.maximum(norms, np.float32(1e-8)), np.float32)
+        # Artifact fence LAST (after every snapshot call): a withdrawal or rebind racing the final snapshot read
+        # above still fails closed here.
+        if (self.tombstoned_dirty or self._bound_state_sha256 != artifact_sha
+                or self.content_sha256() != artifact_sha or not np.array_equal(self.unit_ids, ids_copy)):
+            raise StaleWorldStateError("artifact or snapshot changed while binding the detail bank")
+        D_norm = _bytes_backed(dest, np.float32)  # the one freeze copy counted by the RAM admission
+        del dest
         unit_ids = _bytes_backed(ids_copy, np.int64)
-        snap_in = before_binding["snapshot_input_sha256"]
+        snap_in = bound_input_sha
         return BoundLatentBank(
             D_norm=D_norm, unit_ids=unit_ids, artifact_sha256=artifact_sha, snapshot_input_sha256=snap_in,
             fp16_quantized=bool(fp16_quantize),
@@ -866,21 +1143,28 @@ class WorldStateArtifact:
     def content_sha256(self, *, G_override: np.ndarray | None = None) -> str:
         """Content digest of meta + arrays. `G_override` hashes those bytes in place of `self.G`, so a caller can
         bind a private copy of G it already extracted to a digest it validated earlier."""
-        h = hashlib.sha256(json.dumps(self.meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-        for name in _ARRAYS:
-            a = np.ascontiguousarray(G_override if name == "G" and G_override is not None else getattr(self, name))
-            h.update(f"\n{name}:{a.dtype.str}:{a.shape}\n".encode("utf-8"))
-            h.update(a.tobytes())
-        return h.hexdigest()
+        arrays = {k: getattr(self, k) for k in _ARRAYS}
+        if G_override is not None:
+            arrays["G"] = G_override
+        return _content_digest(self.meta, arrays)
 
     def save(self, path: str | Path) -> None:
+        """Atomically persist exactly the meta + arrays captured here, after they hash to bound_state_sha256.
+
+        Every array is first copied into a fresh view over private immutable `bytes` (a read-only flag alone is
+        not immutability: a read-only view over a writable base, or a writable replacement, could still change),
+        so the bytes hashed against the pin are exactly the bytes np.savez writes."""
         path = Path(path)
-        meta = {**self.meta, "content_sha256": self.content_sha256()}
+        meta_body = json.loads(json.dumps(self.meta))  # private snapshot: what is hashed is what is written
+        arrays = {k: _bytes_backed(getattr(self, k), _ARRAYS[k][0]) for k in _ARRAYS}
+        meta = {**meta_body, "content_sha256": self._require_pinned(_content_digest(meta_body, arrays))}
+        if problem := _seal_problem(meta_body):  # never persist a sealed-recipe artifact without a valid seal
+            raise StaleWorldStateError("stale world-state: " + problem)
         blob = np.frombuffer(json.dumps(meta, sort_keys=True).encode("utf-8"), dtype=np.uint8)
         tmp = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")
         try:
             with open(tmp, "wb") as f:
-                np.savez(f, meta_json=blob, **{k: getattr(self, k) for k in _ARRAYS})
+                np.savez(f, meta_json=blob, **arrays)
                 f.flush()
                 os.fsync(f.fileno())
             _replace_with_backoff(tmp, path)
@@ -906,6 +1190,16 @@ class WorldStateArtifact:
 
 
 _BANK_TOKEN = object()  # private construction sentinel: banks come only from bind_detail_bank
+
+
+def _content_digest(meta: dict[str, Any], arrays: dict[str, np.ndarray]) -> str:
+    """WorldStateArtifact content digest over `meta` + the `_ARRAYS` entries of `arrays` (dtype, shape, bytes)."""
+    h = hashlib.sha256(json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    for name in _ARRAYS:
+        a = np.ascontiguousarray(arrays[name])
+        h.update(f"\n{name}:{a.dtype.str}:{a.shape}\n".encode("utf-8"))
+        h.update(a.tobytes())
+    return h.hexdigest()
 
 
 def _bytes_backed(a: np.ndarray, dtype: type) -> np.ndarray:
@@ -1025,11 +1319,15 @@ class BoundLatentBank:
         return np.ascontiguousarray(view[rows], dtype=np.float32)  # fancy-index copy
 
     def validate(self, artifact: WorldStateArtifact, *, snapshot: Any = None, verify_bytes: bool = False) -> None:
-        """Fail closed unless this bank still matches `artifact` (and `snapshot`'s generation, if given)."""
+        """Fail closed unless this bank still matches `artifact` (and `snapshot`'s generation, if given).
+
+        The artifact's live content must first equal its CURRENT pin (verify_bound_state): matching only the
+        digest captured at binding would accept a withdrawal rolled back by restoring the old active_mask."""
+        live_sha = artifact.verify_bound_state()
         problems: list[str] = []
         if artifact.tombstoned_dirty:
             problems.append("artifact has tombstoned units")
-        if artifact.content_sha256() != self.artifact_sha256:
+        if live_sha != self.artifact_sha256:
             problems.append("artifact content changed since binding")
         if artifact.meta.get("snapshot_input_sha256") != self.snapshot_input_sha256:
             problems.append("artifact snapshot_input_sha256 differs from the bank's")
@@ -1052,3 +1350,6 @@ class BoundLatentBank:
             now = artifact.validate_against_snapshot(snapshot)
             if now["snapshot_input_sha256"] != self.snapshot_input_sha256:
                 raise StaleWorldStateError("detail bank is bound to a different snapshot generation")
+            # Pin again AFTER the final snapshot read: a withdrawal rolled back inside it fails closed here.
+            if artifact.verify_bound_state() != self.artifact_sha256 or artifact.tombstoned_dirty:
+                raise StaleWorldStateError("artifact changed during detail bank snapshot validation")

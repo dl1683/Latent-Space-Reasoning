@@ -4,12 +4,15 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import threading
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import atlas.benchmarks.probe_gemma4_oracle_and_sdpa as P
+from atlas.gpu_guard import GpuTelemetry, GpuThermalGuard
 from atlas.benchmarks.eval_distilled_kv_compose import build_world, leakage_report
 from atlas.benchmarks.eval_gated_reader_swap import _Runtime
 from atlas.benchmarks.eval_neighbor_ctx_kv import SmokeTokenizer
@@ -734,6 +737,92 @@ class _FakeClock:
         self.t += max(0.0, float(s))
 
 
+def _fake_guard(**kw):
+    """Guard stand-in with the real guard's sample-custody surface: a bounded deque, its lock and lifetime count."""
+    return SimpleNamespace(samples=deque(maxlen=4096), _lock=threading.Lock(), _life_agg={"count": 0}, **kw)
+
+
+def _tel(power_w: float, ts: float) -> GpuTelemetry:
+    return GpuTelemetry(timestamp=ts, gpu_index=0, name="fake", temp_c=60.0, power_w=power_w, vram_used_mib=1.0,
+                        vram_total_mib=8.0, ac_online=True)
+
+
+def _real_guard_burst(monkeypatch, maxlen: int = 4):
+    """A real GpuThermalGuard whose bounded `samples` deque holds `maxlen` entries, already wrapped around by
+    pre-burst samples (the newest of which carries invalid power), plus a runtime driving guarded_burst."""
+    clk = _FakeClock()
+    monkeypatch.setattr(P, "time", SimpleNamespace(perf_counter=clk.now, monotonic=clk.now, sleep=clk.sleep))
+    g = GpuThermalGuard()
+    g._max_samples = maxlen
+    cool = _tel(50.0, 0.0)
+    g.sample = lambda: cool  # hysteresis reads never touch nvidia-smi
+    for i in range(maxlen + 2):  # wraps the deque; the newest pre-burst sample has 0 W (outside the burst)
+        with g._lock:
+            g._append_sample_locked(_tel(0.0 if i == maxlen + 1 else 50.0, float(i)))
+    assert isinstance(g.samples, deque) and g.samples.maxlen == maxlen and len(g.samples) == maxlen
+    rt = SimpleNamespace(guard=g, device="cpu", active_s=0.0, idle_s=0.0, _mark=clk.now(),
+                         check_ram=lambda: 0.0, burst=contextlib.nullcontext, checkpoint=lambda label: None)
+
+    def record(power_w):
+        with g._lock:
+            g._append_sample_locked(_tel(power_w, clk.now()))
+
+    return g, rt, record, P.Deadline(10_000, clock=clk.now)
+
+
+def test_burst_power_audit_reads_new_samples_from_a_wrapped_bounded_deque(monkeypatch):
+    """Bounded deque at maxlen (len saturates, slicing raises TypeError): only samples recorded inside the burst are
+    audited, identified by the guard's monotonic lifetime count, so a 0 W pre-burst sample never trips it."""
+    g, rt, record, dl = _real_guard_burst(monkeypatch)
+    with pytest.raises(TypeError):
+        g.samples[1:]  # the bug this guards against: a deque cannot be sliced
+    with P.guarded_burst(rt, "ok", dl):
+        record(55.0)
+        record(60.0)  # evicts two older samples; len(g.samples) stays 4
+    assert len(g.samples) == 4
+    seq0 = P._sample_snapshot(g)[0]
+    record(70.0)
+    assert [s.power_w for s in P._samples_since(g, seq0, "x")] == [70.0]
+    assert P._samples_since(g, P._sample_snapshot(g)[0], "x") == []  # nothing new -> nothing (not the whole deque)
+
+
+def test_burst_power_audit_flags_invalid_new_sample_after_wraparound(monkeypatch):
+    g, rt, record, dl = _real_guard_burst(monkeypatch)
+    with pytest.raises(P.ThermalAbortError, match="invalid GPU board power"), P.guarded_burst(rt, "bad", dl):
+        record(55.0)
+        record(float("nan"))
+    g, rt, record, dl = _real_guard_burst(monkeypatch)  # the failed-burst path audits the same way
+    with pytest.raises(P.ThermalAbortError, match="invalid GPU board power"), P.guarded_burst(rt, "bad", dl):
+        record(0.0)
+        raise ValueError("body failure")
+
+
+def test_burst_power_audit_covers_the_admission_sample(monkeypatch):
+    """The real guard records an admission sample inside burst().__enter__(); a 0 W admission reading is inside the
+    audited window (start_seq is captured before entry), so the burst fails closed instead of letting it escape."""
+    g, rt, record, dl = _real_guard_burst(monkeypatch)
+
+    @contextlib.contextmanager
+    def admitting_burst(power_w):
+        record(power_w)  # admission sample, recorded before __enter__ returns
+        yield
+
+    rt.burst = lambda: admitting_burst(0.0)
+    with pytest.raises(P.ThermalAbortError, match="invalid GPU board power"), P.guarded_burst(rt, "admit", dl):
+        record(55.0)
+    g, rt, record, dl = _real_guard_burst(monkeypatch)
+    rt.burst = lambda: admitting_burst(55.0)  # a valid admission sample passes the same audit
+    with P.guarded_burst(rt, "admit_ok", dl):
+        record(60.0)
+
+
+def test_burst_power_audit_fails_closed_when_new_samples_were_evicted(monkeypatch):
+    g, rt, record, dl = _real_guard_burst(monkeypatch, maxlen=4)
+    with pytest.raises(P.ThermalAbortError, match="evicted"), P.guarded_burst(rt, "long", dl):
+        for _ in range(5):  # 5 new samples > maxlen 4: one was never audited
+            record(55.0)
+
+
 def test_cooldown_wait_is_never_active_time_and_counts_pauses(monkeypatch):
     """2.0 s of work + a 0.5 s in-burst thermal wait: active_s == 2.0 (the wait is thermal_wait_s, never active), the
     guard and runtime count the pause, and the duty rest owed is reduced by the wait (never double-charged)."""
@@ -749,7 +838,7 @@ def test_cooldown_wait_is_never_active_time_and_counts_pauses(monkeypatch):
             return seq["bad"]
         return cool
 
-    guard = SimpleNamespace(sample=sample, samples=[], soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
+    guard = _fake_guard(sample=sample, soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
                             require_ac=True, cooldown_pauses=0)
     rt = SimpleNamespace(guard=guard, device="cpu", active_s=0.0, idle_s=0.0, _mark=clk.now(),
                          check_ram=lambda: 0.0, burst=contextlib.nullcontext, checkpoint=lambda label: None)
@@ -829,7 +918,7 @@ def test_duty_sleep_is_not_double_charged_when_the_deadline_expires(monkeypatch)
     clk = _FakeClock()
     monkeypatch.setattr(P, "time", SimpleNamespace(perf_counter=clk.now, monotonic=clk.now, sleep=clk.sleep))
     cool = SimpleNamespace(temp_c=60.0, power_w=50.0, ac_online=True)
-    guard = SimpleNamespace(sample=lambda: cool, samples=[], soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
+    guard = _fake_guard(sample=lambda: cool, soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
                             require_ac=True, cooldown_pauses=0)
     rt = SimpleNamespace(guard=guard, device="cpu", active_s=0.0, idle_s=0.0, _mark=clk.now(),
                          check_ram=lambda: 0.0, burst=contextlib.nullcontext, checkpoint=lambda label: None)
@@ -857,7 +946,7 @@ def test_admit_drains_cuda_before_sampling_and_cooldown_sleep(monkeypatch):
         order.append("sample")
         return SimpleNamespace(temp_c=temps.pop(0) if temps else 60.0, power_w=50.0, ac_online=True)
 
-    guard = SimpleNamespace(sample=sample, samples=[], soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
+    guard = _fake_guard(sample=sample, soft_temp_c=72.0, resume_temp_c=68.0, max_temp_c=76.0,
                             require_ac=True, cooldown_pauses=0)
     rt = SimpleNamespace(guard=guard, device="cuda", active_s=0.0, idle_s=0.0, _mark=clk.now(),
                          checkpoint=lambda label: None)

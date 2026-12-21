@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import inspect
 import json
 import math
@@ -35,6 +36,25 @@ from atlas.gated_reader import (
 from atlas.world_state import BoundLatentBank, StaleWorldStateError, WorldStateArtifact, WorldStateCompiler
 
 D_ATLAS, V, PROMPT, NEW = 32, 256, 10, 6
+
+
+_MODULE_PATCHES: list = []
+
+
+def setUpModule() -> None:
+    """Detail-bank admission (every _custody() bind) reads fixed host-RAM telemetry, never the machine's real load
+    (e.g. a workstation already at 52 GiB used), with no RAM env overrides."""
+    _MODULE_PATCHES[:] = [mock.patch.object(WS, "_host_ram_bytes", lambda: (8 * 1024 ** 3, 64 * 1024 ** 3)),
+                          mock.patch.dict(os.environ)]
+    for p in _MODULE_PATCHES:
+        p.start()
+    for k in (WS._BANK_MAX_BYTES_ENV, WS._BANK_RAM_CEILING_ENV):
+        os.environ.pop(k, None)
+
+
+def tearDownModule() -> None:
+    while _MODULE_PATCHES:
+        _MODULE_PATCHES.pop().stop()
 
 
 def _config() -> Qwen3Config:
@@ -359,8 +379,10 @@ class GatedReaderTest(unittest.TestCase):
             for label, edit in (("missing", lambda m: m.pop("custody_recipe")),
                                 ("mismatched", lambda m: m.__setitem__("custody_recipe", "legacy_v0"))):
                 with self.subTest(label):
-                    legacy = copy.deepcopy(art)
-                    edit(legacy.meta)
+                    meta = copy.deepcopy(art.meta)
+                    meta.pop("compiled_content_sha256")  # legacy files predate the seal
+                    edit(meta)
+                    legacy = dataclasses.replace(art, meta=meta)  # constructed (and pinned) with legacy meta
                     path = os.path.join(d, f"{label}.npz")
                     legacy.save(path)
                     loaded = WorldStateArtifact.load(path)  # inspection without a snapshot stays allowed
@@ -368,12 +390,124 @@ class GatedReaderTest(unittest.TestCase):
                         WorldStateArtifact.load(path, snapshot=snap)
                     with self.assertRaisesRegex(StaleWorldStateError, "custody_recipe"):
                         LatentMemoryInput.from_world_state(loaded)
-        # Recipe rewritten after extraction: the live custody check rejects it during inference.
+        # Recipe rewritten after extraction: the live custody check rejects it during inference (the in-place meta
+        # edit is drift from the pin, which the live check verifies first).
         mem = LatentMemoryInput.from_world_state(art)
         art.meta["custody_recipe"] = "legacy_v0"
         r = self._reader(gate=2.0)
-        with self.assertRaisesRegex(StaleWorldStateError, "custody_recipe"), torch.no_grad():
+        with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"), torch.no_grad():
             r(input_ids=self.ids, memory=mem)
+
+    def test_from_world_state_rejects_content_drift_from_pinned_bound_state(self):
+        """A G rebound (or meta edited) after bind() hashes self-consistently, so only the pinned
+        bound_state_sha256 catches it: extraction fails closed instead of reading the forged slots."""
+        _, art, _ = _custody()
+        live_G = art.G
+        self.assertFalse(live_G.flags.writeable)
+        with self.assertRaises(ValueError):
+            live_G[0, 0] = 1.0  # frozen at bind(): in-place edits are impossible
+        art.G = (live_G + np.float16(0.5)).astype(np.float16)
+        with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+            LatentMemoryInput.from_world_state(art)
+        with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):  # direct construction too
+            LatentMemoryInput(global_slots=torch.from_numpy(art.G.astype(np.float32)), artifact=art)
+        art.G = live_G
+        art.meta["compiler_digest"] = "forged"
+        with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+            LatentMemoryInput.from_world_state(art)
+
+    def test_withdrawal_rollback_fails_live_custody_validator(self):
+        """P1-1: the reviewer's counterexample (withdraw, then restore the old active_mask) and a full rollback
+        (mask + meta, hashing back to the extraction digest) both fail the bank AND the memory custody validator."""
+        snap, art, bank = _custody()
+        mem = LatentMemoryInput.from_world_state(art, bank, witness_rows=[0, 2], snapshot=snap)
+        check = mem.custody_validator()
+        check()
+        old_mask, old_meta = art.active_mask, copy.deepcopy(art.meta)
+        art.withdraw_units([0])
+        art.active_mask = old_mask
+        self.assertFalse(art.tombstoned_dirty)
+        for validate in (lambda: bank.validate(art, snapshot=snap), check):
+            with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                validate()
+        art.meta = old_meta
+        self.assertEqual(art.content_sha256(), mem._artifact_sha256)  # hashes back to the extraction digest
+        for validate in (lambda: bank.validate(art, snapshot=snap), check):
+            with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                validate()
+
+    def test_custody_fence_catches_rollback_inside_bank_validation(self):
+        """A withdrawal rolled back (mask + meta) inside bank.validate's snapshot read hashes back to the extraction
+        digest; the fence after it checks the current pin, so the live custody check still fails closed."""
+        snap, art, bank = _custody()
+        mem = LatentMemoryInput.from_world_state(art, bank, witness_rows=[0], snapshot=snap)
+        check = mem.custody_validator()
+        real = WorldStateArtifact.validate_against_snapshot
+        fired = []
+
+        def racing(self_, s):
+            out = real(self_, s)
+            if not fired:
+                fired.append(1)
+                mask, meta = self_.active_mask, copy.deepcopy(self_.meta)
+                self_.withdraw_units([1])
+                self_.active_mask, self_.meta = mask, meta  # rolled back: content == extraction digest again
+            return out
+
+        with mock.patch.object(WorldStateArtifact, "validate_against_snapshot", racing):
+            with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                check()
+        self.assertEqual((fired, art.content_sha256()), ([1], mem._artifact_sha256))
+
+    def test_rollback_inside_final_snapshot_read_fails_both_validators(self):
+        """Pass-2 P1-1: withdraw + restore the old active_mask INSIDE the FINAL snapshot read (bank.validate's only read;
+        the custody check's last art.validate_against_snapshot). Both re-verify the pin after it and fail closed."""
+        for name, final_call in (("bank.validate", 1), ("custody_validator", 2)):
+            with self.subTest(validator=name):
+                snap, art, bank = _custody()  # fresh: a rolled-back artifact stays off-pin for good
+                mem = LatentMemoryInput.from_world_state(art, bank, witness_rows=[0, 2], snapshot=snap)
+                validate = (lambda: bank.validate(art, snapshot=snap)) if final_call == 1 else mem.custody_validator()
+                real = WorldStateArtifact.validate_against_snapshot
+                calls = []
+
+                def racing(self_, s, _calls=calls, _final=final_call):
+                    out = real(self_, s)  # the snapshot read has completed
+                    _calls.append(1)
+                    if len(_calls) == _final:
+                        old_mask = self_.active_mask
+                        self_.withdraw_units([0])
+                        self_.active_mask = old_mask
+                    return out
+
+                with mock.patch.object(WorldStateArtifact, "validate_against_snapshot", racing):
+                    with self.assertRaises(StaleWorldStateError):
+                        validate()
+                self.assertEqual(len(calls), final_call)  # the rollback fired in the final snapshot read
+                self.assertFalse(art.tombstoned_dirty)
+
+    def test_custody_memory_rejects_reassembled_artifact_and_unrelated_slots(self):
+        """P1-2: replace() with a forged G fails its seal; direct LatentMemoryInput construction must carry the
+        artifact's own G (and bank rows), never unrelated slots under a valid artifact's custody."""
+        snap, art, bank = _custody()
+        with self.assertRaisesRegex(StaleWorldStateError, "seal"):
+            dataclasses.replace(art, G=(art.G + np.float16(0.5)).astype(np.float16))
+        G = torch.from_numpy(art.G.astype(np.float32))
+        LatentMemoryInput(global_slots=G.clone(), artifact=art)  # the artifact's own G is accepted
+        LatentMemoryInput(global_slots=G.clone().unsqueeze(0).expand(2, -1, -1), artifact=art)  # batched copies too
+        unrelated = (G + 1.0, torch.randn_like(G), G[:-1].clone(), G.to(torch.float64), G.clone().unsqueeze(0).repeat(2, 1, 1))
+        unrelated[4][1, 0, 0] += 1.0  # one batch row differs
+        for slots in unrelated:
+            with self.assertRaisesRegex(StaleWorldStateError, "global_slots"):
+                LatentMemoryInput(global_slots=slots, artifact=art)
+        W = torch.from_numpy(bank.extract_rows([0, 2], art))
+        with self.assertRaisesRegex(StaleWorldStateError, "witness"):  # witness slots need the bank + pinned rows
+            LatentMemoryInput(global_slots=G.clone(), witness_slots=W, artifact=art)
+        with self.assertRaisesRegex(StaleWorldStateError, "witness"):
+            LatentMemoryInput(global_slots=G.clone(), witness_slots=W + 1.0, artifact=art, bank=bank,
+                              _witness_rows=(0, 2))
+        mem = LatentMemoryInput(global_slots=G.clone(), witness_slots=W.clone(), artifact=art, bank=bank,
+                                _witness_rows=(0, 2))
+        mem.custody_validator()()
 
     def test_rejects_extraction_time_aba_swap_of_G(self):
         """Legacy G + recipe swapped in right after the digest and restored before the post-extraction re-hash."""
@@ -1946,6 +2080,7 @@ class GatedReaderTest(unittest.TestCase):
         self.assertGreater(tel["peak_host_ram_used_gb"], 0.0)
         self.assertIsNone(tel["peak_vram_allocated_mb"])  # CPU: CUDA never touched
         self.assertEqual(res["verdict"]["overall"], "LADDER_COMPLETE")
+        self.assertEqual((res["verdict"]["promote"], res["verdict"]["swap_rule_is_directional_only"]), (False, True))
         # Forced rung-1 failure (positive tol below the ~1e-7 FP32 diff): rungs 0 + 1 still cover both splits,
         # rungs 2-4 are skipped, forwards restored.
         base = S._tiny_donor()
@@ -2230,13 +2365,29 @@ class GatedReaderTest(unittest.TestCase):
                                                               "ridge_512d_matched": "ADVANCE"})
         v = S.verdict({**arms, "native_kv_matched": arm(13), "random_bridge_control": arm(15)}, 18, 18)
         self.assertEqual((v["overall"], v["per_arm"]["ridge_512d_matched"]), ("KILL", "KILL"))  # 13/18; ridge <= random
+        self.assertFalse(v["promote"])
         res = S.run_smoke_tiny()
-        self.assertLess(res["seconds"], 2.0)
+        # Wall time is scheduler-sensitive under parallel CPU load: assert a finite positive duration only, with a
+        # generous ceiling that still catches a runaway protocol.
+        self.assertTrue(math.isfinite(res["seconds"]) and 0.0 < res["seconds"] < 10.0)
         json.dumps(res)  # the full report serializes (main() writes it after the expensive part)
         self.assertIn(res["verdict"]["overall"], ("ADVANCE", "KILL", "INVALID_PAIRS"))
         want = {"memory_none", "native_kv_matched", "native_kv_swapped", "ridge_512d_matched", "ridge_512d_swapped",
-                "random_bridge_control", "native_kv_matched_rope4_diag"}
+                "random_bridge_control", "native_kv_matched_rope4_diag", "native_kv_shuffled_memory",
+                "ridge_512d_shuffled_memory"}
         self.assertEqual(set(res["arms"]), want)
+        held_fams = [p.family for p in S.PAIRS if p.split == "heldout"][:3]
+        for arm_name in ("native_kv_shuffled_memory", "ridge_512d_shuffled_memory"):
+            shuf = res["arms"][arm_name]
+            self.assertEqual(shuf["n"], 3)
+            self.assertEqual(sorted(shuf["shuffle_map"]), sorted(held_fams))
+            self.assertEqual(sorted(shuf["shuffle_map"].values()), sorted(held_fams))  # a permutation...
+            self.assertTrue(all(k != v for k, v in shuf["shuffle_map"].items()))  # ...with no fixed point
+            self.assertTrue(S.derangement_ok(shuf["shuffle_map"], 3, held_fams))
+        v = res["verdict"]
+        if v["overall"] != "INVALID_PAIRS":
+            self.assertEqual(v["promote"], any(v["qualification_pass"].values()))
+            self.assertTrue(all(v["directional_pass"][k] or not v["qualification_pass"][k] for k in v["per_arm"]))
         none = res["arms"]["memory_none"]
         self.assertEqual((none["flips"], none["mean_margin_shift"], none["p_value_nontie"]), (0, 0.0, 1.0))
         gate = res["oracle_text"]["oracle_two_choice_solvability"]
@@ -2267,6 +2418,71 @@ class GatedReaderTest(unittest.TestCase):
                 S.score_arm([1.0] * 17 + [bad], [-1.0] * 18)
             with self.assertRaisesRegex(ValueError, "non-finite"):
                 S.score_arm([1.0] * 18, [bad] + [-1.0] * 17)
+
+    def test_swap_promotion_requires_paired_floor_and_shuffled_memory_control(self):
+        """Directional sensitivity (14 flips) never promotes alone: 1/18 paired accuracy built from 13 tiny margin
+        nudges passes the swap rule but fails the 0.50 floor; a missing or matching shuffled control blocks too."""
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        arm = lambda f, n=18: S.score_arm([1.0] * f + [-1.0] * (n - f), [-1.0] * n)  # f flips, f/n paired
+        nudged = S.score_arm([1.0] + [-0.50] * 13 + [0.0] * 4, [-1.0] + [-0.51] * 13 + [0.001] * 4)
+        self.assertEqual((nudged["flips"], nudged["anti_flips"]), (14, 4))
+        self.assertAlmostEqual(nudged["paired_acc"], 1 / 18)
+        self.assertGreater(nudged["mean_margin_shift"], 0.0)
+        fams = [f"f{i}" for i in range(18)]
+        smap = S.shuffled_memory_map(fams)
+        ctrl = lambda f=0, m=smap: {**arm(f), "shuffle_map": dict(m)}  # control with derangement provenance
+        base = {"memory_none": S.score_arm([0.0] * 18, [0.0] * 18), "random_bridge_control": arm(9),
+                "native_kv_shuffled_memory": ctrl(), "ridge_512d_shuffled_memory": ctrl()}
+
+        v = S.verdict({**base, "native_kv_matched": nudged, "ridge_512d_matched": arm(13)}, 18, 18)
+        self.assertEqual((v["overall"], v["per_arm"]["native_kv_matched"]), ("ADVANCE", "ADVANCE"))  # directional
+        self.assertTrue(v["directional_pass"]["native_kv_matched"])
+        self.assertFalse(v["qualification"]["native_kv_matched"]["paired_floor_pass"])
+        self.assertFalse(v["qualification_pass"]["native_kv_matched"])
+        self.assertFalse(v["promote"])
+
+        good = {**base, "native_kv_matched": arm(14), "ridge_512d_matched": arm(13)}
+        v = S.verdict(good, 18, 18)
+        self.assertEqual((v["qualification_pass"]["native_kv_matched"], v["promote"]), (True, True))
+        self.assertEqual(v["min_paired_accuracy"], 0.5)
+        self.assertFalse(S.verdict(good, 18, 18, min_paired_accuracy=0.9)["promote"])  # 14/18 < 0.9
+        no_ctrl = {k: a for k, a in good.items() if not k.endswith("_shuffled_memory")}
+        v = S.verdict(no_ctrl, 18, 18)
+        self.assertEqual((v["per_arm"]["native_kv_matched"], v["promote"]), ("ADVANCE", False))  # missing control
+        self.assertFalse(S.verdict({**good, "native_kv_shuffled_memory": ctrl(14)}, 18, 18)["promote"])  # not above
+        self.assertFalse(S.verdict(good, 15, 18)["promote"])  # INVALID_PAIRS never promotes
+        self.assertTrue(S.verdict(good, 18, 18, heldout_families=fams)["promote"])
+        for bad_floor in (0.0, 0.05, 0.49, 1.01):  # the preregistered 0.50 floor can only be raised
+            with self.assertRaisesRegex(ValueError, "min_paired_accuracy"):
+                S.verdict(good, 18, 18, min_paired_accuracy=bad_floor)
+        # Reviewer bypass 1: 1/18 paired accuracy with a weakened floor never promotes (the floor is rejected).
+        one = {**base, "native_kv_matched": nudged, "ridge_512d_matched": arm(13)}
+        with self.assertRaisesRegex(ValueError, "min_paired_accuracy"):
+            S.verdict(one, 18, 18, min_paired_accuracy=0.05)
+        self.assertFalse(S.verdict(one, 18, 18, min_paired_accuracy=0.5)["promote"])
+        # Reviewer bypass 2: a control without valid derangement provenance never promotes.
+        fixed = dict(smap)
+        a = fams[0]
+        pre = next(k for k, v in smap.items() if v == a)
+        fixed[a], fixed[pre] = a, smap[a]  # still a permutation, but f0 -> f0 is a fixed point
+        self.assertEqual(sorted(fixed.values()), sorted(fams))
+        rest = {k: v for k, v in smap.items() if k != fams[0]}
+        invalid = {"missing": {k: v for k, v in arm(0).items()}, "empty": ctrl(m={}), "fixed_point": ctrl(m=fixed),
+                   "short": ctrl(m=rest), "not_permutation": ctrl(m={k: fams[1] if k != fams[1] else fams[2]
+                                                                       for k in fams})}
+        for label, bad in invalid.items():
+            with self.subTest(provenance=label):
+                v = S.verdict({**good, "native_kv_shuffled_memory": bad}, 18, 18)
+                self.assertFalse(v["qualification"]["native_kv_matched"]["shuffle_provenance_pass"])
+                self.assertEqual((v["qualification_pass"]["native_kv_matched"], v["promote"]), (False, False))
+        other = {f"g{i}": f"g{(i + 1) % 18}" for i in range(18)}  # a valid derangement of the WRONG families
+        v = S.verdict({**good, "native_kv_shuffled_memory": ctrl(m=other)}, 18, 18, heldout_families=fams)
+        self.assertFalse(v["promote"])
+        m = S.shuffled_memory_map([f"f{i}" for i in range(18)])
+        self.assertEqual(sorted(m.values()), sorted(m))
+        self.assertTrue(all(k != v for k, v in m.items()))
+        self.assertEqual(m, S.shuffled_memory_map([f"f{i}" for i in range(18)]))  # seeded, reproducible
+        self.assertEqual(S.shuffled_memory_map(["only"]), {})
 
     def test_ladder_pass2_non_finite_margin_fails_closed(self):
         from atlas.benchmarks import eval_gated_reader_swap as S

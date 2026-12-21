@@ -184,6 +184,8 @@ class CoreReadSession:
         self._max_bytes = max_bytes
         self._spent = 0
         self._calls = 0
+        self._attempted_calls = 0  # monotonic: every reserved read, never refunded (see attempted_calls)
+        self._attempted_bytes = 0
         self._opened: list[dict[str, Any]] = []
         self._pointers: dict[int, Any] = {}
         self._read_units: dict[int, int] = {}  # unit_id -> index of its verified receipt in _opened
@@ -285,6 +287,23 @@ class CoreReadSession:
             return self._spent
 
     @property
+    def attempted_calls(self) -> int:
+        """Monotonic count of read attempts that reached host I/O reservation, verified or not.
+
+        Unlike `calls` (verified opens; a failed read's reservation is released), this is never refunded: a
+        reader that raises, returns wrong or unverified bytes, or loses the pin after I/O stays charged here.
+        Reads refused before reservation (unknown / repeated pointer, exhausted budget, stale pin) are not attempts.
+        It never feeds the budget checks or `remaining_*`."""
+        with self._lock:
+            return self._attempted_calls
+
+    @property
+    def attempted_bytes(self) -> int:
+        """Monotonic sum of the requested span sizes of every attempt counted by `attempted_calls` (never refunded)."""
+        with self._lock:
+            return self._attempted_bytes
+
+    @property
     def remaining_calls(self) -> int:
         """Read calls still available in this pinned session."""
         return max(0, self._max_calls - self.calls)
@@ -322,6 +341,8 @@ class CoreReadSession:
             self._reading_units.add(unit_id)
             self._calls += 1
             self._spent += expected_size
+            self._attempted_calls += 1  # never released in `finally` below
+            self._attempted_bytes += expected_size
 
         committed = False
         try:

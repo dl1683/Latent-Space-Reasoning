@@ -1,11 +1,14 @@
 """CPU verification of the (G, P) world-state compiler, artifact custody, and bound latent banks."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
+import json
 import math
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +29,29 @@ from atlas.world_state import (
     module_digest,
     snapshot_input_digest,
 )
+
+
+GiB = 1024 ** 3
+_REAL_HOST_RAM = world_state._host_ram_bytes  # the real probe, exercised explicitly where telemetry itself is tested
+_STEADY_RAM = (8 * GiB, 64 * GiB)  # (used, available): far below the 52 GiB used-RAM ceiling
+_MODULE_PATCHES: list = []
+
+
+def setUpModule() -> None:
+    """Every detail-bank admission in this file reads fixed host-RAM telemetry (never the machine's real load,
+    e.g. a workstation already at 52 GiB used) and no RAM env overrides; tests that probe admission patch
+    _host_ram_bytes themselves."""
+    _MODULE_PATCHES[:] = [mock.patch.object(world_state, "_host_ram_bytes", lambda: _STEADY_RAM),
+                          mock.patch.dict(os.environ)]
+    for p in _MODULE_PATCHES:
+        p.start()
+    for k in (world_state._BANK_MAX_BYTES_ENV, world_state._BANK_RAM_CEILING_ENV):
+        os.environ.pop(k, None)
+
+
+def tearDownModule() -> None:
+    while _MODULE_PATCHES:
+        _MODULE_PATCHES.pop().stop()
 
 
 def _dense_reference(comp: WorldStateCompiler, D: np.ndarray):
@@ -338,6 +364,18 @@ class TestProvenanceAndCustody(unittest.TestCase):
                         snapshot_input_sha256=snapshot_input_digest(snap))
         with self.assertRaisesRegex(StaleWorldStateError, "retired units still active: \\[1\\]"):
             art.validate_against_snapshot(snap)
+        # The in-place relabel is unrecorded drift from the pinned bound state: no withdrawal, save or bank.
+        for blocked in (lambda: art.withdraw_units([1]), lambda: art.save(Path(tempfile.gettempdir()) / "never.npz"),
+                        lambda: art.bind_detail_bank(snap)):
+            with self.assertRaises(StaleWorldStateError):
+                blocked()
+        self.assertFalse(art.tombstoned_dirty)
+        from dataclasses import replace as dc_replace
+        with self.assertRaisesRegex(StaleWorldStateError, "seal"):  # reassembly from doctored sealed meta
+            dc_replace(art)
+        with self.assertRaisesRegex(StaleWorldStateError, "custody seal"):  # stripping the seal fails construction too
+            dc_replace(art, meta=world_state._seal_body(art.meta))
+        art = _resealed(art)  # test-only re-mint of the relabeled meta (a deliberate in-process forgery)
         # Tombstoning masks unit 1 at once, but G still carries its content: relabeling the
         # tombstoned artifact for the post-withdrawal generation must be rejected, also after a
         # save/load round trip.
@@ -829,12 +867,20 @@ class TestProvenanceAndCustody(unittest.TestCase):
                     WorldStateArtifact.load(fresh_path).validate_against_snapshot(snap)
                     WorldStateArtifact.load(fresh_path, snapshot=snap)
 
-                    legacy = WorldStateArtifact.load(fresh_path)
-                    del legacy.meta["custody_recipe"]
+                    loaded = WorldStateArtifact.load(fresh_path)
+                    # pre-recipe files carried neither the recipe nor the seal
+                    legacy_meta = {k: v for k, v in loaded.meta.items()
+                                   if k not in ("custody_recipe", world_state._SEAL_KEY)}
                     if storage == "int8":  # the parent recipe hashed INT8 rows through their FP32 decode
                         ids = np.fromiter(sorted(int(u) for u in snap.active_ids), np.int64)
-                        legacy.meta["snapshot_input_sha256"] = world_state._snapshot_input_digest_from_rows(
+                        legacy_meta["snapshot_input_sha256"] = world_state._snapshot_input_digest_from_rows(
                             snapshot_content_digest(snap), snap._decode_x_rows(ids, dtype=np.float32), int(snap.dim))
+                    del loaded.meta["custody_recipe"]  # editing a loaded artifact in place is drift, not a re-save
+                    with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                        loaded.save(Path(td) / "never.npz")
+                    legacy = WorldStateArtifact(G=loaded.G, P_idx=loaded.P_idx, P_val=loaded.P_val,
+                                                unit_ids=loaded.unit_ids, active_mask=loaded.active_mask,
+                                                meta=legacy_meta)
                     legacy_path = Path(td) / f"legacy-{storage}.npz"
                     legacy.save(legacy_path)
                     reloaded = WorldStateArtifact.load(legacy_path)  # integrity intact: rejection is at validation
@@ -918,6 +964,17 @@ def _synthetic_bound(snap, K: int = 8, L: int = 2, seed: int = 0) -> WorldStateA
     with torch.no_grad():
         compiled = comp.compile(snap._raw_x[ids])
     return WorldStateArtifact.bind(snap, compiled, ids, comp)
+
+
+def _sealed_artifact(meta: dict, **arrays) -> WorldStateArtifact:
+    """Direct construction the way bind() mints it: `meta` sealed over exactly these arrays (custody needs the seal)."""
+    arrays = {k: world_state._bytes_backed(a, world_state._ARRAYS[k][0]) for k, a in arrays.items()}
+    return WorldStateArtifact(meta=world_state._sealed_meta(meta, arrays), **arrays)
+
+
+def _resealed(art: WorldStateArtifact, **meta_changes) -> WorldStateArtifact:
+    """Test-only re-mint of a bound artifact with edited meta (a plain dataclasses.replace now fails its seal)."""
+    return _sealed_artifact({**art.meta, **meta_changes}, **{k: getattr(art, k) for k in world_state._ARRAYS})
 
 
 def _sparse_stub(X: np.ndarray, active) -> SimpleNamespace:
@@ -1023,17 +1080,17 @@ class TestBoundLatentBank(unittest.TestCase):
     def test_mutation_between_validation_and_extraction_fails_closed(self):
         snap = _real_snap()
         art = _synthetic_bound(snap, K=4, L=2)
-        real = WorldStateArtifact.validate_against_snapshot
+        real_header = WorldStateArtifact._snapshot_problems  # bind_detail_bank's header-only snapshot check
         calls = []
 
-        def racing(self_, s):
+        def racing(self_, s, **kw):
             calls.append(1)
-            out = real(self_, s)
+            out = real_header(self_, s, **kw)
             if len(calls) == 1:
                 s._X[2] += np.float32(0.25)  # lands after validation, before extraction
             return out
 
-        with mock.patch.object(WorldStateArtifact, "validate_against_snapshot", racing):
+        with mock.patch.object(WorldStateArtifact, "_snapshot_problems", racing):
             with self.assertRaisesRegex(StaleWorldStateError, "do not match bound snapshot_input_sha256"):
                 art.bind_detail_bank(snap)
         self.assertEqual(len(calls), 1)  # the extracted-row digest catches it before the re-check
@@ -1043,6 +1100,7 @@ class TestBoundLatentBank(unittest.TestCase):
         snap = _stub_snapshot(X)
         art = _synthetic_bound(snap, K=4, L=2)
         real = WorldStateArtifact.validate_against_snapshot
+        real_header = WorldStateArtifact._snapshot_problems  # bind_detail_bank's header-only snapshot check
         before = real(art, snap)
         calls = []
 
@@ -1055,14 +1113,14 @@ class TestBoundLatentBank(unittest.TestCase):
                 rows[[0, 1]] = rows[[1, 0]]
                 return rows
 
-        def racing(self_, s):
+        def racing(self_, s, **kw):
             calls.append(1)
-            out = real(self_, s)
+            out = real_header(self_, s, **kw)
             if len(calls) == 1:
                 s._raw_x = _SwapOnce()  # after pre-validation, before extraction
             return out
 
-        with mock.patch.object(WorldStateArtifact, "validate_against_snapshot", racing):
+        with mock.patch.object(WorldStateArtifact, "_snapshot_problems", racing):
             with self.assertRaisesRegex(StaleWorldStateError, "do not match bound snapshot_input_sha256"):
                 art.bind_detail_bank(snap)
         self.assertEqual(len(calls), 1)  # caught by the row digest, before the re-check runs
@@ -1072,47 +1130,62 @@ class TestBoundLatentBank(unittest.TestCase):
     def test_artifact_mutation_mid_bind_fails_closed(self):
         X = np.random.default_rng(42).standard_normal((6, 16)).astype(np.float32)
 
+        def bumped(a, name, delta):  # arrays are frozen: a mutation must rebind a modified copy
+            x = np.array(getattr(a, name), copy=True)
+            x[0, 0] = x.dtype.type(float(x[0, 0]) + delta)
+            setattr(a, name, x)
+
         def swap_ids(a):
-            a.unit_ids[[0, 1]] = a.unit_ids[[1, 0]]  # same id set: the snapshot check alone misses it
+            a.unit_ids = a.unit_ids[[1, 0, 2, 3, 4, 5]]  # same id set: the snapshot check alone misses it
 
         def bump_p_val(a):
-            a.P_val[0, 0] = np.float16(float(a.P_val[0, 0]) + 0.25)
+            bumped(a, "P_val", 0.25)
 
         def bump_g(a):
-            a.G[0, 0] = np.float16(float(a.G[0, 0]) + 1.0)
+            bumped(a, "G", 1.0)
 
         for mutate in (swap_ids, bump_p_val, bump_g):
             with self.subTest(mutation=mutate.__name__):
                 snap = _stub_snapshot(X)
                 art = _synthetic_bound(snap, K=4, L=2)
+                for name in ("unit_ids", "P_val", "G", "active_mask"):  # in-place writes are impossible
+                    arr = getattr(art, name)
+                    self.assertFalse(arr.flags.writeable)
+                    with self.assertRaises(ValueError):
+                        arr.setflags(write=True)
+                with self.assertRaises(ValueError):
+                    art.G[0, 0] = 0
+                # Isolate the artifact-side checks: bind the stand-in digest at construction (re-pinned).
+                art = _resealed(art, snapshot_input_sha256="pinned")
                 seen = []
 
                 class _Racing:  # the extraction read itself mutates the artifact
                     shape = X.shape
 
                     def __getitem__(self, idx, _art=art, _mutate=mutate):
+                        if not seen:  # the first extraction read mutates once (swap_ids is self-inverse)
+                            _mutate(_art)
                         seen.append(np.array(idx, copy=True))
-                        _mutate(_art)
                         return X[idx]
 
                 snap._raw_x = _Racing()
                 with mock.patch.object(world_state, "snapshot_input_digest", return_value="pinned"), \
-                        mock.patch.object(world_state, "_snapshot_input_digest_from_rows", return_value="pinned"):
-                    art.meta["snapshot_input_sha256"] = "pinned"  # isolate the artifact-side checks
+                        mock.patch.object(world_state._SnapshotInputDigest, "hexdigest", return_value="pinned"):
                     with self.assertRaisesRegex(StaleWorldStateError, "changed while binding"):
                         art.bind_detail_bank(snap)
-                self.assertEqual(len(seen), 1)
-                np.testing.assert_array_equal(seen[0], np.arange(6))  # read with the pre-mutation copy
+                self.assertEqual(len(seen), 2)  # decode + post-extraction verification pass
+                for s in seen:
+                    np.testing.assert_array_equal(s, np.arange(6))  # both read with the pre-mutation copy
 
     def test_empty_bank_binds_and_validates(self):
         X = np.random.default_rng(43).standard_normal((5, 16)).astype(np.float32)
         snap = _sparse_stub(X, [])
         # A zero-row compile is undefined, so bind() cannot produce this; construct it like load() does.
-        art = WorldStateArtifact(
+        art = _sealed_artifact(
+            {"format": world_state.FORMAT, "custody_recipe": world_state._CUSTODY_RECIPE,
+             **world_state._snapshot_binding(snap), "compiler_digest": "empty"},
             G=np.zeros((4, 16), np.float16), P_idx=np.zeros((0, 2), np.uint16), P_val=np.zeros((0, 2), np.float16),
-            unit_ids=np.zeros(0, np.int64), active_mask=np.zeros(0, np.bool_),
-            meta={"format": world_state.FORMAT, "custody_recipe": world_state._CUSTODY_RECIPE,
-                  **world_state._snapshot_binding(snap), "compiler_digest": "empty"})
+            unit_ids=np.zeros(0, np.int64), active_mask=np.zeros(0, np.bool_))
         self.assertEqual(art.unit_ids.size, 0)
         bank = art.bind_detail_bank(snap)
         self.assertEqual(bank.n, 0)
@@ -1169,6 +1242,542 @@ class TestBoundLatentBank(unittest.TestCase):
         self.assertFalse(np.array_equal(b1.D_norm, b0.D_norm))
         self.assertLess(np.abs(b1.D_norm - b0.D_norm).max(), 1e-3)
         b1.validate(art, snapshot=snap, verify_bytes=True)
+
+
+
+class TestBoundStatePinAndBoundedBank(unittest.TestCase):
+    """P1a: bound_state_sha256 pin + frozen arrays; P1b: blockwise detail-bank decode with RAM admission."""
+
+    def test_pin_set_at_bind_and_load_and_arrays_frozen(self):
+        snap = _stub_snapshot(np.random.default_rng(7).standard_normal((6, 16)).astype(np.float32))
+        art = _synthetic_bound(snap, K=4, L=2)
+        self.assertEqual(art.bound_state_sha256, art.content_sha256())
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "ws.npz"
+            art.save(path)
+            loaded = WorldStateArtifact.load(path)
+        self.assertEqual(loaded.bound_state_sha256, art.bound_state_sha256)
+        for a in (art, loaded):
+            for name in world_state._ARRAYS:
+                arr = getattr(a, name)
+                self.assertFalse(arr.flags.writeable, name)
+                with self.assertRaises(ValueError):
+                    arr.setflags(write=True)  # bytes-backed: can never be made writeable again
+        with self.assertRaises(AttributeError):
+            art._bound_state_sha256 = "0" * 64
+        caller_meta = dict(art.meta)  # the constructor keeps a private meta copy
+        fresh = WorldStateArtifact(G=art.G, P_idx=art.P_idx, P_val=art.P_val, unit_ids=art.unit_ids,
+                                   active_mask=art.active_mask, meta=caller_meta)
+        caller_meta["epoch_id"] = 999
+        fresh.verify_bound_state()
+
+    def test_tamper_fails_closed_before_extraction_and_save(self):
+        X = np.random.default_rng(8).standard_normal((6, 16)).astype(np.float32)
+
+        def rebind_g(a):
+            a.G = (a.G + np.float16(0.5)).astype(np.float16)
+
+        def edit_meta(a):
+            a.meta["compiler_digest"] = "forged"
+
+        def unrecorded_withdrawal(a):
+            mask = np.array(a.active_mask, copy=True)
+            mask[1] = False
+            a.active_mask = mask  # bypasses withdraw_units: drift, not a recorded withdrawal
+
+        def reorder_ids(a):
+            a.unit_ids = a.unit_ids[::-1].copy()
+
+        for tamper in (rebind_g, edit_meta, unrecorded_withdrawal, reorder_ids):
+            with self.subTest(tamper=tamper.__name__):
+                snap = _stub_snapshot(X)
+                art = _synthetic_bound(snap, K=4, L=2)
+                tamper(art)
+                reads = []
+                real_read = world_state._read_rows
+                with mock.patch.object(world_state, "_read_rows", lambda *a: reads.append(1) or real_read(*a)):
+                    with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                        art.bind_detail_bank(snap)
+                self.assertEqual(reads, [])  # refused before any row is read
+                with tempfile.TemporaryDirectory() as td, \
+                        self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                    art.save(Path(td) / "ws.npz")
+                with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                    art.withdraw_units([0])  # a withdrawal never launders earlier tampering
+                with self.assertRaises(StaleWorldStateError):
+                    art.verify_bound_state()
+
+    def test_recorded_withdrawal_repins_and_persists(self):
+        snap = _stub_snapshot(np.random.default_rng(9).standard_normal((6, 16)).astype(np.float32))
+        art = _synthetic_bound(snap, K=4, L=2)
+        before = art.bound_state_sha256
+        self.assertEqual(art.withdraw_units([2, 4]), 2)
+        self.assertNotEqual(art.bound_state_sha256, before)
+        self.assertEqual(art.verify_bound_state(), art.bound_state_sha256)
+        self.assertFalse(art.active_mask.flags.writeable)
+        self.assertEqual(art.retired_unit_ids.tolist(), [2, 4])
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "ws.npz"
+            art.save(path)
+            loaded = WorldStateArtifact.load(path)
+        self.assertEqual(loaded.bound_state_sha256, art.bound_state_sha256)
+        self.assertEqual(loaded.retired_unit_ids.tolist(), [2, 4])
+
+    @staticmethod
+    def _reference_bank(rows: np.ndarray, fp16: bool) -> np.ndarray:
+        """The pre-blockwise whole-bank recipe: cast once, optional fp16 round trip, normalize."""
+        raw = np.ascontiguousarray(rows, dtype=np.float32)
+        if fp16:
+            raw = raw.astype(np.float16).astype(np.float32)
+        return raw / np.maximum(np.linalg.norm(raw, axis=-1, keepdims=True), np.float32(1e-8))
+
+    def test_blockwise_bank_is_byte_identical_across_block_sizes(self):
+        X = np.random.default_rng(10).standard_normal((11, 16)).astype(np.float32)
+        X[3] = 0.0  # zero row exercises the norm floor
+        stub = _stub_snapshot(X)
+        stub_art = _synthetic_bound(stub, K=4, L=2)
+        int8 = AtlasSnapshot.build_from_sources(
+            [(f"s{i}.txt", f"distinct body {i} about topic {i * 7}\n".encode()) for i in range(9)],
+            HashingEncoder(dim=32), min_bytes=1, dense_storage="int8")
+        int8_art = TestProvenanceAndCustody._artifact(None, int8)
+        for snap, art in ((stub, stub_art), (int8, int8_art)):
+            ids = np.array(art.unit_ids, copy=True)
+            rows = world_state._snapshot_rows(snap, world_state._read_rows(snap, ids, world_state._snapshot_row_dtype(snap)))
+            for fp16 in (False, True):
+                ref = self._reference_bank(rows, fp16)
+                for block in (1, 2, 4, 4096):
+                    with self.subTest(snap=type(snap).__name__, fp16=fp16, block=block):
+                        bank = art.bind_detail_bank(snap, fp16_quantize=fp16, block_rows=block)
+                        self.assertEqual(bank.D_norm.tobytes(), ref.tobytes())
+                        self.assertFalse(bank.D_norm.flags.writeable)
+                        bank.validate(art, snapshot=snap, verify_bytes=True)
+        with self.assertRaises(ValueError):
+            stub_art.bind_detail_bank(stub, block_rows=0)
+
+    def test_blockwise_reads_are_bounded_and_digest_checked(self):
+        X = np.random.default_rng(11).standard_normal((10, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        sizes = []
+
+        class _Counting:
+            shape = X.shape
+
+            def __getitem__(self, idx):
+                sizes.append(len(np.atleast_1d(idx)))
+                return X[idx]
+
+        snap._raw_x = _Counting()
+        with mock.patch.object(world_state, "snapshot_input_digest", return_value=art.meta["snapshot_input_sha256"]):
+            art.bind_detail_bank(snap, block_rows=4)
+        self.assertEqual(sizes, [4, 4, 2] * 2)  # decode + post-extraction verify, never the whole bank at once
+
+        flips = {"n": 0}
+
+        class _SwapThird:  # third block returns different rows: the incremental digest must catch it
+            shape = X.shape
+
+            def __getitem__(self, idx):
+                flips["n"] += 1
+                return X[idx] + (1.0 if flips["n"] == 3 else 0.0)
+
+        snap._raw_x = _SwapThird()
+        with mock.patch.object(world_state, "snapshot_input_digest", return_value=art.meta["snapshot_input_sha256"]):
+            with self.assertRaisesRegex(StaleWorldStateError, "do not match bound snapshot_input_sha256"):
+                art.bind_detail_bank(snap, block_rows=4)
+
+    def test_ram_admission_fails_closed_before_any_row_read(self):
+        """Only _host_ram_bytes is mocked (never the snapshot validation): every refusal reads zero rows."""
+        X = np.random.default_rng(12).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        itemsize = world_state._snapshot_row_dtype(snap).itemsize  # float64 decode for a stand-in
+        steady = lambda: _STEADY_RAM
+        with mock.patch.object(world_state, "_host_ram_bytes", steady):
+            need = world_state._admit_bank_ram(6, 16, itemsize, 4096, None)
+        self.assertEqual(need, 2 * 6 * 16 * 4 + 6 * 16 * (2 * itemsize + 12))
+        reserve, ceiling = world_state._BANK_RAM_RESERVE_BYTES, world_state._BANK_RAM_USED_CEILING_BYTES
+        reads = []
+        real_read = world_state._read_rows
+        cases = [({"max_bank_bytes": need - 1}, steady, "cap"),
+                 ({}, lambda: (8 * GiB, reserve + need - 1), "available"),
+                 ({}, lambda: (ceiling - need + 1, 64 * GiB), "used-RAM ceiling"),
+                 ({}, mock.Mock(side_effect=OSError("no telemetry")), "telemetry unavailable")]
+        for kwargs, probe, msg in cases:
+            with self.subTest(msg=msg), \
+                    mock.patch.object(world_state, "_read_rows", lambda *a: reads.append(1) or real_read(*a)), \
+                    mock.patch.object(world_state, "_host_ram_bytes", probe):
+                with self.assertRaisesRegex(MemoryError, msg):
+                    art.bind_detail_bank(snap, **kwargs)
+        self.assertEqual(reads, [])
+        with mock.patch.dict(os.environ, {world_state._BANK_MAX_BYTES_ENV: str(need - 1)}):
+            with self.assertRaisesRegex(MemoryError, "cap"):
+                art.bind_detail_bank(snap)
+        with mock.patch.object(world_state, "_host_ram_bytes", lambda: (ceiling - need, reserve + need)):
+            self.assertEqual(art.bind_detail_bank(snap, max_bank_bytes=need).n, 6)  # exactly fits all three limits
+        self.assertGreater(_REAL_HOST_RAM()[1], 0)  # the real probe (patched out for admission above)
+        with mock.patch.dict("sys.modules", {"psutil": None}):  # stdlib fallback (Win32 / /proc / sysconf)
+            used, avail = _REAL_HOST_RAM()
+            self.assertGreater(avail, 0)
+            self.assertGreaterEqual(used, 0)
+        empty = _sealed_artifact(
+            {"format": world_state.FORMAT, "custody_recipe": world_state._CUSTODY_RECIPE,
+             **world_state._snapshot_binding(_sparse_stub(X, [])), "compiler_digest": "empty"},
+            G=np.zeros((4, 16), np.float16), P_idx=np.zeros((0, 2), np.uint16), P_val=np.zeros((0, 2), np.float16),
+            unit_ids=np.zeros(0, np.int64), active_mask=np.zeros(0, np.bool_))
+        self.assertEqual(empty.bind_detail_bank(_sparse_stub(X, []), max_bank_bytes=0).n, 0)  # N=0 still binds
+
+    def test_zero_byte_cap_decodes_zero_rows_on_a_real_snapshot(self):
+        """P1-4: no unguarded decode. On a real (unmocked) AtlasSnapshot, max_bank_bytes=0 with block_rows=1 refuses
+        with ZERO rows decoded; an admitted bind makes exactly two guarded streaming passes (decode + post-extraction
+        verification), each decoding every active row once, block by block."""
+        snap = _real_snap()
+        art = _synthetic_bound(snap, K=4, L=2)
+        decoded: list[int] = []
+        real_decode = snap._decode_x_rows
+        snap._decode_x_rows = lambda idx, **kw: decoded.append(len(idx)) or real_decode(idx, **kw)
+        with self.assertRaisesRegex(MemoryError, "cap"):
+            art.bind_detail_bank(snap, max_bank_bytes=0, block_rows=1)
+        self.assertEqual(decoded, [])
+        bank = art.bind_detail_bank(snap, block_rows=1)
+        self.assertEqual(decoded, [1] * (2 * art.unit_ids.size))
+        del snap._decode_x_rows
+        bank.validate(art, snapshot=snap, verify_bytes=True)
+
+    def test_withdrawal_rollback_fails_bank_validation(self):
+        """P1-1: restoring the pre-withdrawal active_mask (and even meta) hashes back to the bank's binding digest,
+        but no longer to the pin withdraw_units() moved: bank validation checks the live pin first."""
+        X = np.random.default_rng(15).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        bank = art.bind_detail_bank(snap)
+        old_mask, old_meta = art.active_mask, copy.deepcopy(art.meta)
+        art.withdraw_units([0])
+        art.active_mask = old_mask  # the reviewer's counterexample
+        self.assertNotEqual(art.content_sha256(), art.bound_state_sha256)
+        for check in (lambda: bank.validate(art, snapshot=snap), lambda: bank.validate(art),
+                      lambda: bank.extract_rows([0], art)):
+            with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                check()
+        art.meta = old_meta  # full rollback: content now equals the digest the bank captured at binding
+        self.assertEqual(art.content_sha256(), bank.artifact_sha256)
+        self.assertFalse(art.tombstoned_dirty)
+        with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+            bank.validate(art, snapshot=snap)
+
+    def test_reassembly_from_sealed_meta_fails_closed(self):
+        """P1-2: dataclasses.replace() with forged arrays (or a rolled-back mask) cannot mint a fresh trusted pin."""
+        X = np.random.default_rng(16).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        self.assertIsInstance(art.meta[world_state._SEAL_KEY], str)
+        forged_G = (art.G + np.float16(0.5)).astype(np.float16)
+        for changes in ({"G": forged_G}, {"P_val": np.zeros_like(art.P_val)},
+                        {"meta": {**art.meta, "compiler_digest": "forged"}}):
+            with self.subTest(changed=sorted(changes)), self.assertRaisesRegex(StaleWorldStateError, "seal"):
+                dataclasses.replace(art, **changes)
+        same = dataclasses.replace(art)  # unchanged reassembly keeps the same sealed content and pin
+        self.assertEqual(same.bound_state_sha256, art.bound_state_sha256)
+        same.bind_detail_bank(snap)
+        art.withdraw_units([1])  # withdraw_units re-mints the seal over the new mask...
+        WorldStateArtifact(**{k: getattr(art, k) for k in world_state._ARRAYS}, meta=art.meta)
+        with self.assertRaisesRegex(StaleWorldStateError, "seal"):  # ...so the old mask cannot be reassembled
+            dataclasses.replace(art, active_mask=np.ones(art.unit_ids.size, np.bool_))
+        with self.assertRaisesRegex(StaleWorldStateError, "custody seal"):  # an unsealed forgery never constructs
+            dataclasses.replace(art, G=forged_G, meta=world_state._seal_body(art.meta))
+        with tempfile.TemporaryDirectory() as td:  # the seal persists and is enforced on load
+            path = Path(td) / "ws.npz"
+            art.save(path)
+            self.assertEqual(WorldStateArtifact.load(path).meta[world_state._SEAL_KEY], art.meta[world_state._SEAL_KEY])
+
+    def test_withdraw_is_atomic_under_mid_withdrawal_meta_mutation(self):
+        """P1-3a: a meta edit while unit_ids is read or rows are looked up is never folded into the new pin, even
+        for an empty withdrawal: nothing commits and the drift stays detectable."""
+        X = np.random.default_rng(17).standard_normal((6, 16)).astype(np.float32)
+        real_rows = WorldStateArtifact._rows
+
+        class _MutatingIds:
+            def __init__(self, art, ids):
+                self.art, self.ids = art, ids
+
+            def __array__(self, dtype=None, copy=None):
+                self.art.meta["compiler_digest"] = "forged-mid-withdrawal"
+                return np.array(self.ids, dtype=dtype)
+
+        for ids in ([], [1]):
+            for where in ("unit_ids", "_rows"):
+                with self.subTest(ids=ids, where=where):
+                    art = _synthetic_bound(_stub_snapshot(X), K=4, L=2)
+                    pin, mask, meta = art.bound_state_sha256, art.active_mask, copy.deepcopy(art.meta)
+                    if where == "unit_ids":
+                        ctx, arg = contextlib.nullcontext(), _MutatingIds(art, ids)
+                    else:
+                        def racing_rows(table, unit_ids, _art=art):
+                            _art.meta["compiler_digest"] = "forged-mid-withdrawal"
+                            return real_rows(table, unit_ids)
+                        ctx, arg = mock.patch.object(WorldStateArtifact, "_rows", staticmethod(racing_rows)), ids
+                    with ctx, self.assertRaisesRegex(StaleWorldStateError, "during withdraw_units"):
+                        art.withdraw_units(arg)
+                    self.assertEqual(art.bound_state_sha256, pin)  # pin not moved
+                    self.assertIs(art.active_mask, mask)  # mask not committed
+                    with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                        art.verify_bound_state()  # the mutation stays visible as drift, never laundered
+                    art.meta = meta
+                    art.verify_bound_state()
+
+    def test_withdrawal_during_final_snapshot_validation_returns_no_bank(self):
+        """P1-3b: a withdrawal racing the final header check is caught by the artifact fence that runs after it."""
+        X = np.random.default_rng(18).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        real = WorldStateArtifact._snapshot_problems
+        calls = []
+
+        def racing(self_, s, **kw):
+            out = real(self_, s, **kw)  # every snapshot read of this check has happened
+            calls.append(1)
+            if len(calls) == 2:  # the final (post-extraction) header check
+                self_.withdraw_units([0])
+            return out
+
+        with mock.patch.object(WorldStateArtifact, "_snapshot_problems", racing):
+            with self.assertRaisesRegex(StaleWorldStateError, "changed while binding"):
+                art.bind_detail_bank(snap)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(art.tombstoned_dirty)
+
+    def test_meta_forged_inside_snapshot_reads_cannot_steer_the_bank_digest(self):
+        """The digest target and row ids are captured from the verified state before any snapshot code runs: rows
+        altered with meta re-pointed at their digest inside the first header check (a forger would restore it in
+        the final one) fail at the extracted-row digest, and no bank is returned."""
+        X = np.random.default_rng(20).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X.copy())
+        art = _synthetic_bound(snap, K=4, L=2)
+        real = WorldStateArtifact._snapshot_problems
+        calls, saved = [], {}
+
+        def racing(self_, s, **kw):
+            out = real(self_, s, **kw)
+            calls.append(1)
+            if len(calls) == 1:
+                s._raw_x = X + np.float32(0.5)  # altered rows...
+                saved["sha"] = self_.meta["snapshot_input_sha256"]
+                self_.meta["snapshot_input_sha256"] = snapshot_input_digest(s)  # ...and meta re-pointed at them
+            else:
+                self_.meta["snapshot_input_sha256"] = saved["sha"]  # restored before the final fence
+            return out
+
+        with mock.patch.object(WorldStateArtifact, "_snapshot_problems", racing):
+            with self.assertRaisesRegex(StaleWorldStateError, "do not match bound snapshot_input_sha256"):
+                art.bind_detail_bank(snap)
+        self.assertEqual(len(calls), 1)  # refused at the row digest, before the final header check
+        art.meta["snapshot_input_sha256"] = saved["sha"]
+        art.verify_bound_state()  # restored: the artifact itself is intact
+
+    def test_save_writes_exactly_the_hashed_bytes(self):
+        """P2-3: an equal-content writable replacement array is copied into immutable bytes before hashing, so a
+        concurrent write between the pin check and np.savez cannot reach the published file."""
+        X = np.random.default_rng(19).standard_normal((6, 16)).astype(np.float32)
+        art = _synthetic_bound(_stub_snapshot(X), K=4, L=2)
+        pin = art.bound_state_sha256
+        writable = np.array(art.G, copy=True)
+        art.G = writable  # equal content: still pinned, but mutable
+        self.assertTrue(art.G.flags.writeable)
+        real_digest = world_state._content_digest
+
+        def racing_digest(meta, arrays):
+            out = real_digest(meta, arrays)
+            self.assertIsNotNone(world_state._backing_bytes(arrays["G"]))  # hashed a private immutable copy
+            writable[0, 0] = np.float16(float(writable[0, 0]) + 1.0)  # lands after hashing, before np.savez
+            return out
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "ws.npz"
+            with mock.patch.object(world_state, "_content_digest", racing_digest):
+                art.save(path)
+            loaded = WorldStateArtifact.load(path)  # integrity intact: what was hashed is what was written
+            self.assertEqual(loaded.bound_state_sha256, pin)
+
+    def test_ram_admission_enforces_host_used_ceiling(self):
+        GiB = 1024 ** 3
+        X = np.random.default_rng(13).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        self.assertEqual(world_state._BANK_RAM_USED_CEILING_BYTES, 52 * GiB)
+        # 128 GiB host, 51 GiB used, 77 GiB available: the reserve check alone passes, the ceiling must not
+        with mock.patch.object(world_state, "_host_ram_bytes", lambda: (51 * GiB, 77 * GiB)):
+            self.assertEqual(world_state._available_ram_bytes(), 77 * GiB)  # thin wrapper
+            with self.assertRaisesRegex(MemoryError, "used-RAM ceiling"):
+                world_state._admit_bank_ram(2 * GiB // (2 * 16 * 4), 16, 4, 4096, None)  # ~2 GiB projected
+            self.assertEqual(world_state._admit_bank_ram(1024, 16, 4, 4096, None), 1024 * 16 * 2 * 4 + 1024 * 16 * 20)
+            reads = []
+            real_read = world_state._read_rows
+            with mock.patch.dict(os.environ, {world_state._BANK_RAM_CEILING_ENV: str(51 * GiB)}), \
+                    mock.patch.object(world_state, "_read_rows", lambda *a: reads.append(1) or real_read(*a)):
+                with self.assertRaisesRegex(MemoryError, "used-RAM ceiling"):
+                    art.bind_detail_bank(snap)  # env override lowers the ceiling below used + projected
+            self.assertEqual(reads, [])
+        with mock.patch.object(world_state, "_host_ram_bytes", mock.Mock(side_effect=OSError("no used"))):
+            with self.assertRaisesRegex(MemoryError, "telemetry unavailable"):
+                world_state._admit_bank_ram(6, 16, 4, 4096, None)
+
+    def test_ram_recheck_fails_closed_mid_decode(self):
+        GiB = 1024 ** 3
+        X = np.random.default_rng(14).standard_normal((10, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        reads = []
+        real_read = world_state._read_rows
+        # admission sees 10 GiB used; once block 0 has been read, host RAM spikes to the 52 GiB ceiling
+        with mock.patch.object(world_state, "_read_rows", lambda *a: reads.append(1) or real_read(*a)), \
+                mock.patch.object(world_state, "_host_ram_bytes", lambda: (52 * GiB if reads else 10 * GiB, 10 * GiB)):
+            with self.assertRaisesRegex(MemoryError, "used-RAM ceiling .*block at row 4"):
+                art.bind_detail_bank(snap, block_rows=4)
+        self.assertEqual(len(reads), 1)  # block 0 decoded, block 1 refused before any read
+        with mock.patch.object(world_state, "_host_ram_bytes", lambda: (10 * GiB, 10 * GiB)):
+            self.assertEqual(art.bind_detail_bank(snap, block_rows=4).n, 10)  # steady RAM: all 3 blocks pass
+
+    def test_rollback_inside_final_snapshot_read_fails_bank_validation(self):
+        """Pass-2 P1-1: withdraw + restore the old active_mask INSIDE bank.validate's final snapshot read; the pin is
+        re-verified after that read, so validation fails closed."""
+        X = np.random.default_rng(21).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        bank = art.bind_detail_bank(snap)
+        real = WorldStateArtifact._snapshot_problems
+        fired = []
+
+        def racing(self_, s, **kw):
+            out = real(self_, s, **kw)  # the snapshot read has completed
+            if not fired:
+                fired.append(1)
+                old_mask = self_.active_mask
+                self_.withdraw_units([0])
+                self_.active_mask = old_mask
+            return out
+
+        with mock.patch.object(WorldStateArtifact, "_snapshot_problems", racing):
+            with self.assertRaises(StaleWorldStateError):
+                bank.validate(art, snapshot=snap)
+        self.assertEqual(fired, [1])
+        self.assertFalse(art.tombstoned_dirty)  # rolled back mask: only the moved pin exposes it
+
+    def test_null_or_missing_seal_cannot_mint_a_forged_seal(self):
+        """Pass-2/3 P1-2: compiled_content_sha256=None (or missing) under sealed_compile_v1 fails construction and
+        snapshot-free load(); the downstream checks stay fail-closed and withdraw_units() never mints a seal."""
+        X = np.random.default_rng(22).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        forged = (art.G + np.float16(0.5)).astype(np.float16)
+        for bad in (None, "", "f" * 63, "F" * 64, "z" * 64, 0):
+            with self.subTest(seal=bad), self.assertRaises(ValueError):  # StaleWorldStateError is a ValueError
+                forgery = dataclasses.replace(art, G=forged, meta={**art.meta, world_state._SEAL_KEY: bad})
+                forgery.withdraw_units([])
+        with self.assertRaisesRegex(StaleWorldStateError, "seal"):  # the reviewer's exact repro dies at construction
+            dataclasses.replace(art, G=forged, meta={**art.meta, world_state._SEAL_KEY: None})
+        body = world_state._seal_body(art.meta)  # seal key missing
+        for G in (art.G, forged):  # with genuine or forged content, construction (direct or replace) fails closed
+            with self.subTest(forged=G is forged):
+                with self.assertRaisesRegex(StaleWorldStateError, "custody seal"):
+                    dataclasses.replace(art, G=G, meta=body)
+                with self.assertRaisesRegex(StaleWorldStateError, "custody seal"):
+                    WorldStateArtifact(**{k: getattr(art, k) for k in world_state._ARRAYS if k != "G"}, G=G, meta=body)
+        with tempfile.TemporaryDirectory() as td:  # snapshot-free load() of a hand-written unsealed file fails too
+            for G in (art.G, forged):
+                arrays = {**{k: getattr(art, k) for k in world_state._ARRAYS}, "G": G}
+                meta = {**body, "content_sha256": world_state._content_digest(body, arrays)}  # integrity hash valid
+                path = Path(td) / f"unsealed-{G is forged}.npz"
+                np.savez(path, meta_json=np.frombuffer(json.dumps(meta, sort_keys=True).encode(), np.uint8), **arrays)
+                with self.subTest(forged=G is forged), self.assertRaises(ValueError) as ctx:
+                    WorldStateArtifact.load(path)
+                self.assertIsInstance(ctx.exception.__cause__, StaleWorldStateError)
+                self.assertIn("custody seal", str(ctx.exception))
+        # Defense in depth: an unsealed artifact that bypassed construction still fails every downstream check.
+        with mock.patch.object(world_state, "_seal_problem", return_value=None):
+            stripped = dataclasses.replace(art, G=forged, meta=body)
+        checks = {"withdraw_units": lambda: stripped.withdraw_units([]),
+                  "verify_bound_state": stripped.verify_bound_state,
+                  "bind_detail_bank": lambda: stripped.bind_detail_bank(snap),
+                  "validate_against_snapshot": lambda: stripped.validate_against_snapshot(snap),
+                  "validate_custody_recipe": stripped.validate_custody_recipe}
+        for name, check in checks.items():
+            with self.subTest(check=name), self.assertRaisesRegex(StaleWorldStateError, "custody seal"):
+                check()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "forged.npz"
+            with self.assertRaisesRegex(StaleWorldStateError, "custody seal"):
+                stripped.save(path)
+            self.assertFalse(path.exists())
+        self.assertNotIn(world_state._SEAL_KEY, stripped.meta)  # nothing minted
+        self.assertTrue(stripped.active_mask.all())
+
+    def test_concurrent_withdrawals_serialize_without_lost_retirement(self):
+        """Pass-2 P1-3: two threads withdrawing different units both commit (no lost retirement). Each first entrant
+        into _rows waits (bounded) for the other: unlocked, both would snapshot before either commits."""
+        X = np.random.default_rng(23).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        real_rows = WorldStateArtifact._rows
+        barrier, inside, peak = threading.Barrier(2), [0], [0]
+        guard = threading.Lock()
+
+        def racing_rows(table, unit_ids):
+            with guard:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            try:
+                barrier.wait(timeout=0.5)  # unlocked: both meet here with stale snapshots
+            except threading.BrokenBarrierError:
+                pass  # locked: the other thread cannot enter until this withdrawal commits
+            out = real_rows(table, unit_ids)
+            with guard:
+                inside[0] -= 1
+            return out
+
+        results, errors = {}, []
+
+        def run(u):
+            try:
+                results[u] = art.withdraw_units([u])
+            except BaseException as e:  # noqa: BLE001 - surfaced by the assertion below
+                errors.append(e)
+
+        with mock.patch.object(WorldStateArtifact, "_rows", staticmethod(racing_rows)):
+            threads = [threading.Thread(target=run, args=(u,)) for u in (1, 4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(results, {1: 1, 4: 1})
+        self.assertEqual(peak[0], 1)  # the critical sections never overlapped
+        self.assertEqual(art.retired_unit_ids.tolist(), [1, 4])
+        self.assertEqual(art.verify_bound_state(), art.bound_state_sha256)
+        WorldStateArtifact(**{k: getattr(art, k) for k in world_state._ARRAYS}, meta=art.meta)  # seal is valid
+
+    def test_row_mutated_after_decode_fails_bank_extraction(self):
+        """Pass-2 P1-4: an already-decoded snapshot row mutated while a later block is read passes the decode digest
+        but fails the post-extraction verification pass: no bank is returned."""
+        X = np.random.default_rng(24).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X.copy())
+        art = _synthetic_bound(snap, K=4, L=2)
+        real_read = world_state._read_rows
+        reads = []
+
+        def racing_read(s, block, dtype):
+            out = real_read(s, block, dtype)
+            reads.append(len(block))
+            if len(reads) == 2:  # block 1 of the decode: row 0 (block 0) was already decoded
+                s._raw_x[0] += np.float32(1.0)
+            return out
+
+        with mock.patch.object(world_state, "_read_rows", racing_read):
+            with self.assertRaisesRegex(StaleWorldStateError, "changed during detail-bank extraction"):
+                art.bind_detail_bank(snap, block_rows=2)
+        self.assertEqual(reads, [2, 2, 2] * 2)  # 3 decode blocks + 3 verify blocks, refused at the verify digest
+        snap._raw_x[0] = X[0]  # exact restore: the same artifact binds cleanly
+        art.bind_detail_bank(snap, block_rows=2).validate(art, snapshot=snap, verify_bytes=True)
 
 
 if __name__ == "__main__":

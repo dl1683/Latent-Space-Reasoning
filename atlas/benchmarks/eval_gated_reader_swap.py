@@ -35,7 +35,14 @@ Protocol
   Verdict per reader arm: ADVANCE iff flips >= k* of the fixed n = 18 (ties count as non-flips; k* = 14,
   the smallest k > n/2 with two-sided p <= 0.05), margin > 0, paired accuracy > memory_none, and (ridge)
   flips + margin beat random_bridge_control. Overall ADVANCE iff any reader arm advances, else KILL;
-  INVALID_PAIRS when the step-1 held-out oracle gate fails.
+  INVALID_PAIRS when the step-1 held-out oracle gate fails. ADVANCE / `directional_pass` is DIRECTIONAL
+  SENSITIVITY only (14 tiny same-sign margin nudges with 1/18 paired accuracy satisfy it) and never promotes a
+  reader. Promotion (`qualification_pass` per arm, `promote` overall) additionally requires the preregistered
+  paired-accuracy floor (paired_acc >= MIN_PAIRED_ACCURACY = 0.50) AND paired_acc strictly above the arm's
+  shuffled-memory control ({arm}_shuffled_memory: each held-out pair read with another held-out pair's A/B
+  memories under a seeded derangement, real forwards with the frozen scalars). A missing control never promotes,
+  nor does a control without valid derangement provenance (its `shuffle_map` must map every held-out family to a
+  different one, as a permutation). The floor can only be raised: verdict() rejects any floor below 0.50.
 
 Safety: default --device cpu never touches CUDA or the GPU leases. --device cuda (only after the
 mandatory pre-GPU audit) holds the canonical `atlas.gpu_guard.cuda_admission` (exclusive GPU job lock plus the
@@ -109,6 +116,9 @@ HOST_RAM_MAX_USED_GB, HOST_RAM_MIN_AVAIL_GB = 50.0, 4.0
 LADDER_SDPA_BACKENDS = ("FLASH_ATTENTION", "CUDNN_ATTENTION", "EFFICIENT_ATTENTION")  # fused only (CUDA ladder)
 ENCODER_DIM = 512
 GPU_MAX_START_TEMP_C = 70.0
+_PREREGISTERED_MIN_PAIRED_ACCURACY = 0.50  # hard floor: no caller may promote below it
+MIN_PAIRED_ACCURACY = _PREREGISTERED_MIN_PAIRED_ACCURACY  # promotion floor on held-out paired accuracy (both worlds right)
+SHUFFLE_SEED = 0  # seeded derangement for the shuffled-memory control
 
 
 @dataclass(frozen=True)
@@ -296,13 +306,49 @@ def oracle_gate_ok(solved_heldout: int, n_heldout: int) -> bool:
     return n_heldout > 0 and int(solved_heldout) * ORACLE_N_HELDOUT >= ORACLE_MIN_HELDOUT * int(n_heldout)
 
 
-def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldout: int) -> dict[str, Any]:
+def shuffled_memory_map(families: Sequence[str], seed: int = SHUFFLE_SEED) -> dict[str, str]:
+    """Seeded derangement: family -> a DIFFERENT held-out family whose memories it is read with (empty if < 2)."""
+    fams = list(families)
+    if len(fams) < 2:
+        return {}
+    order = [fams[i] for i in np.random.default_rng(seed).permutation(len(fams))]
+    return {order[i]: order[(i + 1) % len(order)] for i in range(len(order))}
+
+
+def derangement_ok(shuffle_map: Any, n: int, families: Sequence[str] | None = None) -> bool:
+    """Valid shuffled-control provenance: a non-empty {family: source family} map over exactly `n` (>= 2) held-out
+    families (exactly `families` when given) whose values are a permutation of its keys with no fixed point."""
+    if not isinstance(shuffle_map, dict) or n < 2 or len(shuffle_map) != n:
+        return False
+    keys, vals = list(shuffle_map), list(shuffle_map.values())
+    if not all(isinstance(x, str) for x in (*keys, *vals)) or sorted(vals) != sorted(keys):
+        return False
+    if families is not None and sorted(keys) != sorted(families):
+        return False
+    return all(k != v for k, v in shuffle_map.items())
+
+
+def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldout: int, *,
+            min_paired_accuracy: float = MIN_PAIRED_ACCURACY,
+            heldout_families: Sequence[str] | None = None) -> dict[str, Any]:
+    """`overall` / `per_arm` / `directional_pass`: directional sensitivity (the swap rule). `qualification_pass` /
+    `promote`: directional AND paired_acc >= min_paired_accuracy (never below the preregistered 0.50: a lower floor
+    raises ValueError) AND paired_acc > the arm's shuffled-memory control, which must carry valid derangement
+    provenance (`shuffle_map`, see derangement_ok, over n_heldout items = the arm's n, and exactly
+    `heldout_families` when given); missing or invalid provenance never promotes."""
+    floor = float(min_paired_accuracy)
+    if not _PREREGISTERED_MIN_PAIRED_ACCURACY <= floor <= 1.0:
+        raise ValueError(f"min_paired_accuracy must be in [{_PREREGISTERED_MIN_PAIRED_ACCURACY}, 1] (the "
+                         f"preregistered floor can only be raised), got {min_paired_accuracy}")
     if not oracle_gate_ok(oracle_solved_heldout, n_heldout):
-        return {"overall": "INVALID_PAIRS",
+        return {"overall": "INVALID_PAIRS", "promote": False, "min_paired_accuracy": floor,
                 "reason": f"oracle_two_choice_solvability {oracle_solved_heldout}/{n_heldout} held-out "
                           f"< {ORACLE_MIN_HELDOUT}/{ORACLE_N_HELDOUT}"}
     none, rnd = arms["memory_none"], arms["random_bridge_control"]
     per: dict[str, str] = {}
+    directional: dict[str, bool] = {}
+    qualified: dict[str, bool] = {}
+    detail: dict[str, dict[str, Any]] = {}
     for name in ("native_kv_matched", "ridge_512d_matched"):
         s = arms[name]
         ok = (s["flips"] >= min_significant_flips(s["n"]) and s["mean_margin_shift"] > 0
@@ -310,9 +356,22 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         if name.startswith("ridge"):
             ok = ok and s["flips"] > rnd["flips"] and s["mean_margin_shift"] > rnd["mean_margin_shift"]
         per[name] = "ADVANCE" if ok else "KILL"
+        ctrl = arms.get(name.replace("_matched", "_shuffled_memory"))
+        floor_ok = bool(s["paired_acc"] >= floor)
+        prov_ok = bool(ctrl is not None and s["n"] == n_heldout
+                       and derangement_ok(ctrl.get("shuffle_map"), int(n_heldout), heldout_families))
+        ctrl_ok = bool(prov_ok and ctrl.get("n") == s["n"] and s["paired_acc"] > ctrl["paired_acc"])
+        directional[name], qualified[name] = bool(ok), bool(ok and floor_ok and ctrl_ok)
+        detail[name] = {"paired_acc": s["paired_acc"], "paired_floor_pass": floor_ok,
+                        "shuffled_memory_paired_acc": None if ctrl is None else ctrl["paired_acc"],
+                        "shuffle_provenance_pass": prov_ok, "shuffled_control_pass": ctrl_ok}
     return {"overall": "ADVANCE" if "ADVANCE" in per.values() else "KILL", "per_arm": per,
             "k_star": min_significant_flips(arms["native_kv_matched"]["n"]),
-            "advance_rule": "flips >= k_star of fixed n (ties are non-flips)"}
+            "advance_rule": "flips >= k_star of fixed n (ties are non-flips)",
+            "directional_pass": directional, "qualification_pass": qualified, "qualification": detail,
+            "promote": any(qualified.values()), "min_paired_accuracy": floor,
+            "promotion_rule": "directional_pass and paired_acc >= min_paired_accuracy (>= 0.50) and "
+                              "paired_acc > {arm}_shuffled_memory paired_acc with a valid derangement shuffle_map"}
 
 
 # --------------------------------------------------------------------------- model-side helpers
@@ -654,6 +713,7 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
         out["tuned"] = tuned
 
     # Step 3: held-out evaluation with frozen scalars.
+    shuffle = shuffled_memory_map([p.family for p in held])
     with rt.burst():
         arms: dict[str, dict[str, Any]] = {}
         d0 = []
@@ -667,6 +727,9 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
             dA, dB = deltas(mem[arm], held)
             arms[f"{arm}_matched"] = score_arm(dA, dB)
             arms[f"{arm}_swapped"] = {**score_arm(dB, dA), "derived_from": f"{arm}_matched"}
+            if shuffle:  # independent control: real forwards, each pair read with another pair's memories
+                smem = {f: mem[arm][src] for f, src in shuffle.items()}
+                arms[f"{arm}_shuffled_memory"] = {**score_arm(*deltas(smem, held)), "shuffle_map": dict(shuffle)}
         _set_scalars(reader, tuned["ridge_512d"]["gate"], tuned["ridge_512d"]["null_logit"])
         saved = install_random_bridge(reader, D_calib)
         try:
@@ -680,7 +743,7 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
             arms[f"native_kv_matched_rope{int(rope_delta)}_diag"] = score_arm(*deltas(rmem, held))
     out["arms"] = arms
     out["heldout_diff_coverage"] = float(np.mean([out["native_positions"][p.family]["diff_covered"] for p in held]))
-    out["verdict"] = verdict(arms, held_solved, len(held))
+    out["verdict"] = verdict(arms, held_solved, len(held), heldout_families=[p.family for p in held])
     return out
 
 
@@ -1078,7 +1141,10 @@ def run_ladder(base: torch.nn.Module, encode: Callable[[str], list[int]], pairs:
     out["verdict"] = {"overall": "LADDER_COMPLETE",
                       "oracle_gate_passed": out["rungs"]["oracle_text"]["oracle_two_choice_solvability"]["passed"],
                       "rungs_meeting_swap_rule_heldout": [n for n in order[1:]
-                                                          if out["rungs"][n].get("heldout", {}).get("meets_swap_rule")]}
+                                                          if out["rungs"][n].get("heldout", {}).get("meets_swap_rule")],
+                      # Diagnostic ladder: the swap rule is directional sensitivity only; no shuffled-memory control
+                      # or paired-accuracy floor runs here, so a ladder rung never promotes a reader.
+                      "swap_rule_is_directional_only": True, "promote": False}
     out["telemetry"] = rt.telemetry()
     return out
 

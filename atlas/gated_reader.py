@@ -637,6 +637,29 @@ class _BufferedStreamer:
 # --------------------------------------------------------------------------- data containers
 
 
+def _check_slots_match_custody(
+    g: Tensor | None, w: Tensor | None, artifact: WorldStateArtifact, bank: BoundLatentBank | None,
+    rows: tuple[int, ...] | None,
+) -> None:
+    """Custody slots must BE the custody content: global_slots exactly float32 artifact.G ([K, d] or every batch
+    row of [B, K, d]); witness_slots exactly float32 bank.D_norm[rows] (needs the bank and pinned rows). Slots
+    unrelated to a valid artifact fail closed (StaleWorldStateError). native_kv-only memory has neither."""
+    def same(t: Tensor, ref: np.ndarray) -> bool:
+        t = t.detach()
+        if t.dtype != torch.float32 or tuple(t.shape[-2:]) != ref.shape or t.ndim not in (2, 3):
+            return False
+        return bool(torch.equal(t.cpu(), torch.from_numpy(ref).expand_as(t)))
+
+    if g is not None and not same(g, np.array(artifact.G, dtype=np.float32, copy=True)):
+        raise StaleWorldStateError("global_slots do not equal the custody artifact's G (use from_world_state)")
+    if w is not None:
+        if bank is None or rows is None:
+            raise StaleWorldStateError("witness_slots with an artifact need the bound bank and pinned witness rows")
+        idx = np.array(rows, dtype=np.int64)
+        if idx.size == 0 or idx.min() < 0 or idx.max() >= bank.n or not same(w, np.array(bank.D_norm[idx], np.float32)):
+            raise StaleWorldStateError("witness_slots do not equal bank.D_norm[witness rows] (use from_world_state)")
+
+
 @dataclass(eq=False)
 class LatentMemoryInput:
     """Latent memory for one request: G slots and/or selected D_norm content rows (never queries W).
@@ -677,8 +700,12 @@ class LatentMemoryInput:
             raise ValueError("bank/snapshot custody refs require the artifact they are bound to")
         if self.artifact is None:
             return
+        live = self.artifact.verify_bound_state()  # live content must equal the pin (bound_state_sha256)
         if self._artifact_sha256 is None:
-            self._artifact_sha256 = self.artifact.content_sha256()
+            self._artifact_sha256 = live
+        if self._artifact_sha256 != live:  # custody digest must be the pinned bound state
+            raise StaleWorldStateError("artifact content no longer matches its pinned bound_state_sha256")
+        _check_slots_match_custody(self.global_slots, self.witness_slots, self.artifact, self.bank, self._witness_rows)
         if self._slots_sha256 is None:
             self._slots_sha256 = _slots_digest(self.global_slots, self.witness_slots, self._witness_rows,
                                                self._artifact_sha256, self.native_kv, self._positions, self.slot_bias)
@@ -713,6 +740,8 @@ class LatentMemoryInput:
         if witness_rows is not None and bank is None:
             raise ValueError("witness_rows index BoundLatentBank.D_norm; pass the bank")
         sha = artifact.content_sha256()
+        if sha != artifact.bound_state_sha256:  # edited meta / rebound G or mask since bind() / load()
+            raise StaleWorldStateError("artifact content no longer matches its pinned bound_state_sha256")
         # Read artifact.G exactly once: the private copy is what gets converted and what gets hashed below.
         G_raw = np.array(artifact.G, copy=True)
         G = torch.from_numpy(np.array(G_raw, dtype=np.float32, copy=True))
@@ -753,6 +782,10 @@ class LatentMemoryInput:
         verify_slots = self._slots_verifier()
 
         def check() -> None:
+            # Live content must equal the artifact's CURRENT pin first: a withdrawal rolled back by restoring the old
+            # active_mask hashes back to `sha` but no longer to the pin moved by withdraw_units().
+            if art.verify_bound_state() != sha:
+                raise StaleWorldStateError("latent memory artifact content changed since extraction")
             if art.tombstoned_dirty:
                 raise StaleWorldStateError("latent memory artifact was tombstoned mid-request")
             if bank is not None:
@@ -761,10 +794,13 @@ class LatentMemoryInput:
             if art.tombstoned_dirty:
                 raise StaleWorldStateError("latent memory artifact was tombstoned during custody validation")
             art.validate_custody_recipe()
-            if art.content_sha256() != sha:
+            if art.verify_bound_state() != sha:  # current pin again: a rollback inside bank.validate fails too
                 raise StaleWorldStateError("latent memory artifact content changed since extraction")
             if snap is not None:
                 art.validate_against_snapshot(snap)
+                # Current pin AFTER the final snapshot read: a withdrawal rolled back inside it fails closed here.
+                if art.verify_bound_state() != sha or art.tombstoned_dirty:
+                    raise StaleWorldStateError("latent memory artifact changed during snapshot validation")
             verify_slots(*slots())
 
         return check

@@ -319,6 +319,29 @@ def _drain_cuda(rt: Any) -> BaseException | None:
     return None
 
 
+def _sample_snapshot(g: Any) -> tuple[int, list[Any]]:
+    """(lifetime sample sequence number, retained samples), read together under the guard's lock.
+
+    `g.samples` is a bounded deque: its length saturates at maxlen and it cannot be sliced, so new samples are
+    identified by the guard's monotonic lifetime count (`_life_agg["count"]`, bumped with every append under
+    `_lock` and never reset), never by deque index. Iterating the deque under that lock also rules out a
+    concurrent watchdog append ("deque mutated during iteration")."""
+    with g._lock:
+        return int(g._life_agg["count"]), list(g.samples)
+
+
+def _samples_since(g: Any, seq0: int, label: str) -> list[Any]:
+    """Every sample recorded after lifetime sequence number `seq0` (fail-closed if any was evicted unaudited)."""
+    seq, snap = _sample_snapshot(g)
+    new = seq - seq0
+    if new < 0:
+        raise ThermalAbortError(f"{label}: guard sample sequence went backwards ({seq0} -> {seq}; fail-closed)")
+    if new > len(snap):
+        raise ThermalAbortError(f"{label}: {new - len(snap)} watchdog sample(s) were evicted from the bounded "
+                                f"sample buffer before the power audit (fail-closed)")
+    return snap[len(snap) - new:] if new else []
+
+
 @contextlib.contextmanager
 def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
     """Self-contained deadline-aware burst: RAM + thermal/power admission, live watchdog, post-sync power audit
@@ -328,10 +351,12 @@ def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
         check_host_ram_ceiling(rt.check_ram(), label)
     deadline_cooldown(rt, label, deadline)
     g = getattr(rt, "guard", None)
+    # Captured BEFORE admission: the guard records its admission sample inside cm.__enter__(), and that sample
+    # belongs to this burst's power audit (a 0 W admission reading must fail it, not escape it).
+    start_seq = _sample_snapshot(g)[0] if g is not None else 0
     with _guard_errors(label):
         cm = rt.burst()
         cm.__enter__()
-    start_idx = len(g.samples) if g is not None else 0
     _open_window(rt)
     a0, c0 = float(getattr(rt, "active_s", 0.0)), _duty_credit(rt)
     failed = True
@@ -349,7 +374,7 @@ def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
             cm.__exit__(None, None, None)
         cm_closed = True
         if g is not None:
-            for s in g.samples[start_idx:]:
+            for s in _samples_since(g, start_seq, f"{label}_wd_sample"):
                 _validate_power(s, f"{label}_wd_sample")
         failed = False
     finally:
@@ -362,7 +387,7 @@ def guarded_burst(rt: Any, label: str, deadline: Deadline) -> Iterator[None]:
                     drain_err = _drain_cuda(rt)  # before the watchdog stops: no async CUDA work outlives it
                     _release(cm, exc)
                 if g is not None:
-                    for s in g.samples[start_idx:]:
+                    for s in _samples_since(g, start_seq, f"{label}_wd_sample"):
                         _validate_power(s, f"{label}_wd_sample")
                 if drain_err is not None:
                     raise ThermalAbortError(f"{label}: CUDA drain failed in a failed burst: {drain_err}") from drain_err

@@ -278,6 +278,7 @@ class CoreReadSessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unverified"):
             session.read(failed_pointer)
         self.assertEqual((session.calls, session.spent), (0, 0))
+        self.assertEqual((session.attempted_calls, session.attempted_bytes), (1, sizes[0]))  # never refunded
         self.assertEqual(session.remaining_calls, 1)
         self.assertEqual(session.remaining_bytes, max(sizes))
         self.assertEqual(session.core_opened, [])
@@ -285,7 +286,56 @@ class CoreReadSessionTests(unittest.TestCase):
         fail = False
         self.assertIsNotNone(session.read(next_pointer))
         self.assertEqual((session.calls, session.spent), (1, sizes[1]))
+        self.assertEqual((session.attempted_calls, session.attempted_bytes), (2, sizes[0] + sizes[1]))
         self.assertEqual(session.core_opened[0]["source_id"], next_pointer.source_id)
+        self.assertIsNone(session.read(failed_pointer))  # budget exhausted: refused before reservation
+        self.assertEqual((session.attempted_calls, session.attempted_bytes), (2, sizes[0] + sizes[1]))
+
+    def test_attempted_counters_charge_every_failed_open_monotonically(self):
+        """Verified counters stay refund-on-failure; attempted counters charge reader errors, wrong-length and
+        unverified bytes, and post-I/O staleness, and never decrease."""
+        initial = self.atlas.orient("regional planning incident timeline", k=2, n_seeds=4, steps=0)
+        pointer = initial.pointers[0]
+        size = pointer.byte_end - pointer.byte_start
+        sources = {"src/a.txt": self.raw, "src/b.txt": b"unrelated notes " * 40}
+        mode = {"m": "raise"}
+
+        def fetch(source_id, source_version, start, end):
+            if mode["m"] == "raise":
+                raise OSError("host read failed")
+            if mode["m"] == "short":
+                return sources[source_id][start:end - 1]
+            if mode["m"] == "garbage":
+                return b"?" * (end - start)
+            return sources[source_id][start:end]
+
+        session = CoreReadSession(self.atlas, initial, fetch, calls=8, max_bytes=8 * size)
+        history = []
+        for m, exc, msg in (("raise", OSError, "host read"), ("short", ValueError, "length"),
+                            ("garbage", ValueError, "unverified")):
+            mode["m"] = m
+            with self.assertRaisesRegex(exc, msg):
+                session.read(pointer)
+            history.append((session.attempted_calls, session.attempted_bytes))
+            self.assertEqual((session.calls, session.spent), (0, 0))  # verified-open accounting refunds
+            self.assertEqual(session.core_opened, [])
+        self.assertEqual(history, [(1, size), (2, 2 * size), (3, 3 * size)])
+        self.assertEqual((session.remaining_calls, session.remaining_bytes), (8, 8 * size))  # attempts never gate
+
+        mode["m"] = "ok"
+        self.assertIsNotNone(session.read(pointer))
+        self.assertEqual((session.calls, session.spent, session.attempted_calls, session.attempted_bytes),
+                         (1, size, 4, 4 * size))
+        with self.assertRaisesRegex(ValueError, "already been read"):
+            session.read(pointer)  # refused before reservation: not an attempt
+        self.assertEqual((session.attempted_calls, session.attempted_bytes), (4, 4 * size))
+
+        publication = self.atlas._publication
+        stale = CoreReadSession(self.atlas, initial, lambda s, v, a, b: (publication.begin_commit(), self.raw[a:b])[1])
+        with self.assertRaisesRegex(StaleCoreGeneration, "fenced"):
+            stale.read(pointer)  # the pin is fenced after host I/O: bytes transferred, still charged
+        self.assertTrue(publication.lift_fence(self.atlas.head()))
+        self.assertEqual((stale.calls, stale.spent, stale.attempted_calls, stale.attempted_bytes), (0, 0, 1, size))
 
     def test_fenced_head_and_manifest_mismatch_are_rejected(self):
         """A failed competing disk commit leaves the old head fenced: no session, bytes or receipts."""
