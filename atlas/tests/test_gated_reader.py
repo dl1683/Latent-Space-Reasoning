@@ -2623,8 +2623,15 @@ class GatedReaderTest(unittest.TestCase):
                 v = S.verdict(bad, 18, 18, heldout_families=fams)
                 self.assertEqual((v["directional_pass"]["native_kv_matched"], v["promote"]), (False, False))
         weak_random = {**arms, "random_bridge_control": S.score_arm([0.0], [0.0])}
+        weak_random["ridge_512d_matched"] = S.score_arm([1.0] * 14 + [-1.0] * 4, [-1.0] * 18)
         v = S.verdict(weak_random, 18, 18, heldout_families=fams)
         self.assertFalse(v["qualification_pass"]["ridge_512d_matched"])
+        near_tie = {**arms, "native_kv_shuffled_memory":
+                    {**S.score_arm([1.0] * 18, [-1.0] * 18), "shuffle_map": dict(smap),
+                     "selection": lab["independent"], "paired_acc": 1.0 - 5e-13}}
+        v = S.verdict(near_tie, 18, 18, heldout_families=fams)
+        self.assertTrue(v["directional_pass"]["native_kv_matched"])
+        self.assertFalse(v["qualification_pass"]["native_kv_matched"])  # 18 hits do not beat 18 hits by float noise
         with self.assertRaises(KeyError):  # a joint A+B diagnostic alone is not a native arm at all
             S.verdict(only_joint, 18, 18, heldout_families=fams)
 
