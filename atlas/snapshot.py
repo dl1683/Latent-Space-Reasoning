@@ -4439,9 +4439,17 @@ class AtlasSnapshot:
         if not self.dense_loaded:
             raise ValueError("save: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         out = Path(directory)
-        # Keep the serving binding on the destination identity already pinned by the caller. Re-resolving
-        # `out` after the manifest swap could bind a newly retargeted junction to the just-committed digest.
-        pinned_serving_dir = str(out.resolve())
+        # Rebind only to the caller-pinned destination. Resolving the path independently here and then
+        # checking expected_disk_key leaves a junction-swap window between those two resolutions.
+        if rebind_serving_dir:
+            if expected_disk_key is None:
+                raise ValueError("rebind_serving_dir requires the caller-pinned expected_disk_key")
+            if _disk_key(out) != expected_disk_key:
+                raise SnapshotConflict(
+                    f"{out} no longer resolves to the pinned destination {expected_disk_key!r} (at save entry); "
+                    "nothing was published"
+                )
+            pinned_serving_dir = expected_disk_key
 
         def check_pinned_key(stage: str) -> None:
             if expected_disk_key is not None and _disk_key(out) != expected_disk_key:

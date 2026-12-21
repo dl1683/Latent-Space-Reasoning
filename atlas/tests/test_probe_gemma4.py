@@ -1329,7 +1329,7 @@ def test_host_ram_ceiling_is_50_si_gb_and_fails_closed(monkeypatch):
     # Pre-load headroom at the probe's ceiling: 47.0 GiB used passes the old 50 GiB limit, fails the SI one.
     import atlas.benchmarks.eval_gated_reader_swap as S
     import atlas.benchmarks.eval_neighbor_ctx_kv as N
-    monkeypatch.setattr(S, "_host_ram_gb", lambda: (47.0, 10.0))
+    monkeypatch.setattr(N, "_host_ram_gb", lambda: (47.0, 10.0))
     monkeypatch.setattr(N, "est_cpu_load_gb", lambda *a: 0.0)
     assert N.check_load_headroom("x", "cuda", torch.bfloat16) == (47.0, 0.0)
     with pytest.raises(RuntimeError, match="fail-closed"):

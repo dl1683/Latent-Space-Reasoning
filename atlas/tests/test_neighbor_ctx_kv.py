@@ -629,10 +629,10 @@ class FingerprintAndAdmissionTests(_TinyModelCase):
             self.assertEqual(nk.est_cpu_load_gb(d, "cpu", torch.float32), 2 * nk.HOST_LOAD_FALLBACK_GB)
             (Path(d) / "model.safetensors").write_bytes(b"\0" * 2 ** 20)
             self.assertAlmostEqual(nk.est_cpu_load_gb(d, "cuda", torch.bfloat16), 2 ** -10)
-            with mock.patch.object(nk, "_check_host_ram", return_value=49.999):  # + 2 MiB FP32 upcast >= 50
+            with mock.patch.object(nk, "_host_ram_gb", return_value=(49.999, 10.0)):  # + 2 MiB FP32 upcast >= 50
                 with self.assertRaisesRegex(RuntimeError, "fail-closed before from_pretrained"):
                     nk.check_load_headroom(d, "cpu", torch.float32)
-            with mock.patch.object(nk, "_check_host_ram", return_value=10.0):
+            with mock.patch.object(nk, "_host_ram_gb", return_value=(10.0, 40.0)):
                 self.assertEqual(nk.check_load_headroom(d, "cuda", torch.bfloat16)[0], 10.0)
         qwen4b = SimpleNamespace(num_hidden_layers=36, num_key_value_heads=8, num_attention_heads=32, head_dim=128,
                                  hidden_size=2560, intermediate_size=9728, vocab_size=151936)
@@ -658,7 +658,7 @@ class FingerprintAndAdmissionTests(_TinyModelCase):
                       mock.patch("transformers.AutoModelForCausalLM.from_pretrained", side_effect=lambda *a, **k:
                                  nk.tiny_donor()),
                       mock.patch.object(nk, "build_panel", side_effect=partial(real_build, n_eval=4, n_calib=2)),
-                      mock.patch.object(nk, "_check_host_ram", return_value=0.0)]
+                      mock.patch.object(nk, "_host_ram_gb", return_value=(0.0, 64.0))]
             argv = ["--split", "eval120", "--model-dir", str(md), "--musique-jsonl", str(mj), "--max-new-tokens", "4",
                     "--limit", "1"]
             with contextlib.ExitStack() as st:
