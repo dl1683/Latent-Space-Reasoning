@@ -2,9 +2,11 @@
 
 The corpus is synthetic and intentionally repeats a small vocabulary so the
 candidate graph has both shared-term and dense-neighbor work. No model weights
-or external data are used. The zero-degree arm also records the cost of calling
-the old empty-row builder directly, which isolates the Python row-loop removed
-by the structural zero-width fast path.
+or external data are used. Full positive-degree builds scan all active dense
+candidates per target in bounded blocks, so this measures a quadratic pairwise
+path with bounded temporary storage. The zero-degree arm also records the cost
+of calling the old empty-row builder directly, which isolates the Python row-loop
+removed by the structural zero-width fast path.
 
 Run with::
 
@@ -28,6 +30,7 @@ from unittest.mock import patch
 import numpy as np
 
 from atlas import AtlasSnapshot, HashingEncoder
+import atlas.snapshot as snapshot_module
 from atlas.chunk import redact_path_v3
 
 
@@ -74,18 +77,50 @@ def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) ->
     encoder = HashingEncoder(dim=64, seed=20261220)
     edge_seconds: list[float] = []
     edge_calls = 0
+    phase_seconds = {
+        "lexical_csr_build": 0.0,
+        "dense_topk": 0.0,
+        "lexical_topk": 0.0,
+    }
     original = AtlasSnapshot._build_edges_for_units
+    original_lexical_csr = AtlasSnapshot._build_lexical_csr
+    original_lexical_top = AtlasSnapshot._lexical_top_csr
+    original_dense_topk = snapshot_module._topk_dot_indices
+
+    def timed_lexical_csr(snapshot: AtlasSnapshot, *args, **kwargs):
+        started = perf_counter()
+        try:
+            return original_lexical_csr(snapshot, *args, **kwargs)
+        finally:
+            phase_seconds["lexical_csr_build"] += perf_counter() - started
+
+    def timed_lexical_top(snapshot: AtlasSnapshot, *args, **kwargs):
+        started = perf_counter()
+        try:
+            return original_lexical_top(snapshot, *args, **kwargs)
+        finally:
+            phase_seconds["lexical_topk"] += perf_counter() - started
+
+    def timed_dense_topk(*args, **kwargs):
+        started = perf_counter()
+        try:
+            return original_dense_topk(*args, **kwargs)
+        finally:
+            phase_seconds["dense_topk"] += perf_counter() - started
 
     def timed_builder(snapshot: AtlasSnapshot, target_uids, *, to_base=False, _force_lexical_csr=None):
         nonlocal edge_calls
         edge_calls += 1
         start = perf_counter()
-        result = original(
-            snapshot,
-            target_uids,
-            to_base=to_base,
-            _force_lexical_csr=_force_lexical_csr,
-        )
+        with patch.object(AtlasSnapshot, "_build_lexical_csr", new=timed_lexical_csr), \
+             patch.object(AtlasSnapshot, "_lexical_top_csr", new=timed_lexical_top), \
+             patch.object(snapshot_module, "_topk_dot_indices", new=timed_dense_topk):
+            result = original(
+                snapshot,
+                target_uids,
+                to_base=to_base,
+                _force_lexical_csr=_force_lexical_csr,
+            )
         edge_seconds.append(perf_counter() - start)
         return result
 
@@ -120,11 +155,26 @@ def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) ->
         _legacy_zero_builder_seconds(snapshot) if degree == 0 else None
     )
     path_cache = redact_path_v3.cache_info()
+    edge_total = sum(edge_seconds)
+    residual_seconds = edge_total - sum(phase_seconds.values())
+    if residual_seconds < -1e-6:
+        raise RuntimeError("instrumented graph phases exceed edge-builder wall time")
+    edge_phases = {
+        "lexical_csr_build": round(phase_seconds["lexical_csr_build"], 9),
+        "dense_topk": round(phase_seconds["dense_topk"], 9),
+        "lexical_topk": round(phase_seconds["lexical_topk"], 9),
+        "residual_candidate_assembly_scoring_row_write_and_loop": round(max(0.0, residual_seconds), 9),
+    }
+    phase_reconciliation_error = edge_total - sum(edge_phases.values())
+    if abs(phase_reconciliation_error) > 1e-6:
+        raise RuntimeError("instrumented graph phases do not reconcile to edge-builder wall time")
     return {
         "max_degree": degree,
         "wall_seconds": wall_seconds,
         "edge_builder_calls": edge_calls,
-        "edge_builder_seconds": sum(edge_seconds),
+        "edge_builder_seconds": edge_total,
+        "edge_phase_seconds": edge_phases,
+        "edge_phase_reconciliation_error_seconds": phase_reconciliation_error,
         "active_units": snapshot._n_active,
         "nonempty_rows": nonempty_rows,
         "edge_count": edge_count,
@@ -180,7 +230,7 @@ def run(sizes: list[int], repeats: int, *, self_test: bool) -> dict[str, object]
         for build in builds
     )
     return {
-        "schema": "lsr-graph-build-scaling-v1",
+        "schema": "lsr-graph-build-scaling-v2",
         "git_head": os.environ.get("LSR_GIT_HEAD", "not-pinned"),
         "source_sha256": {
             "atlas/snapshot.py": _file_digest(atlas_dir / "snapshot.py"),
@@ -210,7 +260,9 @@ def main() -> int:
     parser.add_argument("--self-test-only", action="store_true")
     parser.add_argument("--output", type=Path, help="write the compact JSON receipt to this path")
     args = parser.parse_args()
-    sizes = [12] if args.self_test_only else args.sizes
+    # Keep the control small while crossing the >=64 full-base threshold so the
+    # lexical-CSR instrumentation is exercised alongside dense top-k timing.
+    sizes = [64] if args.self_test_only else args.sizes
     started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
     started = perf_counter()
     result = run(sizes, 1 if args.self_test_only else args.repeats, self_test=args.self_test_only)
@@ -238,6 +290,15 @@ def main() -> int:
             raise SystemExit("zero-degree control failed: graph builder was called")
         if full["edge_builder_calls"] != 1 or full["edge_count"] <= 0 or full["max_row_degree"] > 16:
             raise SystemExit("positive-degree control failed: graph edges were not built")
+        if any(
+            full["edge_phase_seconds"][name] <= 0
+            for name in ("dense_topk", "lexical_csr_build", "lexical_topk")
+        ):
+            raise SystemExit("positive-degree phase instrumentation missed a required stage")
+        if any(value < 0 for value in full["edge_phase_seconds"].values()):
+            raise SystemExit("positive-degree phase instrumentation returned a negative duration")
+        if abs(full["edge_phase_reconciliation_error_seconds"]) > 1e-6:
+            raise SystemExit("positive-degree phase instrumentation did not reconcile")
         print("graph-build-scaling self-test: PASS")
         return 0
     output = json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n"

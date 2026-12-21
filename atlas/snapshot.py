@@ -2951,11 +2951,13 @@ class AtlasSnapshot:
         to_base: bool = False,
         _force_lexical_csr: bool | None = None,
     ) -> None:
-        """Build bounded top-k co-inspection edges for target_uids without N^2 scan.
+        """Build bounded-degree co-inspection rows for selected target units.
 
-        Full base builds (to_base with >= 64 targets) score rare-term candidates with an
-        FP64 sparse matmul; incremental repairs and small batches use the posting dicts.
-        Both paths produce identical rows. _force_lexical_csr overrides the choice (tests).
+        Dense candidate retrieval scans every active candidate for each target in bounded
+        blocks, so a full base build still performs quadratic pairwise work. Full base builds
+        (to_base with >= 64 targets) score rare-term candidates with an FP64 sparse matmul;
+        incremental repairs and small batches use the posting dicts. Both lexical paths produce
+        identical rows. _force_lexical_csr overrides the choice (tests).
         """
         if len(target_uids) == 0 or self._n_active <= 1 or self.max_degree <= 0:
             for u in target_uids:
