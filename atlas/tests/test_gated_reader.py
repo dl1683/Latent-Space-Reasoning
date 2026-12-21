@@ -2605,6 +2605,8 @@ class GatedReaderTest(unittest.TestCase):
                                      {**arms["native_kv_shuffled_memory"], "paired_acc": bad}}
             for label, bad in (("negative", -1.0), ("boolean", False), ("nan", float("nan")), ("over", 1.1))}
         bad_baseline = {**arms, "memory_none": {**arms["memory_none"], "paired_acc": float("nan")}}
+        short_none = {**arms, "memory_none": S.score_arm([0.0], [0.0])}
+        impossible_hits = {**arms, "native_kv_matched": {**strong, "flips": 14, "paired_acc": 1.0}}
         only_joint = {k: a for k, a in arms.items() if k != "native_kv_matched"}
         for label, bad in (("joint_as_matched", joint_as_matched), ("joint_shuffled", joint_shuffled),
                            ("unlabeled", unlabeled), ("no_fixed", no_fixed), ("bad_fixed", bad_fixed),
@@ -2616,6 +2618,13 @@ class GatedReaderTest(unittest.TestCase):
                 self.assertEqual((v["qualification_pass"]["native_kv_matched"], v["promote"]), (False, False))
         bad = S.verdict(bad_baseline, 18, 18, heldout_families=fams)
         self.assertEqual((bad["directional_pass"]["native_kv_matched"], bad["promote"]), (False, False))
+        for label, bad in (("short_none", short_none), ("impossible_hits", impossible_hits)):
+            with self.subTest(case=label):
+                v = S.verdict(bad, 18, 18, heldout_families=fams)
+                self.assertEqual((v["directional_pass"]["native_kv_matched"], v["promote"]), (False, False))
+        weak_random = {**arms, "random_bridge_control": S.score_arm([0.0], [0.0])}
+        v = S.verdict(weak_random, 18, 18, heldout_families=fams)
+        self.assertFalse(v["qualification_pass"]["ridge_512d_matched"])
         with self.assertRaises(KeyError):  # a joint A+B diagnostic alone is not a native arm at all
             S.verdict(only_joint, 18, 18, heldout_families=fams)
 

@@ -353,18 +353,39 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
                 "reason": f"oracle_two_choice_solvability {oracle_solved_heldout}/{n_heldout} held-out "
                           f"< {ORACLE_MIN_HELDOUT}/{ORACLE_N_HELDOUT}"}
     none, rnd = arms["memory_none"], arms["random_bridge_control"]
-    def score_ok(score: Any) -> bool:
+    def score_ok(score: Any, expected_n: int) -> bool:
         """Validate externally supplied score summaries before they influence a directional/promotion gate."""
         if not isinstance(score, dict):
             return False
         n, flips = score.get("n"), score.get("flips")
         acc, shift = score.get("paired_acc"), score.get("mean_margin_shift")
-        return (isinstance(n, (int, np.integer)) and not isinstance(n, bool) and n > 0
-                and isinstance(flips, (int, np.integer)) and not isinstance(flips, bool) and 0 <= flips <= n
-                and isinstance(acc, (int, float, np.number)) and not isinstance(acc, bool)
-                and math.isfinite(acc) and 0.0 <= acc <= 1.0
-                and isinstance(shift, (int, float, np.number)) and not isinstance(shift, bool)
-                and math.isfinite(shift))
+        if (not isinstance(n, (int, np.integer)) or isinstance(n, bool) or n != expected_n
+                or not isinstance(flips, (int, np.integer)) or isinstance(flips, bool) or not 0 <= flips <= n
+                or not isinstance(acc, (int, float, np.number)) or isinstance(acc, bool)
+                or not math.isfinite(acc) or not 0.0 <= acc <= 1.0
+                or not isinstance(shift, (int, float, np.number)) or isinstance(shift, bool)
+                or not math.isfinite(shift)):
+            return False
+        # paired_acc is a fraction of n Boolean paired hits, each necessarily a swap flip (a > b).
+        hits_float = float(acc) * n
+        hits = int(round(hits_float))
+        if (not math.isclose(hits_float, hits, rel_tol=0.0, abs_tol=1e-9) or hits > flips):
+            return False
+        # score_arm() receipts carry their raw margins. If present, prove all promotion-relevant summaries agree.
+        has_a, has_b = "delta_a" in score, "delta_b" in score
+        if has_a != has_b:
+            return False
+        if has_a:
+            try:
+                a, b = np.asarray(score["delta_a"], dtype=np.float64), np.asarray(score["delta_b"], dtype=np.float64)
+            except (TypeError, ValueError):
+                return False
+            if (a.shape != (n,) or b.shape != (n,) or not np.isfinite(a).all() or not np.isfinite(b).all()
+                    or int((a > b).sum()) != flips
+                    or not math.isclose(float(((a > 0) & (b < 0)).mean()), float(acc), rel_tol=0.0, abs_tol=1e-12)
+                    or not math.isclose(float((a - b).mean()), float(shift), rel_tol=0.0, abs_tol=1e-12)):
+                return False
+        return True
 
     per: dict[str, str] = {}
     directional: dict[str, bool] = {}
@@ -372,8 +393,8 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
     detail: dict[str, dict[str, Any]] = {}
     for name in ("native_kv_matched", "ridge_512d_matched"):
         s = arms[name]
-        s_ok, none_ok = score_ok(s), score_ok(none)
-        rnd_score_ok = score_ok(rnd)
+        s_ok, none_ok = score_ok(s, n_heldout), score_ok(none, n_heldout)
+        rnd_score_ok = score_ok(rnd, n_heldout)
         ok = (s_ok and none_ok and s["flips"] >= min_significant_flips(s["n"]) and s["mean_margin_shift"] > 0
               and s["paired_acc"] > none["paired_acc"])
         if name.startswith("ridge"):
@@ -382,7 +403,7 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         per[name] = "ADVANCE" if ok else "KILL"
         ctrl = arms.get(name.replace("_matched", "_shuffled_memory"))
         floor_ok = bool(s["paired_acc"] >= floor)
-        prov_ok = bool(ctrl is not None and s_ok and score_ok(ctrl) and s["n"] == n_heldout
+        prov_ok = bool(ctrl is not None and s_ok and score_ok(ctrl, n_heldout) and s["n"] == n_heldout
                        and derangement_ok(ctrl.get("shuffle_map"), int(n_heldout), heldout_families))
         ctrl_ok = bool(prov_ok and ctrl.get("n") == s["n"] and s["paired_acc"] > ctrl["paired_acc"])
         # A learned bridge must also beat the random bridge on paired accuracy: flips + margin alone let a
