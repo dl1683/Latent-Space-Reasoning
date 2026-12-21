@@ -121,28 +121,30 @@ class SalientTests(unittest.TestCase):
         self.assertEqual(back.slots_q.shape, (16, 8, DIM))
         for k in SalientBank._ARRAYS:
             np.testing.assert_array_equal(getattr(back, k), getattr(bank, k))
-        a, b = bank.score_two_hop("qent", enc, act), back.score_two_hop("qent", enc, act)
+        a, b = (bank.score_two_hop("qent", enc, act, allow_unverified=True),
+                back.score_two_hop("qent", enc, act, allow_unverified=True))
         for k in ("hop1_scores", "hop2_scores", "total_scores"):
             np.testing.assert_allclose(a[k], b[k], atol=1e-5)
         self.assertEqual(a["ranked_total"], b["ranked_total"])
         with self.assertRaises(ValueError):
-            bank.score_two_hop("qent", SimpleNamespace(model_id="other", dim=DIM), act)
+            bank.score_two_hop("qent", SimpleNamespace(model_id="other", dim=DIM), act, allow_unverified=True)
 
     def test_custody_binding_and_withdrawal_fail_closed(self) -> None:
         bank, act, enc = build(corpus())
         bad = dict(act)
         bad[1] = "0" * 64
-        out = bank.score_two_hop("qent", enc, bad)
+        out = bank.score_two_hop("qent", enc, bad, allow_unverified=True)
         self.assertEqual((out["n_admitted"], out["n_excluded"]), (15, 1))
         for key in ("unit_ids", "ranked_hop1", "ranked_hop2", "ranked_total"):
             self.assertNotIn(1, out[key])
         gone = {u: b for u, b in act.items() if u != 2}
-        self.assertNotIn(2, bank.score_two_hop("qent", enc, gone)["ranked_total"])
+        self.assertNotIn(2, bank.score_two_hop("qent", enc, gone, allow_unverified=True)["ranked_total"])
         # explicit hop-2 anchors: admitted ids only, else fall back to the bank's own top hop-1 anchors
-        full = bank.score_two_hop("filler7 junk7", enc, act)
+        full = bank.score_two_hop("filler7 junk7", enc, act, allow_unverified=True)
         self.assertIs(full["bindings"], bank.bindings)  # all admitted -> zero-copy view
         self.assertNotEqual(full["ranked_hop2"][0], 1)
-        pin = bank.score_two_hop("filler7 junk7", enc, act, anchor_unit_ids=[0], top_anchors=1)
+        pin = bank.score_two_hop("filler7 junk7", enc, act, anchor_unit_ids=[0], top_anchors=1,
+                                 allow_unverified=True)
         self.assertEqual(pin["ranked_hop2"][0], 1)  # u0's connector "ba" bridges to u1
         summ, slots = bank._mats()
         qs = enc.encode_tokens(["filler7 junk7"], is_query=True)[0]
@@ -150,8 +152,10 @@ class SalientTests(unittest.TestCase):
                           qs.token_vecs, qs.token_ids, [0], [1.0])
         np.testing.assert_allclose(pin["hop2_scores"], ref, atol=1e-6)
         no0 = {u: b for u, b in act.items() if u != 0}
-        np.testing.assert_allclose(bank.score_two_hop("filler7 junk7", enc, no0, anchor_unit_ids=[0])["hop2_scores"],
-                                   bank.score_two_hop("filler7 junk7", enc, no0)["hop2_scores"], atol=1e-6)
+        np.testing.assert_allclose(bank.score_two_hop("filler7 junk7", enc, no0, anchor_unit_ids=[0],
+                                                      allow_unverified=True)["hop2_scores"],
+                                   bank.score_two_hop("filler7 junk7", enc, no0,
+                                                      allow_unverified=True)["hop2_scores"], atol=1e-6)
         # snapshot sync: incremental within an epoch, rebuild on rotation, fail closed on bad bytes
         srcs = {f"s{i:02d}.txt": t.encode() for i, t in enumerate(corpus())}
         snap = AtlasSnapshot.build_from_sources(sorted(srcs.items()), HashingEncoder(dim=32), enable_moments=False)
@@ -175,7 +179,10 @@ class SalientTests(unittest.TestCase):
         self.assertEqual(tenc.n_encoded - n_before, 2)
         np.testing.assert_array_equal(b1.idf_token_ids, b0.idf_token_ids)
         self.assertEqual(set(b1.unit_ids.tolist()), set(live(snap)))
-        self.assertEqual(len(b1.score_two_hop("qent", tenc, live(snap))["unit_ids"]), 16)
+        live_public = public_pointers({int(u): snap.pointers[int(u)] for u in snap.active_ids})
+        live_provenance = expected_provenance_map(live_public, snap.freeze().source_census)
+        self.assertEqual(len(b1.score_two_hop("qent", tenc, live(snap),
+                                              expected_provenance=live_provenance)["unit_ids"]), 16)
         snap.maintain(rotate_epoch=True, encoder=HashingEncoder(dim=32))
         tampered = dict(srcs2)
         tampered["s05.txt"] = b"tampered bytes"
@@ -350,7 +357,8 @@ class SalientTests(unittest.TestCase):
         rev = SalientBank.build(uids, [act[u] for u in uids], [texts[u] for u in uids], enc, k_slots=8,
                                 source_ids=[f"u{u}.txt" for u in uids])
         for q in ("qent", "ansa delta1", "filler7 junk9"):
-            a, b = bank.score_two_hop(q, enc, act), rev.score_two_hop(q, enc, act)
+            a, b = (bank.score_two_hop(q, enc, act, allow_unverified=True),
+                    rev.score_two_hop(q, enc, act, allow_unverified=True))
             self.assertEqual(a["unit_ids"], b["unit_ids"])
             self.assertLess(float(np.max(np.abs(a["total_scores"] - b["total_scores"]))), 1e-5)
             self.assertEqual(a["ranked_total"], b["ranked_total"])
@@ -366,12 +374,12 @@ class SalientTests(unittest.TestCase):
         got = masked_maxsim(slots, np.array([[True, False, False]]), np.array([[1.0, 0.0]], np.float32))
         self.assertAlmostEqual(float(got[0, 0]), -1.0, places=6)
         self.assertEqual(float(masked_maxsim(slots, np.zeros((1, 3), bool), np.ones((1, 2), np.float32))[0, 0]), 0.0)
-        o = bank.score_two_hop("qent", enc, act)
+        o = bank.score_two_hop("qent", enc, act, allow_unverified=True)
         h2 = dict(zip(o["unit_ids"], o["hop2_scores"].tolist()))
         self.assertEqual(o["ranked_hop1"][0], 0)
         self.assertGreater(h2[1], h2[2])
         sbank, sact, _ = build(corpus(swap=True), enc, k_slots=8)
-        s = sbank.score_two_hop("qent", enc, sact)
+        s = sbank.score_two_hop("qent", enc, sact, allow_unverified=True)
         sh2 = dict(zip(s["unit_ids"], s["hop2_scores"].tolist()))
         self.assertGreater(sh2[2], sh2[1])
         # (a) a df>=2 connector keeps its slot even when > k_slots higher-idf df==1 words compete for it
@@ -381,7 +389,7 @@ class SalientTests(unittest.TestCase):
         self.assertEqual(int(cbank.slot_mask[0].sum()), 8)
         self.assertEqual(cbank.slot_tid[0][cbank.slot_is_bridge[0]].tolist(), [enc._tid("ba")])
         self.assertTrue(np.all(cbank.slot_tid[1:][~cbank.slot_mask[1:]] == -1))
-        c = cbank.score_two_hop("qent", enc, cact)
+        c = cbank.score_two_hop("qent", enc, cact, allow_unverified=True)
         ch2 = dict(zip(c["unit_ids"], c["hop2_scores"].tolist()))
         self.assertGreater(ch2[1], max(v for u, v in ch2.items() if u != 1))
         # (b) exact query token ids are excluded from bridge selection via slot_tid
@@ -535,8 +543,9 @@ class SalientTests(unittest.TestCase):
         np.testing.assert_allclose(v1.score_one_pass("qent", enc, act, allow_unverified=True)["total_scores"],
                                    u_only["total_scores"], atol=1e-6)
         self.assertFalse(u_only["g_scores"].any())
-        np.testing.assert_allclose(v1.score_two_hop("qent", enc, act)["total_scores"],
-                                   bank.score_two_hop("qent", enc, act)["total_scores"], atol=1e-6)
+        np.testing.assert_allclose(v1.score_two_hop("qent", enc, act, allow_unverified=True)["total_scores"],
+                                   bank.score_two_hop("qent", enc, act, allow_unverified=True)["total_scores"],
+                                   atol=1e-6)
 
     def test_world_state_direct_row_permutation_invariance(self) -> None:
         texts = corpus()
@@ -621,6 +630,11 @@ class SalientTests(unittest.TestCase):
         self.assertGreater(float(ok["g_scores"].max()), 0.0)  # non-vacuous: G actually contributes
         np.testing.assert_allclose(ok["total_scores"],
                                    g.score_one_pass("qent", tenc, act, allow_unverified=True)["total_scores"], atol=1e-6)
+        hop2_ok = g.score_two_hop("qent", tenc, act, expected_provenance=exp)
+        self.assertEqual((hop2_ok["n_admitted"], hop2_ok["n_excluded"]), (len(public), 0))
+        np.testing.assert_allclose(hop2_ok["total_scores"],
+                                   g.score_two_hop("qent", tenc, act, allow_unverified=True)["total_scores"],
+                                   atol=1e-6)
 
         def with_prov(bank: SalientBank, span: list[str], src: list[str]) -> SalientBank:
             arrays = {k: getattr(bank, k) for k in SalientBank._ARRAYS + SalientBank._G_ARRAYS}
@@ -637,15 +651,24 @@ class SalientTests(unittest.TestCase):
             self.assertEqual(set(public) - set(out["unit_ids"]), excluded)  # excluded from direct scoring
             self.assertEqual((out["n_excluded"], out["g_fenced"]), (len(excluded), True))  # and from G
             self.assertFalse(np.any(out["g_scores"]))
+            hop2_out = bad.score_two_hop("qent", tenc, act, expected_provenance=exp)
+            self.assertEqual(set(public) - set(hop2_out["unit_ids"]), excluded)
+            self.assertEqual((hop2_out["n_admitted"], hop2_out["n_excluded"]),
+                             (len(public) - len(excluded), len(excluded)))
             # only the provenance gate fires
             self.assertFalse(bad.score_one_pass("qent", tenc, act, allow_unverified=True)["g_fenced"])
         # An expectation of empty digests never admits an empty-provenance row (validity, not just equality).
         hollow = blank.score_one_pass("qent", tenc, act, expected_provenance={u: ("", "") for u in public})
         self.assertEqual(hollow["n_admitted"], 0)
+        self.assertEqual(blank.score_two_hop("qent", tenc, act,
+                                             expected_provenance={u: ("", "") for u in public})["n_admitted"], 0)
         # A unit absent from the expectation (e.g. no census digest) is never served.
         partial = g.score_one_pass("qent", tenc, act, expected_provenance={u: v for u, v in exp.items() if u != stale_u})
         self.assertNotIn(stale_u, partial["unit_ids"])
         self.assertTrue(partial["g_fenced"])
+        partial_hop2 = g.score_two_hop("qent", tenc, act,
+                                       expected_provenance={u: v for u, v in exp.items() if u != stale_u})
+        self.assertNotIn(stale_u, partial_hop2["unit_ids"])
         self.assertTrue(g.has_unverified_rows(public, {k: v for k, v in census.items()
                                                         if k != public[stale_u].source_id}))
         # A real build() bank carries no verified provenance: never servable against the snapshot.
@@ -656,6 +679,7 @@ class SalientTests(unittest.TestCase):
                                 epoch_id=int(snap.epoch_id), df_max_frac=0.3).compile_world_state(r_slots=4)
         self.assertTrue(raw.has_unverified_rows(public, census))
         self.assertEqual(raw.score_one_pass("qent", tenc, act, expected_provenance=exp)["n_admitted"], 0)
+        self.assertEqual(raw.score_two_hop("qent", tenc, act, expected_provenance=exp)["n_admitted"], 0)
 
     def test_empty_bank_recovery_rebuilds_a_fresh_idf_table(self) -> None:
         """P1: a same-epoch EMPTY bank must never lend its empty IDF table to newly verified rows."""
@@ -698,6 +722,10 @@ class SalientTests(unittest.TestCase):
         empty, _ = SalientBank.sync_from_snapshot(snap, {}, tenc, k_slots=8, df_max_frac=0.3)
         with self.assertRaisesRegex(ValueError, "requires expected_provenance"):  # fail-closed default
             g.score_one_pass("qent", tenc, act)
+        n_before = tenc.n_encoded
+        with self.assertRaisesRegex(ValueError, "requires expected_provenance"):
+            g.score_two_hop("qent", tenc, act)
+        self.assertEqual(tenc.n_encoded, n_before)  # admission rejects before query encoding
         with tempfile.TemporaryDirectory() as td:
             # Round trip: uncompiled, compiled, compiled with r_slots=0, and empty banks all verify.
             for label, b in (("u", synced), ("g", g), ("r0", synced.compile_world_state(r_slots=0)), ("empty", empty)):
@@ -748,8 +776,14 @@ class SalientTests(unittest.TestCase):
                 bare.score_one_pass("qent", tenc, act, expected_provenance=exp)
             with self.assertRaisesRegex(ValueError, "unsealed"):
                 bare.score_one_pass("qent", tenc, act, expected_provenance=exp, allow_unverified=True)
+            n_before = tenc.n_encoded
+            with self.assertRaisesRegex(ValueError, "unsealed"):
+                bare.score_two_hop("qent", tenc, act, expected_provenance=exp)
+            self.assertEqual(tenc.n_encoded, n_before)  # unsealed bank is rejected before query encoding
             with self.assertRaisesRegex(ValueError, "requires expected_provenance"):
                 bare.score_one_pass("qent", tenc, act)
+            with self.assertRaisesRegex(ValueError, "requires expected_provenance"):
+                bare.score_two_hop("qent", tenc, act)
             self.assertFalse(bare.compile_world_state(r_slots=4).integrity_verified)  # never laundered by compile
             with np.load(bare.save(Path(td) / "re.npz")) as z:
                 self.assertNotIn("content_sha256", json.loads(str(z["metadata_json"])))

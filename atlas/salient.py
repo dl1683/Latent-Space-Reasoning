@@ -590,6 +590,22 @@ class SalientBank:
                          and hmac.compare_digest(sp, str(want[0])) and hmac.compare_digest(so, str(want[1])))
         return ok
 
+    def _admission_mask(self, active_bindings: Mapping[int, str], *,
+                        expected_provenance: Mapping[int, tuple[str, str]] | None,
+                        allow_unverified: bool, caller: str) -> np.ndarray:
+        """Apply the same integrity/provenance gate before any public scoring path encodes a query."""
+        if expected_provenance is None and not allow_unverified:
+            raise ValueError(f"{caller} requires expected_provenance (or explicit allow_unverified=True for "
+                             "synthetic tests)")
+        if expected_provenance is not None and not self.integrity_verified:
+            raise ValueError(f"{caller} refuses an unsealed salient bank (no verified content_sha256); "
+                             "re-run maintain")
+        admit = np.array([int(u) in active_bindings and active_bindings[int(u)] == b
+                          for u, b in zip(self.unit_ids.tolist(), self.bindings.tolist())], dtype=bool)
+        if expected_provenance is not None:
+            admit &= self._provenance_ok(expected_provenance)
+        return admit
+
     def has_unverified_rows(self, live_pointers: Mapping[int, Pointer], census: Mapping[str, Any]) -> bool:
         """True when any row whose unit is live in `live_pointers` lacks valid verified provenance or disagrees with
         the live span digest / census whole-file digest (rows of non-live units stay the custody gate's job).
@@ -738,18 +754,10 @@ class SalientBank:
         raises unless `allow_unverified=True` (synthetic / offline use only); passing it on an unsealed bank
         (`integrity_verified` False) always raises."""
         t0 = time.perf_counter()
-        if expected_provenance is None and not allow_unverified:
-            raise ValueError("score_one_pass requires expected_provenance (or explicit allow_unverified=True for "
-                             "synthetic tests)")
-        if expected_provenance is not None and not self.integrity_verified:
-            raise ValueError("score_one_pass refuses an unsealed salient bank (no verified content_sha256); "
-                             "re-run maintain")
+        admit = self._admission_mask(active_bindings, expected_provenance=expected_provenance,
+                                     allow_unverified=allow_unverified, caller="score_one_pass")
         if encoder.model_id != self.model_id:
             raise ValueError(f"encoder {encoder.model_id!r} does not match bank {self.model_id!r}")
-        admit = np.array([int(u) in active_bindings and active_bindings[int(u)] == b
-                          for u, b in zip(self.unit_ids.tolist(), self.bindings.tolist())], dtype=bool)
-        if expected_provenance is not None:
-            admit &= self._provenance_ok(expected_provenance)
         rows = np.flatnonzero(admit)  # custody gate BEFORE any scoring
         sel = (lambda a: a) if rows.size == admit.size else (lambda a: a[rows])  # noqa: E731
         qs = encoder.encode_tokens([query_text], is_query=True)[0]
@@ -790,14 +798,20 @@ class SalientBank:
 
     def score_two_hop(self, query_text: str, encoder: TokenStateEncoder, active_bindings: Mapping[int, str], *,
                       top_anchors: int = 4, bridge_window: int = 12, block_units: int = 512,
-                      anchor_unit_ids: Sequence[int] | None = None) -> dict[str, Any]:
+                      anchor_unit_ids: Sequence[int] | None = None,
+                      expected_provenance: Mapping[int, tuple[str, str]] | None = None,
+                      allow_unverified: bool = False) -> dict[str, Any]:
         """`anchor_unit_ids` (optional): live unit ids to use as hop-2 anchors (admitted only, order kept,
-        up to `top_anchors`); falls back to the top hop-1 anchors when none is admitted."""
+        up to `top_anchors`); falls back to the top hop-1 anchors when none is admitted.
+        `expected_provenance` uses the same span/whole-source digests as `score_one_pass` and is required by
+        default. Rows with a stale or malformed digest are excluded before query encoding. An unsealed bank is
+        refused whenever provenance is supplied. `allow_unverified=True` is only for explicit synthetic/offline
+        comparisons that cannot provide snapshot-backed provenance."""
         t0 = time.perf_counter()
+        admit = self._admission_mask(active_bindings, expected_provenance=expected_provenance,
+                                     allow_unverified=allow_unverified, caller="score_two_hop")
         if encoder.model_id != self.model_id:
             raise ValueError(f"encoder {encoder.model_id!r} does not match bank {self.model_id!r}")
-        admit = np.array([int(u) in active_bindings and active_bindings[int(u)] == b
-                          for u, b in zip(self.unit_ids.tolist(), self.bindings.tolist())], dtype=bool)
         rows = np.flatnonzero(admit)  # custody gate BEFORE any scoring
         qs = encoder.encode_tokens([query_text], is_query=True)[0]
         summ_all, slots_all = self._mats()
