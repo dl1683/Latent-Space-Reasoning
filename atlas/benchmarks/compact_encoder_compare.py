@@ -1028,6 +1028,16 @@ def _run_model(model: str, snapshot: Path, panels: list[dict[str, Any]], panel_s
             "query_count": total_retrievals,
             "query_encode_seconds": total_query_encoding_seconds,
             "dense_search_and_sort_seconds": total_search_seconds,
+            "query_and_post_update_latency_scope": ("For CUDA runs, per-query intervals include model encoding, "
+                                                    "CUDA synchronization, one inline in-memory guard checkpoint "
+                                                    "per encode batch, and dense ranking/sort. CPU intervals include "
+                                                    "model encoding and dense ranking/sort. Guard pacing is excluded "
+                                                    "and reported separately. The asynchronous GPU/RAM watchdog runs "
+                                                    "concurrently, so its host overhead is not isolated from "
+                                                    "model-phase wall time. GPU power/joules are periodic guard "
+                                                    "telemetry summarized before post-run artifact verification and "
+                                                    "encoder cleanup, not a complete-process energy measurement."),
+            "inline_guard_checkpoint_enabled": guard is not None,
             "query_latency_ms_including_encode_and_rank_sort": _latency_summary(query_latencies),
             "query_search_macs": total_mac,
             "synthetic_single_document_edit_per_panel": update_records,
