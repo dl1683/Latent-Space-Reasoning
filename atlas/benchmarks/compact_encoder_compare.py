@@ -555,6 +555,52 @@ def _encode_documents(encoder: LocalTransformerEncoder, texts: Sequence[str], ba
     return result, encode_seconds, pacing_seconds, concatenate_seconds
 
 
+def _validate_update_vectors(batch_vector: np.ndarray, unchanged_singleton: np.ndarray,
+                             repeated_singleton: np.ndarray, updated_singleton: np.ndarray
+                             ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    vectors = [np.asarray(value, dtype=np.float32) for value in
+               (batch_vector, unchanged_singleton, repeated_singleton, updated_singleton)]
+    if any(value.ndim != 1 or value.shape != vectors[0].shape for value in vectors):
+        raise ValueError("update diagnostic vectors must be one-dimensional with matching shapes")
+    if any(not np.isfinite(value).all() for value in vectors):
+        raise ValueError("update diagnostic vectors must be finite")
+    return vectors[0], vectors[1], vectors[2], vectors[3]
+
+
+def _update_vector_diagnostics_from_validated(
+        vectors: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], *,
+        updated_input_truncated: bool) -> dict[str, Any]:
+    batch, baseline, repeated, updated = vectors
+    batch64, baseline64, repeated64, updated64 = (value.astype(np.float64, copy=False) for value in vectors)
+    batch_to_singleton_l2 = float(np.linalg.norm(baseline64 - batch64))
+    repeat_singleton_l2 = float(np.linalg.norm(repeated64 - baseline64))
+    edit_l2 = float(np.linalg.norm(updated64 - baseline64))
+    edit_changed = not np.array_equal(updated, baseline)
+    persisted_row_l2 = float(np.linalg.norm(updated64 - batch64))
+    persisted_row_changed = not np.array_equal(updated, batch)
+    edit_exceeds_repeat = edit_l2 > repeat_singleton_l2
+    interpretable = bool(not updated_input_truncated and persisted_row_changed and edit_changed and edit_exceeds_repeat)
+    return {
+        "batch_to_singleton_l2_delta": batch_to_singleton_l2,
+        "repeat_singleton_l2_delta": repeat_singleton_l2,
+        "edited_vs_unchanged_singleton_l2_delta": edit_l2,
+        "edit_embedding_changed_vs_unchanged_singleton": edit_changed,
+        "edit_delta_exceeds_observed_repeat_drift": edit_exceeds_repeat,
+        "persisted_row_l2_delta_from_batched_vector": persisted_row_l2,
+        "persisted_row_changed_vs_batched_vector": persisted_row_changed,
+        "post_update_quality_interpretable": interpretable,
+    }
+
+
+def _update_vector_diagnostics(batch_vector: np.ndarray, unchanged_singleton: np.ndarray,
+                               repeated_singleton: np.ndarray, updated_singleton: np.ndarray,
+                               *, updated_input_truncated: bool) -> dict[str, Any]:
+    return _update_vector_diagnostics_from_validated(
+        _validate_update_vectors(batch_vector, unchanged_singleton, repeated_singleton, updated_singleton),
+        updated_input_truncated=updated_input_truncated,
+    )
+
+
 def _rank(doc_ids: Sequence[str], doc_vectors: np.ndarray, query_vector: np.ndarray, k: int = K) -> tuple[list[str], np.ndarray]:
     if doc_vectors.ndim != 2 or query_vector.ndim != 1 or doc_vectors.shape[1] != query_vector.shape[0]:
         raise ValueError("query/document vector shape mismatch")
@@ -879,28 +925,43 @@ def _run_model(model: str, snapshot: Path, panels: list[dict[str, Any]], panel_s
                 update_index = 0
                 update_id = panel["ordered_ids"][update_index]
                 updated_text = panel["texts"][update_index] + UPDATE_MARKER
+                batch_vector = vectors_by_panel[panel["name"]][update_index].copy()
+                control_started = time.perf_counter()
+                unchanged_vectors, unchanged_encode_seconds, unchanged_pacing_seconds, unchanged_concat_seconds = (
+                    _encode_documents(encoder, [panel["texts"][update_index]], 1, guard))
+                repeated_vectors, repeat_encode_seconds, repeat_pacing_seconds, repeat_concat_seconds = (
+                    _encode_documents(encoder, [panel["texts"][update_index]], 1, guard))
+                control_total_seconds = time.perf_counter() - control_started
+                unchanged_singleton = unchanged_vectors[0].copy()
+                repeated_singleton = repeated_vectors[0].copy()
                 update_started = time.perf_counter()
                 original_token_stats = _token_counts(encoder, [panel["texts"][update_index]], query_side=False)
                 updated_token_stats = _token_counts(encoder, [updated_text], query_side=False)
                 update_vectors, update_encode_seconds, update_pacing_seconds, update_concatenate_seconds = _encode_documents(
                     encoder, [updated_text], 1, guard)
-                old_vector = vectors_by_panel[panel["name"]][update_index].copy()
-                embedding_l2_delta = float(np.linalg.norm(update_vectors[0] - old_vector))
-                embedding_changed = not np.array_equal(update_vectors[0], old_vector)
+                validated_update_vectors = _validate_update_vectors(
+                    batch_vector, unchanged_singleton, repeated_singleton, update_vectors[0],
+                )
                 update_write_started = time.perf_counter()
                 with vector_paths[panel["name"]].open("r+b") as target:
                     if _file_identity(target) != vector_file_identities[panel["name"]]:
                         raise ValueError("benchmark vector output was replaced before the measured row update")
                     mapped = _npy_memmap_from_open_handle(target)
-                    mapped[update_index] = update_vectors[0]
+                    mapped[update_index] = validated_update_vectors[3]
                     mapped.flush()
                     mapped._mmap.close()
                     del mapped
                     target.flush()
                     os.fsync(target.fileno())
                 update_write_seconds = time.perf_counter() - update_write_started
-                vectors_by_panel[panel["name"]][update_index] = update_vectors[0]
+                vectors_by_panel[panel["name"]][update_index] = validated_update_vectors[3]
                 update_total_seconds = time.perf_counter() - update_started
+                vector_diagnostics_started = time.perf_counter()
+                vector_diagnostics = _update_vector_diagnostics_from_validated(
+                    validated_update_vectors,
+                    updated_input_truncated=updated_token_stats["truncated_items"] > 0,
+                )
+                vector_diagnostic_seconds = time.perf_counter() - vector_diagnostics_started
                 update_records[panel["name"]] = {
                     "source_key": update_id,
                     "changed_document_count": 1,
@@ -912,19 +973,30 @@ def _run_model(model: str, snapshot: Path, panels: list[dict[str, Any]], panel_s
                     "row_write_and_fsync_seconds": update_write_seconds,
                     "vector_file_identity_checked": True,
                     "total_seconds": update_total_seconds,
-                    "logical_vector_bytes_written": int(update_vectors.nbytes),
+                    "logical_vector_bytes_written": int(validated_update_vectors[3].nbytes),
                     "original_input_tokens": original_token_stats["max_untruncated_tokens"],
                     "updated_input_tokens": updated_token_stats["max_untruncated_tokens"],
                     "original_input_truncated": original_token_stats["truncated_items"] > 0,
                     "updated_input_truncated": updated_token_stats["truncated_items"] > 0,
-                    "embedding_changed": embedding_changed,
-                    "embedding_l2_delta": embedding_l2_delta,
-                    "post_update_quality_interpretable": (updated_token_stats["truncated_items"] == 0 and
-                                                           embedding_changed),
+                    "unchanged_singleton_control_count": 2,
+                    "unchanged_singleton_control_encode_seconds": (unchanged_encode_seconds +
+                                                                     repeat_encode_seconds),
+                    "unchanged_singleton_control_guard_pacing_seconds": (unchanged_pacing_seconds +
+                                                                           repeat_pacing_seconds),
+                    "unchanged_singleton_control_concatenate_seconds": (unchanged_concat_seconds +
+                                                                          repeat_concat_seconds),
+                    "unchanged_singleton_control_total_seconds_excluded_from_edit_timer": control_total_seconds,
+                    "update_vector_diagnostic_seconds_excluded_from_edit_timer": vector_diagnostic_seconds,
+                    **vector_diagnostics,
                     "post_update_quality_scope": ("eight fixed cases only; treat as cost-only unless the edit is "
-                                                   "untruncated and changes the encoded vector"),
+                                                   "untruncated, changes the stored row from its batched vector, "
+                                                   "changes the singleton vector, and exceeds observed "
+                                                   "unchanged-singleton repeat drift"),
                     "post_update_quality_cases": 0,
                     "post_update_source_in_top8_count": 0,
+                    "edit_plus_singleton_controls_and_vector_diagnostics_seconds": (control_total_seconds +
+                                                                                     update_total_seconds +
+                                                                                     vector_diagnostic_seconds),
                 }
                 selected = panel["cases"][:8]
                 updated_rows = []
@@ -1137,11 +1209,47 @@ def _validate_model_receipt(model: str, receipt: dict[str, Any], expected_source
     if set(updates) != set(expected_panels):
         raise ValueError(f"{model} child receipt has an unexpected synthetic update panel roster")
     for name, update in updates.items():
+        if not isinstance(update, dict):
+            raise ValueError(f"{model} child receipt has an invalid update record for {name}")
         if (not isinstance(update.get("post_update_quality_interpretable"), bool) or
+                not isinstance(update.get("updated_input_truncated"), bool) or
+                not isinstance(update.get("edit_embedding_changed_vs_unchanged_singleton"), bool) or
+                not isinstance(update.get("edit_delta_exceeds_observed_repeat_drift"), bool) or
+                not isinstance(update.get("persisted_row_changed_vs_batched_vector"), bool) or
+                isinstance(update.get("unchanged_singleton_control_count"), bool) or
+                update.get("unchanged_singleton_control_count") != 2 or
                 not isinstance(update.get("source_key"), str) or
                 not isinstance(update.get("updated_source_bytes_sha256"), str) or
                 len(update["updated_source_bytes_sha256"]) != 64):
             raise ValueError(f"{model} child receipt lacks update quality eligibility for {name}")
+        nonnegative_update_metrics = (
+            "batch_to_singleton_l2_delta", "repeat_singleton_l2_delta",
+            "edited_vs_unchanged_singleton_l2_delta", "persisted_row_l2_delta_from_batched_vector",
+            "unchanged_singleton_control_encode_seconds", "unchanged_singleton_control_guard_pacing_seconds",
+            "unchanged_singleton_control_concatenate_seconds",
+            "unchanged_singleton_control_total_seconds_excluded_from_edit_timer",
+            "update_vector_diagnostic_seconds_excluded_from_edit_timer", "total_seconds",
+            "edit_plus_singleton_controls_and_vector_diagnostics_seconds",
+        )
+        if any(isinstance(update.get(field), bool) or not isinstance(update.get(field), (int, float)) or
+               not np.isfinite(float(update[field])) or float(update[field]) < 0.0
+               for field in nonnegative_update_metrics):
+            raise ValueError(f"{model} child receipt has invalid update diagnostics or timing for {name}")
+        delta_exceeds_repeat = (update["edited_vs_unchanged_singleton_l2_delta"] >
+                                update["repeat_singleton_l2_delta"])
+        if update["edit_delta_exceeds_observed_repeat_drift"] != delta_exceeds_repeat:
+            raise ValueError(f"{model} child receipt has inconsistent edit/repeat deltas for {name}")
+        if (update["edit_embedding_changed_vs_unchanged_singleton"] !=
+                (update["edited_vs_unchanged_singleton_l2_delta"] > 0.0) or
+                update["persisted_row_changed_vs_batched_vector"] !=
+                (update["persisted_row_l2_delta_from_batched_vector"] > 0.0)):
+            raise ValueError(f"{model} child receipt has inconsistent update change flags/deltas for {name}")
+        expected_interpretable = (not update["updated_input_truncated"] and
+                                  update["persisted_row_changed_vs_batched_vector"] and
+                                  update["edit_embedding_changed_vs_unchanged_singleton"] and
+                                  delta_exceeds_repeat)
+        if update["post_update_quality_interpretable"] != expected_interpretable:
+            raise ValueError(f"{model} child receipt has inconsistent update quality eligibility for {name}")
     environment = receipt.get("environment", {})
     device = actual_profile.get("device")
     expected_precision = "torch.bfloat16" if isinstance(device, str) and device.startswith("cuda") else "torch.float32"

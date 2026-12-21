@@ -24,6 +24,7 @@ from atlas.benchmarks.compact_encoder_compare import (
     _snapshot_inventory,
     _source_provenance,
     _summary,
+    _update_vector_diagnostics,
     MODEL_HUB_FILE_MANIFESTS,
     MODEL_PROFILES,
     MODEL_REQUIRED_HUB_FILES,
@@ -32,6 +33,56 @@ from atlas.benchmarks.compact_encoder_compare import (
 
 
 class CompactEncoderCompareTests(unittest.TestCase):
+    def test_update_gate_separates_batch_shape_drift_from_edit_signal(self) -> None:
+        batch_vector = np.asarray([1.0, 0.0], dtype=np.float32)
+        unchanged_singleton = np.asarray([0.0, 1.0], dtype=np.float32)
+        repeated_singleton = unchanged_singleton.copy()
+        diagnostics = _update_vector_diagnostics(
+            batch_vector, unchanged_singleton, repeated_singleton, unchanged_singleton.copy(),
+            updated_input_truncated=False,
+        )
+        self.assertGreater(diagnostics["batch_to_singleton_l2_delta"], 0.0)
+        self.assertEqual(diagnostics["repeat_singleton_l2_delta"], 0.0)
+        self.assertEqual(diagnostics["edited_vs_unchanged_singleton_l2_delta"], 0.0)
+        self.assertFalse(diagnostics["post_update_quality_interpretable"])
+
+        edited_singleton = np.asarray([0.6, 0.8], dtype=np.float32)
+        edited = _update_vector_diagnostics(
+            batch_vector, unchanged_singleton, repeated_singleton, edited_singleton,
+            updated_input_truncated=False,
+        )
+        self.assertTrue(edited["edit_delta_exceeds_observed_repeat_drift"])
+        self.assertTrue(edited["post_update_quality_interpretable"])
+
+        unchanged_persisted = _update_vector_diagnostics(
+            unchanged_singleton, batch_vector, batch_vector, unchanged_singleton.copy(),
+            updated_input_truncated=False,
+        )
+        self.assertFalse(unchanged_persisted["persisted_row_changed_vs_batched_vector"])
+        self.assertFalse(unchanged_persisted["post_update_quality_interpretable"])
+
+        equal_repeat_drift = _update_vector_diagnostics(
+            np.asarray([0.0, 0.0], dtype=np.float32),
+            np.asarray([0.0, 0.0], dtype=np.float32),
+            np.asarray([0.1, 0.0], dtype=np.float32),
+            np.asarray([0.1, 0.0], dtype=np.float32),
+            updated_input_truncated=False,
+        )
+        self.assertEqual(equal_repeat_drift["edited_vs_unchanged_singleton_l2_delta"],
+                         equal_repeat_drift["repeat_singleton_l2_delta"])
+        self.assertFalse(equal_repeat_drift["edit_delta_exceeds_observed_repeat_drift"])
+        self.assertFalse(equal_repeat_drift["post_update_quality_interpretable"])
+
+        truncated_edit = _update_vector_diagnostics(
+            np.asarray([0.0, 0.0], dtype=np.float32),
+            np.asarray([0.0, 0.0], dtype=np.float32),
+            np.asarray([0.0, 0.0], dtype=np.float32),
+            np.asarray([1.0, 0.0], dtype=np.float32),
+            updated_input_truncated=True,
+        )
+        self.assertTrue(truncated_edit["persisted_row_changed_vs_batched_vector"])
+        self.assertFalse(truncated_edit["post_update_quality_interpretable"])
+
     def test_rank_breaks_score_ties_by_opaque_document_id(self) -> None:
         doc_ids = ["z", "a", "m"]
         vectors = np.asarray([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
@@ -117,9 +168,27 @@ class CompactEncoderCompareTests(unittest.TestCase):
                     "relation_case_metrics": relation, "query_id_group_metrics": grouped,
                     "exact_normalized_text_group_metrics": grouped, "post_update_case_metrics": post,
                 }
-                updates[panel_name] = {"source_key": "source-" + panel_name,
-                                       "updated_source_bytes_sha256": "b" * 64,
-                                       "post_update_quality_interpretable": eligible}
+                updates[panel_name] = {
+                    "source_key": "source-" + panel_name,
+                    "updated_source_bytes_sha256": "b" * 64,
+                    "updated_input_truncated": False,
+                    "unchanged_singleton_control_count": 2,
+                    "batch_to_singleton_l2_delta": 0.25 if eligible else 0.0,
+                    "repeat_singleton_l2_delta": 0.0,
+                    "edited_vs_unchanged_singleton_l2_delta": 1.0 if eligible else 0.0,
+                    "edit_embedding_changed_vs_unchanged_singleton": eligible,
+                    "edit_delta_exceeds_observed_repeat_drift": eligible,
+                    "persisted_row_l2_delta_from_batched_vector": 1.0 if eligible else 0.0,
+                    "persisted_row_changed_vs_batched_vector": eligible,
+                    "post_update_quality_interpretable": eligible,
+                    "unchanged_singleton_control_encode_seconds": 0.1,
+                    "unchanged_singleton_control_guard_pacing_seconds": 0.0,
+                    "unchanged_singleton_control_concatenate_seconds": 0.0,
+                    "unchanged_singleton_control_total_seconds_excluded_from_edit_timer": 0.1,
+                    "update_vector_diagnostic_seconds_excluded_from_edit_timer": 0.0,
+                    "total_seconds": 0.2,
+                    "edit_plus_singleton_controls_and_vector_diagnostics_seconds": 0.3,
+                }
             return {
                 "schema": SCHEMA, "status": "complete", "model": model, "model_profile": profile,
                 "model_artifact": {"repository": MODEL_PROFILES[model]["repo"],
@@ -144,6 +213,17 @@ class CompactEncoderCompareTests(unittest.TestCase):
                                  "qwen": model_row(1.0, "qwen", eligible=True)}, "same-source")
         self.assertEqual(quality["comparisons"]["cosqa_code"]["post_update_case_metrics"]["interpretation"],
                          "paired_quality_diagnostic")
+        inconsistent_update = {"bge": model_row(0.0, "bge"), "qwen": model_row(1.0, "qwen")}
+        inconsistent_update["bge"]["aggregate_costs"]["synthetic_single_document_edit_per_panel"][
+            "cosqa_code"]["post_update_quality_interpretable"] = True
+        with self.assertRaisesRegex(ValueError, "inconsistent update quality eligibility"):
+            _build_paired(inconsistent_update, "same-source")
+        contradictory_delta = {"bge": model_row(0.0, "bge", eligible=True),
+                               "qwen": model_row(1.0, "qwen", eligible=True)}
+        contradictory_delta["bge"]["aggregate_costs"]["synthetic_single_document_edit_per_panel"][
+            "cosqa_code"]["persisted_row_l2_delta_from_batched_vector"] = 0.0
+        with self.assertRaisesRegex(ValueError, "inconsistent update change flags/deltas"):
+            _build_paired(contradictory_delta, "same-source")
         digest_mismatch = {"bge": model_row(0.0, "bge"), "qwen": model_row(1.0, "qwen")}
         digest_mismatch["qwen"]["panels"]["cosqa_code"]["input_digest"] = "d" * 64
         with self.assertRaisesRegex(ValueError, "input digests differ"):
