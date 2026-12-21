@@ -35,6 +35,9 @@ os.environ.update({
     "NUMEXPR_NUM_THREADS": "1",
     "CUDA_VISIBLE_DEVICES": "-1",
 })
+
+import numpy as np
+
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
@@ -261,6 +264,11 @@ def _verify_logical_state(index: Path, expected: dict[str, bytes]) -> dict[str, 
     }
 
 
+def _dense_payload_bytes(index: Path, names: tuple[str, ...]) -> int:
+    current = str(json.loads((index / "manifest.json").read_text(encoding="utf-8"))["arrays_dir"])
+    return sum((index / current / f"{name}.npy").stat().st_size for name in names)
+
+
 def _build(sources: dict[str, bytes], index: Path, encoder: HashingEncoder) -> tuple[Atlas, float, float]:
     redact_path_v3.cache_clear()
     started = perf_counter()
@@ -390,6 +398,80 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
             })
 
         maintained_logic = _verify_logical_state(maintained_dir, final)
+        # Compare a versioned active-only FP32 generation against the full-row generation. The
+        # same-index save uses the normal CAS/reader-grace path; a loaded full snapshot is pinned
+        # in memory as the exact parity baseline before the layout transition.
+        full_reference = Atlas(AtlasSnapshot.load(maintained_dir), encoder)
+        full_current_arrays = _inventory(maintained_dir)["current_arrays_bytes"]
+        full_dense_bytes = _dense_payload_bytes(maintained_dir, ("raw_x", "z_epoch"))
+        packed_save_started = perf_counter()
+        maintained.compact_retired_dense_rows(maintained_dir)
+        packed_save_s = perf_counter() - packed_save_started
+        packed_load_started = perf_counter()
+        packed_loaded = AtlasSnapshot.load(maintained_dir)
+        packed_load_s = perf_counter() - packed_load_started
+        packed_logic = _verify_logical_state(maintained_dir, final)
+        for key in (
+            "active_sources", "active_rows", "historical_rows", "retired_rows",
+            "logical_source_sha256", "active_pointer_multiset_sha256",
+        ):
+            if packed_logic[key] != maintained_logic[key]:
+                raise AssertionError(f"active-only dense roundtrip changed logical field {key}")
+        if packed_loaded._n != full_reference.snapshot._n:
+            raise AssertionError("active-only dense roundtrip changed the UID high-water")
+        active_uids = np.flatnonzero(full_reference.snapshot._active)
+        if not np.array_equal(active_uids, np.flatnonzero(packed_loaded._active)):
+            raise AssertionError("active-only dense roundtrip changed active unit IDs")
+        full_active_raw = np.ascontiguousarray(full_reference.snapshot._X[active_uids])
+        packed_active_raw = np.ascontiguousarray(packed_loaded._X[active_uids])
+        if not np.array_equal(full_active_raw.view(np.uint32), packed_active_raw.view(np.uint32)):
+            raise AssertionError("active-only dense roundtrip changed active raw vectors")
+        full_active_z = np.ascontiguousarray(full_reference.snapshot._Zb[active_uids])
+        packed_active_z = np.ascontiguousarray(packed_loaded._Zb[active_uids])
+        if not np.array_equal(full_active_z.view(np.uint32), packed_active_z.view(np.uint32)):
+            raise AssertionError("active-only dense roundtrip changed active epoch vectors")
+        if [full_reference.snapshot._pointer_at(uid) for uid in range(full_reference.snapshot._n)] != [
+            packed_loaded._pointer_at(uid) for uid in range(packed_loaded._n)
+        ]:
+            raise AssertionError("active-only dense roundtrip changed pointer identity or stable UIDs")
+        packed_atlas = Atlas(packed_loaded, encoder)
+        parity_queries = ("topic shift relation evidence queue", "topic base source manifest")
+        for query in parity_queries:
+            full_result = full_reference.orient(query, k=8, n_seeds=16, steps=0)
+            packed_result = packed_atlas.orient(query, k=8, n_seeds=16, steps=0)
+            if (full_result.pointers != packed_result.pointers
+                    or full_result.pointer_scores != packed_result.pointer_scores):
+                raise AssertionError("active-only dense roundtrip changed retrieval output")
+        packed_inventory = _inventory(maintained_dir)
+        packed_dense_bytes = _dense_payload_bytes(maintained_dir, ("raw_x", "z_epoch", "dense_uid"))
+        if packed_dense_bytes >= full_dense_bytes:
+            raise AssertionError("active-only dense layout did not reduce dense payload bytes")
+        active_dense_compaction = {
+            "layout": "active-uid-ordered FP32 raw_x/z_epoch plus int64 dense_uid",
+            "scope": (
+                "Versioned disk-only dense-row packing. It preserves stable unit IDs and active retrieval, "
+                "but leaves other append-only row/CSR columns unchanged and restores an n_units-by-dim "
+                "in-memory dense matrix with zero placeholders for retired rows."
+            ),
+            "save_seconds": round(packed_save_s, 6),
+            "packed_reload_seconds": round(packed_load_s, 6),
+            "active_dense_rows": int(active_uids.shape[0]),
+            "historical_unit_ids": int(packed_loaded._n),
+            "retired_dense_rows_omitted": int(packed_loaded._n - active_uids.shape[0]),
+            "full_current_array_bytes": int(full_current_arrays),
+            "packed_current_array_bytes": int(packed_inventory["current_arrays_bytes"]),
+            "full_dense_payload_bytes": int(full_dense_bytes),
+            "packed_dense_payload_bytes_including_uid_map": int(packed_dense_bytes),
+            "dense_payload_bytes_saved": int(full_dense_bytes - packed_dense_bytes),
+            "dense_payload_savings_fraction": round(
+                (full_dense_bytes - packed_dense_bytes) / max(full_dense_bytes, 1), 8
+            ),
+            "logical_custody_fields_match": True,
+            "stable_uid_and_pointer_parity": True,
+            "active_vector_bitwise_parity": True,
+            "retrieval_parity_queries": len(parity_queries),
+            "retrieval_parity_exact": True,
+        }
         meta_path = maintained_dir / "manifest.json"
         before_manifest = meta_path.read_bytes()
         meta = json.loads(before_manifest.decode("utf-8"))
@@ -406,7 +488,7 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
             raise AssertionError("the immediate predecessor did not survive the immediate collection")
         if meta_path.read_bytes() != before_manifest:
             raise AssertionError("immediate collection changed manifest bytes")
-        if _verify_logical_state(maintained_dir, final) != maintained_logic:
+        if _verify_logical_state(maintained_dir, final) != packed_logic:
             raise AssertionError("logical source/pointer state changed during immediate collection")
 
         # Wait for the latest real retention anchor. No mtime is changed and no grace is patched.
@@ -441,7 +523,7 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
             raise AssertionError("grace collection changed manifest bytes")
         if not (maintained_dir / current).is_dir():
             raise AssertionError("grace collection removed the published generation")
-        if _verify_logical_state(maintained_dir, final) != maintained_logic:
+        if _verify_logical_state(maintained_dir, final) != packed_logic:
             raise AssertionError("logical source/pointer state changed after grace collection")
         if immediate_after != pre_sweep:
             raise AssertionError("index bytes changed while waiting through the reader grace")
@@ -453,7 +535,7 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
             raise AssertionError("grace collection left expired generations without valid tickets")
         if (post_sweep["current_arrays_bytes"] != immediate_after["current_arrays_bytes"]
                 or _directory_sha256(maintained_dir / current)
-                != str(maintained_logic["current_generation_sha256"])):
+                != str(packed_logic["current_generation_sha256"])):
             raise AssertionError("the published generation bytes changed during collection")
         repeat_started = perf_counter()
         idempotent_stats = maintained.snapshot.collect_expired_generations(maintained_dir)
@@ -568,6 +650,7 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
                 "after_real_grace_collection": post_sweep,
                 "fresh_final_rebuild": fresh_bytes,
                 "reclaimed_during_grace_collection": pre_sweep["total_bytes"] - post_sweep["total_bytes"],
+                "active_dense_compaction": active_dense_compaction,
             },
             "collection": {
                 "grace_seconds": _ARRAYS_GRACE_S,
@@ -591,13 +674,15 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
                     and not grace_stats["source_identity_mismatches"]
                 ),
             },
-            "logical_custody": maintained_logic,
+            "logical_custody": packed_logic,
             "batches": batch_rows,
             "interpretation": (
                 "Generation collection may reduce retained on-disk copies after the real reader grace. "
-                "It does not remove retired rows from the current generation and cannot reduce the "
-                "already completed foreground update time. This synthetic ratio is not comparable to "
-                "the historical G4 0.57x/138MB result."
+                "The v6 active-only dense generation shows whether versioned FP32 row packing can reclaim retired "
+                "raw_x/z_epoch payload while preserving stable IDs and active retrieval. It does not pack "
+                "other row/CSR stores, reduce the n_units-by-dim in-memory allocation, or reduce already "
+                "completed foreground update time. This synthetic ratio is not comparable to the historical "
+                "G4 0.57x/138MB result."
             ),
         }
 

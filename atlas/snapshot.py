@@ -90,10 +90,13 @@ FORMAT_V4 = "latent-atlas-v4"
 # derived spans as raw offsets). Tokenizer v3 only (whole logical-document v3 redaction).
 FORMAT_V4_DERIVED = "atlas-v4-derived"  # FP32 dense columns
 FORMAT_V5_INT8_DERIVED = "atlas-v5-int8-derived"  # INT8 dense columns (`dense_storage: "int8"`)
+FORMAT_V6_ACTIVE_DENSE = "atlas-v6-active-dense"  # FP32 dense rows stored for active unit IDs only
 _DERIVED_FORMATS = (FORMAT_V4_DERIVED, FORMAT_V5_INT8_DERIVED)
-_MINTED_ARRAYS_FORMATS = (FORMAT_V3, FORMAT_V4, *_DERIVED_FORMATS)
+_MINTED_ARRAYS_FORMATS = (FORMAT_V3, FORMAT_V4, FORMAT_V6_ACTIVE_DENSE, *_DERIVED_FORMATS)
 _INT8_FORMATS = (FORMAT_V4, FORMAT_V5_INT8_DERIVED)
 DENSE_STORAGE_MODES = ("fp32", "int8")
+_ACTIVE_DENSE_LAYOUT = "active-uid-ordered"
+_ACTIVE_DENSE_SCHEMA = 1
 # Immutable format <-> tokenizer table (never derived from TOKENIZER_VERSION_CURRENT).
 _FORMAT_TOKENIZERS: dict[str, tuple[int, ...]] = {
     FORMAT_V1: (TOKENIZER_VERSION_V1,),
@@ -102,6 +105,7 @@ _FORMAT_TOKENIZERS: dict[str, tuple[int, ...]] = {
     FORMAT_V4: (TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3),
     FORMAT_V4_DERIVED: (TOKENIZER_VERSION_V3,),
     FORMAT_V5_INT8_DERIVED: (TOKENIZER_VERSION_V3,),
+    FORMAT_V6_ACTIVE_DENSE: (TOKENIZER_VERSION_V1, TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3),
 }
 _V4_DENSE_FILES = ("raw_x_q8", "raw_x_inv", "z_epoch_q8", "z_epoch_inv", "live_x_sum")
 _DECODE_CHUNK_ROWS = 4096
@@ -109,12 +113,28 @@ _DECODE_CHUNK_ROWS = 4096
 
 def _manifest_format_fields(
     tokenizer_version: int, dense_storage: str = "fp32", *, derived: bool = False,
+    active_dense: bool = False,
 ) -> dict[str, Any]:
     """Format keys save() writes for a lineage's tokenizer: v1 keeps bit-compatible FORMAT_V2 (no
     tokenizer key); v2 and v3 write FORMAT_V3 with their exact version (never downgraded). INT8
     dense storage writes FORMAT_V4 + `dense_storage` (v2 / v3 tokenizers only). A `derived`
     (container-capable) generation writes FORMAT_V4_DERIVED (FP32) / FORMAT_V5_INT8_DERIVED (INT8),
-    tokenizer v3 only."""
+    tokenizer v3 only. `active_dense` is an explicit one-way FP32 disk layout that preserves unit IDs
+    and stores dense rows only for active IDs; derived rows and INT8 are not supported."""
+    if active_dense:
+        if derived:
+            raise ValueError("active-only dense persistence does not support derived generations")
+        if dense_storage != "fp32":
+            raise ValueError("active-only dense persistence requires FP32 storage")
+        if tokenizer_version not in _FORMAT_TOKENIZERS[FORMAT_V6_ACTIVE_DENSE]:
+            raise ValueError(
+                f"{FORMAT_V6_ACTIVE_DENSE} does not support tokenizer {tokenizer_version!r}"
+            )
+        return {
+            "format": FORMAT_V6_ACTIVE_DENSE,
+            "tokenizer_version": int(tokenizer_version),
+            "dense_layout": _ACTIVE_DENSE_LAYOUT,
+        }
     if derived:
         if tokenizer_version != TOKENIZER_VERSION_V3:
             raise ValueError(f"derived container formats require tokenizer v3 (got {tokenizer_version!r})")
@@ -609,8 +629,37 @@ def validate_manifest_format_and_tokenizer(meta: Any) -> tuple[str, int]:
         adir = meta.get("arrays_dir")
         if not isinstance(adir, str) or _V3_ARRAYS_DIR_RE.fullmatch(adir) is None:
             raise ValueError(f"{fmt} manifest arrays_dir is not a writer-minted column set")
+    elif fmt == FORMAT_V6_ACTIVE_DENSE:
+        if meta.get("dense_layout") != _ACTIVE_DENSE_LAYOUT:
+            raise ValueError(
+                f"{fmt} manifest requires dense_layout {_ACTIVE_DENSE_LAYOUT!r}"
+            )
+        if "dense_storage" in meta:
+            raise ValueError(f"{fmt} manifest cannot carry dense_storage")
+        spec = meta.get("active_dense_rows")
+        if not isinstance(spec, dict):
+            raise ValueError(f"{fmt} manifest is missing active_dense_rows")
+        if type(spec.get("schema")) is not int or spec["schema"] != _ACTIVE_DENSE_SCHEMA:
+            raise ValueError(f"{fmt} active_dense_rows has an unsupported schema")
+        for key in ("rows", "dim"):
+            if type(spec.get(key)) is not int or spec[key] < 0:
+                raise ValueError(f"{fmt} active_dense_rows.{key} must be a non-negative int")
+        if spec.get("dtype") != "float32":
+            raise ValueError(f"{fmt} active_dense_rows requires dtype 'float32'")
+        if type(meta.get("n_active")) is not int or spec["rows"] != meta["n_active"]:
+            raise ValueError(f"{fmt} active_dense_rows count must match n_active")
+        if type(meta.get("dim")) is not int or spec["dim"] != meta["dim"]:
+            raise ValueError(f"{fmt} active_dense_rows dimension must match dim")
+        for key in ("unit_ids_sha256", "raw_x_sha256", "z_epoch_sha256"):
+            value = spec.get(key)
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value, re.ASCII) is None:
+                raise ValueError(f"{fmt} active_dense_rows.{key} must be a lowercase SHA-256 digest")
     elif "dense_storage" in meta:
         raise ValueError(f"manifest format {fmt!r} cannot carry dense_storage {meta['dense_storage']!r}")
+    if fmt != FORMAT_V6_ACTIVE_DENSE and "dense_layout" in meta:
+        raise ValueError(f"manifest format {fmt!r} cannot carry dense_layout")
+    if fmt != FORMAT_V6_ACTIVE_DENSE and "active_dense_rows" in meta:
+        raise ValueError(f"manifest format {fmt!r} cannot carry active_dense_rows")
     if fmt in _DERIVED_FORMATS:
         if not isinstance(meta.get("derived_units"), dict) or type(meta.get("include_containers")) is not bool:
             raise ValueError(f"{fmt} manifest requires a derived_units sidecar spec and a bool include_containers")
@@ -668,6 +717,14 @@ def _sum_rows_f64(
         rows = X[start:stop] if row_ids is None else X[np.asarray(row_ids[start:stop], dtype=np.int64)]
         total += np.sum(rows, axis=0, dtype=np.float64)
     return total
+
+
+def _array_sha256(array: np.ndarray) -> str:
+    """Hash a contiguous array's raw data without a second full-size byte copy."""
+    contiguous = np.ascontiguousarray(array)
+    if contiguous.nbytes == 0:
+        return hashlib.sha256(b"").hexdigest()
+    return hashlib.sha256(memoryview(contiguous).cast("B")).hexdigest()
 
 
 def _select_topk_row_tiebreak(
@@ -1857,6 +1914,9 @@ class AtlasSnapshot:
             raise ValueError(f"dense_storage must be one of {DENSE_STORAGE_MODES} (got {dense_storage!r})")
         # "int8": unit-norm INT8 code columns + float32 inv-norm columns (FORMAT_V4 on save).
         self.dense_storage: str = str(dense_storage)
+        # Optional v6 persistence packs only active FP32 dense rows, preserving their original UIDs.
+        # It is a one-way persisted layout: retired vectors are not reconstructed after reload.
+        self._active_dense_only_persistence: bool = False
         # Lexical tokenizer pinned for this lineage's whole life (vocab, postings, query terms).
         self._tokenizer_version: int = _check_tokenizer_version(tokenizer_version)
         # Persisted container policy (`.pdf` / `.docx` as derived sources); every maintain() inherits it.
@@ -3597,6 +3657,12 @@ class AtlasSnapshot:
                         tuple(tokenize_generic(u.text, version=self.tokenizer_version)) for u in staged_new_units
                     ]
 
+            if self._active_dense_only_persistence and staged_containers:
+                raise ValueError(
+                    "active-only dense persistence does not support derived container units; "
+                    "rebuild in a full-row format before adding containers"
+                )
+
             provenance = self._plan_provenance(
                 sources_frozen, empty_ids, withdraw_ids,
                 Counter(u.source_id for u in staged_new_units), v_start + 1, line_hashes=staged_lines,
@@ -4171,10 +4237,38 @@ class AtlasSnapshot:
             "overlap_bytes": self.overlap_bytes,
         }
 
+    def compact_retired_dense_rows(self, directory: str | Path) -> Path:
+        """Publish active-only FP32 dense rows while keeping all unit IDs stable.
+
+        This is an opt-in, one-way persistence transition for raw FP32 generations. The v6 layout
+        stores ``raw_x`` and ``z_epoch`` in ascending active-UID order plus an explicit UID map and
+        payload digests. Other columns, including pointers and sparse history, retain their existing
+        append-only shape. Retired dense vectors remain available in this in-memory snapshot until
+        it is released; a later v6 load restores zero placeholders for retired dense row slots.
+        Derived/container and INT8 generations are rejected rather than silently changing layouts.
+        """
+        if self.frozen:
+            raise TypeError("compact_retired_dense_rows: frozen AtlasSnapshot views are read-only")
+        if not self.dense_loaded:
+            raise ValueError("compact_retired_dense_rows: reload with dense columns (fail-closed)")
+        out = Path(directory)
+        key = _disk_key(out)
+        if key not in self.__dict__.get("_disk_bases", {}):
+            raise ValueError("compact_retired_dense_rows requires a loaded or last-saved index directory")
+        if not _owns_serving_digest(self, out):
+            raise ValueError("compact_retired_dense_rows is in-place only for the owning index directory")
+        with self._lock:
+            if self._is_q8:
+                raise ValueError("compact_retired_dense_rows requires FP32 dense storage")
+            if self._is_derived_generation():
+                raise ValueError("compact_retired_dense_rows does not support derived generations")
+            return self.save(directory, compact_retired_dense=True)
+
     def save(
         self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
+        compact_retired_dense: bool | None = None,
     ) -> Path:
-        """Persist the snapshot as v2 column .npy files; the manifest swap is the commit.
+        """Persist the snapshot as versioned column .npy files; the manifest swap is the commit.
 
         Never mutates the snapshot (name tables are sliced, not interned), so a frozen
         view can be saved lock-free while the live snapshot keeps maintaining.
@@ -4190,6 +4284,22 @@ class AtlasSnapshot:
         out = Path(directory)
         out.mkdir(parents=True, exist_ok=True)
         with self._lock:
+            if compact_retired_dense is not None and type(compact_retired_dense) is not bool:
+                raise ValueError("compact_retired_dense must be a bool or None")
+            active_dense_only = (
+                self._active_dense_only_persistence
+                if compact_retired_dense is None else compact_retired_dense
+            )
+            if compact_retired_dense is True:
+                key = _disk_key(out)
+                if key not in self.__dict__.get("_disk_bases", {}) or not _owns_serving_digest(self, out):
+                    raise ValueError("compacting dense rows requires the bound owning index directory")
+            if self._active_dense_only_persistence and not active_dense_only:
+                raise ValueError("active-only dense persistence cannot be expanded after retired rows were dropped")
+            if active_dense_only and self._is_q8:
+                raise ValueError("active-only dense persistence requires FP32 dense storage")
+            if active_dense_only and self._is_derived_generation():
+                raise ValueError("active-only dense persistence does not support derived generations")
             self._ensure_raw_q8_validated()  # never re-publish unscanned INT8 raw rows / live sum
             n = self._n
             n_vocab, n_src, n_ver = self._name_table_lens()
@@ -4258,7 +4368,42 @@ class AtlasSnapshot:
                     pos = end
             idf_items = [(save_tid(t), v) for t, v in self.idf_epoch.items()]
 
-            if self._is_q8:
+            active_dense_spec: dict[str, Any] | None = None
+            if active_dense_only:
+                dense_uids = np.flatnonzero(act).astype(np.int64, copy=False)
+                if (self._X.dtype != np.float32 or self._X.ndim != 2
+                        or self._X.shape[0] < n or self._X.shape[1] != self.dim):
+                    raise ValueError(
+                        "active-only dense packing requires raw_x float32 with at least n_units rows "
+                        "and the configured dimension"
+                    )
+                if (self._Zb.dtype != np.float32 or self._Zb.ndim != 2
+                        or self._Zb.shape[0] < n or self._Zb.shape[1] != self.dim):
+                    raise ValueError(
+                        "active-only dense packing requires z_epoch float32 with at least n_units rows "
+                        "and the configured dimension"
+                    )
+                if dense_uids.shape != (self._n_active,):
+                    raise ValueError("active mask count does not match the dense row pack count")
+                raw_active = np.ascontiguousarray(self._X[dense_uids], dtype=np.float32)
+                z_active = np.ascontiguousarray(self._Zb[dense_uids], dtype=np.float32)
+                if not np.all(np.isfinite(raw_active)) or not np.all(np.isfinite(z_active)):
+                    raise ValueError("active-only dense packing requires finite active FP32 rows")
+                active_dense_spec = {
+                    "schema": _ACTIVE_DENSE_SCHEMA,
+                    "rows": int(dense_uids.shape[0]),
+                    "dim": int(self.dim),
+                    "dtype": "float32",
+                    "unit_ids_sha256": _array_sha256(dense_uids),
+                    "raw_x_sha256": _array_sha256(raw_active),
+                    "z_epoch_sha256": _array_sha256(z_active),
+                }
+                dense_cols: dict[str, np.ndarray] = {
+                    "raw_x": raw_active,
+                    "z_epoch": z_active,
+                    "dense_uid": dense_uids,
+                }
+            elif self._is_q8:
                 dense_cols: dict[str, np.ndarray] = {
                     "raw_x_q8": self._X[:n],
                     "raw_x_inv": self._X_inv[:n],
@@ -4345,7 +4490,10 @@ class AtlasSnapshot:
             generation_owner_token = uuid.uuid4().hex
             # A v1-tokenizer lineage keeps writing bit-compatible v2 manifests (no tokenizer key); a
             # v2 or v3 lineage writes v3 with its exact tokenizer, which every pre-v3 reader refuses.
-            fmt_fields = _manifest_format_fields(self.tokenizer_version, self.dense_storage, derived=derived_format)
+            fmt_fields = _manifest_format_fields(
+                self.tokenizer_version, self.dense_storage,
+                derived=derived_format, active_dense=active_dense_only,
+            )
             meta = {
                 **fmt_fields,
                 "arrays_dir": arrays_dir,
@@ -4376,6 +4524,8 @@ class AtlasSnapshot:
                 _LINE_HASH_KEY_REDACTED: line_sources,  # never the legacy key (see _LINE_HASH_KEY_REDACTED)
                 "line_hash_version": _LINE_HASH_VERSION_REDACTED,
             }
+            if active_dense_spec is not None:
+                meta["active_dense_rows"] = active_dense_spec
             if reuse_meta is not None:
                 meta["reuse_keys"] = reuse_meta
             if derived_spec is not None:
@@ -4532,6 +4682,8 @@ class AtlasSnapshot:
                         before_replace(new_token)
                     _replace_with_retry(tmp, final)
                     replaced = True  # the manifest swap IS the commit: adir is now live
+                    if active_dense_only:
+                        self._active_dense_only_persistence = True
                 except BaseException:
                     with contextlib.suppress(OSError):
                         tmp.unlink()
@@ -4777,6 +4929,7 @@ class AtlasSnapshot:
         self, root: Path, meta: dict[str, Any], *, mmap: bool, load_dense: bool = True
     ) -> tuple[np.ndarray, np.ndarray] | None:
         adir = root / meta["arrays_dir"]
+        fmt = meta.get("format", FORMAT_V1)
 
         def col(name: str, *, force_mmap: bool = False) -> np.ndarray:
             path = adir / f"{name}.npy"
@@ -4786,6 +4939,7 @@ class AtlasSnapshot:
 
         n = int(meta["n_units"])
         self._n = n
+        self._active_dense_only_persistence = fmt == FORMAT_V6_ACTIVE_DENSE
         if not load_dense:  # dense-free: no centering mean, no whitening matrix is ever read
             self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
         else:
@@ -4813,7 +4967,45 @@ class AtlasSnapshot:
         self._n_active = int(self._active.sum())
         if "n_active" in meta and int(meta["n_active"]) != self._n_active:
             raise ValueError(f"active.npy holds {self._n_active} active units != manifest n_active={meta['n_active']}")
-        if load_dense and self._is_q8:
+        expected_dense_uids: np.ndarray | None = None
+        if fmt == FORMAT_V6_ACTIVE_DENSE:
+            expected_dense_uids = np.flatnonzero(self._active).astype(np.int64, copy=False)
+            if _array_sha256(expected_dense_uids) != meta["active_dense_rows"]["unit_ids_sha256"]:
+                raise ValueError("active.npy IDs do not match the active-only dense manifest digest")
+        if load_dense and fmt == FORMAT_V6_ACTIVE_DENSE:
+            dense_uids = col("dense_uid")
+            raw_active = col("raw_x")
+            z_active = col("z_epoch")
+            spec = meta["active_dense_rows"]
+            assert expected_dense_uids is not None
+            if dense_uids.dtype != np.int64 or tuple(dense_uids.shape) != (self._n_active,):
+                raise ValueError(
+                    f"dense_uid.npy must be int64 of shape ({self._n_active},) "
+                    f"(got {dense_uids.dtype} {tuple(dense_uids.shape)})"
+                )
+            if not np.array_equal(dense_uids, expected_dense_uids):
+                raise ValueError("dense_uid.npy must exactly match active IDs in ascending order")
+            if raw_active.dtype != np.float32 or tuple(raw_active.shape) != (self._n_active, self.dim):
+                raise ValueError(
+                    f"raw_x.npy must be float32 of shape ({self._n_active}, {self.dim}) "
+                    f"(got {raw_active.dtype} {tuple(raw_active.shape)})"
+                )
+            if z_active.dtype != np.float32 or tuple(z_active.shape) != (self._n_active, self.dim):
+                raise ValueError(
+                    f"z_epoch.npy must be float32 of shape ({self._n_active}, {self.dim}) "
+                    f"(got {z_active.dtype} {tuple(z_active.shape)})"
+                )
+            if not np.all(np.isfinite(raw_active)) or not np.all(np.isfinite(z_active)):
+                raise ValueError("active-only dense FP32 rows must be finite")
+            if (_array_sha256(dense_uids) != spec["unit_ids_sha256"]
+                    or _array_sha256(raw_active) != spec["raw_x_sha256"]
+                    or _array_sha256(z_active) != spec["z_epoch_sha256"]):
+                raise ValueError("active-only dense rows do not match their manifest digests")
+            self._X = np.zeros((n, self.dim), dtype=np.float32)
+            self._Zb = np.zeros((n, self.dim), dtype=np.float32)
+            self._X[dense_uids] = raw_active
+            self._Zb[dense_uids] = z_active
+        elif load_dense and self._is_q8:
             self._load_v4_dense(col, n)
         elif load_dense:
             self._X = col("raw_x")

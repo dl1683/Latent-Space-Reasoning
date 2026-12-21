@@ -4532,6 +4532,28 @@ class Atlas:
                 object.__setattr__(head, "loaded_manifest_sha256", digest)
             return out
 
+    def compact_retired_dense_rows(self, atlas_dir: str | Path) -> Path:
+        """Compact the owning on-disk FP32 dense rows without changing logical Atlas state.
+
+        The new manifest has the same epoch/data version, so keep the published serving pin's
+        manifest digest synchronized. Callers must use the owning, already-loaded index directory.
+        """
+        with self._maintenance_lock:
+            self._require_writable("compact_retired_dense_rows")
+            owns_digest = _owns_serving_digest(self.snapshot, atlas_dir)
+            out = self.snapshot.compact_retired_dense_rows(atlas_dir)
+            if not owns_digest:
+                return out
+            head = self._publication.head().payload
+            digest = str(self.snapshot._loaded_manifest_sha256)
+            if (
+                digest and head.loaded_manifest_sha256 != digest
+                and (int(head.epoch_id), int(head.data_version))
+                == (int(self.snapshot.epoch_id), int(self.snapshot.data_version))
+            ):
+                object.__setattr__(head, "loaded_manifest_sha256", digest)
+            return out
+
     def _tier1_store(self) -> KvBankStore | None:
         """Attached Tier-1 store, or an existing bank reopened from `kv_dir` (no model needed)."""
         if self.kv_store is None and self.kv_dir is not None and (self.kv_dir / "HEAD").exists():

@@ -1408,7 +1408,8 @@ class Track2BSidecarTests(_CorpusCase):
             self.assertEqual(snap_mod.validate_manifest_format_and_tokenizer(manifests[raw_on]),
                              (snap_mod.FORMAT_V3, chunk_mod.TOKENIZER_VERSION_V3))
         self.assertEqual(set(snap_mod._FORMAT_TOKENIZERS) - set(self.LEGACY_FORMAT_TOKENIZERS),
-                         {snap_mod.FORMAT_V4_DERIVED, snap_mod.FORMAT_V5_INT8_DERIVED})
+                         {snap_mod.FORMAT_V4_DERIVED, snap_mod.FORMAT_V5_INT8_DERIVED,
+                          snap_mod.FORMAT_V6_ACTIVE_DENSE})
         # The current validator: a raw format may not carry derived keys; a derived one needs them.
         for fmt, drop in ((snap_mod.FORMAT_V3, None), (meta["format"], "derived_units"),
                           (meta["format"], "include_containers")):
