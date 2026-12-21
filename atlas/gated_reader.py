@@ -705,6 +705,7 @@ class LatentMemoryInput:
         """
         if artifact.tombstoned_dirty:
             raise StaleWorldStateError("artifact has tombstoned units; recompile (G, P) before reading it")
+        artifact.validate_custody_recipe()  # holds even when no snapshot is given
         if snapshot is not None:
             artifact.validate_against_snapshot(snapshot)
         if bank is not None:
@@ -712,17 +713,26 @@ class LatentMemoryInput:
         if witness_rows is not None and bank is None:
             raise ValueError("witness_rows index BoundLatentBank.D_norm; pass the bank")
         sha = artifact.content_sha256()
-        G = torch.from_numpy(np.array(artifact.G, dtype=np.float32, copy=True))
+        # Read artifact.G exactly once: the private copy is what gets converted and what gets hashed below.
+        G_raw = np.array(artifact.G, copy=True)
+        G = torch.from_numpy(np.array(G_raw, dtype=np.float32, copy=True))
         W, rows_t = None, None
         if witness_rows is not None:
-            rows = np.asarray(witness_rows.cpu() if torch.is_tensor(witness_rows) else witness_rows,
-                              dtype=np.int64).reshape(-1)
+            # Private copy first: bounds check, extraction and the pinned row tuple all read these exact indices.
+            src = witness_rows.detach().cpu().numpy() if torch.is_tensor(witness_rows) else witness_rows
+            rows = np.array(src, dtype=np.int64, copy=True).reshape(-1)
             if rows.size == 0 or rows.min() < 0 or rows.max() >= bank.n:
                 raise IndexError(f"witness_rows must be non-empty and within [0, {bank.n})")
-            W = torch.from_numpy(np.ascontiguousarray(bank.D_norm[rows], dtype=np.float32))  # fancy-index copy
+            W = torch.from_numpy(bank.extract_rows(rows, artifact, snapshot=snapshot))  # SHA-verified bytes
             rows_t = tuple(int(r) for r in rows)
-        if artifact.tombstoned_dirty or artifact.content_sha256() != sha:
+        # Bind the copied G bytes to `sha` (a swap-and-restore of artifact.G during extraction fails here) and
+        # re-hash the live artifact (any other field that changed fails too).
+        if (artifact.tombstoned_dirty or artifact.content_sha256(G_override=G_raw) != sha
+                or artifact.content_sha256() != sha):
             raise StaleWorldStateError("artifact changed while extracting latent memory")
+        artifact.validate_custody_recipe()
+        if bank is not None:
+            bank.validate(artifact, snapshot=snapshot)
         nkv = _normalize_native_kv(native_kv)
         pos, plen = _normalize_positions(slot_positions, prefix_len)
         sb = _normalize_slot_bias(slot_bias)
@@ -750,6 +760,7 @@ class LatentMemoryInput:
             # Fence after bank validation: a withdrawal/publication racing inside it still fails closed.
             if art.tombstoned_dirty:
                 raise StaleWorldStateError("latent memory artifact was tombstoned during custody validation")
+            art.validate_custody_recipe()
             if art.content_sha256() != sha:
                 raise StaleWorldStateError("latent memory artifact content changed since extraction")
             if snap is not None:

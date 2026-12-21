@@ -781,6 +781,20 @@ class WorldStateArtifact:
         self.active_mask[rows] = False
         return newly
 
+    def _custody_recipe_problem(self) -> str | None:
+        recipe = self.meta.get("custody_recipe")
+        if recipe == _CUSTODY_RECIPE:
+            return None
+        return (f"custody_recipe: artifact={recipe!r} required={_CUSTODY_RECIPE!r}; "
+                "recompile and bind under sealed compile provenance")
+
+    def validate_custody_recipe(self) -> None:
+        """Fail closed unless bound under the current custody recipe; needs no snapshot, so readers that
+        skip snapshot validation still reject artifacts persisted before sealed compile provenance."""
+        problem = self._custody_recipe_problem()
+        if problem:
+            raise StaleWorldStateError("stale world-state: " + problem)
+
     def validate_against_snapshot(self, snap: Any) -> dict[str, Any]:
         """Fail closed unless bound to exactly this snapshot generation, untombstoned, rows == active set,
         and bound under the current custody recipe (artifacts persisted before sealed compile provenance fail).
@@ -788,9 +802,9 @@ class WorldStateArtifact:
         Returns the snapshot binding it verified (so callers need not re-hash the snapshot).
         """
         problems: list[str] = []
-        if self.meta.get("custody_recipe") != _CUSTODY_RECIPE:
-            problems.append(f"custody_recipe: artifact={self.meta.get('custody_recipe')!r} "
-                            f"required={_CUSTODY_RECIPE!r}; recompile and bind under sealed compile provenance")
+        recipe_problem = self._custody_recipe_problem()
+        if recipe_problem:
+            problems.append(recipe_problem)
         if self.tombstoned_dirty:
             problems.append(f"tombstoned units {self.retired_unit_ids[:8].tolist()} still shape G; "
                             "recompile (G, P) over the active units before binding")
@@ -849,10 +863,12 @@ class WorldStateArtifact:
             _token=_BANK_TOKEN,
         )
 
-    def content_sha256(self) -> str:
+    def content_sha256(self, *, G_override: np.ndarray | None = None) -> str:
+        """Content digest of meta + arrays. `G_override` hashes those bytes in place of `self.G`, so a caller can
+        bind a private copy of G it already extracted to a digest it validated earlier."""
         h = hashlib.sha256(json.dumps(self.meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         for name in _ARRAYS:
-            a = np.ascontiguousarray(getattr(self, name))
+            a = np.ascontiguousarray(G_override if name == "G" and G_override is not None else getattr(self, name))
             h.update(f"\n{name}:{a.dtype.str}:{a.shape}\n".encode("utf-8"))
             h.update(a.tobytes())
         return h.hexdigest()
@@ -898,6 +914,14 @@ def _bytes_backed(a: np.ndarray, dtype: type) -> np.ndarray:
     return np.frombuffer(a.tobytes(), dtype=dtype).reshape(a.shape)
 
 
+def _backing_bytes(a: np.ndarray) -> bytes | None:
+    """The immutable `bytes` object an array view ultimately reads (None if it is not bytes-backed)."""
+    b: Any = a
+    while isinstance(b, np.ndarray):
+        b = b.base
+    return b if isinstance(b, bytes) else None
+
+
 def _compute_bank_sha256(
     artifact_sha256: str, snapshot_input_sha256: str, fp16_quantized: bool, unit_ids: np.ndarray, D_norm: np.ndarray,
 ) -> str:
@@ -921,7 +945,7 @@ class BoundLatentBank:
     Hot validation (verify_bytes=False) is O(artifact) not O(N d): dtype, C-contiguity, read-only
     flags, the original arrays' identity, data pointers, shapes and strides, plus the artifact
     content SHA-256 and binding; full SHA-256 of D_norm bytes (~35 ms at N=47,671, d=512) runs
-    only with verify_bytes=True / verify_integrity().
+    only with verify_bytes=True / verify_integrity(), and in extract_rows (which reads the canonical bytes).
     """
 
     D_norm: np.ndarray  # [N, d] float32, unit rows, bytes-backed read-only
@@ -973,6 +997,32 @@ class BoundLatentBank:
                                    self.unit_ids, self.D_norm)
         if got != self.bank_sha256:
             raise StaleWorldStateError("detail bank bytes fail their SHA-256 (tampered or reordered rows)")
+
+    def extract_rows(self, rows: Any, artifact: WorldStateArtifact, *, snapshot: Any = None) -> np.ndarray:
+        """Private float32 copy of D_norm[rows], read from a canonical view of the immutable backing bytes.
+
+        dtype/shape/strides of D_norm and unit_ids stay mutable even though their bytes do not, so a
+        reinterpretation restored before the next check could otherwise leak into the copy. The rows are
+        therefore indexed from fresh float32/int64 views over the backing `bytes`, laid out by the shapes
+        pinned at binding, whose full SHA-256 must equal bank_sha256 (O(N d) per call).
+        """
+        rows = np.array(rows, dtype=np.int64, copy=True).reshape(-1)  # private: caller edits cannot reach it
+        self.validate(artifact, snapshot=snapshot)
+        d_raw, ids_raw = _backing_bytes(self.D_norm), _backing_bytes(self.unit_ids)
+        if d_raw is None or ids_raw is None:
+            raise StaleWorldStateError("detail bank arrays are not backed by immutable bytes")
+        try:
+            ids = np.frombuffer(ids_raw, dtype=np.int64).reshape(self._ids_shape)
+            view = np.frombuffer(d_raw, dtype=np.float32).reshape(self._d_shape)
+        except ValueError as e:
+            raise StaleWorldStateError(f"detail bank bytes do not fit the bound layout: {e}") from None
+        if (view.ndim != 2 or ids.ndim != 1 or view.shape[0] != ids.size
+                or _compute_bank_sha256(self.artifact_sha256, self.snapshot_input_sha256, self.fp16_quantized,
+                                        ids, view) != self.bank_sha256):
+            raise StaleWorldStateError("detail bank bytes fail their SHA-256 (tampered or reinterpreted)")
+        if rows.size == 0 or rows.min() < 0 or rows.max() >= view.shape[0]:
+            raise IndexError(f"rows must be non-empty and within [0, {view.shape[0]})")
+        return np.ascontiguousarray(view[rows], dtype=np.float32)  # fancy-index copy
 
     def validate(self, artifact: WorldStateArtifact, *, snapshot: Any = None, verify_bytes: bool = False) -> None:
         """Fail closed unless this bank still matches `artifact` (and `snapshot`'s generation, if given)."""

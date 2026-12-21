@@ -7,6 +7,7 @@ import inspect
 import json
 import math
 import os
+import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import torch.nn.functional as F
 from transformers import DynamicCache, Qwen3Config, Qwen3ForCausalLM, StaticCache
 
 import atlas.gated_reader as GR
+import atlas.world_state as WS
 from atlas.gated_reader import (
     DonorCrossAttentionAdapter,
     GatedLatentReader,
@@ -350,6 +352,113 @@ class GatedReaderTest(unittest.TestCase):
             r.prepare_memory(mem)
         with self.assertRaises(StaleWorldStateError), torch.no_grad():
             r(input_ids=self.ids, memory=mem)
+
+    def test_rejects_legacy_custody_recipe_without_snapshot(self):
+        snap, art, _ = _custody()
+        with tempfile.TemporaryDirectory() as d:
+            for label, edit in (("missing", lambda m: m.pop("custody_recipe")),
+                                ("mismatched", lambda m: m.__setitem__("custody_recipe", "legacy_v0"))):
+                with self.subTest(label):
+                    legacy = copy.deepcopy(art)
+                    edit(legacy.meta)
+                    path = os.path.join(d, f"{label}.npz")
+                    legacy.save(path)
+                    loaded = WorldStateArtifact.load(path)  # inspection without a snapshot stays allowed
+                    with self.assertRaisesRegex(StaleWorldStateError, "custody_recipe"):
+                        WorldStateArtifact.load(path, snapshot=snap)
+                    with self.assertRaisesRegex(StaleWorldStateError, "custody_recipe"):
+                        LatentMemoryInput.from_world_state(loaded)
+        # Recipe rewritten after extraction: the live custody check rejects it during inference.
+        mem = LatentMemoryInput.from_world_state(art)
+        art.meta["custody_recipe"] = "legacy_v0"
+        r = self._reader(gate=2.0)
+        with self.assertRaisesRegex(StaleWorldStateError, "custody_recipe"), torch.no_grad():
+            r(input_ids=self.ids, memory=mem)
+
+    def test_rejects_extraction_time_aba_swap_of_G(self):
+        """Legacy G + recipe swapped in right after the digest and restored before the post-extraction re-hash."""
+        _, art, _ = _custody()
+        real_sha, live_G, live_meta = art.content_sha256, art.G, art.meta
+        legacy_G = (live_G + np.float16(0.5)).astype(np.float16)
+        legacy_meta = {**live_meta, "custody_recipe": "legacy_v0"}
+        calls = []
+
+        def racing_sha(**kw):
+            calls.append(1)
+            if len(calls) > 1:  # restore the validated state before every later re-hash
+                art.G, art.meta = live_G, live_meta
+            out = real_sha(**kw)
+            if len(calls) == 1:
+                art.G, art.meta = legacy_G, legacy_meta
+            return out
+
+        with mock.patch.object(art, "content_sha256", side_effect=racing_sha):
+            with self.assertRaisesRegex(StaleWorldStateError, "changed while extracting"):
+                LatentMemoryInput.from_world_state(art)
+        self.assertGreater(len(calls), 1)
+        self.assertIs(art.G, live_G)
+        LatentMemoryInput.from_world_state(art)  # the restored artifact itself still extracts cleanly
+
+    def test_bank_dtype_reinterpretation_during_extraction_never_pins_wrong_W(self):
+        """D_norm metadata flipped to int32 mid-extraction and restored before the post-extraction re-checks."""
+        snap, art, bank = _custody()
+        want = np.array(bank.D_norm[[4, 1]], copy=True)
+        real_validate, real_sha, real_bank_sha = BoundLatentBank.validate, art.content_sha256, WS._compute_bank_sha256
+
+        def flip():
+            bank.D_norm.dtype = np.int32
+
+        def restoring_sha(**kw):  # G_override marks the first post-extraction re-hash
+            if "G_override" in kw:
+                bank.D_norm.dtype = np.float32
+            return real_sha(**kw)
+
+        def flip_after_first_validate(self_, *a, **kw):
+            real_validate(self_, *a, **kw)
+            if not flip_after_first_validate.done:
+                flip_after_first_validate.done = True
+                flip()
+
+        def flip_inside_bank_hash(*a):  # after every pre-extraction check has passed
+            flip()
+            return real_bank_sha(*a)
+
+        try:
+            # Flipped before extraction reads the bank: fails closed instead of pinning reinterpreted values.
+            flip_after_first_validate.done = False
+            with mock.patch.object(art, "content_sha256", side_effect=restoring_sha), \
+                    mock.patch.object(BoundLatentBank, "validate", autospec=True,
+                                      side_effect=flip_after_first_validate):
+                with self.assertRaisesRegex(StaleWorldStateError, "dtypes"):
+                    LatentMemoryInput.from_world_state(art, bank, witness_rows=[4, 1], snapshot=snap)
+            bank.D_norm.dtype = np.float32
+            # Flipped after the checks: rows still come from the canonical float32 bytes.
+            with mock.patch.object(art, "content_sha256", side_effect=restoring_sha), \
+                    mock.patch.object(WS, "_compute_bank_sha256", side_effect=flip_inside_bank_hash):
+                mem = LatentMemoryInput.from_world_state(art, bank, witness_rows=[4, 1], snapshot=snap)
+            np.testing.assert_array_equal(mem.witness_slots.numpy(), want)
+        finally:
+            bank.D_norm.dtype = np.float32
+        mem.custody_validator()()
+
+    def test_caller_witness_rows_mutation_during_extraction_cannot_drift(self):
+        snap, art, bank = _custody()
+        want = np.array(bank.D_norm[[4, 1]], copy=True)
+        real_extract = BoundLatentBank.extract_rows
+        for label, caller_rows in (("ndarray", np.array([4, 1], dtype=np.int64)),
+                                   ("tensor", torch.tensor([4, 1], dtype=torch.int64))):
+            with self.subTest(label):
+                def racing_extract(self_, *a, **kw):
+                    out = real_extract(self_, *a, **kw)
+                    caller_rows[0], caller_rows[1] = 0, 2  # between extraction and the row tuple capture
+                    return out
+
+                with mock.patch.object(BoundLatentBank, "extract_rows", autospec=True, side_effect=racing_extract):
+                    mem = LatentMemoryInput.from_world_state(art, bank, witness_rows=caller_rows, snapshot=snap)
+                self.assertEqual(int(caller_rows[0]), 0)  # the race really happened
+                self.assertEqual(mem._witness_rows, (4, 1))
+                np.testing.assert_array_equal(mem.witness_slots.numpy(), want)
+                mem.custody_validator()()
 
     def test_rejects_stale_pair_against_newer_snapshot(self):
         r = self._reader(gate=2.0)
