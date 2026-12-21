@@ -2598,11 +2598,13 @@ class GatedReaderTest(unittest.TestCase):
         no_fixed = {k: a for k, a in arms.items() if k != "native_kv_fixed_position_control"}
         bad_fixed = {**arms, "native_kv_fixed_position_control": {**arm(18), "selection": lab["joint_ab"]}}
         short_fixed = {**arms, "native_kv_fixed_position_control": {**arm(17, 17), "selection": lab["fixed"]}}
-        bare = {"selection": lab["fixed"], "n": 18}  # reviewer bypass: provenance + n but no valid score
+        scalar_only = {k: value for k, value in arm(18).items() if k not in {"delta_a", "delta_b"}}
+        bare = {**scalar_only, "selection": lab["fixed"]}  # valid-looking aggregate, no raw margin evidence
         unscored = {f"fixed_acc_{t}": {**arms, "native_kv_fixed_position_control": {**bare, **x}}
                     for t, x in (("missing", {}), ("none", {"paired_acc": None}), ("bool", {"paired_acc": True}),
                                  ("nan", {"paired_acc": float("nan")}), ("inf", {"paired_acc": float("inf")}),
-                                 ("neg", {"paired_acc": -0.1}), ("over", {"paired_acc": 1.5}))}
+                                 ("neg", {"paired_acc": -0.1}), ("over", {"paired_acc": 1.5}),
+                                 ("inconsistent_raw", {**arm(18), "paired_acc": 0.5}))}
         bad_shuffle_scores = {
             f"shuffle_acc_{label}": {**arms, "native_kv_shuffled_memory":
                                      {**arms["native_kv_shuffled_memory"], "paired_acc": bad}}

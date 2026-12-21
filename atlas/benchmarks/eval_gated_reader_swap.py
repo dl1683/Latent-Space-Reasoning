@@ -425,12 +425,10 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         if name.startswith("native"):
             indep = NATIVE_SELECTION_LABEL["independent"]
             sel_ok = bool(s.get("selection") == indep and ctrl is not None and ctrl.get("selection") == indep)
-            fixed_acc = None if fixed is None else fixed.get("paired_acc")
-            fixed_ok = bool(s_ok and fixed is not None
+            fs = None if fixed is None else score_stats(fixed, n_heldout)
+            fixed_ok = bool(s_ok and fixed is not None and fs is not None
                             and fixed.get("selection") == NATIVE_SELECTION_LABEL["fixed"]
-                            and fixed.get("n") == ss["n"] and isinstance(fixed_acc, (int, float, np.number))
-                            and not isinstance(fixed_acc, bool) and math.isfinite(fixed_acc)
-                            and 0.0 <= fixed_acc <= 1.0)
+                            and fs["n"] == ss["n"])
         directional[name] = bool(ok)
         qualified[name] = bool(ok and floor_ok and ctrl_ok and rnd_ok and sel_ok and fixed_ok)
         detail[name] = {"paired_acc": None if not s_ok else ss["paired_acc"], "paired_floor_pass": floor_ok,
@@ -442,7 +440,7 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         else:
             detail[name].update(selection=s.get("selection"), independent_selection_pass=sel_ok,
                                 fixed_position_control_present=fixed_ok,
-                                fixed_position_paired_acc=None if fixed is None else fixed.get("paired_acc"))
+                                fixed_position_paired_acc=None if not fixed_ok else fs["paired_acc"])
     return {"overall": "ADVANCE" if "ADVANCE" in per.values() else "KILL", "per_arm": per,
             "k_star": min_significant_flips(int(n_heldout)),
             "advance_rule": "flips >= k_star of fixed n (ties are non-flips)",
@@ -452,7 +450,7 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
                               "paired_acc > {arm}_shuffled_memory paired_acc with a valid derangement shuffle_map "
                               "(ridge: also paired_acc > random_bridge_control paired_acc; native_kv: matched and "
                               "shuffled arms carry selection == independent_per_world and a matched-n "
-                              "native_kv_fixed_position_control with a finite paired_acc in [0, 1] is present, "
+                              "native_kv_fixed_position_control with a validated raw-margin score summary is present, "
                               "reported, not required to be beaten; "
                               "native_kv_joint_ab_diag never promotes)"}
 
