@@ -33,7 +33,13 @@ import numpy as np
 from atlas.embed import BGE_QUERY_PREFIX, LocalTransformerEncoder
 
 
-SCHEMA = "lsr-compact-encoder-paired-v1"
+SCHEMA = "lsr-compact-encoder-paired-v2"
+UPDATE_RANK_CONTROL_STATES = (
+    "original_batched",
+    "unchanged_singleton",
+    "repeated_singleton",
+    "edited_singleton",
+)
 MAX_LENGTH = 256
 QWEN_QUERY_PREFIX = "Instruct: Given a query, retrieve relevant passages that answer the query\nQuery: "
 UPDATE_MARKER = "\n[LSR compact encoder comparison: deterministic synthetic source revision 1]"
@@ -611,6 +617,40 @@ def _rank(doc_ids: Sequence[str], doc_vectors: np.ndarray, query_vector: np.ndar
     return [str(doc_ids[int(i)]) for i in order], scores
 
 
+def _rank_with_replacement(
+        doc_ids: Sequence[str], doc_vectors: np.ndarray, query_vector: np.ndarray,
+        target_id: str, replacement_vector: np.ndarray, k: int = K) -> tuple[list[str], np.ndarray]:
+    """Rank a scratch copy after replacing one document row in memory."""
+    if (doc_vectors.ndim != 2 or query_vector.ndim != 1 or
+            doc_vectors.shape[1] != query_vector.shape[0] or len(doc_ids) != doc_vectors.shape[0]):
+        raise ValueError("query/document vector shape mismatch")
+    replacement = np.asarray(replacement_vector, dtype=np.float32)
+    if replacement.ndim != 1 or replacement.shape[0] != doc_vectors.shape[1]:
+        raise ValueError("replacement document vector shape mismatch")
+    target_index = next((i for i, doc_id in enumerate(doc_ids) if doc_id == target_id), None)
+    if target_index is None:
+        raise ValueError("replacement target is absent from the document IDs")
+    scratch = np.array(doc_vectors, dtype=np.float32, copy=True)
+    scratch[target_index] = replacement
+    return _rank(doc_ids, scratch, query_vector, k)
+
+
+def _target_rank_from_scores(doc_ids: Sequence[str], scores: np.ndarray, target_id: str) -> int:
+    """Return one-based rank under descending float32 score and ascending ID ties."""
+    if scores.ndim != 1 or len(doc_ids) != scores.shape[0]:
+        raise ValueError("rank score/document ID shape mismatch")
+    target_index = next((i for i, doc_id in enumerate(doc_ids) if doc_id == target_id), None)
+    if target_index is None:
+        raise ValueError("rank target is absent from the document IDs")
+    target_score = scores[target_index]
+    if not np.isfinite(scores).all():
+        raise ValueError("non-finite cosine scores")
+    ids = np.asarray(doc_ids, dtype=str)
+    ahead = np.count_nonzero(scores > target_score)
+    tied_ahead = np.count_nonzero((scores == target_score) & (ids < str(target_id)))
+    return 1 + int(ahead) + int(tied_ahead)
+
+
 def _metric_row(case: dict[str, Any], top_ids: Sequence[str], changed: set[str]) -> dict[str, Any]:
     gold = set(case["gold"])
     hits = set(top_ids) & gold - changed
@@ -920,6 +960,10 @@ def _run_model(model: str, snapshot: Path, panels: list[dict[str, Any]], panel_s
             update_records = {}
             post_update_query_latencies: list[float] = []
             post_update_search_macs = 0
+            post_update_control_rank_seconds = 0.0
+            post_update_control_rank_macs = 0
+            post_update_control_matrix_copy_bytes = 0
+            post_update_control_rank_comparisons = 0
             post_update_pacing_seconds = 0.0
             for panel in panels:
                 update_index = 0
@@ -988,18 +1032,31 @@ def _run_model(model: str, snapshot: Path, panels: list[dict[str, Any]], panel_s
                     "unchanged_singleton_control_total_seconds_excluded_from_edit_timer": control_total_seconds,
                     "update_vector_diagnostic_seconds_excluded_from_edit_timer": vector_diagnostic_seconds,
                     **vector_diagnostics,
-                    "post_update_quality_scope": ("eight fixed cases only; treat as cost-only unless the edit is "
-                                                   "untruncated, changes the stored row from its batched vector, "
-                                                   "changes the singleton vector, and exceeds observed "
-                                                   "unchanged-singleton repeat drift"),
+                    "post_update_quality_scope": (
+                        "eight fixed cases only; the eligibility flag checks an untruncated update whose stored "
+                        "row differs from the original batched vector and whose singleton edit exceeds observed "
+                        "unchanged-singleton repeat drift. That vector gate is not by itself evidence that a "
+                        "retrieval change was caused by the edit. The same queries and corpus are also scored "
+                        "with the original batched, unchanged singleton, repeated singleton, and edited singleton "
+                        "target rows."
+                    ),
                     "post_update_quality_cases": 0,
                     "post_update_source_in_top8_count": 0,
+                    "post_update_control_case_count": 0,
+                    "post_update_control_rank_state_order": list(UPDATE_RANK_CONTROL_STATES),
+                    "post_update_control_rank_seconds": 0.0,
+                    "post_update_control_search_macs": 0,
                     "edit_plus_singleton_controls_and_vector_diagnostics_seconds": (control_total_seconds +
                                                                                      update_total_seconds +
                                                                                      vector_diagnostic_seconds),
                 }
                 selected = panel["cases"][:8]
                 updated_rows = []
+                control_rows = []
+                panel_control_rank_seconds = 0.0
+                panel_control_rank_macs = 0
+                panel_control_matrix_copy_bytes = 0
+                panel_control_rank_comparisons = 0
                 panel_case_top = {}
                 for case in selected:
                     q_start = time.perf_counter()
@@ -1007,7 +1064,9 @@ def _run_model(model: str, snapshot: Path, panels: list[dict[str, Any]], panel_s
                     _sync(encoder)
                     q_seconds = time.perf_counter() - q_start
                     search_start = time.perf_counter()
-                    top_ids, _ = _rank(panel["ordered_ids"], vectors_by_panel[panel["name"]], qv, K)
+                    top_ids, edited_scores = _rank(
+                        panel["ordered_ids"], vectors_by_panel[panel["name"]], qv, K,
+                    )
                     search_seconds = time.perf_counter() - search_start
                     post_update_query_latencies.append(q_seconds + search_seconds)
                     post_update_search_macs += len(panel["ordered_ids"]) * profile["dimension"]
@@ -1018,13 +1077,74 @@ def _run_model(model: str, snapshot: Path, panels: list[dict[str, Any]], panel_s
                     row["query_encode_ms"] = q_seconds * 1000
                     row["dense_search_and_sort_ms"] = search_seconds * 1000
                     updated_rows.append(row)
+                    state_metrics = {
+                        "edited_singleton": {
+                            key: row[key] for key in (
+                                "labeled_source_recall_at8", "support_recall_at8", "full_support_at8"
+                            )
+                        },
+                    }
+                    rank_started = time.perf_counter()
+                    edited_rank = _target_rank_from_scores(panel["ordered_ids"], edited_scores, update_id)
+                    panel_control_rank_seconds += time.perf_counter() - rank_started
+                    panel_control_rank_comparisons += 3 * len(panel["ordered_ids"])
+                    target_ranks = {"edited_singleton": edited_rank}
+                    target_in_top8 = {"edited_singleton": target_ranks["edited_singleton"] <= K}
+                    for state, replacement in zip(
+                            UPDATE_RANK_CONTROL_STATES[:3], validated_update_vectors[:3]):
+                        control_rank_started = time.perf_counter()
+                        control_top_ids, control_scores = _rank_with_replacement(
+                            panel["ordered_ids"], vectors_by_panel[panel["name"]], qv,
+                            update_id, replacement, K,
+                        )
+                        panel_control_rank_macs += len(panel["ordered_ids"]) * profile["dimension"]
+                        panel_control_matrix_copy_bytes += len(panel["ordered_ids"]) * profile["dimension"] * 8
+                        target_ranks[state] = _target_rank_from_scores(
+                            panel["ordered_ids"], control_scores, update_id,
+                        )
+                        panel_control_rank_seconds += time.perf_counter() - control_rank_started
+                        panel_control_rank_comparisons += 3 * len(panel["ordered_ids"])
+                        control_metric = _metric_row(case, control_top_ids, panel["changed"])
+                        state_metrics[state] = {
+                            key: control_metric[key] for key in (
+                                "labeled_source_recall_at8", "support_recall_at8", "full_support_at8"
+                            )
+                        }
+                        target_in_top8[state] = target_ranks[state] <= K
+                    control_rows.append({
+                        "case_id": case["case_id"],
+                        "query_sha256": hashlib.sha256(case["query"].encode()).hexdigest(),
+                        "target_source_key": update_id,
+                        "target_in_top8_by_state": {
+                            state: target_in_top8[state] for state in UPDATE_RANK_CONTROL_STATES
+                        },
+                        "target_rank_by_state": {
+                            state: target_ranks[state] for state in UPDATE_RANK_CONTROL_STATES
+                        },
+                        "quality_metrics_by_state": {
+                            state: state_metrics[state] for state in UPDATE_RANK_CONTROL_STATES
+                        },
+                    })
                     if guard is not None:
                         pace_start = time.perf_counter()
                         guard.pace()
                         post_update_pacing_seconds += time.perf_counter() - pace_start
                 model_outputs[panel["name"]]["post_update_case_metrics"] = updated_rows
                 model_outputs[panel["name"]]["post_update_summary"] = _summary(updated_rows)
+                model_outputs[panel["name"]]["post_update_control_case_metrics"] = control_rows
                 update_records[panel["name"]]["post_update_quality_cases"] = len(updated_rows)
+                update_records[panel["name"]]["post_update_control_case_count"] = len(control_rows)
+                update_records[panel["name"]]["post_update_control_rank_seconds"] = panel_control_rank_seconds
+                update_records[panel["name"]]["post_update_control_search_macs"] = panel_control_rank_macs
+                update_records[panel["name"]]["post_update_control_matrix_copy_bytes"] = panel_control_matrix_copy_bytes
+                update_records[panel["name"]]["post_update_control_scratch_peak_bytes"] = (
+                    len(panel["ordered_ids"]) * profile["dimension"] * 4
+                )
+                update_records[panel["name"]]["post_update_control_rank_comparisons"] = panel_control_rank_comparisons
+                post_update_control_rank_seconds += panel_control_rank_seconds
+                post_update_control_rank_macs += panel_control_rank_macs
+                post_update_control_matrix_copy_bytes += panel_control_matrix_copy_bytes
+                post_update_control_rank_comparisons += panel_control_rank_comparisons
 
             rss = _process_memory()
             cuda_peak = int(torch.cuda.max_memory_allocated(device)) if str(device).startswith("cuda") else 0
@@ -1116,6 +1236,18 @@ def _run_model(model: str, snapshot: Path, panels: list[dict[str, Any]], panel_s
             "post_update_query_count": len(post_update_query_latencies),
             "post_update_query_latency_ms_including_encode_dense_rank_sort": _latency_summary(post_update_query_latencies),
             "post_update_query_search_macs": post_update_search_macs,
+            "post_update_control_rank_search_seconds": post_update_control_rank_seconds,
+            "post_update_control_rank_search_macs": post_update_control_rank_macs,
+            "post_update_control_matrix_copy_bytes": post_update_control_matrix_copy_bytes,
+            "post_update_control_scratch_peak_bytes": max(
+                len(panel["ordered_ids"]) * profile["dimension"] * 4 for panel in panels
+            ),
+            "post_update_control_rank_comparisons": post_update_control_rank_comparisons,
+            "post_update_control_rank_scope": (
+                "three additional same-query full-corpus score/rank passes per fixed case, plus exact target-rank "
+                "checks for all four states; diagnostic only, outside post-update query latency. Matrix copy "
+                "logical bytes count one full FP32 read and write per scratch copy, and scratch peak is one panel."
+            ),
             "post_update_guard_pacing_seconds": post_update_pacing_seconds,
             "model_snapshot_logical_file_bytes": inventory["snapshot_logical_file_bytes"],
             "model_snapshot_physical_disk_bytes_measured": False,
@@ -1194,17 +1326,64 @@ def _validate_model_receipt(model: str, receipt: dict[str, Any], expected_source
             "query_id_group_metrics": panel.get("query_group_count"),
             "exact_normalized_text_group_metrics": panel.get("exact_normalized_text_group_count"),
             "post_update_case_metrics": 8,
+            "post_update_control_case_metrics": 8,
         }
         for collection, count in expected_rows.items():
             rows = panel.get(collection)
             if not isinstance(rows, list) or not rows or len(rows) != count:
                 raise ValueError(f"{model} child receipt has incomplete {collection} for {name}")
+        for collection in ("relation_case_metrics", "post_update_case_metrics"):
+            for row in panel[collection]:
+                digest = row.get("query_sha256")
+                if (not isinstance(digest, str) or len(digest) != 64 or
+                        any(ch not in "0123456789abcdef" for ch in digest)):
+                    raise ValueError(f"{model} {collection} has an invalid query digest for {name}")
         if name == "wiki_2hop" and panel.get("query_group_count") != 80:
             raise ValueError("2Wiki receipt must contain all 80 eligible unique query groups")
         main_case_ids = [row.get("case_id") for row in panel["relation_case_metrics"][:8]]
         post_case_ids = [row.get("case_id") for row in panel["post_update_case_metrics"]]
-        if post_case_ids != main_case_ids or any(not isinstance(case_id, str) for case_id in main_case_ids):
+        control_case_ids = [row.get("case_id") for row in panel["post_update_control_case_metrics"]]
+        if (post_case_ids != main_case_ids or control_case_ids != main_case_ids or
+                any(not isinstance(case_id, str) for case_id in main_case_ids)):
             raise ValueError(f"{model} post-update cases are not the first eight paired panel cases for {name}")
+        for row in panel["post_update_control_case_metrics"]:
+            if (not isinstance(row.get("query_sha256"), str) or len(row["query_sha256"]) != 64 or
+                    any(ch not in "0123456789abcdef" for ch in row["query_sha256"]) or
+                    not isinstance(row.get("target_source_key"), str)):
+                raise ValueError(f"{model} post-update control row lacks query/target identity for {name}")
+            main_row = next(item for item in panel["relation_case_metrics"][:8]
+                            if item["case_id"] == row["case_id"])
+            post_row = next(item for item in panel["post_update_case_metrics"]
+                            if item["case_id"] == row["case_id"])
+            if (row["query_sha256"] != main_row.get("query_sha256") or
+                    row["query_sha256"] != post_row.get("query_sha256")):
+                raise ValueError(f"{model} post-update control query differs from the frozen case for {name}")
+            top8 = row.get("target_in_top8_by_state")
+            ranks = row.get("target_rank_by_state")
+            metrics = row.get("quality_metrics_by_state")
+            if (not isinstance(top8, dict) or set(top8) != set(UPDATE_RANK_CONTROL_STATES) or
+                    any(not isinstance(value, bool) for value in top8.values()) or
+                    not isinstance(ranks, dict) or set(ranks) != set(UPDATE_RANK_CONTROL_STATES) or
+                    any(isinstance(value, bool) or not isinstance(value, int) or value < 1 or
+                        value > expected["documents"] for value in ranks.values()) or
+                    any(top8[state] != (ranks[state] <= K) for state in UPDATE_RANK_CONTROL_STATES) or
+                    not isinstance(metrics, dict) or set(metrics) != set(UPDATE_RANK_CONTROL_STATES)):
+                raise ValueError(f"{model} post-update control states are incomplete for {name}")
+            for state in UPDATE_RANK_CONTROL_STATES:
+                values = metrics[state]
+                if (not isinstance(values, dict) or
+                        not isinstance(values.get("labeled_source_recall_at8"), bool) or
+                        not isinstance(values.get("full_support_at8"), bool) or
+                        isinstance(values.get("support_recall_at8"), bool) or
+                        not isinstance(values.get("support_recall_at8"), (int, float)) or
+                        not np.isfinite(float(values["support_recall_at8"])) or
+                        not 0.0 <= float(values["support_recall_at8"]) <= 1.0):
+                    raise ValueError(f"{model} post-update control metrics are invalid for {name}")
+            if metrics["edited_singleton"] != {
+                    key: post_row[key] for key in (
+                        "labeled_source_recall_at8", "support_recall_at8", "full_support_at8"
+                    )}:
+                raise ValueError(f"{model} edited control metrics differ from post-update results for {name}")
     updates = receipt.get("aggregate_costs", {}).get("synthetic_single_document_edit_per_panel", {})
     if set(updates) != set(expected_panels):
         raise ValueError(f"{model} child receipt has an unexpected synthetic update panel roster")
@@ -1216,8 +1395,14 @@ def _validate_model_receipt(model: str, receipt: dict[str, Any], expected_source
                 not isinstance(update.get("edit_embedding_changed_vs_unchanged_singleton"), bool) or
                 not isinstance(update.get("edit_delta_exceeds_observed_repeat_drift"), bool) or
                 not isinstance(update.get("persisted_row_changed_vs_batched_vector"), bool) or
+                isinstance(update.get("post_update_source_in_top8_count"), bool) or
+                not isinstance(update.get("post_update_source_in_top8_count"), int) or
+                not 0 <= update.get("post_update_source_in_top8_count") <= 8 or
                 isinstance(update.get("unchanged_singleton_control_count"), bool) or
                 update.get("unchanged_singleton_control_count") != 2 or
+                update.get("post_update_control_rank_state_order") != list(UPDATE_RANK_CONTROL_STATES) or
+                isinstance(update.get("post_update_control_case_count"), bool) or
+                update.get("post_update_control_case_count") != 8 or
                 not isinstance(update.get("source_key"), str) or
                 not isinstance(update.get("updated_source_bytes_sha256"), str) or
                 len(update["updated_source_bytes_sha256"]) != 64):
@@ -1230,11 +1415,36 @@ def _validate_model_receipt(model: str, receipt: dict[str, Any], expected_source
             "unchanged_singleton_control_total_seconds_excluded_from_edit_timer",
             "update_vector_diagnostic_seconds_excluded_from_edit_timer", "total_seconds",
             "edit_plus_singleton_controls_and_vector_diagnostics_seconds",
+            "post_update_control_rank_seconds",
         )
         if any(isinstance(update.get(field), bool) or not isinstance(update.get(field), (int, float)) or
                not np.isfinite(float(update[field])) or float(update[field]) < 0.0
                for field in nonnegative_update_metrics):
             raise ValueError(f"{model} child receipt has invalid update diagnostics or timing for {name}")
+        n = expected_panels[name]["documents"]
+        d = expected_profile["dimension"]
+        expected_control_macs = 3 * 8 * n * d
+        expected_control_copy_bytes = 3 * 8 * n * d * 8
+        expected_control_scratch_bytes = n * d * 4
+        expected_target_rank_comparisons = 4 * 8 * n * 3
+        if (isinstance(update.get("post_update_control_search_macs"), bool) or
+                update.get("post_update_control_search_macs") != expected_control_macs or
+                isinstance(update.get("post_update_control_matrix_copy_bytes"), bool) or
+                update.get("post_update_control_matrix_copy_bytes") != expected_control_copy_bytes or
+                isinstance(update.get("post_update_control_scratch_peak_bytes"), bool) or
+                update.get("post_update_control_scratch_peak_bytes") != expected_control_scratch_bytes or
+                isinstance(update.get("post_update_control_rank_comparisons"), bool) or
+                update.get("post_update_control_rank_comparisons") != expected_target_rank_comparisons):
+            raise ValueError(f"{model} child receipt has invalid post-update control search cost for {name}")
+        if any(row["target_source_key"] != update["source_key"]
+               for row in receipt["panels"][name]["post_update_control_case_metrics"]):
+            raise ValueError(f"{model} post-update control target differs from the update record for {name}")
+        edited_top8_count = sum(
+            row["target_in_top8_by_state"]["edited_singleton"]
+            for row in receipt["panels"][name]["post_update_control_case_metrics"]
+        )
+        if update["post_update_source_in_top8_count"] != edited_top8_count:
+            raise ValueError(f"{model} post-update edited top-8 count differs from control rows for {name}")
         delta_exceeds_repeat = (update["edited_vs_unchanged_singleton_l2_delta"] >
                                 update["repeat_singleton_l2_delta"])
         if update["edit_delta_exceeds_observed_repeat_drift"] != delta_exceeds_repeat:
@@ -1250,6 +1460,33 @@ def _validate_model_receipt(model: str, receipt: dict[str, Any], expected_source
                                   delta_exceeds_repeat)
         if update["post_update_quality_interpretable"] != expected_interpretable:
             raise ValueError(f"{model} child receipt has inconsistent update quality eligibility for {name}")
+    aggregate = receipt.get("aggregate_costs", {})
+    expected_aggregate_control_macs = sum(
+        3 * 8 * expected_panels[name]["documents"] * expected_profile["dimension"]
+        for name in expected_panels
+    )
+    expected_aggregate_control_copy_bytes = sum(
+        3 * 8 * expected_panels[name]["documents"] * expected_profile["dimension"] * 8
+        for name in expected_panels
+    )
+    expected_aggregate_scratch_bytes = max(
+        expected_panels[name]["documents"] * expected_profile["dimension"] * 4
+        for name in expected_panels
+    )
+    expected_aggregate_rank_comparisons = sum(
+        4 * 8 * expected_panels[name]["documents"] * 3 for name in expected_panels
+    )
+    expected_aggregate_rank_seconds = sum(
+        float(updates[name]["post_update_control_rank_seconds"]) for name in expected_panels
+    )
+    if (aggregate.get("post_update_control_rank_search_macs") != expected_aggregate_control_macs or
+            aggregate.get("post_update_control_matrix_copy_bytes") != expected_aggregate_control_copy_bytes or
+            aggregate.get("post_update_control_scratch_peak_bytes") != expected_aggregate_scratch_bytes or
+            aggregate.get("post_update_control_rank_comparisons") != expected_aggregate_rank_comparisons or
+            isinstance(aggregate.get("post_update_control_rank_search_seconds"), bool) or
+            not isinstance(aggregate.get("post_update_control_rank_search_seconds"), (int, float)) or
+            abs(float(aggregate["post_update_control_rank_search_seconds"])-expected_aggregate_rank_seconds) > 1e-6):
+        raise ValueError(f"{model} child receipt has inconsistent aggregate post-update control costs")
     environment = receipt.get("environment", {})
     device = actual_profile.get("device")
     expected_precision = "torch.bfloat16" if isinstance(device, str) and device.startswith("cuda") else "torch.float32"
@@ -1285,6 +1522,15 @@ def _build_paired(models: dict[str, dict[str, Any]], expected_source_bundle_sha2
     qwen_digests = {name: row["input_digest"] for name, row in qwen["panels"].items()}
     if bge_digests != qwen_digests:
         raise ValueError("BGE/Qwen panel input digests differ; refusing paired comparison")
+    for name in sorted(panel_names):
+        bge_panel, qwen_panel = bge["panels"][name], qwen["panels"][name]
+        for collection in ("relation_case_metrics", "post_update_case_metrics",
+                           "post_update_control_case_metrics"):
+            def query_map(panel: dict[str, Any]) -> list[tuple[str, str]]:
+                return [(row["case_id"], row["query_sha256"]) for row in panel[collection]]
+
+            if query_map(bge_panel) != query_map(qwen_panel):
+                raise ValueError(f"BGE/Qwen {collection} query mapping differs for panel {name}")
     bge_source = bge.get("source_provenance", {}).get("source_bundle_sha256")
     qwen_source = qwen.get("source_provenance", {}).get("source_bundle_sha256")
     if not bge_source or bge_source != qwen_source:
@@ -1328,6 +1574,20 @@ def _build_paired(models: dict[str, dict[str, Any]], expected_source_bundle_sha2
                 }
             else:
                 comparisons[name][collection] = metrics
+        comparisons[name]["post_update_control_case_metrics"] = {
+            "interpretation": (
+                "same-query, same-corpus per-model controls for the synthetic edit; these expose batch-shape "
+                "and singleton-repeat rank changes and are not a between-model win/loss aggregate"
+            ),
+            "case_count_per_model": {
+                "bge": len(bge["panels"][name]["post_update_control_case_metrics"]),
+                "qwen": len(qwen["panels"][name]["post_update_control_case_metrics"]),
+            },
+            "per_model": {
+                "bge": bge["panels"][name]["post_update_control_case_metrics"],
+                "qwen": qwen["panels"][name]["post_update_control_case_metrics"],
+            },
+        }
     return {"schema": SCHEMA + ".paired", "status": "complete", "input_digests_match": True,
             "source_bundle_sha256": bge_source, "synthetic_update_source_digests_match": True,
             "panel_input_digests": bge_digests, "comparisons": comparisons,
