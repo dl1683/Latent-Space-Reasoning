@@ -1141,6 +1141,74 @@ def test_first_forward_replays_the_bursts_own_admission_samples(monkeypatch):
     assert ran == [2] and rt.power_cooldown_pauses == 1  # blocked at 130 W and 120 W; ran at 110 W
 
 
+class _FakeModel:
+    """Records every .to(device) call and the number of cooldown sleeps already taken when it happened."""
+
+    def __init__(self, sleeps: list) -> None:
+        self.sleeps, self.calls = sleeps, []
+
+    def to(self, device):
+        self.calls.append((device, len(self.sleeps)))
+        return self
+
+
+def _transfer_rig(monkeypatch, script, entry, *, max_seconds: float = 10_000.0, entry_cost_s: float = 0.0):
+    """_latch_rig runtime whose pre-burst cooldown read is cool, but whose burst records the `entry` (temp_c, power_w)
+    watchdog samples inside cm.__enter__() and spends `entry_cost_s` there: the reading or deadline expiry lands
+    AFTER burst entry, so only an admission between entry and model.to() can refuse the transfer."""
+    import atlas.gpu_guard as GG
+
+    g, rt, clk, sleeps, _ = _latch_rig(monkeypatch, script)
+    monkeypatch.setattr(GG, "query_gpu_telemetry", lambda **_: _tel(50.0, clk.now()))
+
+    @contextlib.contextmanager
+    def burst():
+        clk.t += entry_cost_s
+        with g._lock:
+            for temp_c, power_w in entry:
+                g._append_sample_locked(_tel(power_w, clk.now(), temp_c), 40.0)
+        yield
+
+    rt.burst, rt.check_ram = burst, lambda: 10.0
+    return g, rt, sleeps, _FakeModel(sleeps), P.Deadline(max_seconds, clock=clk.now)
+
+
+@pytest.mark.parametrize("entry,cooled", [((73.0, 50.0), (67.5, 50.0)),  # hot at entry: waits until < 68 C
+                                          ((60.0, 150.0), (60.0, 100.0))])  # 150 W at entry: waits until <= 110 W
+def test_model_to_transfer_waits_out_a_hot_entry_reading_then_runs_once(monkeypatch, entry, cooled):
+    _, rt, sleeps, model, dl = _transfer_rig(monkeypatch, [(60.0, 50.0, 40.0), (*entry, 40.0), (*cooled, 40.0)],
+                                             [entry])
+    assert P.admitted_model_to(model, rt, dl) is model
+    assert model.calls == [("cuda", 2)]  # exactly one transfer, only after the cooldown cleared
+    assert rt.thermal_cooldown_pauses + rt.power_cooldown_pauses == 1
+
+
+@pytest.mark.parametrize("entry", [(73.0, 50.0), (60.0, 150.0)])
+def test_model_to_transfer_refused_when_a_hot_entry_reading_never_clears(monkeypatch, entry):
+    """A hot / high-power watchdog sample recorded after burst entry that never clears: admission fails closed at
+    the absolute cooldown bound and model.to() is never reached."""
+    g, rt, _, model, dl = _transfer_rig(monkeypatch, [(60.0, 50.0, 40.0), (*entry, 40.0)], [entry])
+    with pytest.raises(P.ThermalAbortError, match="failed to cool"):
+        P.admitted_model_to(model, rt, dl)
+    assert model.calls == [] and g._trip_reason is not None
+
+
+def test_model_to_transfer_refused_when_the_deadline_expires_after_burst_entry(monkeypatch):
+    """The wall deadline is spent inside burst entry (a cool reading): the transfer never starts."""
+    _, rt, _, model, dl = _transfer_rig(monkeypatch, [(60.0, 50.0, 40.0)], [(60.0, 50.0)], max_seconds=5.0,
+                                        entry_cost_s=10.0)
+    with pytest.raises(P.DeadlineExceeded):
+        P.admitted_model_to(model, rt, dl)
+    assert model.calls == []
+
+
+def test_run_cuda_routes_the_model_transfer_through_admission():
+    import inspect
+
+    src = inspect.getsource(P.run_cuda)
+    assert "admitted_model_to(model, rt_, deadline)" in src and "model.to(" not in src
+
+
 def test_watchdog_trip_without_a_sample_blocks_admission(monkeypatch):
     """A watchdog failure right after the latch check publishes a sticky trip WITHOUT recording a sample: no late
     sample exists, but the trip is read together with the sample sequence under the guard lock, so admission fails

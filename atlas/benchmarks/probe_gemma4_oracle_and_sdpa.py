@@ -744,6 +744,13 @@ def _in_burst(rt: Any, label: str, deadline: Deadline, f: Callable[[], Any]) -> 
         return f()
 
 
+def admitted_model_to(model: Any, rt: Any, deadline: Deadline, device: str = "cuda") -> Any:
+    """Host-to-device model transfer as its own guarded burst, with the full joint admission (deadline, watchdog,
+    thermal / power hysteresis, sticky latches) immediately before model.to(device): a hot or high-power reading
+    recorded after burst entry, or a deadline spent there, refuses the transfer instead of following it."""
+    return _in_burst(rt, "load", deadline, lambda: model.to(device))
+
+
 # --------------------------------------------------------------------------- Part 2: pinned world + prompts
 
 
@@ -1782,8 +1789,7 @@ def run_cuda(args: argparse.Namespace, deadline: Deadline) -> dict[str, Any]:
             if free_now < req_move_mb:
                 raise AdmissionError(f"free VRAM {free_now:.0f} MB < {req_move_mb:.0f} MB before the move")
             torch.cuda.reset_peak_memory_stats()
-            with guarded_burst(rt_, "load", deadline):
-                model = model.to("cuda")
+            model = admitted_model_to(model, rt_, deadline)
             stop = set(STOP_IDS) | {int(tok.eos_token_id)}
             receipt["config"]["stop_ids"] = sorted(stop)
             if stage0:

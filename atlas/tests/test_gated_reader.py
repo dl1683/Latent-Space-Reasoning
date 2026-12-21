@@ -2373,9 +2373,17 @@ class GatedReaderTest(unittest.TestCase):
         json.dumps(res)  # the full report serializes (main() writes it after the expensive part)
         self.assertIn(res["verdict"]["overall"], ("ADVANCE", "KILL", "INVALID_PAIRS"))
         want = {"memory_none", "native_kv_matched", "native_kv_swapped", "ridge_512d_matched", "ridge_512d_swapped",
-                "random_bridge_control", "native_kv_matched_rope4_diag", "native_kv_shuffled_memory",
-                "ridge_512d_shuffled_memory"}
+                "random_bridge_control", "native_kv_joint_ab_rope4_diag", "native_kv_shuffled_memory",
+                "ridge_512d_shuffled_memory", "native_kv_fixed_position_control", "native_kv_joint_ab_diag"}
         self.assertEqual(set(res["arms"]), want)
+        indep, fixed, joint = (S.NATIVE_SELECTION_LABEL[k] for k in ("independent", "fixed", "joint_ab"))
+        for name in ("native_kv_matched", "native_kv_swapped", "native_kv_shuffled_memory"):
+            self.assertEqual(res["arms"][name]["selection"], indep)
+        self.assertEqual(res["arms"]["native_kv_fixed_position_control"]["selection"], fixed)
+        for name in ("native_kv_joint_ab_diag", "native_kv_joint_ab_rope4_diag"):
+            self.assertEqual((res["arms"][name]["selection"], res["arms"][name]["diagnostic_only"]), (joint, True))
+        self.assertEqual(res["tuned"]["native_kv"]["selection"], indep)
+        self.assertEqual(set(res["heldout_diff_coverage"]), {"independent", "fixed", "joint_ab"})
         held_fams = [p.family for p in S.PAIRS if p.split == "heldout"][:3]
         for arm_name in ("native_kv_shuffled_memory", "ridge_512d_shuffled_memory"):
             shuf = res["arms"][arm_name]
@@ -2394,7 +2402,12 @@ class GatedReaderTest(unittest.TestCase):
         self.assertEqual((gate["n"], gate["required"]), (3, "16/18"))  # held-out pairs only, not calib + held
         m, w = res["arms"]["native_kv_matched"], res["arms"]["native_kv_swapped"]
         self.assertEqual(w["flips"], m["n"] - m["flips"] - m["ties"])  # derived label-crossed control
-        self.assertTrue(all(len(v["positions"]) == 8 for v in res["native_positions"].values()))
+        for v in res["native_positions"].values():
+            self.assertEqual(set(v["selections"]), {"independent", "fixed", "joint_ab"})
+            for sel in v["selections"].values():
+                self.assertTrue(all(len(sel["positions"][w]) == 8 for w in ("A", "B")))
+            for sel in ("fixed", "joint_ab"):  # symmetric selections: identical positions in both worlds
+                self.assertEqual(v["selections"][sel]["positions"]["A"], v["selections"][sel]["positions"]["B"])
 
     def test_swap_sign_tests_and_oracle_gate(self):
         from atlas.benchmarks import eval_gated_reader_swap as S
@@ -2430,9 +2443,12 @@ class GatedReaderTest(unittest.TestCase):
         self.assertGreater(nudged["mean_margin_shift"], 0.0)
         fams = [f"f{i}" for i in range(18)]
         smap = S.shuffled_memory_map(fams)
-        ctrl = lambda f=0, m=smap: {**arm(f), "shuffle_map": dict(m)}  # control with derangement provenance
+        indep = {"selection": S.NATIVE_SELECTION_LABEL["independent"]}
+        ctrl = lambda f=0, m=smap: {**arm(f), "shuffle_map": dict(m), **indep}  # control with derangement provenance
         base = {"memory_none": S.score_arm([0.0] * 18, [0.0] * 18), "random_bridge_control": arm(9),
-                "native_kv_shuffled_memory": ctrl(), "ridge_512d_shuffled_memory": ctrl()}
+                "native_kv_shuffled_memory": ctrl(), "ridge_512d_shuffled_memory": ctrl(),
+                "native_kv_fixed_position_control": {**arm(0), "selection": S.NATIVE_SELECTION_LABEL["fixed"]}}
+        nudged = {**nudged, **indep}
 
         v = S.verdict({**base, "native_kv_matched": nudged, "ridge_512d_matched": arm(13)}, 18, 18)
         self.assertEqual((v["overall"], v["per_arm"]["native_kv_matched"]), ("ADVANCE", "ADVANCE"))  # directional
@@ -2441,7 +2457,7 @@ class GatedReaderTest(unittest.TestCase):
         self.assertFalse(v["qualification_pass"]["native_kv_matched"])
         self.assertFalse(v["promote"])
 
-        good = {**base, "native_kv_matched": arm(14), "ridge_512d_matched": arm(13)}
+        good = {**base, "native_kv_matched": {**arm(14), **indep}, "ridge_512d_matched": arm(13)}
         v = S.verdict(good, 18, 18)
         self.assertEqual((v["qualification_pass"]["native_kv_matched"], v["promote"]), (True, True))
         self.assertEqual(v["min_paired_accuracy"], 0.5)
@@ -2467,7 +2483,7 @@ class GatedReaderTest(unittest.TestCase):
         fixed[a], fixed[pre] = a, smap[a]  # still a permutation, but f0 -> f0 is a fixed point
         self.assertEqual(sorted(fixed.values()), sorted(fams))
         rest = {k: v for k, v in smap.items() if k != fams[0]}
-        invalid = {"missing": {k: v for k, v in arm(0).items()}, "empty": ctrl(m={}), "fixed_point": ctrl(m=fixed),
+        invalid = {"missing": {**arm(0), **indep}, "empty": ctrl(m={}), "fixed_point": ctrl(m=fixed),
                    "short": ctrl(m=rest), "not_permutation": ctrl(m={k: fams[1] if k != fams[1] else fams[2]
                                                                        for k in fams})}
         for label, bad in invalid.items():
@@ -2512,6 +2528,88 @@ class GatedReaderTest(unittest.TestCase):
         weak_rnd = S.score_arm([0.01] * 8 + [-0.01] * 10, [-0.01] * 8 + [0.01] * 10)  # 8/18 paired
         v = S.verdict({**arms, "random_bridge_control": weak_rnd}, 18, 18, heldout_families=fams)
         self.assertEqual((v["qualification_pass"]["ridge_512d_matched"], v["promote"]), (True, True))
+
+    def test_native_selection_is_independent_per_world_and_joint_ab_never_promotes(self):
+        """Promoted native memory never peeks at the counterfactual world: perturbing ONLY world B's captured
+        activations leaves world A's independent positions and K/V bit-identical (the joint A+B diagnostic's do
+        change), and a verdict whose native arms carry joint A+B (or no) selection provenance, or that lacks the
+        fixed-position control, never promotes however strong its numbers."""
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        pair = next(p for p in S.PAIRS if p.split == "heldout")
+        enc = S.WordHashTokenizer(4096).encode
+        T, keep, H, D = len(enc(pair.world_text("A"))), 4, 2, 3
+        self.assertEqual(T, len(enc(pair.world_text("B"))))
+        self.assertGreater(T, keep + 2)
+        g = torch.Generator().manual_seed(0)
+        cap = {w: {l: (torch.randn(1, H, T, D, generator=g), torch.rand(1, H, T, D, generator=g) + 0.5)
+                   for l in (1, 2)} for w in ("A", "B")}
+        rev = {w: {} for w in ("A", "B")}
+        reader = SimpleNamespace(base_model=torch.nn.Linear(1, 1))
+
+        def run(capture):
+            worlds = iter(("A", "B"))  # native_memories captures world A, then world B
+            with mock.patch.object(S, "extract_attached_prerope_kv", lambda r, ids, keep_slots=None: (
+                    {l: (k.clone(), v.clone()) for l, (k, v) in capture[next(worlds)].items()},)):
+                return S.native_memories(reader, enc, pair, keep)
+
+        mems0, info0 = run(cap)
+        # World B: boost the V-norm of the positions world A ranks LOWEST, so B's own top-k (and the joint) move.
+        sal_a = S._world_salience(cap["A"])
+        low = torch.argsort(sal_a)[:keep]
+        capB = {l: (k.clone(), v.clone()) for l, (k, v) in cap["B"].items()}
+        for _k, v in capB.values():
+            v[:, :, low] *= 50.0
+        mems1, info1 = run({"A": cap["A"], "B": capB})
+        sel0, sel1 = info0["selections"], info1["selections"]
+        self.assertEqual(sel0["independent"]["positions"]["A"], sel1["independent"]["positions"]["A"])
+        self.assertEqual(sel0["independent"]["positions"]["A"],
+                         S._select_world_positions(cap["A"], T, keep, sink_tokens=0).tolist())
+        for l in (1, 2):
+            for i in (0, 1):
+                self.assertTrue(torch.equal(mems0["independent"]["A"].native_kv[l][i],
+                                            mems1["independent"]["A"].native_kv[l][i]))
+        self.assertNotEqual(sel1["independent"]["positions"]["B"], sel0["independent"]["positions"]["B"])
+        self.assertNotEqual(sel0["joint_ab"]["positions"]["A"], sel1["joint_ab"]["positions"]["A"])  # peeks at B
+        self.assertEqual(sel0["fixed"]["positions"], sel1["fixed"]["positions"])  # content-blind
+        self.assertEqual(sel0["fixed"]["positions"]["A"], sel0["fixed"]["positions"]["B"])
+
+        arm = lambda f, n=18: S.score_arm([1.0] * f + [-1.0] * (n - f), [-1.0] * n)
+        fams = [f"f{i}" for i in range(18)]
+        smap = S.shuffled_memory_map(fams)
+        lab = S.NATIVE_SELECTION_LABEL
+        strong = {**arm(18), "selection": lab["independent"]}
+        arms = {"memory_none": S.score_arm([0.0] * 18, [0.0] * 18), "random_bridge_control": arm(9),
+                "ridge_512d_matched": arm(13), "ridge_512d_shuffled_memory": {**arm(0), "shuffle_map": dict(smap)},
+                "native_kv_matched": strong,
+                "native_kv_shuffled_memory": {**arm(0), "shuffle_map": dict(smap), "selection": lab["independent"]},
+                "native_kv_fixed_position_control": {**arm(18), "selection": lab["fixed"]},
+                "native_kv_joint_ab_diag": {**arm(18), "selection": lab["joint_ab"], "diagnostic_only": True}}
+        v = S.verdict(arms, 18, 18, heldout_families=fams)
+        self.assertEqual((v["qualification_pass"]["native_kv_matched"], v["promote"]), (True, True))
+        self.assertNotIn("native_kv_joint_ab_diag", v["qualification_pass"])  # never a promotion candidate
+        self.assertEqual(v["qualification"]["native_kv_matched"]["fixed_position_paired_acc"], 1.0)
+        joint_as_matched = {**arms, "native_kv_matched": {**strong, "selection": lab["joint_ab"]}}
+        joint_shuffled = {**arms, "native_kv_shuffled_memory": {**arms["native_kv_shuffled_memory"],
+                                                                 "selection": lab["joint_ab"]}}
+        unlabeled = {**arms, "native_kv_matched": arm(18)}
+        no_fixed = {k: a for k, a in arms.items() if k != "native_kv_fixed_position_control"}
+        bad_fixed = {**arms, "native_kv_fixed_position_control": {**arm(18), "selection": lab["joint_ab"]}}
+        short_fixed = {**arms, "native_kv_fixed_position_control": {**arm(17, 17), "selection": lab["fixed"]}}
+        bare = {"selection": lab["fixed"], "n": 18}  # reviewer bypass: provenance + n but no valid score
+        unscored = {f"fixed_acc_{t}": {**arms, "native_kv_fixed_position_control": {**bare, **x}}
+                    for t, x in (("missing", {}), ("none", {"paired_acc": None}), ("bool", {"paired_acc": True}),
+                                 ("nan", {"paired_acc": float("nan")}), ("inf", {"paired_acc": float("inf")}),
+                                 ("neg", {"paired_acc": -0.1}), ("over", {"paired_acc": 1.5}))}
+        only_joint = {k: a for k, a in arms.items() if k != "native_kv_matched"}
+        for label, bad in (("joint_as_matched", joint_as_matched), ("joint_shuffled", joint_shuffled),
+                           ("unlabeled", unlabeled), ("no_fixed", no_fixed), ("bad_fixed", bad_fixed),
+                           ("short_fixed", short_fixed), *unscored.items()):
+            with self.subTest(case=label):
+                v = S.verdict(bad, 18, 18, heldout_families=fams)
+                self.assertTrue(v["directional_pass"]["native_kv_matched"])  # the numbers alone would pass
+                self.assertEqual((v["qualification_pass"]["native_kv_matched"], v["promote"]), (False, False))
+        with self.assertRaises(KeyError):  # a joint A+B diagnostic alone is not a native arm at all
+            S.verdict(only_joint, 18, 18, heldout_families=fams)
 
     def test_donor_load_refuses_without_host_ram_headroom(self):
         """Both donor loads go through load_donor_with_headroom: at 49 GB used + an 8.5 GB BF16 donor estimate the

@@ -17,9 +17,11 @@ Protocol
      then frozen.
   3. 18 held-out pairs, prompt = "Question: ...\\nAnswer:" with memory only:
        memory_none            no memory (delta_A == delta_B by construction)
-       native_kv_matched      donor pre-RoPE K/V of the world text, Delta=0 (no RoPE); identical pinned
-                              positions in A and B, chosen by joint A+B V-norm salience (symmetric)
+       native_kv_matched      donor pre-RoPE K/V of the world text, Delta=0 (no RoPE); top-k positions chosen
+                              per world by that world's OWN V-norm salience (never sees the counterfactual world)
        native_kv_swapped      label-crossed control: world A scored with B's memory and vice versa
+       native_kv_fixed_position_control  content-blind evenly spaced positions, identical in A and B
+       native_kv_joint_ab_diag            diagnostic only: identical positions by joint A+B V-norm salience
        ridge_512d_matched     512-d Qwen3-Embedding vectors of the world sentences through the fitted ridge bridge
        ridge_512d_swapped     label-crossed control
        random_bridge_control  scale-matched random bridge (fitted bias kept), ridge gate/null (control only)
@@ -40,7 +42,9 @@ Protocol
   reader. Promotion (`qualification_pass` per arm, `promote` overall) additionally requires the preregistered
   paired-accuracy floor (paired_acc >= MIN_PAIRED_ACCURACY = 0.50) AND paired_acc strictly above the arm's
   shuffled-memory control ({arm}_shuffled_memory: each held-out pair read with another held-out pair's A/B
-  memories under a seeded derangement, real forwards with the frozen scalars). A missing control never promotes,
+  memories under a seeded derangement, real forwards with the frozen scalars). Native KV additionally promotes only
+  from independent per-world selection with a fixed-position control present; native_kv scalars are tuned on that
+  selection and frozen for the fixed and joint arms; the joint A+B arm is diagnostic. A missing control never promotes,
   nor does a control without valid derangement provenance (its `shuffle_map` must map every held-out family to a
   different one, as a permutation). The floor can only be raised: verdict() rejects any floor below 0.50.
 
@@ -119,6 +123,9 @@ GPU_MAX_START_TEMP_C = 70.0
 _PREREGISTERED_MIN_PAIRED_ACCURACY = 0.50  # hard floor: no caller may promote below it
 MIN_PAIRED_ACCURACY = _PREREGISTERED_MIN_PAIRED_ACCURACY  # promotion floor on held-out paired accuracy (both worlds right)
 SHUFFLE_SEED = 0  # seeded derangement for the shuffled-memory control
+# Native-KV position selection modes (native_memories) -> the `selection` provenance label each arm carries.
+NATIVE_SELECTION_LABEL = {"independent": "independent_per_world", "fixed": "fixed_position",
+                          "joint_ab": "joint_ab_diagnostic"}
 
 
 @dataclass(frozen=True)
@@ -365,12 +372,31 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         # A learned bridge must also beat the random bridge on paired accuracy: flips + margin alone let a
         # 9/18 ridge qualify over a 17/18 random control.
         rnd_ok = bool(not name.startswith("ridge") or s["paired_acc"] > rnd["paired_acc"])
-        directional[name], qualified[name] = bool(ok), bool(ok and floor_ok and ctrl_ok and rnd_ok)
+        # Native memory promotes only from independent per-world selection (never from positions chosen with the
+        # counterfactual world's activations), its shuffled control must share that provenance, and a matched-n
+        # fixed-position control with a finite paired_acc in [0, 1] must be present. Missing or other provenance
+        # fails closed.
+        sel_ok = fixed_ok = True
+        fixed = arms.get("native_kv_fixed_position_control")
+        if name.startswith("native"):
+            indep = NATIVE_SELECTION_LABEL["independent"]
+            sel_ok = bool(s.get("selection") == indep and ctrl is not None and ctrl.get("selection") == indep)
+            fixed_acc = None if fixed is None else fixed.get("paired_acc")
+            fixed_ok = bool(fixed is not None and fixed.get("selection") == NATIVE_SELECTION_LABEL["fixed"]
+                            and fixed.get("n") == s["n"] and isinstance(fixed_acc, (int, float, np.number))
+                            and not isinstance(fixed_acc, bool) and math.isfinite(fixed_acc)
+                            and 0.0 <= fixed_acc <= 1.0)
+        directional[name] = bool(ok)
+        qualified[name] = bool(ok and floor_ok and ctrl_ok and rnd_ok and sel_ok and fixed_ok)
         detail[name] = {"paired_acc": s["paired_acc"], "paired_floor_pass": floor_ok,
                         "shuffled_memory_paired_acc": None if ctrl is None else ctrl["paired_acc"],
                         "shuffle_provenance_pass": prov_ok, "shuffled_control_pass": ctrl_ok}
         if name.startswith("ridge"):
             detail[name].update(random_bridge_paired_acc=rnd["paired_acc"], random_bridge_control_pass=rnd_ok)
+        else:
+            detail[name].update(selection=s.get("selection"), independent_selection_pass=sel_ok,
+                                fixed_position_control_present=fixed_ok,
+                                fixed_position_paired_acc=None if fixed is None else fixed.get("paired_acc"))
     return {"overall": "ADVANCE" if "ADVANCE" in per.values() else "KILL", "per_arm": per,
             "k_star": min_significant_flips(arms["native_kv_matched"]["n"]),
             "advance_rule": "flips >= k_star of fixed n (ties are non-flips)",
@@ -378,7 +404,11 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
             "promote": any(qualified.values()), "min_paired_accuracy": floor,
             "promotion_rule": "directional_pass and paired_acc >= min_paired_accuracy (>= 0.50) and "
                               "paired_acc > {arm}_shuffled_memory paired_acc with a valid derangement shuffle_map "
-                              "(ridge: also paired_acc > random_bridge_control paired_acc)"}
+                              "(ridge: also paired_acc > random_bridge_control paired_acc; native_kv: matched and "
+                              "shuffled arms carry selection == independent_per_world and a matched-n "
+                              "native_kv_fixed_position_control with a finite paired_acc in [0, 1] is present, "
+                              "reported, not required to be beaten; "
+                              "native_kv_joint_ab_diag never promotes)"}
 
 
 # --------------------------------------------------------------------------- model-side helpers
@@ -570,11 +600,16 @@ def _rope_shift(reader: GatedLatentReader, K: torch.Tensor, positions: torch.Ten
 
 def native_memories(reader: GatedLatentReader, encode: Callable[[str], list[int]], pair: SwapPair, keep_slots: int,
                     checkpoint: Callable[[str], None] | None = None
-                    ) -> tuple[dict[str, LatentMemoryInput], dict[str, Any]]:
-    """Donor pre-RoPE K/V for both worlds at identical positions picked by joint (A+B) V-norm salience.
+                    ) -> tuple[dict[str, dict[str, LatentMemoryInput]], dict[str, Any]]:
+    """Donor pre-RoPE K/V of both worlds under every NATIVE_SELECTIONS mode, from ONE capture per world.
 
-    One batch_size=1 trunk pass per world; the pinned positions are symmetric in A and B by construction.
-    Position telemetry is bulk-copied once (no per-token GPU-CPU syncs).
+    independent: each world's top-`keep_slots` positions by its OWN mean V-norm salience (_select_world_positions),
+                 so world A's selection never depends on world B's activations (the promotion arm).
+    fixed:       content-blind evenly spaced positions, identical in A and B (the fixed-position control).
+    joint_ab:    identical positions by joint (A+B) V-norm salience: a symmetric diagnostic that sees both
+                 counterfactual worlds, which an independently maintained snapshot cannot, so it never promotes.
+    One batch_size=1 trunk pass per world; position telemetry is bulk-copied once (no per-token GPU-CPU syncs).
+    Returns ({selection: {world: memory}}, info) with info["selections"][selection]["positions"][world].
     """
     dev = next(reader.base_model.parameters()).device
     ids = {w: _ids(encode, pair.world_text(w), dev) for w in ("A", "B")}
@@ -586,21 +621,31 @@ def native_memories(reader: GatedLatentReader, encode: Callable[[str], list[int]
     T = ids["A"].shape[1]
     if T > keep_slots:
         sal = torch.stack([v.float().norm(dim=-1).mean(1)[0] for w in ("A", "B") for _k, v in full[w].values()])
-        pinned = torch.sort(torch.topk(sal.mean(0), keep_slots).indices).values
+        joint = torch.sort(torch.topk(sal.mean(0), keep_slots).indices).values.cpu()
+        indep = {w: _select_world_positions(full[w], T, keep_slots, sink_tokens=0) for w in ("A", "B")}
+        fixed = torch.linspace(0, T - 1, keep_slots).round().long()  # step >= 1: strictly increasing, unique
     else:
-        pinned = torch.arange(T, device=dev)
-    diff = (ids["A"][0] != ids["B"][0]).nonzero().squeeze(1)
-    mems = {w: LatentMemoryInput(native_kv={l: (k[:, :, pinned].contiguous(), v[:, :, pinned].contiguous())
-                                            for l, (k, v) in full[w].items()}) for w in ("A", "B")}
-    return mems, {"positions": pinned.tolist(), "diff_positions": diff.tolist(), "n_tokens": int(T),
-                  "diff_covered": bool(torch.isin(diff, pinned).all())}
+        joint = fixed = torch.arange(T, dtype=torch.long)
+        indep = {w: joint for w in ("A", "B")}
+    picks = {"independent": indep, "fixed": {w: fixed for w in ("A", "B")}, "joint_ab": {w: joint for w in ("A", "B")}}
+    diff = (ids["A"][0] != ids["B"][0]).nonzero().squeeze(1).cpu()
+    mems: dict[str, dict[str, LatentMemoryInput]] = {}
+    info: dict[str, Any] = {"diff_positions": diff.tolist(), "n_tokens": int(T), "selections": {}}
+    for sel, pos in picks.items():
+        idx = {w: pos[w].to(dev) for w in ("A", "B")}
+        mems[sel] = {w: LatentMemoryInput(native_kv={l: (k[:, :, idx[w]].contiguous(), v[:, :, idx[w]].contiguous())
+                                                     for l, (k, v) in full[w].items()}) for w in ("A", "B")}
+        info["selections"][sel] = {"positions": {w: pos[w].tolist() for w in ("A", "B")},
+                                   "diff_covered": bool(all(torch.isin(diff, pos[w]).all() for w in ("A", "B")))}
+    return mems, info
 
 
-def rope_shifted_memories(reader: GatedLatentReader, mems: dict[str, LatentMemoryInput], info: dict[str, Any],
-                          rope_delta: int) -> dict[str, LatentMemoryInput]:
+def rope_shifted_memories(reader: GatedLatentReader, mems: dict[str, LatentMemoryInput],
+                          positions: dict[str, Sequence[int]], n_tokens: int, rope_delta: int
+                          ) -> dict[str, LatentMemoryInput]:
     """Diagnostic arm from the already-captured (K, V): RoPE-rotate K only, zero extra donor forwards."""
-    pos = torch.tensor(info["positions"], dtype=torch.long)
-    return {w: LatentMemoryInput(native_kv={l: (_rope_shift(reader, k, pos, info["n_tokens"], rope_delta), v)
+    pos = {w: torch.tensor(positions[w], dtype=torch.long) for w in mems}
+    return {w: LatentMemoryInput(native_kv={l: (_rope_shift(reader, k, pos[w], n_tokens, rope_delta), v)
                                             for l, (k, v) in m.native_kv.items()}) for w, m in mems.items()}
 
 
@@ -705,11 +750,17 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
         fit = fit_ridge_bridge(reader, encode, encode_vecs, pairs, ridge_lambda, checkpoint=rt.breathe)
         D_calib = fit.pop("D")
         out["ridge_fit"] = fit
-        mem: dict[str, dict[str, dict[str, LatentMemoryInput]]] = {"native_kv": {}, "ridge_512d": {}}
+        # native_kv (tuned, promoted, shuffled) uses independent per-world selection only; the fixed-position
+        # control and the joint A+B diagnostic reuse the same capture and the frozen native_kv scalars.
+        mem: dict[str, dict[str, dict[str, LatentMemoryInput]]] = {
+            "native_kv": {}, "native_kv_fixed": {}, "native_kv_joint_ab": {}, "ridge_512d": {}}
         out["native_positions"] = {}
         for p in pairs:
-            mem["native_kv"][p.family], out["native_positions"][p.family] = native_memories(
-                reader, encode, p, keep_slots, checkpoint=rt.checkpoint)
+            by_sel, out["native_positions"][p.family] = native_memories(reader, encode, p, keep_slots,
+                                                                        checkpoint=rt.checkpoint)
+            mem["native_kv"][p.family] = by_sel["independent"]
+            mem["native_kv_fixed"][p.family] = by_sel["fixed"]
+            mem["native_kv_joint_ab"][p.family] = by_sel["joint_ab"]
             mem["ridge_512d"][p.family] = ridge_memories(encode_vecs, p)
             rt.breathe()
         prompts = {p.family: _ids(encode, p.memory_prompt(), dev) for p in pairs}
@@ -736,6 +787,7 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
                         best = (key, {"gate": g, "null_logit": n, "calib_flips": s["flips"],
                                       "calib_margin": s["mean_margin_shift"]})
             tuned[arm] = best[1]
+        tuned["native_kv"]["selection"] = NATIVE_SELECTION_LABEL["independent"]
         out["tuned"] = tuned
 
     # Step 3: held-out evaluation with frozen scalars.
@@ -750,12 +802,19 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
         arms["memory_none"] = score_arm(d0, d0)
         for arm in ("native_kv", "ridge_512d"):
             _set_scalars(reader, tuned[arm]["gate"], tuned[arm]["null_logit"])
+            sel = {"selection": NATIVE_SELECTION_LABEL["independent"]} if arm == "native_kv" else {}
             dA, dB = deltas(mem[arm], held)
-            arms[f"{arm}_matched"] = score_arm(dA, dB)
-            arms[f"{arm}_swapped"] = {**score_arm(dB, dA), "derived_from": f"{arm}_matched"}
+            arms[f"{arm}_matched"] = {**score_arm(dA, dB), **sel}
+            arms[f"{arm}_swapped"] = {**score_arm(dB, dA), "derived_from": f"{arm}_matched", **sel}
             if shuffle:  # independent control: real forwards, each pair read with another pair's memories
                 smem = {f: mem[arm][src] for f, src in shuffle.items()}
-                arms[f"{arm}_shuffled_memory"] = {**score_arm(*deltas(smem, held)), "shuffle_map": dict(shuffle)}
+                arms[f"{arm}_shuffled_memory"] = {**score_arm(*deltas(smem, held)), "shuffle_map": dict(shuffle), **sel}
+            if arm == "native_kv":  # same frozen scalars, other selections of the same capture
+                arms["native_kv_fixed_position_control"] = {**score_arm(*deltas(mem["native_kv_fixed"], held)),
+                                                            "selection": NATIVE_SELECTION_LABEL["fixed"]}
+                arms["native_kv_joint_ab_diag"] = {**score_arm(*deltas(mem["native_kv_joint_ab"], held)),
+                                                   "selection": NATIVE_SELECTION_LABEL["joint_ab"],
+                                                   "diagnostic_only": True}
         _set_scalars(reader, tuned["ridge_512d"]["gate"], tuned["ridge_512d"]["null_logit"])
         saved = install_random_bridge(reader, D_calib)
         try:
@@ -764,11 +823,17 @@ def run_protocol(reader: GatedLatentReader, encode: Callable[[str], list[int]],
             restore_bridge(reader, saved)
         if rope_delta is not None:
             _set_scalars(reader, tuned["native_kv"]["gate"], tuned["native_kv"]["null_logit"])
-            rmem = {p.family: rope_shifted_memories(reader, mem["native_kv"][p.family],
-                                                    out["native_positions"][p.family], rope_delta) for p in held}
-            arms[f"native_kv_matched_rope{int(rope_delta)}_diag"] = score_arm(*deltas(rmem, held))
+            npos = out["native_positions"]
+            rmem = {p.family: rope_shifted_memories(reader, mem["native_kv_joint_ab"][p.family],
+                                                    npos[p.family]["selections"]["joint_ab"]["positions"],
+                                                    npos[p.family]["n_tokens"], rope_delta) for p in held}
+            arms[f"native_kv_joint_ab_rope{int(rope_delta)}_diag"] = {
+                **score_arm(*deltas(rmem, held)), "selection": NATIVE_SELECTION_LABEL["joint_ab"],
+                "diagnostic_only": True}
     out["arms"] = arms
-    out["heldout_diff_coverage"] = float(np.mean([out["native_positions"][p.family]["diff_covered"] for p in held]))
+    out["heldout_diff_coverage"] = {sel: float(np.mean([out["native_positions"][p.family]["selections"][sel]
+                                                        ["diff_covered"] for p in held]))
+                                    for sel in NATIVE_SELECTION_LABEL}
     out["verdict"] = verdict(arms, held_solved, len(held), heldout_families=[p.family for p in held])
     return out
 
