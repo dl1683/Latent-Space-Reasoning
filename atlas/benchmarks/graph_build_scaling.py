@@ -25,6 +25,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -66,7 +67,14 @@ def _file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) -> dict[str, object]:
+def _build(
+    sources: list[tuple[str, bytes]],
+    degree: int,
+    *,
+    self_test: bool,
+    dense_storage: str = "fp32",
+    profile_dense: bool = False,
+) -> dict[str, object]:
     redact_path_v3.cache_clear()
     cache_at_build_start = redact_path_v3.cache_info()
     cache_empty_at_build_start = (
@@ -82,6 +90,7 @@ def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) ->
         "dense_topk": 0.0,
         "lexical_topk": 0.0,
     }
+    dense_profile: dict[str, Any] | None = {} if profile_dense else None
     original = AtlasSnapshot._build_edges_for_units
     original_lexical_csr = AtlasSnapshot._build_lexical_csr
     original_lexical_top = AtlasSnapshot._lexical_top_csr
@@ -104,6 +113,9 @@ def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) ->
     def timed_dense_topk(*args, **kwargs):
         started = perf_counter()
         try:
+            if dense_profile is None:
+                return original_dense_topk(*args, **kwargs)
+            kwargs["_phase_stats"] = dense_profile
             return original_dense_topk(*args, **kwargs)
         finally:
             phase_seconds["dense_topk"] += perf_counter() - started
@@ -115,12 +127,21 @@ def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) ->
         with patch.object(AtlasSnapshot, "_build_lexical_csr", new=timed_lexical_csr), \
              patch.object(AtlasSnapshot, "_lexical_top_csr", new=timed_lexical_top), \
              patch.object(snapshot_module, "_topk_dot_indices", new=timed_dense_topk):
-            result = original(
-                snapshot,
-                target_uids,
-                to_base=to_base,
-                _force_lexical_csr=_force_lexical_csr,
-            )
+            if dense_profile is None:
+                result = original(
+                    snapshot,
+                    target_uids,
+                    to_base=to_base,
+                    _force_lexical_csr=_force_lexical_csr,
+                )
+            else:
+                result = original(
+                    snapshot,
+                    target_uids,
+                    to_base=to_base,
+                    _force_lexical_csr=_force_lexical_csr,
+                    _dense_phase_stats=dense_profile,
+                )
         edge_seconds.append(perf_counter() - start)
         return result
 
@@ -133,6 +154,7 @@ def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) ->
             dense_candidates=32,
             lex_candidates=32,
             enable_moments=False,
+            dense_storage=dense_storage,
             min_bytes=1,
             max_bytes=256,
             max_subspans=1,
@@ -140,8 +162,16 @@ def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) ->
         )
     wall_seconds = perf_counter() - start
 
-    nonempty_rows = sum(bool(snapshot.get_row(uid)) for uid in snapshot.active_ids)
-    row_lengths = [len(snapshot.get_row(uid)) for uid in snapshot.active_ids]
+    edge_rows_digest = hashlib.sha256()
+    row_lengths: list[int] = []
+    for uid in snapshot.active_ids:
+        row = snapshot.get_row(uid)
+        row_lengths.append(len(row))
+        edge_rows_digest.update(np.asarray([uid, len(row)], dtype="<i8").tobytes())
+        for neighbor, weight in sorted(row.items()):
+            edge_rows_digest.update(np.asarray([neighbor], dtype="<i8").tobytes())
+            edge_rows_digest.update(np.asarray([weight], dtype="<f8").tobytes())
+    nonempty_rows = sum(length > 0 for length in row_lengths)
     edge_count = sum(row_lengths)
     max_row_degree = max(row_lengths, default=0)
     if snapshot._n_active != len(sources) or snapshot._n != len(sources):
@@ -168,16 +198,76 @@ def _build(sources: list[tuple[str, bytes]], degree: int, *, self_test: bool) ->
     phase_reconciliation_error = edge_total - sum(edge_phases.values())
     if abs(phase_reconciliation_error) > 1e-6:
         raise RuntimeError("instrumented graph phases do not reconcile to edge-builder wall time")
+    dense_detail_record = None
+    if dense_profile is not None:
+        detail_keys = (
+            "query_block_access_decode_seconds",
+            "candidate_block_access_decode_seconds",
+            "dot_product_seconds",
+            "block_selection_seconds",
+            "merge_assembly_seconds",
+            "merge_selection_seconds",
+        )
+        detail_seconds = {key: float(dense_profile.get(key, 0.0)) for key in detail_keys}
+        topk_internal = sum(detail_seconds[key] for key in detail_keys[1:])
+        topk_residual = phase_seconds["dense_topk"] - topk_internal
+        if topk_residual < -1e-6:
+            raise RuntimeError("dense top-k internal phases exceed the measured function wall time")
+        dense_detail_record = {
+            "enabled": True,
+            "timing_scope": {
+                "candidate_block_access_decode_seconds": (
+                    "wall time for Z[c0:c1]; bounded FP32 view/slice access, or INT8 row decoding on access"
+                ),
+                "query_block_access_decode_seconds": (
+                    "wall time for Zf[chunk]; FP32 advanced-index copy or INT8 query-row decoding"
+                ),
+                "dot_product_seconds": "wall time for Q @ z_block.T, not measured DRAM traffic",
+                "selection_seconds": (
+                    "wall time for exact argpartition, cutoff detection, optional tie instrumentation, and tie-row ordering"
+                ),
+                "cutoff_tie_lexsort_seconds": "nested time spent in full-row lexsort for cutoff-tied rows",
+            },
+            "phase_seconds": {
+                **{key: round(value, 9) for key, value in detail_seconds.items()},
+                "dense_topk_unclassified_and_instrumentation_seconds": round(max(0.0, topk_residual), 9),
+                "dense_topk_outer_wall_seconds": round(phase_seconds["dense_topk"], 9),
+            },
+            "selector_stats": {
+                key: value
+                for key, value in dense_profile.items()
+                if key.endswith("selector_calls")
+                or key.endswith("selector_rows")
+                or key.endswith("cutoff_tied_rows")
+                or key.endswith("cutoff_tie_size_histogram")
+                or key.endswith("cutoff_tie_extra_entries")
+            },
+            "selection_subphase_seconds": {
+                "tie_stats_instrumentation_seconds": round(
+                    float(dense_profile.get("tie_stats_instrumentation_seconds", 0.0)), 9
+                ),
+                "cutoff_tie_lexsort_seconds": round(
+                    float(dense_profile.get("cutoff_tie_lexsort_seconds", 0.0)), 9
+                ),
+            },
+            "dot_blocks": int(dense_profile.get("dot_blocks", 0)),
+            "dense_topk_phase_reconciliation_error_seconds": round(
+                phase_seconds["dense_topk"] - (topk_internal + max(0.0, topk_residual)), 9
+            ),
+        }
     return {
         "max_degree": degree,
+        "dense_storage": dense_storage,
         "wall_seconds": wall_seconds,
         "edge_builder_calls": edge_calls,
         "edge_builder_seconds": edge_total,
         "edge_phase_seconds": edge_phases,
         "edge_phase_reconciliation_error_seconds": phase_reconciliation_error,
+        "dense_topk_detail": dense_detail_record,
         "active_units": snapshot._n_active,
         "nonempty_rows": nonempty_rows,
         "edge_count": edge_count,
+        "edge_rows_sha256": edge_rows_digest.hexdigest(),
         "max_row_degree": max_row_degree,
         "graph_array_bytes": int(snapshot._adj_dst.nbytes + snapshot._adj_w.nbytes + snapshot._adj_len.nbytes),
         "delta_row_count": len(snapshot._delta_adj),
@@ -200,7 +290,14 @@ def _legacy_zero_builder_seconds(snapshot: AtlasSnapshot) -> float:
     return perf_counter() - started
 
 
-def run(sizes: list[int], repeats: int, *, self_test: bool) -> dict[str, object]:
+def run(
+    sizes: list[int],
+    repeats: int,
+    *,
+    self_test: bool,
+    dense_storage: str = "fp32",
+    profile_dense: bool = False,
+) -> dict[str, object]:
     if repeats < 1:
         raise ValueError("repeats must be at least one")
     import scipy
@@ -213,7 +310,13 @@ def run(sizes: list[int], repeats: int, *, self_test: bool) -> dict[str, object]
         for repetition in range(repeats):
             order = (0, 16) if repetition % 2 == 0 else (16, 0)
             for degree in order:
-                result = _build(sources, degree, self_test=self_test)
+                result = _build(
+                    sources,
+                    degree,
+                    self_test=self_test,
+                    dense_storage=dense_storage,
+                    profile_dense=profile_dense,
+                )
                 by_degree[str(degree)].append(result)
         cases.append({
             "units": n,
@@ -248,6 +351,8 @@ def run(sizes: list[int], repeats: int, *, self_test: bool) -> dict[str, object]
         "path_cache_cleared_before_every_build": cache_clear_verified,
         "preloaded_scipy_sparse_before_timings": True,
         "repeats": repeats,
+        "dense_storage": dense_storage,
+        "dense_detail_enabled": profile_dense,
         "sizes": sizes,
         "cases": cases,
     }
@@ -257,6 +362,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sizes", nargs="+", type=int, default=[25_000, 50_000, 100_000])
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--dense-storage", choices=("fp32", "int8"), default="fp32")
+    parser.add_argument("--dense-detail", action="store_true")
     parser.add_argument("--self-test-only", action="store_true")
     parser.add_argument("--output", type=Path, help="write the compact JSON receipt to this path")
     args = parser.parse_args()
@@ -265,7 +372,13 @@ def main() -> int:
     sizes = [64] if args.self_test_only else args.sizes
     started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
     started = perf_counter()
-    result = run(sizes, 1 if args.self_test_only else args.repeats, self_test=args.self_test_only)
+    result = run(
+        sizes,
+        1 if args.self_test_only else args.repeats,
+        self_test=args.self_test_only,
+        dense_storage=args.dense_storage,
+        profile_dense=args.dense_detail or args.self_test_only,
+    )
     result["run_capture"] = {
         "started_utc": started_utc,
         "completed_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -276,6 +389,15 @@ def main() -> int:
         arms = result["cases"][0]["by_degree"]
         zero = arms["0"][0]
         full = arms["16"][0]
+        unprofiled_full = _build(
+            _sources(sizes[0]),
+            16,
+            self_test=True,
+            dense_storage=args.dense_storage,
+            profile_dense=False,
+        )
+        if full["edge_rows_sha256"] != unprofiled_full["edge_rows_sha256"]:
+            raise SystemExit("dense profiling changed the final graph edge rows")
         if not result["path_cache_cleared_before_every_build"] or not result["preloaded_scipy_sparse_before_timings"]:
             raise SystemExit("timing-control metadata failed")
         if not zero["path_cache"]["empty_at_build_start"] or not full["path_cache"]["empty_at_build_start"]:
@@ -299,6 +421,15 @@ def main() -> int:
             raise SystemExit("positive-degree phase instrumentation returned a negative duration")
         if abs(full["edge_phase_reconciliation_error_seconds"]) > 1e-6:
             raise SystemExit("positive-degree phase instrumentation did not reconcile")
+        dense_detail = full["dense_topk_detail"]
+        if dense_detail is None or not dense_detail["enabled"]:
+            raise SystemExit("detailed dense-top-k instrumentation did not run")
+        if dense_detail["phase_seconds"]["dot_product_seconds"] <= 0:
+            raise SystemExit("dense-top-k dot-product phase was not measured")
+        if dense_detail["phase_seconds"]["candidate_block_access_decode_seconds"] < 0:
+            raise SystemExit("dense-top-k candidate access/decode time was negative")
+        if abs(dense_detail["dense_topk_phase_reconciliation_error_seconds"]) > 1e-6:
+            raise SystemExit("detailed dense-top-k phases did not reconcile")
         print("graph-build-scaling self-test: PASS")
         return 0
     output = json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n"

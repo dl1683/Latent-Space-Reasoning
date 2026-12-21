@@ -195,6 +195,31 @@ class CustodyTests(unittest.TestCase):
                     actual_scores, np.take_along_axis(scores, actual_idx, axis=1)
                 )
 
+    def test_topk_detail_profile_counts_cutoff_ties_without_changing_fp32_or_int8(self):
+        from atlas.quant import Int8UnitRows, quantize_unit_int8
+
+        Q = np.ones((2, 1), dtype=np.float32)
+        fp32 = np.ones((11, 1), dtype=np.float32)
+        codes, inv = quantize_unit_int8(fp32)
+        cases = (("fp32", fp32), ("int8", Int8UnitRows(codes, inv)))
+        expected = np.broadcast_to(np.arange(5, dtype=np.int64), (Q.shape[0], 5))
+
+        for name, rows in cases:
+            with self.subTest(storage=name):
+                plain_idx, plain_scores = _topk_dot_indices(Q, rows, 5, col_block=6)
+                stats = {}
+                profiled_idx, profiled_scores = _topk_dot_indices(
+                    Q, rows, 5, col_block=6, _phase_stats=stats
+                )
+                np.testing.assert_array_equal(profiled_idx, plain_idx)
+                np.testing.assert_array_equal(profiled_scores, plain_scores)
+                np.testing.assert_array_equal(profiled_idx, expected)
+                self.assertEqual(stats["block_cutoff_tied_rows"], 2)
+                self.assertEqual(stats["merge_cutoff_tied_rows"], 2)
+                self.assertEqual(stats["final_output_cutoff_tied_rows"], 2)
+                self.assertEqual(stats["final_output_cutoff_tie_size_histogram"], {10: 2})
+                self.assertEqual(stats["dot_blocks"], 2)
+
     def test_two_writers(self):
         old = Pin(0, 0, ())
         p = Publication(old)

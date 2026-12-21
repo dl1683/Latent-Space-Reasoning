@@ -728,7 +728,13 @@ def _array_sha256(array: np.ndarray) -> str:
 
 
 def _select_topk_row_tiebreak(
-    scores: np.ndarray, col_ids: np.ndarray, k: int
+    scores: np.ndarray,
+    col_ids: np.ndarray,
+    k: int,
+    *,
+    _phase_stats: dict[str, Any] | None = None,
+    _phase_name: str = "selection",
+    _final_output: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return top-k columns, resolving cutoff ties by ascending column index."""
     local_idx = np.argpartition(-scores, k - 1, axis=1)[:, :k].copy()
@@ -738,17 +744,117 @@ def _select_topk_row_tiebreak(
     tie_rows = np.flatnonzero(
         np.sum(scores >= kth_values[:, None], axis=1) > k
     )
-    for row in tie_rows:
-        order = np.lexsort((col_ids[row], -scores[row]))[:k]
-        selected_cols[row] = col_ids[row, order]
-        selected_scores[row] = scores[row, order]
+    if _phase_stats is not None:
+        prefix = f"{_phase_name}_"
+        _phase_stats[prefix + "selector_calls"] = int(
+            _phase_stats.get(prefix + "selector_calls", 0)
+        ) + 1
+        _phase_stats[prefix + "selector_rows"] = int(
+            _phase_stats.get(prefix + "selector_rows", 0)
+        ) + int(scores.shape[0])
+        _phase_stats[prefix + "cutoff_tied_rows"] = int(
+            _phase_stats.get(prefix + "cutoff_tied_rows", 0)
+        ) + int(tie_rows.size)
+        histogram = _phase_stats.setdefault(prefix + "cutoff_tie_size_histogram", {})
+        if not isinstance(histogram, dict):  # defensive for profiler callers
+            raise TypeError("top-k cutoff tie histogram must be a dict")
+        if _final_output:
+            _phase_stats["final_output_selector_calls"] = int(
+                _phase_stats.get("final_output_selector_calls", 0)
+            ) + 1
+            _phase_stats["final_output_selector_rows"] = int(
+                _phase_stats.get("final_output_selector_rows", 0)
+            ) + int(scores.shape[0])
+            _phase_stats["final_output_cutoff_tied_rows"] = int(
+                _phase_stats.get("final_output_cutoff_tied_rows", 0)
+            ) + int(tie_rows.size)
+            final_histogram = _phase_stats.setdefault(
+                "final_output_cutoff_tie_size_histogram", {}
+            )
+            if not isinstance(final_histogram, dict):
+                raise TypeError("final top-k cutoff tie histogram must be a dict")
+        tie_profile_started = time.perf_counter()
+        tie_sizes: list[tuple[int, int]] = []
+        for row in tie_rows:
+            tied = int(np.count_nonzero(scores[row] == kth_values[row]))
+            selected_tied = int(np.count_nonzero(selected_scores[row] == kth_values[row]))
+            tie_sizes.append((tied, max(0, tied - selected_tied)))
+        for tied, _extra in tie_sizes:
+            histogram[tied] = int(histogram.get(tied, 0)) + 1
+        _phase_stats[prefix + "cutoff_tie_extra_entries"] = int(
+            _phase_stats.get(prefix + "cutoff_tie_extra_entries", 0)
+        ) + sum(extra for _tied, extra in tie_sizes)
+        if _final_output:
+            for tied, _extra in tie_sizes:
+                final_histogram[tied] = int(final_histogram.get(tied, 0)) + 1
+        _phase_stats["tie_stats_instrumentation_seconds"] = float(
+            _phase_stats.get("tie_stats_instrumentation_seconds", 0.0)
+        ) + time.perf_counter() - tie_profile_started
+        sort_started = time.perf_counter()
+        for row in tie_rows:
+            order = np.lexsort((col_ids[row], -scores[row]))[:k]
+            selected_cols[row] = col_ids[row, order]
+            selected_scores[row] = scores[row, order]
+        _phase_stats["cutoff_tie_lexsort_seconds"] = float(
+            _phase_stats.get("cutoff_tie_lexsort_seconds", 0.0)
+        ) + time.perf_counter() - sort_started
+    else:
+        for row in tie_rows:
+            order = np.lexsort((col_ids[row], -scores[row]))[:k]
+            selected_cols[row] = col_ids[row, order]
+            selected_scores[row] = scores[row, order]
     return selected_cols, selected_scores
 
 
 def _topk_dot_indices(
-    Q: np.ndarray, Z: np.ndarray, k_d: int, col_block: int = 65536
+    Q: np.ndarray,
+    Z: np.ndarray,
+    k_d: int,
+    col_block: int = 65536,
+    *,
+    _phase_stats: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return top-k dot-product columns and scores with bounded temporary storage."""
+
+    def add_phase_time(name: str, started: float) -> None:
+        if _phase_stats is not None:
+            key = name + "_seconds"
+            _phase_stats[key] = float(_phase_stats.get(key, 0.0)) + time.perf_counter() - started
+
+    def get_score_block(c0: int, c1: int) -> np.ndarray:
+        if _phase_stats is None:
+            return Q @ Z[c0:c1].T
+        started = time.perf_counter()
+        z_block = Z[c0:c1]
+        add_phase_time("candidate_block_access_decode", started)
+        started = time.perf_counter()
+        scores = Q @ z_block.T
+        add_phase_time("dot_product", started)
+        _phase_stats["dot_blocks"] = int(_phase_stats.get("dot_blocks", 0)) + 1
+        return scores
+
+    def select_block(
+        scores: np.ndarray,
+        col_ids: np.ndarray,
+        k: int,
+        *,
+        phase_name: str,
+        final_output: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if _phase_stats is None:
+            return _select_topk_row_tiebreak(scores, col_ids, k)
+        started = time.perf_counter()
+        result = _select_topk_row_tiebreak(
+            scores,
+            col_ids,
+            k,
+            _phase_stats=_phase_stats,
+            _phase_name=phase_name,
+            _final_output=final_output,
+        )
+        add_phase_time(phase_name + "_selection", started)
+        return result
+
     n_cols = Z.shape[0]
     if k_d <= 0:
         return (
@@ -760,13 +866,13 @@ def _topk_dot_indices(
         indices = np.broadcast_to(
             np.arange(n_cols, dtype=np.int64)[None, :], (Q.shape[0], n_cols)
         )
-        return indices, Q @ Z[0:n_cols].T
+        return indices, get_score_block(0, n_cols)
     if n_cols <= col_block:
-        scores = Q @ Z[0:n_cols].T
+        scores = get_score_block(0, n_cols)
         col_ids = np.broadcast_to(
             np.arange(n_cols, dtype=np.int64)[None, :], scores.shape
         )
-        return _select_topk_row_tiebreak(scores, col_ids, k_d)
+        return select_block(scores, col_ids, k_d, phase_name="block", final_output=True)
 
     best_scores = np.empty(
         (Q.shape[0], 0), dtype=np.result_type(Q.dtype, Z.dtype)
@@ -774,14 +880,17 @@ def _topk_dot_indices(
     best_idx = np.empty((Q.shape[0], 0), dtype=np.int64)
     for c0 in range(0, n_cols, col_block):
         c1 = min(c0 + col_block, n_cols)
-        block_scores = Q @ Z[c0:c1].T
+        block_scores = get_score_block(c0, c1)
         k_blk = min(k_d, c1 - c0)
         if k_blk < c1 - c0:
             col_ids = np.broadcast_to(
                 np.arange(c0, c1, dtype=np.int64)[None, :], block_scores.shape
             )
-            block_idx, local_scores = _select_topk_row_tiebreak(
-                block_scores, col_ids, k_blk
+            block_idx, local_scores = select_block(
+                block_scores,
+                col_ids,
+                k_blk,
+                phase_name="block",
             )
         else:
             local_idx = np.broadcast_to(
@@ -790,11 +899,21 @@ def _topk_dot_indices(
             )
             block_idx = local_idx + c0
             local_scores = block_scores
-        merged_idx = np.concatenate((best_idx, block_idx), axis=1)
-        merged_scores = np.concatenate((best_scores, local_scores), axis=1)
+        if _phase_stats is None:
+            merged_idx = np.concatenate((best_idx, block_idx), axis=1)
+            merged_scores = np.concatenate((best_scores, local_scores), axis=1)
+        else:
+            merge_started = time.perf_counter()
+            merged_idx = np.concatenate((best_idx, block_idx), axis=1)
+            merged_scores = np.concatenate((best_scores, local_scores), axis=1)
+            add_phase_time("merge_assembly", merge_started)
         if merged_scores.shape[1] > k_d:
-            best_idx, best_scores = _select_topk_row_tiebreak(
-                merged_scores, merged_idx, k_d
+            best_idx, best_scores = select_block(
+                merged_scores,
+                merged_idx,
+                k_d,
+                phase_name="merge",
+                final_output=(c1 == n_cols),
             )
         else:
             best_idx, best_scores = merged_idx, merged_scores
@@ -2956,6 +3075,7 @@ class AtlasSnapshot:
         *,
         to_base: bool = False,
         _force_lexical_csr: bool | None = None,
+        _dense_phase_stats: dict[str, Any] | None = None,
     ) -> None:
         """Build bounded-degree co-inspection rows for selected target units.
 
@@ -3003,9 +3123,21 @@ class AtlasSnapshot:
             M_post, row_nonempty = self._build_lexical_csr(active_ids_arr, id_to_pos, df_cap)
         for b0 in range(0, len(valid_targets), batch):
             chunk = valid_targets[b0 : b0 + batch]
-            Q = Zf[chunk]  # [B, d]
+            if _dense_phase_stats is None:
+                Q = Zf[chunk]  # [B, d]
+            else:
+                query_decode_started = time.perf_counter()
+                Q = Zf[chunk]  # [B, d]; INT8 storage decodes these query rows here.
+                _dense_phase_stats["query_block_access_decode_seconds"] = float(
+                    _dense_phase_stats.get("query_block_access_decode_seconds", 0.0)
+                ) + time.perf_counter() - query_decode_started
             k_d = min(self.dense_candidates + 1, n_act)
-            top_idx, top_scores = _topk_dot_indices(Q, Z, k_d, col_block=col_block)
+            if _dense_phase_stats is None:
+                top_idx, top_scores = _topk_dot_indices(Q, Z, k_d, col_block=col_block)
+            else:
+                top_idx, top_scores = _topk_dot_indices(
+                    Q, Z, k_d, col_block=col_block, _phase_stats=_dense_phase_stats
+                )
 
             lex_top: list[tuple[np.ndarray, np.ndarray]] = []
             if use_csr:
