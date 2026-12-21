@@ -316,9 +316,9 @@ def run(
             order = (0, 16) if repetition % 2 == 0 else (16, 0)
             for degree in order:
                 if degree == 16 and profile_dense:
-                    # The detail hook adds tie histograms and timing calls only to the
-                    # positive-degree build. Pair it against an unprofiled build of the
-                    # same source list, alternating order to reduce cache/order bias.
+                    # The detail hook adds tie histograms and fine-grained phase timers
+                    # only to the positive-degree build. Pair it against a detail-disabled
+                    # build of the same source list, alternating order to reduce cache/order bias.
                     profiled_first = repetition % 2 == 1
                     build_modes = (True, False) if profiled_first else (False, True)
                     pair: dict[bool, dict[str, object]] = {}
@@ -413,9 +413,10 @@ def run(
         "dense_storage": dense_storage,
         "dense_detail_enabled": profile_dense,
         "profile_overhead_control_scope": (
-            "When dense detail is enabled, every positive-degree profiled build is paired with an unprofiled build "
+            "When dense detail is enabled, every positive-degree detail-enabled build is paired with a detail-disabled build "
             "on the same source list; pair order alternates across repetitions and exact edge-row parity is required. "
-            "Use unprofiled wall times for build comparisons and profiled times for phase attribution."
+            "Both paths retain outer benchmark timing wrappers, so deltas estimate only incremental dense-detail-hook cost. "
+            "Use detail-disabled wall times for build comparisons and detail-enabled times for phase attribution."
         ) if profile_dense else None,
         "sizes": sizes,
         "cases": cases,
