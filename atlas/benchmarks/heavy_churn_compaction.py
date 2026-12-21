@@ -269,6 +269,26 @@ def _dense_payload_bytes(index: Path, names: tuple[str, ...]) -> int:
     return sum((index / current / f"{name}.npy").stat().st_size for name in names)
 
 
+def _maintenance_compaction_totals(
+    *,
+    maintain_s: float,
+    packed_save_s: float,
+    immediate_collection_s: float,
+    grace_collection_s: float,
+    fresh_build_s: float,
+    fresh_save_s: float,
+) -> tuple[float, float]:
+    """Return measured maintain+pack+primary-collection work, excluding waits/reload/repeat."""
+    elapsed = maintain_s + packed_save_s + immediate_collection_s + grace_collection_s
+    fresh = fresh_build_s + fresh_save_s
+    return elapsed, elapsed / max(fresh, 1e-12)
+
+
+def _record_post_save_peak(peak_bytes: int, inventory: dict[str, int]) -> int:
+    """Include a stable post-save inventory in the persistent index byte maximum."""
+    return max(peak_bytes, inventory["total_bytes"])
+
+
 def _build(sources: dict[str, bytes], index: Path, encoder: HashingEncoder) -> tuple[Atlas, float, float]:
     redact_path_v3.cache_clear()
     started = perf_counter()
@@ -286,6 +306,19 @@ def _build(sources: dict[str, bytes], index: Path, encoder: HashingEncoder) -> t
 
 
 def _self_test() -> dict[str, object]:
+    lifecycle_s, lifecycle_ratio = _maintenance_compaction_totals(
+        maintain_s=10.0,
+        packed_save_s=2.0,
+        immediate_collection_s=0.5,
+        grace_collection_s=1.5,
+        fresh_build_s=4.0,
+        fresh_save_s=1.0,
+    )
+    if lifecycle_s != 14.0 or lifecycle_ratio != 2.8:
+        raise AssertionError("maintain+pack+primary-collection subtotal is incorrect")
+    post_save_peak = _record_post_save_peak(500_921_895, {"total_bytes": 515_694_870})
+    if post_save_peak != 515_694_870:
+        raise AssertionError("active-dense packing save was omitted from the persistent byte peak")
     plan = _mutation_plan()
     replacements = sum(len(batch["replacement_ids"]) for batch in plan)
     edits = len({str(batch["edit_id"]) for batch in plan})
@@ -381,7 +414,7 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
             elapsed = perf_counter() - started
             cumulative_maintain_s += elapsed
             inventory = _inventory(maintained_dir)
-            peak_bytes = max(peak_bytes, inventory["total_bytes"])
+            peak_bytes = _record_post_save_peak(peak_bytes, inventory)
             batch_rows.append({
                 "batch": b,
                 "replacement_withdrawals": len(batch["replacement_ids"]),
@@ -443,6 +476,10 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
                     or full_result.pointer_scores != packed_result.pointer_scores):
                 raise AssertionError("active-only dense roundtrip changed retrieval output")
         packed_inventory = _inventory(maintained_dir)
+        # Dense packing is itself a publication save and retains the previous immutable
+        # generation until reader-grace collection. Include that stable post-save inventory
+        # in the maximum instead of reporting only the preceding maintenance saves.
+        peak_bytes = _record_post_save_peak(peak_bytes, packed_inventory)
         packed_dense_bytes = _dense_payload_bytes(maintained_dir, ("raw_x", "z_epoch", "dense_uid"))
         if packed_dense_bytes >= full_dense_bytes:
             raise AssertionError("active-only dense layout did not reduce dense payload bytes")
@@ -580,6 +617,16 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
         primary_maintenance_plus_collection_s = (
             cumulative_maintain_s + immediate_collection_s + grace_collection_s
         )
+        maintenance_pack_primary_s, maintenance_pack_primary_ratio = (
+            _maintenance_compaction_totals(
+                maintain_s=cumulative_maintain_s,
+                packed_save_s=packed_save_s,
+                immediate_collection_s=immediate_collection_s,
+                grace_collection_s=grace_collection_s,
+                fresh_build_s=fresh_build_s,
+                fresh_save_s=fresh_save_s,
+            )
+        )
         receipt: dict[str, object] = {
             "schema": "atlas_heavy_churn_generation_compaction.v1",
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -638,6 +685,12 @@ def run_benchmark(output_json: Path) -> dict[str, object]:
                 "maintain_plus_primary_collection_over_one_fresh_build_and_save": round(
                     primary_maintenance_plus_collection_s
                     / max(fresh_build_s + fresh_save_s, 1e-12), 6
+                ),
+                "maintain_plus_pack_plus_primary_collection": round(
+                    maintenance_pack_primary_s, 6
+                ),
+                "maintain_plus_pack_plus_primary_collection_over_one_fresh_build_and_save": round(
+                    maintenance_pack_primary_ratio, 6
                 ),
                 "real_reader_grace_wait_seconds": round(actual_wait_seconds, 6),
             },
