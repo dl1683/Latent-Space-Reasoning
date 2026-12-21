@@ -353,25 +353,41 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
                 "reason": f"oracle_two_choice_solvability {oracle_solved_heldout}/{n_heldout} held-out "
                           f"< {ORACLE_MIN_HELDOUT}/{ORACLE_N_HELDOUT}"}
     none, rnd = arms["memory_none"], arms["random_bridge_control"]
+    def score_ok(score: Any) -> bool:
+        """Validate externally supplied score summaries before they influence a directional/promotion gate."""
+        if not isinstance(score, dict):
+            return False
+        n, flips = score.get("n"), score.get("flips")
+        acc, shift = score.get("paired_acc"), score.get("mean_margin_shift")
+        return (isinstance(n, (int, np.integer)) and not isinstance(n, bool) and n > 0
+                and isinstance(flips, (int, np.integer)) and not isinstance(flips, bool) and 0 <= flips <= n
+                and isinstance(acc, (int, float, np.number)) and not isinstance(acc, bool)
+                and math.isfinite(acc) and 0.0 <= acc <= 1.0
+                and isinstance(shift, (int, float, np.number)) and not isinstance(shift, bool)
+                and math.isfinite(shift))
+
     per: dict[str, str] = {}
     directional: dict[str, bool] = {}
     qualified: dict[str, bool] = {}
     detail: dict[str, dict[str, Any]] = {}
     for name in ("native_kv_matched", "ridge_512d_matched"):
         s = arms[name]
-        ok = (s["flips"] >= min_significant_flips(s["n"]) and s["mean_margin_shift"] > 0
+        s_ok, none_ok = score_ok(s), score_ok(none)
+        rnd_score_ok = score_ok(rnd)
+        ok = (s_ok and none_ok and s["flips"] >= min_significant_flips(s["n"]) and s["mean_margin_shift"] > 0
               and s["paired_acc"] > none["paired_acc"])
         if name.startswith("ridge"):
-            ok = ok and s["flips"] > rnd["flips"] and s["mean_margin_shift"] > rnd["mean_margin_shift"]
+            ok = (ok and rnd_score_ok and s["flips"] > rnd["flips"]
+                  and s["mean_margin_shift"] > rnd["mean_margin_shift"])
         per[name] = "ADVANCE" if ok else "KILL"
         ctrl = arms.get(name.replace("_matched", "_shuffled_memory"))
         floor_ok = bool(s["paired_acc"] >= floor)
-        prov_ok = bool(ctrl is not None and s["n"] == n_heldout
+        prov_ok = bool(ctrl is not None and s_ok and score_ok(ctrl) and s["n"] == n_heldout
                        and derangement_ok(ctrl.get("shuffle_map"), int(n_heldout), heldout_families))
         ctrl_ok = bool(prov_ok and ctrl.get("n") == s["n"] and s["paired_acc"] > ctrl["paired_acc"])
         # A learned bridge must also beat the random bridge on paired accuracy: flips + margin alone let a
         # 9/18 ridge qualify over a 17/18 random control.
-        rnd_ok = bool(not name.startswith("ridge") or s["paired_acc"] > rnd["paired_acc"])
+        rnd_ok = bool(not name.startswith("ridge") or (rnd_score_ok and s["paired_acc"] > rnd["paired_acc"]))
         # Native memory promotes only from independent per-world selection (never from positions chosen with the
         # counterfactual world's activations), its shuffled control must share that provenance, and a matched-n
         # fixed-position control with a finite paired_acc in [0, 1] must be present. Missing or other provenance
