@@ -228,6 +228,10 @@ def _build(
                 ),
                 "cutoff_tie_lexsort_seconds": "nested time spent in full-row lexsort for cutoff-tied rows",
             },
+            "query_block_decode_is_in_edge_level_residual": True,
+            "selector_stat_semantics": (
+                "block/merge counters count selector events, so a query can recur; final_output counters count only the final selector"
+            ),
             "phase_seconds": {
                 **{key: round(value, 9) for key, value in detail_seconds.items()},
                 "dense_topk_unclassified_and_instrumentation_seconds": round(max(0.0, topk_residual), 9),
