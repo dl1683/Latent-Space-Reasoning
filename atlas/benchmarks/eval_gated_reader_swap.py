@@ -314,6 +314,7 @@ def oracle_gate_ok(solved_heldout: int, n_heldout: int) -> bool:
             or not isinstance(n_heldout, (int, np.integer)) or isinstance(n_heldout, bool)
             or n_heldout <= 0 or solved_heldout < 0 or solved_heldout > n_heldout):
         return False
+    solved_heldout, n_heldout = int(solved_heldout), int(n_heldout)
     return solved_heldout * ORACLE_N_HELDOUT >= ORACLE_MIN_HELDOUT * n_heldout
 
 
@@ -409,7 +410,7 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         ctrl = arms.get(name.replace("_matched", "_shuffled_memory"))
         cs = None if ctrl is None else score_stats(ctrl, n_heldout)
         floor_ok = bool(s_ok and ss["paired_acc"] >= floor)
-        prov_ok = bool(ctrl is not None and s_ok and cs is not None and s["n"] == n_heldout
+        prov_ok = bool(ctrl is not None and s_ok and cs is not None and ss["n"] == n_heldout
                        and derangement_ok(ctrl.get("shuffle_map"), int(n_heldout), heldout_families))
         ctrl_ok = bool(prov_ok and cs["n"] == ss["n"] and ss["hits"] > cs["hits"])
         # A learned bridge must also beat the random bridge on paired accuracy: flips + margin alone let a
@@ -425,8 +426,9 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
             indep = NATIVE_SELECTION_LABEL["independent"]
             sel_ok = bool(s.get("selection") == indep and ctrl is not None and ctrl.get("selection") == indep)
             fixed_acc = None if fixed is None else fixed.get("paired_acc")
-            fixed_ok = bool(fixed is not None and fixed.get("selection") == NATIVE_SELECTION_LABEL["fixed"]
-                            and fixed.get("n") == s["n"] and isinstance(fixed_acc, (int, float, np.number))
+            fixed_ok = bool(s_ok and fixed is not None
+                            and fixed.get("selection") == NATIVE_SELECTION_LABEL["fixed"]
+                            and fixed.get("n") == ss["n"] and isinstance(fixed_acc, (int, float, np.number))
                             and not isinstance(fixed_acc, bool) and math.isfinite(fixed_acc)
                             and 0.0 <= fixed_acc <= 1.0)
         directional[name] = bool(ok)

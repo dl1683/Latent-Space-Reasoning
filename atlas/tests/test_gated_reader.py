@@ -2424,6 +2424,7 @@ class GatedReaderTest(unittest.TestCase):
         self.assertFalse(S.oracle_gate_ok(0, 0))
         for bad_solved, bad_n in ((19, 18), (-1, 18), (True, 18), (16.5, 18), (16, True), (16, 0)):
             self.assertFalse(S.oracle_gate_ok(bad_solved, bad_n), (bad_solved, bad_n))
+        self.assertFalse(S.oracle_gate_ok(np.int8(2), np.int8(18)))  # Python widening avoids NumPy integer overflow
         arms = {"memory_none": none, "random_bridge_control": S.score_arm([1.0] * 9 + [-1.0] * 9, [-1.0] * 18),
                 "native_kv_matched": s14, "ridge_512d_matched": s14}
         self.assertEqual(S.verdict(arms, 15, 18)["overall"], "INVALID_PAIRS")
@@ -2632,6 +2633,11 @@ class GatedReaderTest(unittest.TestCase):
         v = S.verdict(bad_ridge, 18, 18, heldout_families=fams)
         self.assertEqual((v["directional_pass"]["ridge_512d_matched"],
                           v["qualification_pass"]["ridge_512d_matched"]), (False, False))
+        malformed_native = {**arms, "native_kv_matched": {k: v for k, v in arms["native_kv_matched"].items()
+                                                           if k != "n"}}
+        v = S.verdict(malformed_native, 18, 18, heldout_families=fams)
+        self.assertEqual((v["directional_pass"]["native_kv_matched"],
+                          v["qualification_pass"]["native_kv_matched"]), (False, False))
         near_tie = {**arms, "native_kv_shuffled_memory":
                     {**S.score_arm([1.0] * 18, [-1.0] * 18), "shuffle_map": dict(smap),
                      "selection": lab["independent"], "paired_acc": 1.0 - 5e-13}}
