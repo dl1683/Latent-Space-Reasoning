@@ -4439,6 +4439,9 @@ class AtlasSnapshot:
         if not self.dense_loaded:
             raise ValueError("save: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         out = Path(directory)
+        # Keep the serving binding on the destination identity already pinned by the caller. Re-resolving
+        # `out` after the manifest swap could bind a newly retargeted junction to the just-committed digest.
+        pinned_serving_dir = str(out.resolve())
 
         def check_pinned_key(stage: str) -> None:
             if expected_disk_key is not None and _disk_key(out) != expected_disk_key:
@@ -4895,7 +4898,7 @@ class AtlasSnapshot:
                 # the serving directory (a maintain(persist_dir=B) candidate about to go live).
                 if rebind_serving_dir:
                     self._loaded_manifest_sha256 = hashlib.sha256(raw_meta).hexdigest()
-                    self._serving_digest_dir = str(out.resolve())
+                    self._serving_digest_dir = pinned_serving_dir
                     if getattr(self, "_loaded_dir", None) is not None:  # a never-loaded atlas stays in-memory
                         self._loaded_dir = self._serving_digest_dir
                 elif _owns_serving_digest(self, out):

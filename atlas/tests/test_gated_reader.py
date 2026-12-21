@@ -2517,6 +2517,7 @@ class GatedReaderTest(unittest.TestCase):
         """Both donor loads go through load_donor_with_headroom: at 49 GB used + an 8.5 GB BF16 donor estimate the
         loader is never called; a post-load reading over the ceiling drops the donor and fails closed."""
         from atlas.benchmarks import eval_gated_reader_swap as S
+        from atlas.benchmarks import eval_neighbor_ctx_kv as N
         calls: list[str] = []
 
         def load():
@@ -2524,17 +2525,24 @@ class GatedReaderTest(unittest.TestCase):
             return torch.nn.Linear(2, 2)
 
         with tempfile.TemporaryDirectory() as d:  # no weight files: HOST_LOAD_FALLBACK_GB (8.5 GB) on CUDA
-            with mock.patch.object(S, "_host_ram_gb", return_value=(49.0, 10.0)):
+            with mock.patch.object(N, "_host_ram_gb", return_value=(49.0, 10.0)):
                 with self.assertRaisesRegex(RuntimeError, "fail-closed before from_pretrained"):
                     S.load_donor_with_headroom(load, d, "cuda", torch.bfloat16)
             self.assertEqual(calls, [])  # refused BEFORE the load
-            readings = iter([(10.0, 40.0), (50.5, 4.0)])  # admitted before, over the ceiling right after
-            with mock.patch.object(S, "_host_ram_gb", side_effect=lambda: next(readings)):
-                with self.assertRaisesRegex(RuntimeError, "host RAM 50.5 GB used"):
+            # Preserve the free-RAM floor after the estimated load, even when the total-used ceiling passes.
+            with mock.patch.object(N, "_host_ram_gb", return_value=(32.0, 6.0)):
+                with self.assertRaisesRegex(RuntimeError, "projected used <"):
                     S.load_donor_with_headroom(load, d, "cuda", torch.bfloat16)
+            self.assertEqual(calls, [])
+            readings = iter([(10.0, 40.0), (50.5, 4.0)])  # admitted before, over the ceiling right after
+            with mock.patch.object(N, "_host_ram_gb", return_value=next(readings)):
+                with mock.patch.object(S, "_host_ram_gb", side_effect=lambda: next(readings)):
+                    with self.assertRaisesRegex(RuntimeError, "host RAM 50.5 GB used"):
+                        S.load_donor_with_headroom(load, d, "cuda", torch.bfloat16)
             self.assertEqual(calls, ["load"])
-            with mock.patch.object(S, "_host_ram_gb", side_effect=[(10.0, 40.0), (12.0, 38.0)]):
-                base, ram = S.load_donor_with_headroom(load, d, "cuda", torch.bfloat16)
+            with mock.patch.object(N, "_host_ram_gb", return_value=(10.0, 40.0)):
+                with mock.patch.object(S, "_host_ram_gb", return_value=(12.0, 38.0)):
+                    base, ram = S.load_donor_with_headroom(load, d, "cuda", torch.bfloat16)
             self.assertIsInstance(base, torch.nn.Linear)
             self.assertEqual((ram["host_ram_before_load_gb"], ram["host_ram_after_load_gb"]), (10.0, 12.0))
         src = inspect.getsource(S.main) + inspect.getsource(S._main_ladder)

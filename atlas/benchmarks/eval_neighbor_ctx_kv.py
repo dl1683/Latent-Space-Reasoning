@@ -77,9 +77,9 @@ import numpy as np
 import torch
 
 from atlas.benchmarks.eval_gated_reader_swap import LADDER_SDPA_BACKENDS as FUSED_SDPA_BACKENDS
-from atlas.benchmarks.eval_gated_reader_swap import (HOST_RAM_MAX_USED_GB, LADDER_TOL, _check_host_ram,
-                                                     _clear_exc_chain, _discover, _fused_sdpa_preflight, _Runtime,
-                                                     gpu_session, min_free_vram_gb)
+from atlas.benchmarks.eval_gated_reader_swap import (HOST_RAM_MAX_USED_GB, HOST_RAM_MIN_AVAIL_GB, LADDER_TOL,
+                                                     _check_host_ram, _host_ram_gb, _clear_exc_chain, _discover,
+                                                     _fused_sdpa_preflight, _Runtime, gpu_session, min_free_vram_gb)
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, extract_attached_prerope_kv
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -937,12 +937,16 @@ def est_cpu_load_gb(model_dir: str | Path, device: str, dtype: torch.dtype) -> f
 
 def check_load_headroom(model_dir: str | Path, device: str, dtype: torch.dtype,
                         max_used_gb: float = HOST_RAM_MAX_USED_GB) -> tuple[float, float]:
-    """Fail closed (RuntimeError) unless used + est_cpu_load_gb < max_used_gb before from_pretrained; -> (used, est)."""
-    used = _check_host_ram()
+    """Fail closed unless projected use stays below the ceiling and projected free RAM keeps its safety floor."""
+    used, avail = _host_ram_gb()
+    if used >= HOST_RAM_MAX_USED_GB or avail < HOST_RAM_MIN_AVAIL_GB:
+        raise RuntimeError(f"host RAM {used:.1f} GiB used / {avail:.1f} GiB available exceeds the safety limit "
+                           f"(< {HOST_RAM_MAX_USED_GB:.0f} GiB used, >= {HOST_RAM_MIN_AVAIL_GB:.0f} GiB available)")
     est = est_cpu_load_gb(model_dir, device, dtype)
-    if not used + est < float(max_used_gb):
-        raise RuntimeError(f"host RAM {used:.1f} GiB used + {est:.1f} GiB model load >= {max_used_gb:.0f} GiB "
-                           "(fail-closed before from_pretrained)")
+    if not used + est < float(max_used_gb) or avail - est < HOST_RAM_MIN_AVAIL_GB:
+        raise RuntimeError(f"host RAM {used:.1f} GiB used + {est:.1f} GiB model load violates admission "
+                           f"(projected used < {max_used_gb:.0f} GiB and available >= "
+                           f"{HOST_RAM_MIN_AVAIL_GB:.0f} GiB; fail-closed before from_pretrained)")
     return used, est
 
 
