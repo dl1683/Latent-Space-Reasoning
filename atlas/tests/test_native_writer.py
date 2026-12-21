@@ -1224,7 +1224,8 @@ class NativeWriterTests(unittest.TestCase):
     def test_resident_mcp_separates_reader_use_from_pointer_coverage(self):
         from atlas.engine import Atlas
 
-        sources = {"GOAL.md": (Path(__file__).resolve().parents[2] / "GOAL.md").read_bytes()}
+        # Keep the fixture outside the source redactor's examples and secrets corpus.
+        sources = {"GOAL.md": b"The project atlas retains versioned evidence for later queries.\n"}
         atlas = Atlas()
         harness = self._exact_session(2048)
         answer = dict(status="generated", text="resident orientation", version="private-version",
@@ -1283,9 +1284,10 @@ class NativeWriterTests(unittest.TestCase):
     def test_atlas_reader_matches_live_manifest_and_source_bytes(self):
         from atlas.engine import Atlas
 
-        root = Path(__file__).resolve().parents[2]
-        sources = {"README.md": (root / "README.md").read_bytes().split(b"## Current evidence")[0],
-                   "GOAL.md": (root / "GOAL.md").read_bytes().split(b"## Immediate Focus")[0]}
+        sources = {
+            "README.md": b"The corpus changes when source records are added or edited.\n",
+            "GOAL.md": b"The reader returns exact pointers to retained corpus source bytes.\n",
+        }
         atlas = Atlas()
         harness = self._exact_session()
         query = "How does the corpus change?"

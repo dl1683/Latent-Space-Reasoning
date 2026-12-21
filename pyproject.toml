@@ -10,7 +10,7 @@ dependencies = ["numpy", "scipy"]
 
 [project.optional-dependencies]
 semantic = ["torch", "transformers", "safetensors"]
-onnx = ["onnxruntime", "tokenizers"]
+onnx = ["onnx", "onnxruntime", "tokenizers"]
 pdf = ["pymupdf"]
 chat = ["bitsandbytes", "accelerate"]
 
