@@ -360,9 +360,12 @@ class TestProvenanceAndCustody(unittest.TestCase):
                 art.validate_against_snapshot(snap)
         # Doctored: metadata re-pointed at the new generation, retired unit 1 still live.
         from atlas.mcp_orient import snapshot_content_digest
-        art.meta.update(data_version=int(snap.data_version), snapshot_sha256=snapshot_content_digest(snap),
-                        snapshot_input_sha256=snapshot_input_digest(snap))
+        relabel = dict(data_version=int(snap.data_version), snapshot_sha256=snapshot_content_digest(snap),
+                       snapshot_input_sha256=snapshot_input_digest(snap))
         with self.assertRaisesRegex(StaleWorldStateError, "retired units still active: \\[1\\]"):
+            _resealed(art, **relabel).validate_against_snapshot(snap)  # a validly sealed relabel: row check rejects
+        art.meta.update(relabel)  # in place: the pin rejects it before any snapshot read
+        with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
             art.validate_against_snapshot(snap)
         # The in-place relabel is unrecorded drift from the pinned bound state: no withdrawal, save or bank.
         for blocked in (lambda: art.withdraw_units([1]), lambda: art.save(Path(tempfile.gettempdir()) / "never.npz"),
@@ -895,8 +898,13 @@ class TestProvenanceAndCustody(unittest.TestCase):
                     with self.assertRaises(StaleWorldStateError):
                         reloaded.bind_detail_bank(snap)
 
-                    reloaded.meta["custody_recipe"] = "sealed_compile_v0"  # mismatched recipe fails the same way
+                    v0 = WorldStateArtifact(G=loaded.G, P_idx=loaded.P_idx, P_val=loaded.P_val,
+                                            unit_ids=loaded.unit_ids, active_mask=loaded.active_mask,
+                                            meta={**legacy_meta, "custody_recipe": "sealed_compile_v0"})
                     with self.assertRaisesRegex(StaleWorldStateError, "custody_recipe"):
+                        v0.validate_against_snapshot(snap)  # mismatched recipe fails the same way
+                    reloaded.meta["custody_recipe"] = "sealed_compile_v0"  # in place: unrecorded drift
+                    with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
                         reloaded.validate_against_snapshot(snap)
 
 
@@ -1298,6 +1306,8 @@ class TestBoundStatePinAndBoundedBank(unittest.TestCase):
                 with mock.patch.object(world_state, "_read_rows", lambda *a: reads.append(1) or real_read(*a)):
                     with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
                         art.bind_detail_bank(snap)
+                    with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+                        art.validate_against_snapshot(snap)  # standalone validation pins first, too
                 self.assertEqual(reads, [])  # refused before any row is read
                 with tempfile.TemporaryDirectory() as td, \
                         self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
@@ -1464,6 +1474,79 @@ class TestBoundStatePinAndBoundedBank(unittest.TestCase):
         self.assertFalse(art.tombstoned_dirty)
         with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
             bank.validate(art, snapshot=snap)
+        with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
+            art.validate_against_snapshot(snap)  # standalone: the rolled-back artifact matches the snapshot, not its pin
+
+    def test_withdrawal_or_rollback_during_snapshot_read_fails_standalone_validation(self):
+        """validate_against_snapshot re-pins AFTER the snapshot read: a withdrawal (pin moves, tombstoned) or a
+        withdrawal rolled back (content no longer matches the pin) racing the row decode fails closed."""
+        X = np.random.default_rng(17).standard_normal((6, 16)).astype(np.float32)
+
+        def withdraw(a):
+            a.withdraw_units([0])
+
+        def withdraw_and_roll_back(a):
+            old_mask, old_meta = a.active_mask, copy.deepcopy(a.meta)
+            a.withdraw_units([0])
+            a.active_mask, a.meta = old_mask, old_meta
+
+        for race in (withdraw, withdraw_and_roll_back):
+            with self.subTest(race=race.__name__):
+                snap = _stub_snapshot(X)
+                art = _synthetic_bound(snap, K=4, L=2)
+                art.validate_against_snapshot(snap)  # clean baseline
+                fired: list[int] = []
+                real_read = world_state._read_rows
+
+                def racing_read(*a, _art=art, _race=race):
+                    if not fired:
+                        fired.append(1)
+                        _race(_art)
+                    return real_read(*a)
+
+                with mock.patch.object(world_state, "_read_rows", racing_read):
+                    with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256|changed during"):
+                        art.validate_against_snapshot(snap)
+                self.assertEqual(fired, [1])  # the race really landed inside the snapshot read
+
+    def test_epoch_rotation_during_decode_fails_standalone_validation(self):
+        """P1: a real AtlasSnapshot.maintain(rotate_epoch=True) landing while validate_against_snapshot decodes rows
+        (epoch 1 -> 2) must fail closed, never return the epoch-1 binding as verified."""
+        snap = _real_snap()
+        art = _synthetic_bound(snap, K=4, L=2)
+        epoch0 = int(snap.epoch_id)
+        self.assertEqual(art.validate_against_snapshot(snap)["epoch_id"], epoch0)  # clean baseline
+        fired: list[int] = []
+        real_read = world_state._read_rows
+
+        def rotating_read(*a):
+            if not fired:
+                fired.append(1)
+                snap.maintain(rotate_epoch=True, encoder=HashingEncoder(dim=32))
+            return real_read(*a)
+
+        with mock.patch.object(world_state, "_read_rows", rotating_read):
+            with self.assertRaisesRegex(StaleWorldStateError, "snapshot changed during validation"):
+                art.validate_against_snapshot(snap)
+        self.assertEqual(fired, [1])  # the rotation really landed inside the decode
+        self.assertEqual(int(snap.epoch_id), epoch0 + 1)
+        with self.assertRaises(StaleWorldStateError):  # and the new generation is (still) rejected afterwards
+            art.validate_against_snapshot(snap)
+
+    def test_tombstoned_artifact_decodes_zero_rows(self):
+        """P2: an already-tombstoned artifact is rejected before any snapshot row is decoded."""
+        snap = _real_snap()
+        art = _synthetic_bound(snap, K=4, L=2)
+        art.withdraw_units([int(art.unit_ids[0])])
+        self.assertTrue(art.tombstoned_dirty)
+        reads: list[int] = []
+        real_read = world_state._read_rows
+        with mock.patch.object(world_state, "_read_rows", lambda *a: reads.append(1) or real_read(*a)), \
+                mock.patch.object(world_state, "snapshot_input_digest",
+                                  side_effect=AssertionError("snapshot rows decoded")):
+            with self.assertRaisesRegex(StaleWorldStateError, "tombstoned units"):
+                art.validate_against_snapshot(snap)
+        self.assertEqual(reads, [])  # 0 decoded rows
 
     def test_reassembly_from_sealed_meta_fails_closed(self):
         """P1-2: dataclasses.replace() with forged arrays (or a rolled-back mask) cannot mint a fresh trusted pin."""

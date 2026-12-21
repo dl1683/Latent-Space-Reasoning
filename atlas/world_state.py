@@ -1027,11 +1027,32 @@ class WorldStateArtifact:
         and bound under the current custody recipe (artifacts persisted before sealed compile provenance fail).
 
         Returns the snapshot binding it verified (so callers need not re-hash the snapshot).
+
+        The artifact's live content must equal its CURRENT pin, untombstoned, before any snapshot row is decoded
+        (tampering, a rolled-back withdrawal or a tombstoned artifact fails with zero rows read) and again, unchanged
+        and untombstoned, after the snapshot read (a withdrawal or rollback racing the read fails closed). The
+        snapshot generation (header: epoch_id, data_version, snapshot_sha256, encoder_id) is captured before the
+        decode and must be identical after it and equal to the header the decoded binding carries, so a concurrent
+        maintain() (e.g. an epoch rotation) landing mid-decode fails closed instead of validating a stale generation.
         """
+        before_sha = self.verify_bound_state()
+        if self.tombstoned_dirty:  # short-circuit: zero snapshot rows decoded for a tombstoned artifact
+            raise StaleWorldStateError("stale world-state: " + self._tombstone_problem())
+        header_before = _snapshot_header(snap)
         problems, now = self._snapshot_problems(snap, decode_rows=True)
         if problems:
             raise StaleWorldStateError("stale world-state: " + "; ".join(problems))
+        header_after = _snapshot_header(snap)
+        if header_after != header_before or any(now.get(k) != v for k, v in header_before.items()):
+            raise StaleWorldStateError(
+                f"snapshot changed during validation (before {header_before!r}, after {header_after!r})")
+        if not hmac.compare_digest(self.verify_bound_state(), before_sha) or self.tombstoned_dirty:
+            raise StaleWorldStateError("world-state changed during snapshot validation")
         return now
+
+    def _tombstone_problem(self) -> str:
+        return (f"tombstoned units {self.retired_unit_ids[:8].tolist()} still shape G; "
+                "recompile (G, P) over the active units before binding")
 
     def _snapshot_problems(self, snap: Any, *, decode_rows: bool) -> tuple[list[str], dict[str, Any]]:
         """(problems, snapshot binding read). decode_rows=False is the header-only check: every
@@ -1041,8 +1062,7 @@ class WorldStateArtifact:
         if recipe_problem:
             problems.append(recipe_problem)
         if self.tombstoned_dirty:
-            problems.append(f"tombstoned units {self.retired_unit_ids[:8].tolist()} still shape G; "
-                            "recompile (G, P) over the active units before binding")
+            problems.append(self._tombstone_problem())
         now = _snapshot_binding(snap) if decode_rows else _snapshot_header(snap)
         problems += [f"{k}: artifact={self.meta.get(k)!r} snapshot={now[k]!r}"
                      for k in _BINDING_KEYS if k in now and self.meta.get(k) != now[k]]

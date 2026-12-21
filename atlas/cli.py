@@ -36,7 +36,10 @@ from .extract import ExtractorUnavailableError
 from .core_read_session import is_derived_receipt_mapping, normalize_json_opened_receipts
 from .engine import Atlas, _normalize_orient_options
 from .kv_reader import KvBankStore
-from .salient import BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, merge_salient_hop2
+from .salient import (
+    BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, StaleSalientBankError, expected_provenance_map,
+    merge_salient_hop2, public_pointers,
+)
 from .snapshot import (
     _ABSENT_MANIFEST_TOKEN, _CHUNK_CONFIG_DEFAULTS, DENSE_STORAGE_MODES, AtlasSnapshot, SnapshotConflict,
     _check_chunk_config, _disk_key, _os_unlock, _read_manifest_bytes, _try_os_lock, source_unchanged,
@@ -313,9 +316,15 @@ def _close(tok_enc: Any) -> None:
         close()
 
 
-def _load_bank(path: Path) -> SalientBank:
+def _load_bank(path: Path, *, allow_stale: bool = False) -> SalientBank | None:
+    """The bank at `path`; a pre-custody bank is None when `allow_stale` (maintain rebuilds it), else fails closed."""
     try:
         return SalientBank.load(path)
+    except StaleSalientBankError as exc:
+        if allow_stale:
+            return None
+        raise SystemExit(f"Failed to load salient bank at {path}: {exc}; rerun `maintain --salient` "
+                         "(fail-closed)") from exc
     except _BANK_ERRORS as exc:
         raise SystemExit(f"Failed to load salient bank at {path}: {exc} (fail-closed)") from exc
 
@@ -367,7 +376,9 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         salient_path = index / SALIENT_FILE
         if _is_qwen(enc) and (args.salient or salient_path.exists()):
             raise SystemExit("Qwen atlases do not support --salient or an existing salient bank (fail-closed).")
-        existing_bank =_load_bank(salient_path) if salient_path.exists() else None
+        existing_bank = _load_bank(salient_path, allow_stale=True) if salient_path.exists() else None
+        # A pre-custody bank on disk is never reused: it is rebuilt (redacted, withheld-filtered) below.
+        keep_salient = bool(args.salient or salient_path.exists())
         manifest_exists = pinned_meta is not None  # the generation pinned under the lock (no re-read)
         linked_kv = _linked_kv_dir(index)
         default_kv = _default_kv_dir(index)
@@ -400,7 +411,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         # representation is changing; only byte-identical entries with the same extraction variant
         # may be omitted from memory by the scanner.
         skip_sha = (
-            None if (pinned_meta is None or policy_changed_before_scan or args.salient or existing_bank is not None)
+            None if (pinned_meta is None or policy_changed_before_scan or keep_salient)
             else _census_skip_sha256(pinned_meta, include_containers=policy)
         )
         sources, empty_ids, excluded_ids, read_errors = _scan_corpus(
@@ -438,7 +449,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             fresh.__dict__.setdefault("_disk_bases", {})[_disk_key(index)] = _ABSENT_MANIFEST_TOKEN
             atlas = Atlas(fresh, enc)
         snap = atlas.snapshot
-        if args.salient or existing_bank is not None:
+        if keep_salient:
             # Fail closed before mutating or saving the Atlas if the encoder does not support --salient.
             _check_salient_encoder_supported(enc)
             # The token-state bank re-tokenizes raw source bytes: no derived (container) support yet.
@@ -494,7 +505,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
                 raise SystemExit(f"maintain: {index} was created concurrently; retry ({exc})") from exc
             saved = True
         salient_info = None
-        if args.salient or existing_bank is not None:
+        if keep_salient:
             salient_info = _sync_salient(atlas, dict(sources), enc, existing_bank, salient_path,
                                          force=bool(changed or gone or empties))
         out = {
@@ -518,7 +529,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         if salient_info is not None:
             out["salient"] = salient_info
         # --salient / a salient bank and pre-v3 indexes cannot take --containers: never recommend it there.
-        hint = not (args.salient or existing_bank is not None) and (
+        hint = not keep_salient and (
             pinned_meta is None or pinned_meta.get("tokenizer_version") == 3)
         out.update(coverage_summary(atlas.snapshot, scan_stats, include_containers=policy,
                                     policy_origin=policy_origin, allow_containers_hint=hint))
@@ -530,10 +541,13 @@ def _sync_salient(atlas: Atlas, sources: dict[str, bytes], enc: Encoder, existin
     """Incrementally sync U to the live snapshot and recompile G whenever anything may be stale.
     A no-op sync never loads the token-state transformer."""
     snap = atlas.snapshot
-    live_binds = {int(u): snap._pointer_at(int(u)).binding_sha256 for u in snap.active_ids}
+    # Withheld paths never enter the bank, so the no-op check compares against public units only.
+    live_binds = {u: p.binding_sha256 for u, p in public_pointers(
+        {int(u): snap._pointer_at(int(u)) for u in snap.active_ids}).items()}
     needs = (existing is None or force or existing.epoch_id != snap.epoch_id
-             or (snap._n_active > 0 and existing.r_slots == 0)
-             or dict(zip(existing.unit_ids.tolist(), existing.bindings.tolist())) != live_binds)
+             or (len(live_binds) > 0 and existing.r_slots == 0)
+             or dict(zip(existing.unit_ids.tolist(), existing.bindings.tolist())) != live_binds
+             or not existing.provenance_current(snap))  # unverified / stale redaction provenance never skips sync
     if not needs:
         assert existing is not None
         mid, bid = enc.model_id.lower(), existing.model_id.lower()
@@ -674,12 +688,20 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
                 raise SystemExit(f"Salient bank model {bank.model_id!r} != token encoder {tok_enc.model_id!r} "
                                  "(fail-closed)")
             state = atlas.head().payload
-            ptr_map = {int(u): state.pointers[int(u)] for u in state.active_ids}
+            # Withheld paths are never scored or returned (the bank holds none: G stays unfenced).
+            ptr_map = public_pointers({int(u): state.pointers[int(u)] for u in state.active_ids})
             active = {u: p.binding_sha256 for u, p in ptr_map.items()}
+            # Serving enforces the same redaction provenance invariant as maintenance: every bank row of a live
+            # unit must carry the live span digest and the snapshot's census whole-file digest, else fail closed.
+            census = getattr(atlas.snapshot, "source_census", None) or {}
+            if bank.has_unverified_rows(ptr_map, census):
+                raise SystemExit("Salient bank provenance is unverified or stale; re-run `maintain --salient` "
+                                 "(fail-closed).")
             h1 = atlas.orient(args.query, k=args.k, n_seeds=args.k, steps=0, transport_quota=0,
                               empty_seed_floor=0.0, max_per_source=cap)
             sal = bank.score_one_pass(args.query, tok_enc, active, use_world_state=True, g_weight=0.35,
-                                      expected_epoch_id=int(state.epoch_id))
+                                      expected_epoch_id=int(state.epoch_id),
+                                      expected_provenance=expected_provenance_map(ptr_map, census))
         finally:
             _close(tok_enc)
         ptrs, roles, scores, added = merge_salient_hop2(

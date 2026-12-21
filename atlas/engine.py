@@ -80,7 +80,9 @@ from .snapshot import (
     EdgeScorerFn,
     MaintenanceReport,
     Pointer,
+    SnapshotConflict,
     pointer_content_sha256,
+    _ABSENT_MANIFEST_TOKEN,
     _disk_key,
     _disk_manifest_token,
     _manifest_token_from_bytes,
@@ -4619,6 +4621,14 @@ class Atlas:
         Tier-0 writer lock after the CAS and before the manifest swap. Raising from it aborts
         the transaction with zero revocation and zero swap.
 
+        A `persist_dir` this Atlas has no recorded generation for (it never loaded from or saved to it) is
+        a first publication: it is rejected before staging when a manifest already exists there (a foreign
+        index is never overwritten and stays untouched), and otherwise publishes only while the manifest is
+        still absent (CAS), so a concurrently created index is never clobbered either. The destination's
+        resolved identity and its CAS base are pinned ONCE at entry and passed explicitly to `save()`: a
+        destination that resolves elsewhere later, or a manifest appearing at a first-time destination,
+        fails closed before any column is staged.
+
         Omitted (None) `max_subspans` / `min_bytes` / `max_bytes` / `overlap_bytes` inherit the snapshot's
         persisted settings; explicit values are call-local and never change the persisted ones.
         """
@@ -4630,13 +4640,34 @@ class Atlas:
             self.last_tier1_revocation = None
             store = self._tier1_store()
             store_root = getattr(store, "root", None)
-            if persist_dir is not None and store_root is not None and _disk_key(store_root) == _disk_key(persist_dir):
+            # Destination identity is resolved ONCE here and pinned through save(): never re-resolved.
+            dest_key = None if persist_dir is None else _disk_key(persist_dir)
+            if dest_key is not None and store_root is not None and _disk_key(store_root) == dest_key:
                 # Tier-1 revocation runs under the Tier-0 writer lock: one dir would self-deadlock.
                 raise ValueError("persist_dir must differ from the Tier-1 KV bank directory")
+            # Owner check BEFORE staging: without a recorded generation for `persist_dir`, an existing
+            # manifest there belongs to an unrelated index.
+            first_publication = (
+                dest_key is not None and dest_key not in self.snapshot.__dict__.get("_disk_bases", {})
+            )
+            if first_publication and _disk_manifest_token(persist_dir) is not None:
+                raise ValueError(
+                    f"persist_dir {persist_dir} already holds an index this Atlas was never bound to; "
+                    "refusing to overwrite it (load that index, or choose an empty directory)"
+                )
             expected = self._publication.head()
             with self.snapshot._lock:
                 self.snapshot._ensure_raw_q8_validated()  # retain validated bit across no-op maintenance
                 candidate = self.snapshot._fork_mutable()
+                # The explicit CAS base save() enforces at the pinned destination: absent for a first
+                # publication (a peer creating the manifest meanwhile is refused), else the generation
+                # this Atlas loaded or last saved there.
+                cas_base = None
+                if dest_key is not None:
+                    cas_base = (_ABSENT_MANIFEST_TOKEN if first_publication
+                                else self.snapshot.__dict__.get("_disk_bases", {}).get(dest_key))
+                    if cas_base is None:
+                        raise SnapshotConflict(f"{persist_dir}: the recorded generation vanished; reload before saving")
                 report = candidate._maintain_in_place(
                     add_or_edit_sources=add_or_edit_sources,
                     withdraw_sources=withdraw_sources,
@@ -4689,7 +4720,9 @@ class Atlas:
                         revoke_retired()
                         self._adopt_and_publish(candidate, expected, replacement)
                     else:
-                        self._commit_to_disk(candidate, expected, replacement, Path(persist_dir), revoke_retired)
+                        assert dest_key is not None and cas_base is not None
+                        self._commit_to_disk(candidate, expected, replacement, Path(persist_dir), revoke_retired,
+                                             dest_key=dest_key, cas_base=cas_base)
             self._prune_sessions(self._publication.head().version)
         return report
 
@@ -4700,6 +4733,9 @@ class Atlas:
         replacement: Pin[_EnginePinState],
         persist_dir: Path,
         before_replace: Callable[[], None],
+        *,
+        dest_key: str,
+        cas_base: str,
     ) -> None:
         """Fence reads, durably save `candidate`, then adopt it (caller holds both locks).
 
@@ -4707,12 +4743,16 @@ class Atlas:
         mirrors (its persisted token, captured at load/commit time; never a token sampled outside
         the writer lock). `disk_now != attempted` is never proof the swap did not land: a rival
         may have published, in which case the disk differs from the live head and reads stay
-        fenced until `refresh()` re-mirrors the disk."""
+        fenced until `refresh()` re-mirrors the disk.
+
+        `dest_key` / `cas_base` are the destination identity and manifest CAS base pinned at
+        maintain() entry; save() enforces both and never re-derives them from `persist_dir`."""
         publication = self._publication
-        live_base = self.snapshot.__dict__.get("_disk_bases", {}).get(_disk_key(persist_dir))
+        live_base = self.snapshot.__dict__.get("_disk_bases", {}).get(dest_key)
         seq = publication.begin_commit()
         try:
-            candidate.save(persist_dir, before_replace=lambda _token: before_replace())
+            candidate.save(persist_dir, before_replace=lambda _token: before_replace(),
+                           expected_manifest_token=cas_base, expected_disk_key=dest_key)
         except BaseException:
             try:
                 disk_now = _disk_manifest_token(persist_dir)

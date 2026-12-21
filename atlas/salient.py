@@ -7,12 +7,15 @@ masked MaxSim + summary cosine; hop 2 = non-query connector slots near the best 
 of the top hop-1 anchors, scored by whole-corpus masked MaxSim (median excess). Optional persistent world
 state G = J(U) (`compile_world_state`, query-blind, at maintain() time) lets `score_one_pass` read 2-hop
 structure in ONE query pass; it lives in the same .npz and is dropped (r_slots=0) whenever U is rebuilt.
-Custody: only rows whose (unit_id, binding_sha256) match the caller's live bindings are scored.
+Custody: only rows whose (unit_id, binding_sha256) match the caller's live bindings are scored. A withheld
+path (`snapshot.is_withheld_path`) is never encoded, scored or returned, and every encoded span is the
+whole-source v3 redaction (`chunk.redact_source_bytes_v3`) of hash-verified raw bytes.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -23,13 +26,54 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
-from .snapshot import Pointer
+from .chunk import redact_source_bytes_v3
+from .snapshot import Pointer, is_withheld_path
 
-FORMAT = "atlas-salient-v1"
+# v2 = the first format whose rows are built only from redacted slices of public (non-withheld) sources.
+# Earlier banks may hold raw secret spans or withheld-path rows: load() rejects them (StaleSalientBankError).
+FORMAT = "atlas-salient-v2"
+_LEGACY_FORMATS = frozenset({"atlas-salient-v1"})
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 W_TOK, W_SEM, W_HOP2, ANCHOR_TEMP = 0.55, 0.45, 1.0, 20.0
 _MASK_FILL = np.float32(-2.0)  # finite sentinel: 0-weight query tokens never produce 0 * -inf = NaN
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_SEAL_DOMAIN = b"atlas-salient-content-v1\x00"
+
+
+class StaleSalientBankError(ValueError):
+    """A bank written by a pre-custody format: rebuild it from the live snapshot (never served)."""
+
+
+def public_pointers(pointers: Mapping[int, Pointer]) -> dict[int, Pointer]:
+    """`{unit_id: pointer}` minus every withheld path: the only units a salient bank may encode, score or return."""
+    withheld: dict[str, bool] = {}
+    out: dict[int, Pointer] = {}
+    for u, p in pointers.items():
+        sid = p.source_id
+        if sid not in withheld:
+            withheld[sid] = is_withheld_path(sid)
+        if not withheld[sid]:
+            out[int(u)] = p
+    return out
+
+
+def census_digest(census: Mapping[str, Any], source_id: str) -> str | None:
+    """The snapshot's recorded whole-file sha256 for `source_id` (64 lowercase hex), else None (unverifiable)."""
+    full = (census.get(source_id) or {}).get("content_sha256")
+    return full if isinstance(full, str) and _HEX64_RE.fullmatch(full) else None
+
+
+def expected_provenance_map(live_pointers: Mapping[int, Pointer], census: Mapping[str, Any]
+                            ) -> dict[int, tuple[str, str]]:
+    """`{unit_id: (span_sha256, whole_source_sha256)}` a served bank row must carry, for every live pointer whose
+    span digest and census whole-file digest are both valid 64-hex (a unit without one is never servable)."""
+    out: dict[int, tuple[str, str]] = {}
+    for u, p in live_pointers.items():
+        full = census_digest(census, p.source_id)
+        if full is not None and isinstance(p.sha256, str) and _HEX64_RE.fullmatch(p.sha256):
+            out[int(u)] = (p.sha256, full)
+    return out
 
 
 def word_id(word: str) -> int:
@@ -268,13 +312,23 @@ def _ranked(uids: np.ndarray, score: np.ndarray) -> list[int]:
 
 
 class SalientBank:
-    """Immutable-on-read, custody-bound INT8 salient token-state bank (one atomic .npz)."""
+    """Immutable-on-read, custody-bound INT8 salient token-state bank (one atomic .npz).
+
+    `integrity_verified`: True for an in-memory bank (built / synced / compiled) and for a loaded file whose
+    `content_sha256` seal verified; False for a loaded file with no seal. An unsealed bank is never served
+    (`has_unverified_rows`), never provenance-current, and never lends rows or IDF to `sync_from_snapshot`.
+    The seal is an UNKEYED digest: it detects corruption and partial edits, not a writer who recomputes it."""
 
     _ARRAYS = ("unit_ids", "bindings", "summary_q", "summary_s", "slots_q", "slots_s", "slot_mask",
-               "slot_pos", "slot_w", "slot_tid", "slot_is_bridge", "idf_token_ids", "idf_weights", "idf_df")
+               "slot_pos", "slot_w", "slot_tid", "slot_is_bridge", "idf_token_ids", "idf_weights", "idf_df",
+               "span_sha256", "source_sha256")
+    # Per-row redaction provenance: the raw span digest and the census whole-file digest the row's whole-source
+    # redaction was verified against ("" = unverified, e.g. a direct build(); such a row is never reused by sync).
+    _PROVENANCE = ("span_sha256", "source_sha256")
     _G_ARRAYS = ("g_summary_q", "g_summary_s", "g_slots_q", "g_slots_s", "g_slot_mask")  # optional G = J(U)
 
-    def __init__(self, meta: Mapping[str, Any], arrays: Mapping[str, np.ndarray]) -> None:
+    def __init__(self, meta: Mapping[str, Any], arrays: Mapping[str, np.ndarray], *,
+                 integrity_verified: bool = True) -> None:
         self.model_id, self.dim = str(meta["model_id"]), int(meta["dim"])
         self.k_slots, self.epoch_id = int(meta["k_slots"]), int(meta["epoch_id"])
         self.n_idf_docs, self.idf_default = int(meta["n_idf_docs"]), float(meta["idf_default"])
@@ -284,6 +338,8 @@ class SalientBank:
             arrays = dict(arrays, g_summary_q=np.zeros((n, self.dim), np.int8), g_summary_s=np.ones(n, np.float16),
                           g_slots_q=np.zeros((n, 0, self.dim), np.int8), g_slots_s=np.zeros((n, 0), np.float16),
                           g_slot_mask=np.zeros((n, 0), bool))
+        if any(k not in arrays for k in self._PROVENANCE):  # no recorded provenance: unverified, never reused
+            arrays = {**{k: np.full(n, "", dtype="<U64") for k in self._PROVENANCE}, **arrays}
         for name in self._ARRAYS + self._G_ARRAYS:
             arr = np.array(arrays[name])
             arr.setflags(write=False)
@@ -291,6 +347,7 @@ class SalientBank:
         self.r_slots = int(self.g_slots_q.shape[1])  # from the arrays, never from (possibly stale) metadata
         self._cache: tuple[np.ndarray, np.ndarray] | None = None
         self._g_cache: tuple[np.ndarray, np.ndarray] | None = None
+        self.integrity_verified = bool(integrity_verified)
 
     def metadata(self) -> dict[str, Any]:
         return {"format": FORMAT, "model_id": self.model_id, "dim": self.dim, "k_slots": self.k_slots,
@@ -299,6 +356,20 @@ class SalientBank:
 
     def __len__(self) -> int:
         return int(self.unit_ids.shape[0])
+
+    def content_sha256(self) -> str:
+        """Canonical digest of `metadata()` and every array in `_ARRAYS + _G_ARRAYS` (name, dtype, shape, raw
+        bytes), each length-prefixed: the seal `save()` writes and `load()` verifies."""
+        h = hashlib.sha256(_SEAL_DOMAIN)
+        meta = json.dumps(self.metadata(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        h.update(len(meta).to_bytes(8, "little") + meta)
+        for name in self._ARRAYS + self._G_ARRAYS:
+            raw = np.asarray(getattr(self, name))  # hash the ORIGINAL shape: ascontiguousarray promotes 0-D to (1,)
+            a = np.ascontiguousarray(raw)
+            head = json.dumps([name, raw.dtype.str, list(raw.shape)], separators=(",", ":")).encode("utf-8")
+            h.update(len(head).to_bytes(8, "little") + head + int(a.nbytes).to_bytes(8, "little"))
+            h.update(a.reshape(-1).view(np.uint8))  # zero-copy byte view
+        return h.hexdigest()
 
     # ---- construction
     @staticmethod
@@ -356,51 +427,89 @@ class SalientBank:
 
     @classmethod
     def _assemble(cls, meta: dict[str, Any], uids: Sequence[int], binds: Sequence[str],
-                  rows: Mapping[str, np.ndarray], idf_ids: np.ndarray, idf_w: np.ndarray, idf_df: np.ndarray
-                  ) -> "SalientBank":
+                  rows: Mapping[str, np.ndarray], idf_ids: np.ndarray, idf_w: np.ndarray, idf_df: np.ndarray,
+                  provenance: Sequence[tuple[str, str]]) -> "SalientBank":
         u = np.asarray(uids, dtype=np.int64)
         if np.unique(u).size != u.size:
             raise ValueError("duplicate unit_ids")
+        if len(provenance) != u.size:
+            raise ValueError("one (span_sha256, source_sha256) provenance pair per row")
         order = np.argsort(u, kind="stable")
+        prov = np.asarray([tuple(x) for x in provenance], dtype="<U64").reshape(u.size, 2)
         arrays = {k: np.asarray(v)[order] for k, v in rows.items()}
         arrays.update(unit_ids=u[order], bindings=np.asarray(list(binds), dtype="<U64")[order],
-                      idf_token_ids=idf_ids, idf_weights=idf_w, idf_df=idf_df)
+                      idf_token_ids=idf_ids, idf_weights=idf_w, idf_df=idf_df,
+                      span_sha256=prov[order, 0], source_sha256=prov[order, 1])
         return cls(meta, arrays)
 
     @classmethod
-    def build(cls, unit_ids: Sequence[int], bindings: Sequence[str], texts: Sequence[str],
-              encoder: TokenStateEncoder, *, k_slots: int = 16, epoch_id: int = 0,
-              df_max_frac: float = 0.15) -> "SalientBank":
-        if not (len(unit_ids) == len(bindings) == len(texts)):
-            raise ValueError("unit_ids, bindings, texts must align")
-        order = np.argsort(np.asarray(unit_ids, dtype=np.int64), kind="stable")
-        uids = [int(unit_ids[i]) for i in order]
-        binds = [str(bindings[i]) for i in order]
+    def _build_rows(cls, uids: Sequence[int], binds: Sequence[str], texts: Sequence[str],
+                    provenance: Sequence[tuple[str, str]], encoder: TokenStateEncoder, *, k_slots: int,
+                    epoch_id: int, df_max_frac: float) -> "SalientBank":
+        """Fresh epoch bank over texts that are ALREADY public and redacted (callers: build, sync_from_snapshot)."""
+        order = np.argsort(np.asarray(uids, dtype=np.int64), kind="stable")
         states = encoder.encode_tokens([texts[i] for i in order]) if len(order) else []
         ids, w, n_docs, default, df = cls._idf_table(states, float(df_max_frac))
         meta = {"model_id": encoder.model_id, "dim": int(encoder.dim), "k_slots": int(k_slots),
                 "epoch_id": int(epoch_id), "n_idf_docs": n_docs, "idf_default": default,
                 "df_max_frac": float(df_max_frac)}
-        return cls._assemble(meta, uids, binds, cls._rows(states, int(k_slots), int(encoder.dim),
-                                                          (ids, w, default, df)), ids, w, df)
+        return cls._assemble(meta, [int(uids[i]) for i in order], [str(binds[i]) for i in order],
+                             cls._rows(states, int(k_slots), int(encoder.dim), (ids, w, default, df)), ids, w, df,
+                             [provenance[i] for i in order])
+
+    @classmethod
+    def build(cls, unit_ids: Sequence[int], bindings: Sequence[str], texts: Sequence[str],
+              encoder: TokenStateEncoder, *, source_ids: Sequence[str], k_slots: int = 16, epoch_id: int = 0,
+              df_max_frac: float = 0.15) -> "SalientBank":
+        """Bank over caller-supplied texts, which are untrusted: units on a withheld path (`is_withheld_path`) are
+        dropped, every text is v3-redacted (`redact_source_bytes_v3`) before encoding, and every row records EMPTY
+        (unverified) provenance, so `sync_from_snapshot` never reuses it and re-encodes it from verified bytes."""
+        if not (len(unit_ids) == len(bindings) == len(texts) == len(source_ids)):
+            raise ValueError("unit_ids, bindings, texts, source_ids must align")
+        keep = [i for i in range(len(unit_ids)) if not is_withheld_path(str(source_ids[i]))]
+        texts_red = [redact_source_bytes_v3(str(texts[i]).encode("utf-8", "surrogatepass"))[0]
+                     .decode("utf-8", errors="replace") for i in keep]
+        return cls._build_rows([int(unit_ids[i]) for i in keep], [str(bindings[i]) for i in keep], texts_red,
+                               [("", "")] * len(keep), encoder, k_slots=int(k_slots), epoch_id=int(epoch_id),
+                               df_max_frac=float(df_max_frac))
 
     @classmethod
     def sync_from_snapshot(cls, snapshot: Any, sources_bytes: Mapping[str, bytes], encoder: TokenStateEncoder,
                            *, existing: "SalientBank | None" = None, k_slots: int = 16,
                            df_max_frac: float = 0.15) -> tuple["SalientBank", dict[str, int]]:
+        """Sync U to the live snapshot. Withheld paths are excluded before anything is read. Each source's raw
+        bytes must match its snapshot census whole-file digest (a missing or malformed digest fails closed:
+        context-dependent redaction cannot be verified) and each span its sha256, BEFORE the shared whole-source
+        v3 redaction is computed once and sliced at the span: raw bytes are never encoded. An existing row is
+        reused only when its binding, its recorded span digest and its recorded verified whole-file digest all
+        still match the snapshot (rows from a direct `build()` carry no verified provenance: never reused), and
+        only from an `integrity_verified` bank (an unsealed file lends neither rows nor its IDF table).
+        Same-epoch sync is incremental: kept rows and the frozen epoch IDF / connector table are reused, so a
+        withdrawn source's rows are dropped but its IDF statistics persist until the epoch rotates. Full IDF and
+        connector unlearning of withdrawn sources requires `snapshot.maintain(rotate_epoch=True)`, which forces
+        a fresh rebuild here."""
         snap = snapshot.freeze()  # single pin
-        live: dict[int, Pointer] = {int(u): snap.pointers[int(u)] for u in snap.active_ids}
+        all_live = {int(u): snap.pointers[int(u)] for u in snap.active_ids}
+        live = public_pointers(all_live)
         epoch = int(snap.epoch_id)
-        reuse = existing is not None and (existing.model_id, existing.k_slots, existing.epoch_id,
-                                          existing.df_max_frac) == (encoder.model_id, int(k_slots), epoch,
-                                                                    float(df_max_frac))
-        old = {int(u): (i, str(b)) for i, (u, b) in enumerate(zip(existing.unit_ids, existing.bindings))
-               } if existing is not None else {}
-        keep = [old[u][0] for u, p in live.items() if reuse and u in old and old[u][1] == p.binding_sha256]
-        kept_ids = {int(existing.unit_ids[i]) for i in keep} if keep else set()
-        report = {"n_live": len(live), "reused": len(keep), "encoded": 0, "dropped": len(old) - len(keep),
-                  "skipped_mismatch": 0, "skipped_missing": 0, "rebuilt_epoch": int(not reuse)}
-        todo: list[tuple[int, str, str]] = []
+        census = getattr(snap, "source_census", None) or {}
+        # An unsealed (unverified-integrity) bank never lends rows, its IDF table, or a no-op return.
+        reuse = existing is not None and existing.integrity_verified and (
+            existing.model_id, existing.k_slots, existing.epoch_id, existing.df_max_frac) == (
+            encoder.model_id, int(k_slots), epoch, float(df_max_frac))
+        n_old = len(existing) if existing is not None else 0
+        keep = existing._reusable_rows(live, census) if reuse and existing is not None else []
+        kept_ids = {int(existing.unit_ids[i]) for i in keep} if keep and existing is not None else set()
+        # Same-config empty bank and nothing live to encode below: a clean no-op (no re-encode, no new epoch).
+        noop_empty = reuse and n_old == 0
+        # Zero verified rows to keep: rebuild fresh, never inheriting an IDF table derived from unverified rows
+        # (nor an EMPTY one from an empty bank: new rows always get a fresh, non-empty epoch IDF table).
+        reuse = reuse and bool(keep)
+        report = {"n_live": len(live), "reused": len(keep), "encoded": 0, "dropped": n_old - len(keep),
+                  "skipped_mismatch": 0, "skipped_missing": 0, "skipped_unverified": 0,
+                  "skipped_withheld": len(all_live) - len(live), "rebuilt_epoch": int(not reuse)}
+        redacted: dict[str, bytes | None] = {}  # source_id -> whole-source redaction (None: source failed its digest)
+        todo: list[tuple[int, str, str, tuple[str, str]]] = []
         for u in sorted(live):
             if u in kept_ids:
                 continue
@@ -408,15 +517,29 @@ class SalientBank:
             if raw is None:
                 report["skipped_missing"] += 1
                 continue
-            span = bytes(raw[p.byte_start:p.byte_end])
-            if hashlib.sha256(span).hexdigest() != p.sha256:
+            full = census_digest(census, p.source_id)
+            if full is None:
+                report["skipped_unverified"] += 1  # fail closed: no whole-file digest, redaction context unverifiable
+                continue
+            if p.source_id not in redacted:  # once per source: whole-file digest, then ONE shared redaction
+                whole = bytes(raw)
+                ok = hmac.compare_digest(hashlib.sha256(whole).hexdigest(), full)
+                redacted[p.source_id] = redact_source_bytes_v3(whole)[0] if ok else None
+            red = redacted[p.source_id]
+            if red is None or hashlib.sha256(raw[p.byte_start:p.byte_end]).hexdigest() != p.sha256:
                 report["skipped_mismatch"] += 1  # fail closed: never encode unverified bytes
                 continue
-            todo.append((u, p.binding_sha256, span.decode("utf-8", errors="replace")))
+            todo.append((u, p.binding_sha256, red[p.byte_start:p.byte_end].decode("utf-8", errors="replace"),
+                         (p.sha256, full)))
         report["encoded"] = len(todo)
+        if noop_empty and not todo:
+            assert existing is not None
+            report["rebuilt_epoch"] = 0
+            return existing, report
         if not reuse:
-            bank = cls.build([t[0] for t in todo], [t[1] for t in todo], [t[2] for t in todo], encoder,
-                             k_slots=k_slots, epoch_id=epoch, df_max_frac=df_max_frac)
+            bank = cls._build_rows([t[0] for t in todo], [t[1] for t in todo], [t[2] for t in todo],
+                                   [t[3] for t in todo], encoder, k_slots=int(k_slots), epoch_id=epoch,
+                                   df_max_frac=float(df_max_frac))
             return bank, report
         assert existing is not None
         if not todo and report["dropped"] == 0:
@@ -427,20 +550,69 @@ class SalientBank:
         rows = {k: np.concatenate([getattr(existing, k)[keep], new[k]]) for k in new}
         uids = [int(existing.unit_ids[i]) for i in keep] + [t[0] for t in todo]
         binds = [str(existing.bindings[i]) for i in keep] + [t[1] for t in todo]
+        prov = [(str(existing.span_sha256[i]), str(existing.source_sha256[i])) for i in keep] + [t[3] for t in todo]
         meta = {k: v for k, v in existing.metadata().items() if k != "format"}
         return cls._assemble(meta, uids, binds, rows, existing.idf_token_ids, existing.idf_weights,
-                             existing.idf_df), report
+                             existing.idf_df, prov), report
+
+    def _reusable_rows(self, live: Mapping[int, Pointer], census: Mapping[str, Any]) -> list[int]:
+        """Row indices whose unit is live with the same binding, the same span digest, and a recorded VERIFIED
+        whole-file digest equal to the snapshot's census digest (missing census digest -> never reusable).
+        An unsealed bank has no reusable rows."""
+        out: list[int] = []
+        if not self.integrity_verified:
+            return out
+        for i, u in enumerate(self.unit_ids.tolist()):
+            p = live.get(int(u))
+            if p is None or str(self.bindings[i]) != p.binding_sha256 or str(self.span_sha256[i]) != p.sha256:
+                continue
+            full = census_digest(census, p.source_id)
+            if full is not None and str(self.source_sha256[i]) == full:
+                out.append(i)
+        return out
+
+    def provenance_current(self, snapshot: Any) -> bool:
+        """True when EVERY row is reusable against `snapshot` (public, same binding, verified redaction provenance
+        matching its census): the only condition under which a bank may skip `sync_from_snapshot`."""
+        if not self.integrity_verified:
+            return False  # an unsealed bank never skips sync (even an empty one)
+        snap = snapshot.freeze()
+        live = public_pointers({int(u): snap.pointers[int(u)] for u in snap.active_ids})
+        return len(self._reusable_rows(live, getattr(snap, "source_census", None) or {})) == len(self)
+
+    def _provenance_ok(self, expected: Mapping[int, tuple[str, str]]) -> np.ndarray:
+        """Per row: unit in `expected`, both recorded digests valid 64-hex, and equal to `expected[unit]`."""
+        ok = np.zeros(len(self), dtype=bool)
+        for i, (u, sp, so) in enumerate(zip(self.unit_ids.tolist(), self.span_sha256.tolist(),
+                                            self.source_sha256.tolist())):
+            want = expected.get(int(u))
+            ok[i] = bool(want is not None and _HEX64_RE.fullmatch(sp) and _HEX64_RE.fullmatch(so)
+                         and hmac.compare_digest(sp, str(want[0])) and hmac.compare_digest(so, str(want[1])))
+        return ok
+
+    def has_unverified_rows(self, live_pointers: Mapping[int, Pointer], census: Mapping[str, Any]) -> bool:
+        """True when any row whose unit is live in `live_pointers` lacks valid verified provenance or disagrees with
+        the live span digest / census whole-file digest (rows of non-live units stay the custody gate's job).
+        Always True for an unsealed bank (no verified `content_sha256`): it is never servable."""
+        if not self.integrity_verified:
+            return True
+        ok = self._provenance_ok(expected_provenance_map(live_pointers, census))
+        return any(int(u) in live_pointers and not ok[i] for i, u in enumerate(self.unit_ids.tolist()))
 
     # ---- persistence
     def save(self, path: str | Path) -> Path:
+        """Atomic write of every U and G array plus metadata. An `integrity_verified` bank is sealed with
+        `content_sha256`; an unsealed bank is written unsealed (a load/save round trip never launders it)."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
         try:
             with open(tmp, "wb") as f:
-                names = self._ARRAYS + (self._G_ARRAYS if self.r_slots > 0 else ())
-                np.savez(f, metadata_json=np.array(json.dumps(self.metadata(), sort_keys=True)),
-                         **{k: getattr(self, k) for k in names})
+                meta = self.metadata()
+                if self.integrity_verified:
+                    meta["content_sha256"] = self.content_sha256()
+                np.savez(f, metadata_json=np.array(json.dumps(meta, sort_keys=True)),
+                         **{k: getattr(self, k) for k in self._ARRAYS + self._G_ARRAYS})
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
@@ -453,10 +625,22 @@ class SalientBank:
     def load(cls, path: str | Path) -> "SalientBank":
         with np.load(Path(path), allow_pickle=False) as z:
             meta = json.loads(str(z["metadata_json"]))
+            if meta.get("format") in _LEGACY_FORMATS:
+                raise StaleSalientBankError(f"pre-custody salient bank {meta.get('format')!r} (may hold unredacted "
+                                            f"or withheld spans); rebuild it as {FORMAT}")
             if meta.get("format") != FORMAT:
                 raise ValueError(f"not an {FORMAT} bank: {meta.get('format')!r}")
             names = cls._ARRAYS + (cls._G_ARRAYS if "g_slots_q" in z.files else ())
-            return cls(meta, {k: z[k] for k in names})
+            # A missing seal (legacy / stripped file) loads UNSEALED: never served, reused or provenance-current.
+            sealed = "content_sha256" in meta
+            seal = meta.pop("content_sha256", None)
+            # Provenance columns may be absent (an early v2 bank): __init__ marks those rows unverified.
+            bank = cls(meta, {k: z[k] for k in names if k in z.files or k not in cls._PROVENANCE},
+                       integrity_verified=sealed)
+        if sealed and not (isinstance(seal, str) and _HEX64_RE.fullmatch(seal)
+                           and hmac.compare_digest(seal, bank.content_sha256())):
+            raise ValueError("Salient bank integrity check failed (content_sha256 mismatch)")
+        return bank
 
     # ---- query
     def _mats(self) -> tuple[np.ndarray, np.ndarray]:
@@ -537,19 +721,35 @@ class SalientBank:
         sq, ss = _quantize_int8(_l2(g_summ))
         arrays = {name: getattr(self, name) for name in self._ARRAYS}
         arrays.update(g_summary_q=sq, g_summary_s=ss, g_slots_q=gq, g_slots_s=gs, g_slot_mask=gm)
-        return type(self)({k_: v for k_, v in self.metadata().items() if k_ != "format"}, arrays)
+        return type(self)({k_: v for k_, v in self.metadata().items() if k_ != "format"}, arrays,
+                          integrity_verified=self.integrity_verified)
 
     def score_one_pass(self, query_text: str, encoder: TokenStateEncoder, active_bindings: Mapping[int, str], *,
                        use_world_state: bool = True, g_weight: float = 0.85, block_units: int = 512,
-                       expected_epoch_id: int | None = None) -> dict[str, Any]:
+                       expected_epoch_id: int | None = None,
+                       expected_provenance: Mapping[int, tuple[str, str]] | None = None,
+                       allow_unverified: bool = False) -> dict[str, Any]:
         """ONE query pass, zero query-time hops: total = hop1(U) + g_weight * median-excess hop1(G).
         Same fail-closed custody gate and all-admitted zero-copy fast path as `score_two_hop`.
-        `expected_epoch_id` (the live snapshot epoch) fences G when the bank was built for another epoch."""
+        `expected_epoch_id` (the live snapshot epoch) fences G when the bank was built for another epoch.
+        `expected_provenance` (`expected_provenance_map`; snapshot-backed serving always passes it): a row is
+        admitted only when its recorded (span, whole-source) digests are valid and equal its entry; a failing row
+        is excluded from direct scoring and, like any excluded row, fences G. Fail-closed default: omitting it
+        raises unless `allow_unverified=True` (synthetic / offline use only); passing it on an unsealed bank
+        (`integrity_verified` False) always raises."""
         t0 = time.perf_counter()
+        if expected_provenance is None and not allow_unverified:
+            raise ValueError("score_one_pass requires expected_provenance (or explicit allow_unverified=True for "
+                             "synthetic tests)")
+        if expected_provenance is not None and not self.integrity_verified:
+            raise ValueError("score_one_pass refuses an unsealed salient bank (no verified content_sha256); "
+                             "re-run maintain")
         if encoder.model_id != self.model_id:
             raise ValueError(f"encoder {encoder.model_id!r} does not match bank {self.model_id!r}")
         admit = np.array([int(u) in active_bindings and active_bindings[int(u)] == b
                           for u, b in zip(self.unit_ids.tolist(), self.bindings.tolist())], dtype=bool)
+        if expected_provenance is not None:
+            admit &= self._provenance_ok(expected_provenance)
         rows = np.flatnonzero(admit)  # custody gate BEFORE any scoring
         sel = (lambda a: a) if rows.size == admit.size else (lambda a: a[rows])  # noqa: E731
         qs = encoder.encode_tokens([query_text], is_query=True)[0]
@@ -643,11 +843,13 @@ def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_p
     hop-2 pointers (absent from every hop-1 pointer; uids without a live pointer, or whose live binding
     differs from the scored `bindings`, are skipped fail-closed), then the hop-1 tail as backfill.
     A fenced G (`g_fenced`) returns pure hop-1; hop-2 candidates with score <= 0 never displace hop-1.
+    A withheld-path pointer (`is_withheld_path`) is never returned, from hop-1 or hop-2.
     Optional `max_per_source` is a soft cap across the merged result: over-cap pointers backfill only
     when fewer than `k` under-cap candidates exist. Zero fitted weights."""
     k = max(int(k), 0)
     cap = None if (max_per_source is None or int(max_per_source) < 1) else int(max_per_source)
-    h1 = list(zip(hop1_res.pointers, hop1_res.pointer_roles, hop1_res.pointer_scores))
+    h1 = [item for item in zip(hop1_res.pointers, hop1_res.pointer_roles, hop1_res.pointer_scores)
+          if not is_withheld_path(item[0].source_id)]
     if salient_out.get("g_fenced"):
         if cap is None:
             out = h1[:k]
@@ -691,8 +893,8 @@ def merge_salient_hop2(hop1_res: Any, salient_out: Mapping[str, Any], snapshot_p
         if float(score[uid]) <= 0.0:
             continue  # never inject a 0-score hop-2 pointer; the hop-1 tail backfills instead
         p = snapshot_pointers_map.get(int(uid))
-        if p is None or p.binding_sha256 != scored_bind.get(int(uid)):
-            continue  # no live pointer, or binding changed since scoring -> fail closed
+        if p is None or p.binding_sha256 != scored_bind.get(int(uid)) or is_withheld_path(p.source_id):
+            continue  # no live pointer, binding changed since scoring, or withheld path -> fail closed
         if p.unit_id in hop1_ids or any(p.unit_id == o[0].unit_id for o in out):
             continue
         if cap is not None and src_counts.get(p.source_id, 0) >= cap:

@@ -1944,5 +1944,158 @@ class Track2BPreflightTests(_CorpusCase):
         self._untouched()
 
 
+class CrossIndexMaintainTests(unittest.TestCase):
+    """`maintain(..., persist_dir=...)` never overwrites an index it is not bound to: a foreign existing index is
+    rejected before staging and left byte-for-byte untouched; a brand-new directory publishes only while absent."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        self.a, self.b, self.c = root / "A", root / "B", root / "C"
+        self.enc = HashingEncoder(dim=32)
+        for d, tag in ((self.a, "alpha"), (self.b, "bravo")):
+            docs = [(f"{tag}{i}.txt", f"{tag} body {i} about topic {i * 3}\n".encode()) for i in range(4)]
+            AtlasSnapshot.build_from_sources(docs, self.enc, enable_moments=False).save(d)
+        self.edit = [("alpha9.txt", b"alpha brand new unit body nine\n")]
+
+    def test_loaded_atlas_never_maintains_into_a_foreign_index(self):
+        a_before, b_before = _file_tree(self.a), _file_tree(self.b)
+        live = Atlas.load(self.a, encoder=self.enc)
+        head = live.head()
+        with self.assertRaisesRegex(ValueError, "never bound"):
+            live.maintain(add_or_edit_sources=self.edit, persist_dir=self.b)  # an unrelated existing index
+        self.assertEqual(_file_tree(self.b), b_before)
+        self.assertEqual(_file_tree(self.a), a_before)
+        self.assertIs(live.head(), head)  # nothing staged, nothing fenced: A still serves
+        self.assertTrue(live.orient("alpha body", k=2).pointers)
+        live.maintain(add_or_edit_sources=self.edit, persist_dir=self.a)  # its own index still maintains
+        self.assertIn("alpha9.txt", AtlasSnapshot.load(self.a).active_source_ids())
+        a_after = _file_tree(self.a)
+        # A brand-new directory is a first publication (absent manifest): it publishes; A and B stay untouched.
+        live.maintain(add_or_edit_sources=[("alpha8.txt", b"alpha eighth new body\n")], persist_dir=self.c)
+        self.assertIn("alpha8.txt", AtlasSnapshot.load(self.c).active_source_ids())
+        self.assertEqual((_file_tree(self.a), _file_tree(self.b)), (a_after, b_before))
+
+    def test_first_publication_requires_an_absent_manifest(self):
+        b_before = _file_tree(self.b)
+        fresh = Atlas(AtlasSnapshot(dim=self.enc.dim, encoder_id=self.enc.model_id), self.enc)
+        with self.assertRaisesRegex(ValueError, "never bound"):
+            fresh.maintain(add_or_edit_sources=self.edit, rotate_epoch=True, persist_dir=self.b)
+        self.assertEqual(_file_tree(self.b), b_before)
+        # The pre-check races a peer that creates the index: the seeded absent-manifest CAS still refuses.
+        racing = Atlas(AtlasSnapshot(dim=self.enc.dim, encoder_id=self.enc.model_id), self.enc)
+        with mock.patch("atlas.engine._disk_manifest_token", return_value=None), \
+                self.assertRaises(snap_mod.SnapshotConflict):
+            racing.maintain(add_or_edit_sources=self.edit, rotate_epoch=True, persist_dir=self.b)
+        self.assertEqual(_file_tree(self.b), b_before)
+        fresh.maintain(add_or_edit_sources=self.edit, rotate_epoch=True, persist_dir=self.c)  # truly new: publishes
+        self.assertEqual(AtlasSnapshot.load(self.c).active_source_ids(), {"alpha9.txt"})
+
+    def test_pinned_destination_identity_shift_never_reaches_column_staging(self):
+        """P0: maintain() pins the destination identity and its CAS base at entry and passes both to save(). A
+        foreign index appearing at a first-time destination while `_disk_key` re-resolves it elsewhere (the
+        mocked directory-identity race that used to skip the CAS) fails closed before any column is staged; a
+        shift that lands during staging fails before the commit hook and the manifest swap."""
+        real_key, real_marker, real_maintain = snap_mod._disk_key, snap_mod._write_owner_marker, \
+            AtlasSnapshot._maintain_in_place
+        staged: list[Path] = []
+
+        def staging_spy(directory, *a, **k):
+            staged.append(Path(directory))
+            return real_marker(directory, *a, **k)
+
+        def foreign_appears(snap, *a, **k):  # a peer publishes an unrelated index at C mid-maintain
+            out = real_maintain(snap, *a, **k)
+            AtlasSnapshot.build_from_sources([("bravo0.txt", b"foreign bravo body\n")], self.enc,
+                                             enable_moments=False).save(self.c)
+            staged.clear()  # the peer's own staging is not ours
+            return out
+
+        for shift in (True, False):
+            with self.subTest(identity_shift=shift):
+                shutil.rmtree(self.c, ignore_errors=True)
+                staged.clear()
+                live = Atlas.load(self.a, encoder=self.enc)
+                head = live.head()
+                shifted = (lambda d: real_key(d) + "#shifted") if shift else real_key
+                with mock.patch.object(AtlasSnapshot, "_maintain_in_place", foreign_appears), \
+                        mock.patch.object(snap_mod, "_disk_key", shifted), \
+                        mock.patch.object(snap_mod, "_write_owner_marker", staging_spy), \
+                        self.assertRaises(snap_mod.SnapshotConflict):
+                    live.maintain(add_or_edit_sources=self.edit, persist_dir=self.c)
+                self.assertEqual(staged, [])  # column staging was never reached
+                c_tree = _file_tree(self.c)
+                self.assertEqual(AtlasSnapshot.load(self.c).active_source_ids(), {"bravo0.txt"})  # foreign intact
+                self.assertEqual(_file_tree(self.c), c_tree)
+                self.assertIs(live.head(), head)
+        # The explicit CAS base alone (no pinned key) still refuses a foreign manifest under a shifted key.
+        shutil.rmtree(self.c, ignore_errors=True)
+        AtlasSnapshot.build_from_sources([("bravo0.txt", b"foreign bravo body\n")], self.enc,
+                                         enable_moments=False).save(self.c)
+        c_tree, staged[:] = _file_tree(self.c), []
+        own = AtlasSnapshot.build_from_sources(self.edit, self.enc, enable_moments=False)
+        with mock.patch.object(snap_mod, "_disk_key", lambda d: real_key(d) + "#shifted"), \
+                mock.patch.object(snap_mod, "_write_owner_marker", staging_spy), \
+                self.assertRaisesRegex(snap_mod.SnapshotConflict, "created concurrently"):
+            own.save(self.c, expected_manifest_token=snap_mod._ABSENT_MANIFEST_TOKEN)
+        self.assertEqual((staged, _file_tree(self.c)), ([], c_tree))
+        # A shift landing DURING staging: refused after the columns are staged, before the hook and the swap.
+        shutil.rmtree(self.c, ignore_errors=True)
+        staged.clear()
+        hooked: list[int] = []
+        live = Atlas.load(self.a, encoder=self.enc)
+        late = lambda d: real_key(d) + ("#shifted" if staged else "")  # noqa: E731
+        with mock.patch.object(snap_mod, "_disk_key", late), \
+                mock.patch.object(snap_mod, "_write_owner_marker", staging_spy), \
+                self.assertRaisesRegex(snap_mod.SnapshotConflict, "after staging"):
+            live.maintain(add_or_edit_sources=self.edit, persist_dir=self.c, before_commit=lambda: hooked.append(1))
+        self.assertEqual((len(staged), hooked), (1, []))
+        self.assertFalse((self.c / "manifest.json").exists())  # nothing published
+        self.assertFalse(any(p.name.startswith("arrays") for p in self.c.iterdir()))  # staged set removed
+
+
+    def test_publication_identity_and_manifest_cas_hold_through_the_commit_hook(self):
+        """P0: a foreign manifest (existing index or first publication), a directory swap, or a destination
+        re-resolution landing DURING the commit hook (`before_replace`) is refused right before the swap: nothing
+        is published, the foreign manifest is never overwritten, and the live head keeps serving."""
+        real_ident, real_key = snap_mod._dir_identity, snap_mod._disk_key
+        foreign = (self.b / "manifest.json").read_bytes()
+        cases = (
+            ("foreign manifest over an existing index", self.a, None, None),
+            ("foreign manifest at a first publication", self.c, None, None),
+            ("directory swapped", self.a,
+             lambda hooked: (lambda d: (real_ident(d)[0], real_ident(d)[1] + (1 if hooked else 0))), None),
+            ("destination re-resolved", self.a, None,
+             lambda hooked: (lambda d: real_key(d) + ("#shifted" if hooked else ""))),
+        )
+        for name, dest, ident, key in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.c, ignore_errors=True)
+                before = (dest / "manifest.json").read_bytes() if (dest / "manifest.json").exists() else None
+                live = Atlas.load(self.a, encoder=self.enc)
+                head = live.head()
+                hooked: list[int] = []
+
+                def hook() -> None:
+                    hooked.append(1)
+                    if ident is None and key is None:  # a writer bypassing the lock publishes mid-hook
+                        (dest / "manifest.json").write_bytes(foreign)
+
+                ident_now = (lambda d: ident(bool(hooked))(d)) if ident else real_ident  # noqa: B023
+                key_now = (lambda d: key(bool(hooked))(d)) if key else real_key  # noqa: B023
+                with mock.patch.object(snap_mod, "_dir_identity", ident_now), \
+                        mock.patch.object(snap_mod, "_disk_key", key_now), \
+                        self.assertRaisesRegex(snap_mod.SnapshotConflict, "before manifest replace"):
+                    live.maintain(add_or_edit_sources=self.edit, persist_dir=dest, before_commit=hook)
+                self.assertEqual(hooked, [1])  # the hook really ran: the post-hook re-check refused the swap
+                want = foreign if ident is None and key is None else before
+                self.assertEqual((dest / "manifest.json").read_bytes(), want)  # never overwritten
+                self.assertIs(live.head(), head)
+                self.assertFalse(any(p.name.endswith(".tmp") for p in dest.iterdir()))  # temp manifest removed
+                if before is not None:
+                    (dest / "manifest.json").write_bytes(before)  # undo the simulated foreign publication
+        self.assertEqual(AtlasSnapshot.load(self.a).active_source_ids(), {f"alpha{i}.txt" for i in range(4)})
+
 if __name__ == "__main__":
     unittest.main()

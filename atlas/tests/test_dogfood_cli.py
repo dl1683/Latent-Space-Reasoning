@@ -15,6 +15,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import numpy as np
+
 from atlas import Atlas, AtlasSnapshot, HashingEncoder, chunk_bytes
 from atlas import chunk as chunk_mod
 from atlas import cli as cli_mod
@@ -737,6 +739,78 @@ class CliTests(unittest.TestCase):
             self.assertEqual((out["salient"]["g_fenced"], out["salient"]["hop2_added"]), (True, 0))
             self.assertNotIn("hop2", out["pointer_roles"])
             self.assertTrue(out["pointers"])  # hop-1 still answers
+
+    @_salient_cli
+    def test_salient_serving_and_sync_shortcut_enforce_provenance(self) -> None:
+        """P0: `orient --salient` fails closed on any live bank row without verified redaction provenance (a direct
+        `build()` bank, blanked or stale census digests); maintain's `_sync_salient` never takes its no-op shortcut
+        for such a bank, re-encoding it from census-verified bytes instead."""
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, idx = _salient_setup(tmp)
+            path = idx / cli_mod.SALIENT_FILE
+            orient = ["orient", "qent", "--index", str(idx), "--k", "2", "--salient", "--json"]
+            self.assertEqual(_cli(*orient)["salient"]["hop2_added"], 1)  # verified bank serves (non-vacuous)
+            good = SalientBank.load(path)
+            good_bytes = path.read_bytes()
+
+            def with_prov(span: list[str], src: list[str]) -> SalientBank:
+                arrays = {k: getattr(good, k) for k in SalientBank._ARRAYS + SalientBank._G_ARRAYS}
+                arrays.update(span_sha256=np.asarray(span, dtype="<U64"), source_sha256=np.asarray(src, dtype="<U64"))
+                return SalientBank({k: v for k, v in good.metadata().items() if k != "format"}, arrays)
+
+            n = len(good)
+            st = Atlas.load(idx, cli_mod._encoder(idx, "auto")).head().payload
+            ptrs = {int(u): st.pointers[int(u)] for u in st.active_ids}
+            uids = sorted(ptrs)
+            built = SalientBank.build(
+                uids, [ptrs[u].binding_sha256 for u in uids],
+                [(corpus / ptrs[u].source_id).read_bytes()[ptrs[u].byte_start:ptrs[u].byte_end].decode() for u in uids],
+                FakeTokenEncoder(), source_ids=[ptrs[u].source_id for u in uids], k_slots=good.k_slots,
+                epoch_id=good.epoch_id, df_max_frac=good.df_max_frac,
+            ).compile_world_state(r_slots=8, local_window=24)
+            src = good.source_sha256.tolist()
+            for name, bad in (
+                ("build", built),
+                ("blank", with_prov([""] * n, [""] * n)),
+                ("stale", with_prov(good.span_sha256.tolist(), ["0" * 64] + src[1:])),
+            ):
+                with self.subTest(bank=name):
+                    bad.save(path)
+                    with self.assertRaisesRegex(SystemExit, "provenance is unverified or stale"):
+                        cli_main(orient)
+            path.write_bytes(good_bytes)
+            self.assertEqual(_cli(*orient)["salient"]["hop2_added"], 1)  # restored verified bank serves again
+
+            # `_sync_salient` shortcut: identical model / epoch / bindings / compiled G; ONLY provenance is blanked.
+            with_prov([""] * n, [""] * n).save(path)
+            rep = _cli("maintain", str(corpus), "--index", str(idx))
+            self.assertFalse(rep["saved"])  # the snapshot itself is unchanged
+            self.assertTrue(rep["salient"]["saved"])
+            self.assertEqual((rep["salient"]["sync"]["reused"], rep["salient"]["sync"]["encoded"]), (0, n))
+            healed = SalientBank.load(path)
+            self.assertEqual(healed.source_sha256.tolist(), src)
+            self.assertEqual(_cli(*orient)["salient"]["hop2_added"], 1)
+
+            # Integrity seal: a tampered sealed file fails closed on load; a seal-STRIPPED (unsealed) file is refused
+            # by serving and fully re-encoded (never reused) by maintain, after which it serves again.
+            with np.load(path) as z:
+                arrays = {k: z[k] for k in z.files}
+            meta = json.loads(str(arrays["metadata_json"]))
+            self.assertRegex(meta.pop("content_sha256"), r"^[0-9a-f]{64}$")
+            tampered = arrays["slots_q"].copy()
+            tampered.flat[0] = tampered.flat[0] - 1 if tampered.flat[0] > -127 else tampered.flat[0] + 1
+            np.savez(path, **{**arrays, "slots_q": tampered})
+            with self.assertRaisesRegex(SystemExit, "content_sha256 mismatch"):
+                cli_main(orient)
+            np.savez(path, **{**arrays, "metadata_json": np.array(json.dumps(meta, sort_keys=True))})
+            self.assertFalse(SalientBank.load(path).integrity_verified)
+            with self.assertRaisesRegex(SystemExit, "provenance is unverified or stale"):
+                cli_main(orient)
+            rep = _cli("maintain", str(corpus), "--index", str(idx))
+            self.assertTrue(rep["salient"]["saved"])
+            self.assertEqual((rep["salient"]["sync"]["reused"], rep["salient"]["sync"]["encoded"]), (0, n))
+            self.assertTrue(SalientBank.load(path).integrity_verified)
+            self.assertEqual(_cli(*orient)["salient"]["hop2_added"], 1)
 
     @_salient_cli
     def test_salient_epoch_rotation_fences_g(self) -> None:

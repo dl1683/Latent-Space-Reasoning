@@ -1089,6 +1089,12 @@ def _disk_key(directory: str | Path) -> str:
     return os.path.normcase(str(Path(directory).resolve()))
 
 
+def _dir_identity(directory: str | Path) -> tuple[int, int]:
+    """(st_dev, st_ino) of the directory itself (links followed): changes when it is swapped under the same path."""
+    st = os.stat(directory)
+    return int(st.st_dev), int(st.st_ino)
+
+
 def _owns_serving_digest(snap: Any, directory: str | Path) -> bool:
     """True when saving `snap` into `directory` may re-stamp its serving manifest digest: the
     snapshot has never been loaded from or saved to a disk directory, or `directory` matches
@@ -4268,7 +4274,8 @@ class AtlasSnapshot:
 
     def save(
         self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
-        compact_retired_dense: bool | None = None,
+        compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
+        expected_disk_key: str | None = None,
     ) -> Path:
         """Persist the snapshot as versioned column .npy files; the manifest swap is the commit.
 
@@ -4280,10 +4287,28 @@ class AtlasSnapshot:
         sidecar) and the temp manifest, call `before_replace(new_token)`, then swap. Any
         failure before the swap leaves the disk untouched; the staged generation is removed only
         when the manifest positively proves it unpublished.
+
+        Pinned publication (`atlas.maintain(persist_dir=...)`): `expected_manifest_token` is the CAS
+        base passed explicitly (`_ABSENT_MANIFEST_TOKEN` = the manifest must still be absent) instead
+        of being looked up under a re-resolved directory key, and `expected_disk_key` is the
+        destination's `_disk_key` pinned by the caller. A resolved-identity change (or a directory
+        swapped under the same path) at entry, under the writer lock, or after staging raises
+        SnapshotConflict before columns are staged, respectively before `before_replace` and the swap.
+        The identity pin and the manifest CAS are re-verified AFTER `before_replace` returns, right
+        before the swap, so a shift or foreign manifest landing during the callback is never overwritten.
         """
         if not self.dense_loaded:
             raise ValueError("save: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         out = Path(directory)
+
+        def check_pinned_key(stage: str) -> None:
+            if expected_disk_key is not None and _disk_key(out) != expected_disk_key:
+                raise SnapshotConflict(
+                    f"{out} no longer resolves to the pinned destination {expected_disk_key!r} ({stage}); "
+                    "nothing was published"
+                )
+
+        check_pinned_key("at entry")
         out.mkdir(parents=True, exist_ok=True)
         with self._lock:
             if compact_retired_dense is not None and type(compact_retired_dense) is not bool:
@@ -4540,7 +4565,9 @@ class AtlasSnapshot:
             # swap, and pruning all happen under the lock, so no saver can prune another
             # saver's not-yet-published column set.
             with _save_lock(out):
-                key = _disk_key(out)
+                check_pinned_key("under the writer lock")
+                key = expected_disk_key if expected_disk_key is not None else _disk_key(out)
+                pinned_dir = _dir_identity(out) if expected_disk_key is not None else None
                 bases = self.__dict__.setdefault("_disk_bases", {})
                 # ONE authoritative manifest read drives both the CAS and predecessor retention,
                 # so a transient failure of a separate read can never drop the predecessor.
@@ -4561,7 +4588,8 @@ class AtlasSnapshot:
                 # CAS against the manifest token this instance loaded or last saved: a stale
                 # instance must never roll back another writer's publication (e.g. restore
                 # a withdrawn source). A fresh build (no lineage here) is an explicit rebuild.
-                base = bases.get(key)
+                # A caller-pinned base is authoritative: it never depends on re-resolving `out`.
+                base = expected_manifest_token if expected_manifest_token is not None else bases.get(key)
                 if base is not None:
                     if base == _ABSENT_MANIFEST_TOKEN:
                         if on_disk is not None or read_failed:  # unreadable: absence is unproven
@@ -4680,8 +4708,24 @@ class AtlasSnapshot:
                     # container extractor that vanished or drifted after staging aborts BEFORE any
                     # Tier-1 revocation callback or manifest swap; the staged set is then discarded.
                     self._revalidate_container_extractors()
+                    def check_publication(stage: str) -> None:
+                        # Destination identity and the manifest CAS hold across the WHOLE commit interval:
+                        # checked before `before_replace` fires and again right before the swap.
+                        check_pinned_key(stage)
+                        if pinned_dir is not None and _dir_identity(out) != pinned_dir:
+                            raise SnapshotConflict(f"{out} was replaced by another directory ({stage}); "
+                                                   "nothing was published")
+                        if base is not None:
+                            now_raw = _read_manifest_bytes(final)
+                            now = None if now_raw is None else _manifest_token_from_bytes(now_raw)
+                            if now != (None if base == _ABSENT_MANIFEST_TOKEN else base):
+                                raise SnapshotConflict(f"{out} manifest changed under the writer lock ({stage}; on "
+                                                       f"disk {now!r}, expected {base!r}); nothing was published")
+
+                    check_publication("after staging")
                     if before_replace is not None:
                         before_replace(new_token)
+                    check_publication("before manifest replace")
                     _replace_with_retry(tmp, final)
                     replaced = True  # the manifest swap IS the commit: adir is now live
                     if active_dense_only:
