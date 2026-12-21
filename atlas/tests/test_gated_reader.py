@@ -2422,6 +2422,8 @@ class GatedReaderTest(unittest.TestCase):
         self.assertAlmostEqual(mixed["p_value_nontie"], 0.25)
         self.assertEqual([S.oracle_gate_ok(k, 18) for k in (15, 16, 18)], [False, True, True])
         self.assertFalse(S.oracle_gate_ok(0, 0))
+        for bad_solved, bad_n in ((19, 18), (-1, 18), (True, 18), (16.5, 18), (16, True), (16, 0)):
+            self.assertFalse(S.oracle_gate_ok(bad_solved, bad_n), (bad_solved, bad_n))
         arms = {"memory_none": none, "random_bridge_control": S.score_arm([1.0] * 9 + [-1.0] * 9, [-1.0] * 18),
                 "native_kv_matched": s14, "ridge_512d_matched": s14}
         self.assertEqual(S.verdict(arms, 15, 18)["overall"], "INVALID_PAIRS")
@@ -2626,6 +2628,10 @@ class GatedReaderTest(unittest.TestCase):
         weak_random["ridge_512d_matched"] = S.score_arm([1.0] * 14 + [-1.0] * 4, [-1.0] * 18)
         v = S.verdict(weak_random, 18, 18, heldout_families=fams)
         self.assertFalse(v["qualification_pass"]["ridge_512d_matched"])
+        bad_ridge = {**arms, "ridge_512d_matched": {**arms["ridge_512d_matched"], "n": 1}}
+        v = S.verdict(bad_ridge, 18, 18, heldout_families=fams)
+        self.assertEqual((v["directional_pass"]["ridge_512d_matched"],
+                          v["qualification_pass"]["ridge_512d_matched"]), (False, False))
         near_tie = {**arms, "native_kv_shuffled_memory":
                     {**S.score_arm([1.0] * 18, [-1.0] * 18), "shuffle_map": dict(smap),
                      "selection": lab["independent"], "paired_acc": 1.0 - 5e-13}}

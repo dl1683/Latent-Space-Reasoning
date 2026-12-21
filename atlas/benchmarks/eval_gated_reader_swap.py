@@ -309,8 +309,12 @@ def score_arm(delta_a: Sequence[float], delta_b: Sequence[float]) -> dict[str, A
 
 
 def oracle_gate_ok(solved_heldout: int, n_heldout: int) -> bool:
-    """>= 16/18 held-out pairs solved (same ratio on a subset; integer arithmetic, no float rounding)."""
-    return n_heldout > 0 and int(solved_heldout) * ORACLE_N_HELDOUT >= ORACLE_MIN_HELDOUT * int(n_heldout)
+    """>= 16/18 held-out pairs solved; reject malformed counts before exact integer comparison."""
+    if (not isinstance(solved_heldout, (int, np.integer)) or isinstance(solved_heldout, bool)
+            or not isinstance(n_heldout, (int, np.integer)) or isinstance(n_heldout, bool)
+            or n_heldout <= 0 or solved_heldout < 0 or solved_heldout > n_heldout):
+        return False
+    return solved_heldout * ORACLE_N_HELDOUT >= ORACLE_MIN_HELDOUT * n_heldout
 
 
 def shuffled_memory_map(families: Sequence[str], seed: int = SHUFFLE_SEED) -> dict[str, str]:
@@ -399,7 +403,7 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         ok = (s_ok and none_ok and ss["flips"] >= min_significant_flips(ss["n"])
               and ss["mean_margin_shift"] > 0 and ss["hits"] > ns["hits"])
         if name.startswith("ridge"):
-            ok = (ok and rnd_score_ok and ss["flips"] > rs["flips"]
+            ok = (ok and s_ok and rnd_score_ok and ss["flips"] > rs["flips"]
                   and ss["mean_margin_shift"] > rs["mean_margin_shift"])
         per[name] = "ADVANCE" if ok else "KILL"
         ctrl = arms.get(name.replace("_matched", "_shuffled_memory"))
@@ -410,7 +414,7 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         ctrl_ok = bool(prov_ok and cs["n"] == ss["n"] and ss["hits"] > cs["hits"])
         # A learned bridge must also beat the random bridge on paired accuracy: flips + margin alone let a
         # 9/18 ridge qualify over a 17/18 random control.
-        rnd_ok = bool(not name.startswith("ridge") or (rnd_score_ok and ss["hits"] > rs["hits"]))
+        rnd_ok = bool(not name.startswith("ridge") or (s_ok and rnd_score_ok and ss["hits"] > rs["hits"]))
         # Native memory promotes only from independent per-world selection (never from positions chosen with the
         # counterfactual world's activations), its shuffled control must share that provenance, and a matched-n
         # fixed-position control with a finite paired_acc in [0, 1] must be present. Missing or other provenance
@@ -428,16 +432,17 @@ def verdict(arms: dict[str, dict[str, Any]], oracle_solved_heldout: int, n_heldo
         directional[name] = bool(ok)
         qualified[name] = bool(ok and floor_ok and ctrl_ok and rnd_ok and sel_ok and fixed_ok)
         detail[name] = {"paired_acc": None if not s_ok else ss["paired_acc"], "paired_floor_pass": floor_ok,
-                        "shuffled_memory_paired_acc": None if ctrl is None else ctrl["paired_acc"],
+                        "shuffled_memory_paired_acc": None if cs is None else cs["paired_acc"],
                         "shuffle_provenance_pass": prov_ok, "shuffled_control_pass": ctrl_ok}
         if name.startswith("ridge"):
-            detail[name].update(random_bridge_paired_acc=rnd["paired_acc"], random_bridge_control_pass=rnd_ok)
+            detail[name].update(random_bridge_paired_acc=None if not rnd_score_ok else rs["paired_acc"],
+                                random_bridge_control_pass=rnd_ok)
         else:
             detail[name].update(selection=s.get("selection"), independent_selection_pass=sel_ok,
                                 fixed_position_control_present=fixed_ok,
                                 fixed_position_paired_acc=None if fixed is None else fixed.get("paired_acc"))
     return {"overall": "ADVANCE" if "ADVANCE" in per.values() else "KILL", "per_arm": per,
-            "k_star": min_significant_flips(arms["native_kv_matched"]["n"]),
+            "k_star": min_significant_flips(int(n_heldout)),
             "advance_rule": "flips >= k_star of fixed n (ties are non-flips)",
             "directional_pass": directional, "qualification_pass": qualified, "qualification": detail,
             "promote": any(qualified.values()), "min_paired_accuracy": floor,
