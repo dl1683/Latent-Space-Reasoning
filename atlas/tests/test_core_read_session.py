@@ -169,7 +169,20 @@ class CoreReadSessionTests(unittest.TestCase):
             session.orient(query, follow_id=a, k=4, n_seeds=8, steps=0)  # pointer offered but never read
         self.assertIsNotNone(session.read(a))
         self.assertEqual(session.receipt_index(a), 0)
-        self.assertEqual(session.core_opened[0]["data_version"], 2)
+        bound_receipt = session.core_opened[0]
+        self.assertEqual(bound_receipt["data_version"], 2)
+        forwarded, follow_index = session.forwarded_receipts(bound_receipt)
+        self.assertEqual(follow_index, 0)
+        self.assertEqual(forwarded[0], bound_receipt)
+        followed_by_receipt = session.orient(query, follow_id=bound_receipt, k=4, n_seeds=8, steps=0)
+        self.assertEqual(followed_by_receipt.data_version, 2)
+        mismatched_binding = dict(bound_receipt, snapshot_lineage_id="another-lineage")
+        with self.assertRaisesRegex(ValueError, "follow_id does not match"):
+            session.orient(query, follow_id=mismatched_binding, k=4, n_seeds=8, steps=0)
+        partial_binding = dict(bound_receipt)
+        partial_binding.pop("loaded_manifest_sha256")
+        with self.assertRaisesRegex(ValueError, "both lineage and loaded manifest identity"):
+            session.orient(query, follow_id=partial_binding, k=4, n_seeds=8, steps=0)
         followed = session.orient(query, follow_id=a, k=4, n_seeds=8, steps=0)
         self.assertEqual(followed.data_version, 2)
         self.assertEqual(session.orient_after_read(query, follow_id=a, k=4, n_seeds=8, steps=0).data_version, 2)

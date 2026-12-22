@@ -338,6 +338,7 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
 _FOLLOW_MAPPING_ALLOWED_KEYS = frozenset({
     "source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version",
     "unit_id", "source_version", "line_start", "line_end", "chunk_sha256s",
+    "snapshot_lineage_id", "loaded_manifest_sha256",
 })
 
 
@@ -370,7 +371,13 @@ def _match_derived_follow(follow_id: Any, receipt: _DerivedReceipt, uid: int) ->
         other = _parse_derived_fields(follow_id, "follow_id")
     else:
         return False
-    return other.identity() == receipt.identity() and (other.unit_id is None or other.unit_id == uid)
+    binding_matches = other.snapshot_lineage_id is None or (
+        other.snapshot_lineage_id == receipt.snapshot_lineage_id
+        and other.loaded_manifest_sha256 == receipt.loaded_manifest_sha256
+    )
+    return (other.identity() == receipt.identity()
+            and (other.unit_id is None or other.unit_id == uid)
+            and binding_matches)
 
 
 def _match_follow_id(
@@ -474,6 +481,19 @@ def _match_follow_id(
             raise ValueError("follow_id mapping must contain sha256 or (source_id, byte_start, byte_end)")
         if any(k in keys for k in ("source_id", "byte_start", "byte_end")) and not has_span:
             raise ValueError("follow_id mapping must supply all of (source_id, byte_start, byte_end) together")
+        has_lineage = "snapshot_lineage_id" in keys
+        has_manifest = "loaded_manifest_sha256" in keys
+        if has_lineage != has_manifest:
+            raise ValueError("follow_id snapshot binding must include both lineage and loaded manifest identity")
+        if has_lineage:
+            lineage, manifest_sha = follow_id["snapshot_lineage_id"], follow_id["loaded_manifest_sha256"]
+            if (not isinstance(lineage, str)
+                    or (manifest_sha != "" and not _is_hex64(manifest_sha))
+                    or (not lineage and not manifest_sha)):
+                raise ValueError("follow_id has invalid snapshot lineage/manifest identity")
+            if (receipt.snapshot_lineage_id != lineage
+                    or receipt.loaded_manifest_sha256 != manifest_sha):
+                return False
         matched = (
             "chunk_sha256s" not in keys
             or _parse_chunk_hashes(follow_id["chunk_sha256s"]) == receipt.chunk_sha256s

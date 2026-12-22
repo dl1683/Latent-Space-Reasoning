@@ -1571,6 +1571,17 @@ class Track2BServingSurfaceTests(_CorpusCase):
         row = reader.core_opened[-1]
         self.assertEqual({k: row[k] for k in _DERIVED_IDENTITY}, {k: getattr(p, k) for k in _DERIVED_IDENTITY})
         self.assertFalse({"byte_start", "byte_end", "sha256", "chunk_sha256s"} & set(row))
+        forwarded, follow_index = reader.forwarded_receipts(row)
+        self.assertEqual(follow_index, 0)
+        self.assertEqual(forwarded[0], row)
+        with self.assertRaisesRegex(ValueError, "follow_id does not match"):
+            reader.orient("llama shearing memo alpacas", follow_id=dict(row, snapshot_lineage_id="other"),
+                          k=8, max_per_source=None)
+        partial_binding = dict(row)
+        partial_binding.pop("loaded_manifest_sha256")
+        with self.assertRaisesRegex(ValueError, "both lineage and loaded manifest identity"):
+            reader.orient("llama shearing memo alpacas", follow_id=partial_binding,
+                          k=8, max_per_source=None)
         nxt = reader.orient("llama shearing memo alpacas", k=8, max_per_source=None)  # receipts round-trip
         self.assertNotIn(p.unit_id, {q.unit_id for q in nxt.pointers})
         # A raw fetch_range session can never open a derived pointer.
