@@ -266,7 +266,7 @@ class GpuGuardContractTests(unittest.TestCase):
             return SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=call))
 
         fake_os = SimpleNamespace(name="nt")
-        with patch.object(gg, "os", fake_os):
+        with patch.object(gg, "os", fake_os), patch.object(gg, "_IS_DARWIN", False):
             with patch.object(gg.ctypes, "windll", fake_status(True, 16 * 2**30, 4 * 2**30), create=True):
                 self.assertAlmostEqual(gg._host_ram_used_gib(), 12.0)
             for bad in (fake_status(False, 16 * 2**30, 4 * 2**30), fake_status(True, 4 * 2**30, 16 * 2**30)):
@@ -287,6 +287,43 @@ class GpuGuardContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "RAM"):
                     g.admit()
                 self.assertIsNone(g._watchdog)
+
+    def test_darwin_ram_readers_count_reclaimable_pages_and_fail_closed(self) -> None:
+        # (value, bytes the kernel returns). 65536 pages of 16 KiB = 1 GiB.
+        good = {"hw.memsize": (16 * 2**30, 8), "vm.pagesize": (16384, 8), "vm.page_free_count": (16384, 4),
+                "vm.page_purgeable_count": (16384, 4), "vm.page_pageable_external_count": (131072, 4),
+                "vm.page_speculative_count": (65536, 4), "vm.page_pageable_internal_count": (600000, 4)}
+
+        def fake_libc(values):
+            def sysctlbyname(name, oldp, oldlenp, newp, newlen):
+                if newp is not None or name.decode() not in values:
+                    return -1
+                oldp._obj.value, oldlenp._obj.value = values[name.decode()]
+                return 0
+            return SimpleNamespace(sysctlbyname=sysctlbyname)
+
+        with patch.object(gg, "os", SimpleNamespace(name="posix")), patch.object(gg, "_IS_DARWIN", True), \
+                patch.object(gg, "_PROC_MEMINFO", str(self.tmp / "absent-meminfo")):
+            with patch.object(gg.ctypes, "CDLL", lambda *a, **k: fake_libc(good)):
+                # free 0.25 + purgeable 0.25 + file-backed 2 GiB; speculative and anonymous pages do not count.
+                self.assertAlmostEqual(gg._host_ram_available_gib(), 2.5)
+                self.assertAlmostEqual(gg._host_ram_used_gib(), 13.5)
+            broken = ({k: v for k, v in good.items() if k != "vm.page_free_count"},  # sysctl call fails
+                      {**good, "vm.pagesize": (16384, 2)},  # unexpected value size
+                      {**good, "hw.memsize": (2**30, 8)})  # more available than installed
+            for case, values in enumerate(broken):
+                with patch.object(gg.ctypes, "CDLL", lambda *a, v=values, **k: fake_libc(v)):
+                    for reader in (gg._host_ram_used_gib, gg._host_ram_available_gib):
+                        with self.subTest(case=case, reader=reader.__name__), self.assertRaises(RuntimeError):
+                            reader()
+
+    @unittest.skipUnless(sys.platform == "darwin", "reads this Mac's sysctl values")
+    def test_darwin_ram_readers_on_this_mac(self) -> None:
+        total_gib = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
+        available, used = gg._host_ram_available_gib(), gg._host_ram_used_gib()
+        self.assertGreater(available, 0.0)
+        self.assertLess(available, total_gib)
+        self.assertAlmostEqual(used + available, total_gib, delta=1.0)  # two samples a moment apart
 
     def test_ram_admission_watchdog_and_sticky_trip(self) -> None:
         g, _, _ = self._guard(ram=16.0, max_ram_gib=16.0)
