@@ -115,6 +115,72 @@ class CoreReadSessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "snapshot lineage/manifest identity"):
             other.orient("regional planning incident timeline", opened=[receipt], k=4, n_seeds=8, steps=0)
 
+    def test_divergent_in_memory_forks_reject_each_others_receipts(self):
+        query = "regional planning incident timeline"
+        with tempfile.TemporaryDirectory() as root:
+            self.atlas.save(root)
+            for legacy_lineage in (False, True):  # legacy manifests load with an empty lineage id
+                forks, receipts, results, sessions = [], [], [], []
+                for word in (b"left ", b"right "):
+                    fork = Atlas.load(root, HashingEncoder(dim=32), mmap=False)
+                    if legacy_lineage:
+                        fork.snapshot.lineage_id = ""
+                    fork.maintain(add_or_edit_sources=[("src/b.txt", word * 80)], max_subspans=1,
+                                  min_bytes=1, max_bytes=512, overlap_bytes=0)
+                    result = fork.orient(query, k=4, n_seeds=8, steps=0)
+                    session = CoreReadSession(fork, result, lambda _s, _v, start, end: self.raw[start:end])
+                    session.read(next(p for p in result.pointers if p.source_id == "src/a.txt"))
+                    forks.append(fork)
+                    results.append(result)
+                    sessions.append(session)
+                    receipts.append(session.core_opened[0])
+                left, right = (f.head().payload for f in forks)
+                for field in ("epoch_id", "data_version", "snapshot_lineage_id", "loaded_manifest_sha256"):
+                    self.assertEqual(getattr(left, field), getattr(right, field))
+                self.assertEqual(left.loaded_manifest_sha256, "")
+                for i, fork in enumerate(forks):
+                    own, foreign = receipts[i], receipts[1 - i]
+                    fork.orient(query, opened=[own], follow_id=own, k=4, n_seeds=8, steps=0)
+                    unidentified = {k: v for k, v in own.items() if k != "generation_instance_id"}
+                    legacy = {k: v for k, v in own.items() if k not in (
+                        "snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id")}
+                    self.assertEqual([sessions[i].receipt_index(r) for r in (own, legacy, foreign, unidentified)],
+                                     [0, 0, None, None])
+                    for bad in (foreign, unidentified):
+                        with self.subTest(legacy=legacy_lineage, fork=i), self.assertRaisesRegex(
+                                ValueError, "snapshot lineage/manifest"):
+                            fork.orient(query, opened=[bad], k=4, n_seeds=8, steps=0)
+                    with self.assertRaisesRegex(StaleCoreGeneration, "in-memory generation"):
+                        CoreReadSession(fork, results[1 - i], lambda _s, _v, a, b: self.raw[a:b])
+
+    def test_graph_replaced_copy_rejects_original_receipts(self):
+        from atlas.benchmarks.gate4a_code_panel import _build_shuffled_atlas
+
+        query = "regional planning incident timeline"
+
+        def fetch(_source_id, _version, start, end):
+            return self.raw[start:end]
+
+        with tempfile.TemporaryDirectory() as root:
+            for saved in (False, True):  # generation-bound base, then manifest-bound base
+                if saved:
+                    self.atlas.save(root)
+                self.assertEqual(bool(self.atlas.head().payload.loaded_manifest_sha256), saved)
+                result = self.atlas.orient(query, k=4, n_seeds=8, steps=0)
+                session = CoreReadSession(self.atlas, result, fetch)
+                session.read(next(p for p in result.pointers if p.source_id == "src/a.txt"))
+                receipt = session.core_opened[0]
+                ids = ("snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id")
+                for nulled in (dict.fromkeys(ids), *({k: None} for k in ids)):  # explicit None is not absent
+                    self.assertIsNone(session.receipt_index({**receipt, **nulled}))
+                shuffled =_build_shuffled_atlas(self.atlas)
+                with self.subTest(saved=saved):
+                    with self.assertRaisesRegex(ValueError, "snapshot lineage/manifest"):
+                        shuffled.orient(query, opened=[receipt], follow_id=receipt, k=4, n_seeds=8, steps=0)
+                    with self.assertRaises(StaleCoreGeneration):
+                        CoreReadSession(shuffled, result, fetch)
+                self.atlas.orient(query, opened=[receipt], k=4, n_seeds=8, steps=0)  # the base is untouched
+
     def test_same_generation_save_invalidates_session_bound_to_old_manifest(self):
         with tempfile.TemporaryDirectory() as root:
             self.atlas.save(root)

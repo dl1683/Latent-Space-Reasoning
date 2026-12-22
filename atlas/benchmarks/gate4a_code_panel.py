@@ -30,6 +30,7 @@ from pathlib import Path
 import tempfile
 import sys
 import time
+import uuid
 from typing import Any
 
 import numpy as np
@@ -129,6 +130,9 @@ def _build_shuffled_atlas(base: Atlas, seed: int = 20261202) -> Atlas:
     s2._adj_w = shuf_w
     s2._adj_len = shuf_len
     s2._delta_adj = {}
+    # A replaced graph is a new in-memory generation (as in maintain()): never accept the base's receipts.
+    s2._loaded_manifest_sha256 = ""
+    s2.generation_instance_id = uuid.uuid4().hex
     return Atlas(s2, base.encoder)
 
 
@@ -211,6 +215,7 @@ def run_code_panel(
     guard: GpuThermalGuard | None = None
     raw_enc: Encoder | None = None
     enc: _CachedQueryEncoder | None = None
+    completed = clean_exit = False
     admission = contextlib.ExitStack()  # exclusive GPU lease on CUDA, released only after encoder teardown
     try:
         if encoder_kind == "hash":
@@ -531,17 +536,19 @@ def run_code_panel(
         if guard is not None:
             guard.checkpoint("after_final_arm", force_poll=True)
             out["hardware_telemetry"] = guard.summary()
+        completed = True
         return out
     finally:
         try:
-            try:
-                if guard is not None:
-                    guard.stop()
-            finally:  # encoder teardown even if guard.stop() raises, always before the lease is released
+            try:  # encoder teardown stays under the watchdog and always precedes the lease release
                 if enc is not None:
                     enc.close()
                 elif raw_enc is not None and hasattr(raw_enc, "close"):
                     raw_enc.close()
+                clean_exit = completed
+            finally:  # a late trip fails an otherwise clean run; it never masks a run or teardown error
+                if guard is not None:
+                    guard.stop(raise_on_trip=clean_exit)
         finally:
             admission.close()
 

@@ -284,6 +284,8 @@ def run_compact_model(
         raise
     finally:
         # Sole owner of CUDA cleanup: clear exception frames, unit_bank, reader, gc, empty_cache, THEN stop watchdog!
+        # A late trip fails an otherwise clean run; it never masks an earlier run or teardown error.
+        clean_exit = False
         try:
             if failed_exc is not None:
                 cur: BaseException | None = failed_exc
@@ -304,9 +306,10 @@ def run_compact_model(
                     torch.cuda.empty_cache()
             except Exception:
                 pass
+            clean_exit = failed_exc is None
         finally:
             try:
-                guard.stop()
+                guard.stop(raise_on_trip=clean_exit)
             finally:
                 admission.close()
 

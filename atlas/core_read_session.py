@@ -16,9 +16,11 @@ _DERIVED_RECEIPT_FIELDS = (
 )
 # The ONE canonical JSON receipt shape (CLI `--opened-json` and MCP `opened` share it).
 RAW_RECEIPT_KEYS = frozenset(_RECEIPT_FIELDS)
-RAW_RECEIPT_OPTIONAL = frozenset({"chunk_sha256s", "snapshot_lineage_id", "loaded_manifest_sha256"})
+RAW_RECEIPT_OPTIONAL = frozenset({
+    "chunk_sha256s", "snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id"})
 DERIVED_RECEIPT_KEYS = frozenset(_DERIVED_RECEIPT_FIELDS)
-DERIVED_RECEIPT_OPTIONAL = frozenset({"unit_id", "kind", "snapshot_lineage_id", "loaded_manifest_sha256"})
+DERIVED_RECEIPT_OPTIONAL = frozenset({
+    "unit_id", "kind", "snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id"})
 RAW_RECEIPT_ONLY_KEYS = (RAW_RECEIPT_KEYS - DERIVED_RECEIPT_KEYS) | {"chunk_sha256s"}
 DERIVED_ONLY_KEYS = DERIVED_RECEIPT_KEYS - RAW_RECEIPT_KEYS
 _LOCATOR_RE = re.compile(r"(pdf:page|docx:para)=(0|[1-9][0-9]*)")  # used with fullmatch: no \n slack
@@ -27,6 +29,20 @@ _HEX = frozenset("0123456789abcdef")
 
 def is_hex64(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in _HEX for c in value)
+
+
+def receipt_generation(fields: Mapping[str, Any]) -> str | None:
+    """Validated optional `generation_instance_id` of a receipt mapping (None = key absent).
+
+    It names one unpublished in-memory generation and only ever accompanies the lineage + manifest binding."""
+    if "generation_instance_id" not in fields:
+        return None
+    generation = fields["generation_instance_id"]
+    if not isinstance(generation, str) or not generation:
+        raise ValueError("receipt generation_instance_id must be a non-empty string")
+    if "snapshot_lineage_id" not in fields or "loaded_manifest_sha256" not in fields:
+        raise ValueError("receipt generation_instance_id requires both lineage and loaded manifest identity")
+    return generation
 
 
 def is_derived_receipt_mapping(item: Any) -> bool:
@@ -91,6 +107,7 @@ def normalize_json_opened_receipts(
             digests = [r["sha256"], *chunks]
         if not all(is_hex64(h) for h in digests):
             raise ValueError("receipt digests must be 64-char lowercase hex")
+        generation = receipt_generation(r)
         has_lineage = "snapshot_lineage_id" in r
         has_manifest = "loaded_manifest_sha256" in r
         if has_lineage != has_manifest:
@@ -100,8 +117,8 @@ def normalize_json_opened_receipts(
                 raise ValueError("receipt snapshot_lineage_id must be a string")
             if r["loaded_manifest_sha256"] != "" and not is_hex64(r["loaded_manifest_sha256"]):
                 raise ValueError("receipt loaded_manifest_sha256 must be empty or a lowercase SHA-256 digest")
-            if not r["snapshot_lineage_id"] and not r["loaded_manifest_sha256"]:
-                raise ValueError("receipt snapshot binding cannot have both identities empty")
+            if not r["snapshot_lineage_id"] and not r["loaded_manifest_sha256"] and generation is None:
+                raise ValueError("receipt snapshot binding cannot have all identities empty")
         out.append(r)
     return out
 
@@ -117,6 +134,17 @@ def receipt_key(obj: Any) -> tuple[Any, ...]:
     if isinstance(obj, dict):
         return ("derived" if fields is _DERIVED_RECEIPT_FIELDS else "raw", *(obj[k] for k in fields))
     return ("derived" if fields is _DERIVED_RECEIPT_FIELDS else "raw", *(getattr(obj, k) for k in fields))
+
+
+def _receipt_binding(obj: Any) -> tuple[tuple[str, Any], ...]:
+    """The (key, value) snapshot identities a receipt names; empty for an unbound (legacy) receipt.
+
+    A mapping key explicitly set to None is still named, so it never matches a verified row; on
+    receipt objects a None attribute is the absent default."""
+    keys = ("snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id")
+    if isinstance(obj, Mapping):
+        return tuple((k, obj[k]) for k in keys if k in obj)
+    return tuple((k, v) for k in keys if (v := getattr(obj, k, None)) is not None)
 
 
 def bounded_receipts(
@@ -189,6 +217,9 @@ class CoreReadSession:
         if str(getattr(orientation, "loaded_manifest_sha256", "")) != str(
                 getattr(state, "loaded_manifest_sha256", "")):
             raise StaleCoreGeneration("orientation manifest does not match the pinned Atlas generation")
+        self._generation_instance_id = str(getattr(state, "receipt_generation_id", ""))
+        if str(getattr(orientation, "generation_instance_id", "")) != self._generation_instance_id:
+            raise StaleCoreGeneration("orientation does not match the pinned in-memory generation")
         self._snapshot_lineage_id = str(getattr(state, "snapshot_lineage_id", ""))
         self._loaded_manifest_sha256 = str(getattr(state, "loaded_manifest_sha256", ""))
         self._fetch_range = fetch_range
@@ -270,7 +301,9 @@ class CoreReadSession:
             if uid is not None:
                 return self._read_units.get(uid)
             values = receipt_key(pointer_or_receipt)
-            return next((i for i, row in enumerate(self._opened) if receipt_key(row) == values), None)
+            binding = _receipt_binding(pointer_or_receipt)
+            return next((i for i, row in enumerate(self._opened) if receipt_key(row) == values
+                         and (not binding or binding == _receipt_binding(row))), None)
 
     def forwarded_receipts(self, follow_id: Any = None) -> tuple[list[dict[str, Any]], int | None]:
         """Bounded `opened` view (see `bounded_receipts`) and the follow_id rebased onto it.
@@ -394,9 +427,11 @@ class CoreReadSession:
                     "data_version": self.data_version,
                     "chunk_sha256s": [digest],
                 }
-            if self._snapshot_lineage_id or self._loaded_manifest_sha256:
+            if self._snapshot_lineage_id or self._loaded_manifest_sha256 or self._generation_instance_id:
                 row["snapshot_lineage_id"] = self._snapshot_lineage_id
                 row["loaded_manifest_sha256"] = self._loaded_manifest_sha256
+            if self._generation_instance_id:
+                row["generation_instance_id"] = self._generation_instance_id
             with self._lock:
                 self._require_current()
                 self._read_units[unit_id] = len(self._opened)

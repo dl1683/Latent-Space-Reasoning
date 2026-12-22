@@ -2308,6 +2308,9 @@ class AtlasSnapshot:
         # forks, save() and load() (legacy manifests: ""). Readers only enforce monotonic
         # (epoch_id, data_version) within one lineage; an in-place rebuild starts a new one.
         self.lineage_id: str = uuid.uuid4().hex
+        # Identity of this exact in-memory generation: re-minted by every mutation, so divergent forks of
+        # one base never share it. Never persisted (a saved generation is identified by its manifest).
+        self.generation_instance_id: str = uuid.uuid4().hex
         # Bare sha256 hex of the exact manifest bytes this instance was loaded from ("" = never loaded).
         self._loaded_manifest_sha256: str = ""
         self._serving_digest_dir: str | None = None
@@ -3836,6 +3839,7 @@ class AtlasSnapshot:
         self._ensure_raw_q8_validated()  # never extend a lazily loaded, unscanned INT8 raw column
         # The in-memory state no longer IS the loaded manifest; save() re-stamps the committed digest.
         self._loaded_manifest_sha256 = ""
+        self.generation_instance_id = uuid.uuid4().hex
         add_ids = _source_id_set("add_or_edit_sources", (sid for sid, _ in sources_frozen))
         empty_ids = _source_id_set("empty_sources", empty_sources)
         withdraw_ids = set(_source_id_set("withdraw_sources", withdraw_sources))
@@ -4269,6 +4273,7 @@ class AtlasSnapshot:
         # A rotated epoch is no longer any manifest on disk (apply_whitening has no other clear):
         # never stamp the pre-rotation digest onto the new pin; save() re-stamps a committed one.
         self._loaded_manifest_sha256 = ""
+        self.generation_instance_id = uuid.uuid4().hex
         self.epoch_id += 1
         if bump_version:
             self.data_version += 1
