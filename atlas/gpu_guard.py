@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -31,6 +32,7 @@ import uuid
 
 GPU_LOCK = Path(__file__).resolve().parents[1] / "data_local" / ".gpu_job.lock"
 _PROC_MEMINFO = "/proc/meminfo"
+_IS_DARWIN = sys.platform == "darwin"
 _RAM_ENV = {"max": "ATLAS_GPU_MAX_RAM_GIB", "pace": "ATLAS_GPU_PACE_RAM_GIB", "resume": "ATLAS_GPU_RESUME_RAM_GIB"}
 # Workstation host-RAM thresholds (GiB) used when no ctor arg or env var sets any of them.
 WORKSTATION_RAM_GIB = {"max": 56.0, "pace": 52.0, "resume": 50.0}
@@ -75,14 +77,37 @@ def query_ac_online() -> bool | None:
         return None
 
 
+def _darwin_ram_bytes() -> tuple[int, int]:
+    """(total, available) host RAM bytes on macOS from sysctl (fail-closed). macOS keeps few pages free, so
+    available counts free, purgeable and file-backed pages: memory it reclaims without compressing or swapping."""
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def read(name: str) -> int:
+        # Zeroed 8-byte buffer: a 4-byte counter fills its low bytes (macOS is little-endian).
+        value, size = ctypes.c_uint64(0), ctypes.c_size_t(8)
+        rc = libc.sysctlbyname(name.encode("ascii"), ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0))
+        if rc != 0 or size.value not in (4, 8):
+            raise RuntimeError(f"sysctl {name} unreadable (fail-closed).")
+        return int(value.value)
+
+    page, total = read("vm.pagesize"), read("hw.memsize")
+    available = page * sum(read(f"vm.page_{k}_count") for k in ("free", "purgeable", "pageable_external"))
+    if page <= 0 or total <= 0 or not 0 <= available <= total:
+        raise RuntimeError(f"Invalid macOS RAM reading: total {total}, available {available} bytes (fail-closed).")
+    return total, available
+
+
 def _host_ram_used_gib() -> float:
-    """Host physical RAM in use (GiB): Win32 GlobalMemoryStatusEx or /proc/meminfo (fail-closed)."""
+    """Host physical RAM in use (GiB): Win32 GlobalMemoryStatusEx, macOS sysctl or /proc/meminfo (fail-closed)."""
     if os.name == "nt":
         st = _MEMORYSTATUSEX()
         st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
             raise RuntimeError("GlobalMemoryStatusEx failed (fail-closed).")
         used = (int(st.ullTotalPhys) - int(st.ullAvailPhys)) / 2**30
+    elif _IS_DARWIN:
+        total, available = _darwin_ram_bytes()
+        used = (total - available) / 2**30
     else:
         kib: dict[str, int] = {}
         with open(_PROC_MEMINFO, encoding="ascii") as fh:
@@ -106,6 +131,8 @@ def _host_ram_available_gib() -> float:
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
             raise RuntimeError("GlobalMemoryStatusEx failed (fail-closed).")
         available = int(st.ullAvailPhys) / 2**30
+    elif _IS_DARWIN:
+        available = _darwin_ram_bytes()[1] / 2**30
     else:
         kib: dict[str, int] = {}
         with open(_PROC_MEMINFO, encoding="ascii") as fh:
