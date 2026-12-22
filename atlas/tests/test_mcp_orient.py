@@ -6289,6 +6289,74 @@ class CoverageReportAndLeanPayloadTests(cc._CorpusCase):
         self.assertEqual((out["coverage_warnings"], err), ([], ""))
         self.assertTrue(self.meta()["include_containers"])
 
+    def test_snapshot_bound_receipts_match_schema_and_handler_across_forks(self) -> None:
+        from atlas import core_read_session as crs, shell
+        from atlas.benchmarks.gate4a_code_panel import _build_shuffled_atlas
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:  # not a declared dependency: the structural and handler checks still run
+            Draft202012Validator = None
+
+        self.write("notes.txt", b"plain notes about orchards\n" * 4)
+        for i in range(3):  # still rankable after either receipt suppresses its own span
+            self.write(f"more{i}.txt", f"orchards llamas memo notes {i}\n".encode() * 4)
+        self.write("memo.docx", cc._docx("Quarterly memo about llamas"))
+        self.maintain(self.cli_maintain)
+        base, query = self.atlas(), "orchards llamas memo notes"
+        atlases = {"manifest": base}
+        for name in ("left", "right"):  # in-memory forks: same lineage and versions, distinct generations
+            atlases[name] = _build_shuffled_atlas(base)
+            atlases[name].snapshot._loaded_dir = None
+        receipts: dict[str, dict[str, dict]] = {}
+        for name, atlas in atlases.items():
+            res, state = atlas.orient(query, k=8, max_per_source=None), atlas.head().payload
+            session = crs.CoreReadSession(atlas, res, verified_reader=lambda q, state=state: shell._verified_bytes(
+                state, self.root.resolve(), (self.index.resolve(),), q))
+            for kind in ("raw", "derived"):
+                session.read(next(p for p in res.pointers if p.kind == kind))
+            receipts[name] = dict(zip(("raw", "derived"), json.loads(json.dumps(session.core_opened))))
+        binding = ("snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id")
+        self.assertNotIn(binding[2], receipts["manifest"]["raw"])
+        self.assertEqual(receipts["left"]["raw"][binding[1]], "")
+
+        for lean in (False, True):
+            servers = {name: OrientServer(atlas, lean_mcp=lean) for name, atlas in atlases.items()}
+            listing = servers["left"].handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            schema = listing["result"]["tools"][0]["inputSchema"]
+            self.assertEqual(set(schema["properties"]["opened"]["items"]["properties"]),
+                             crs.RAW_RECEIPT_KEYS | crs.RAW_RECEIPT_OPTIONAL
+                             | crs.DERIVED_RECEIPT_KEYS | crs.DERIVED_RECEIPT_OPTIONAL)
+            validator = Draft202012Validator(schema) if Draft202012Validator is not None else None
+
+            def check(server: str, receipt: dict, *, schema_ok: bool, served: bool) -> None:
+                args = {"query": query, "opened": [receipt]}
+                if validator is not None:
+                    self.assertEqual(validator.is_valid(args), schema_ok)
+                if served:
+                    out = servers[server].call_orient(args)
+                    payload = json.loads(out["content"][0]["text"]) if lean else out["structuredContent"]
+                    self.assertTrue(payload["pointers"], (server, payload))  # a real answer, never a stale abort
+                else:
+                    with self.assertRaises(mcp_orient.RpcError):
+                        servers[server].call_orient(args)
+
+            for name in atlases:
+                for kind, own in receipts[name].items():
+                    with self.subTest(lean=lean, atlas=name, kind=kind):
+                        check(name, own, schema_ok=True, served=True)
+                        legacy = {k: v for k, v in own.items() if k not in binding}
+                        check(name, legacy, schema_ok=True, served=True)
+                        for other in atlases.keys() - {name}:  # well-formed, but bound to another fork
+                            check(other, own, schema_ok=True, served=False)
+                        for key in binding:
+                            check(name, {**own, key: None}, schema_ok=False, served=False)
+                        lineage, manifest, generation = binding
+                        for bad in ({lineage: "x"}, {manifest: ""}, {generation: "g"},  # unpaired
+                                    {lineage: "", manifest: ""},  # names nothing
+                                    {lineage: "x", manifest: "A" * 64}, {lineage: "x", manifest: "\n"},
+                                    {lineage: "x", manifest: "", generation: ""}):
+                            check(name, {**legacy, **bad}, schema_ok=False, served=False)
+
     def test_top_contributors_report_a_dominant_source(self) -> None:
         for i in range(5):
             self.write(f"notes/n{i}.md", f"short note {i} about orchards\n".encode())

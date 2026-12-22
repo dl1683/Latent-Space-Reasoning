@@ -142,6 +142,8 @@ def build_cache(
             )
             if tokenizer.pad_token_id is None:
                 tokenizer.pad_token = tokenizer.eos_token
+            if guard is not None:
+                guard.pace()  # honor any latched pause (host RAM / thermal) before the model allocates
             dtype = torch.bfloat16 if device.startswith("cuda") and torch.cuda.is_bf16_supported() else torch.float16
             model = AutoModel.from_pretrained(
                 MODEL_ID,

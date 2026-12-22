@@ -1066,6 +1066,42 @@ class GpuGuardContractTests(unittest.TestCase):
                     (1, 1, 1),
                 )
 
+    def test_benchmarks_pace_host_ram_before_model_allocation(self) -> None:
+        from atlas.benchmarks import embed_musique, embed_musique_train_corpus, gate1_multidomain
+
+        path = self.tmp / "pace-input.jsonl"
+        path.write_text("", encoding="utf-8")
+        out = self.tmp / "pace.npz"
+        cases = (
+            ("dev", patch.object(embed_musique, "_prepare_records", return_value=([], [], [], [], {})),
+             lambda: embed_musique.build_cache(path, out, device="cuda")),
+            ("train", patch.object(embed_musique_train_corpus, "_prepare_train_corpus", return_value=([], [], {})),
+             lambda: embed_musique_train_corpus.build_cache(path, out, device="cuda")),
+            ("gate1", contextlib.nullcontext(),
+             lambda: gate1_multidomain._encode_musique_queries([], Path("unused"), 2, "cuda")),
+        )
+        # Host-RAM reads: admission, forced pre-load poll, then pace(). (rams, expected error, model loads)
+        sequences = (([49.0, 53.0, 51.0, 49.0], "mock allocation", 1),  # 51 GiB is still >= the 50 GiB resume
+                     ([49.0, 56.0], "Host RAM cutoff", 0), ([49.0, 53.0, 56.0], "Host RAM cutoff", 0))
+        for name, preparer, run in cases:
+            for rams, error, loads in sequences:
+                with self.subTest(name=name, rams=rams):
+                    _, _, ram = self._guard(ram=list(rams))
+                    reads_at_load: list[int] = []
+
+                    def load(*args, **kwargs):
+                        reads_at_load.append(ram.call_count)
+                        raise RuntimeError("mock allocation")
+
+                    torch, transformers = self._fake_benchmark_modules([])
+                    transformers.AutoModel.from_pretrained = load
+                    with preparer, patch.object(gg.GpuThermalGuard, "_watchdog_loop", lambda self: None), \
+                            patch.object(gg, "cuda_admission", lambda device: contextlib.nullcontext(0)), \
+                            patch.dict(sys.modules, {"torch": torch, "transformers": transformers}), \
+                            self.assertRaisesRegex(RuntimeError, error):
+                        run()
+                    self.assertEqual(reads_at_load, [len(rams)] * loads)
+
     def test_gate1_releases_model_and_mask_before_cuda_unlock(self) -> None:
         from atlas.benchmarks import gate1_multidomain
 

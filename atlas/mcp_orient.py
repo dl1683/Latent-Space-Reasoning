@@ -70,6 +70,21 @@ _DERIVED_RECEIPT_FIELDS = {
 }
 _DERIVED_OPTIONAL = {"unit_id": {"type": "integer", "minimum": 0}, "kind": {"type": "string", "enum": ["derived"]}}
 _DERIVED_ONLY_KEYS = frozenset(_DERIVED_RECEIPT_FIELDS) - {"source_id", "epoch_id", "data_version"}
+# Optional snapshot binding of either variant, as `core_read_session` emits and validates it: absent (legacy
+# receipt), or lineage + manifest together (never null, not both empty unless a generation is named).
+_BINDING_FIELDS = {
+    "snapshot_lineage_id": {"type": "string"},
+    "loaded_manifest_sha256": {"type": "string", "anyOf": [{"maxLength": 0}, _DIGEST]},
+    "generation_instance_id": {"type": "string", "minLength": 1},
+}
+_BINDING_RULE = [
+    {"not": {"anyOf": [{"required": [k]} for k in _BINDING_FIELDS]}},
+    {"required": ["snapshot_lineage_id", "loaded_manifest_sha256"], "anyOf": [
+        {"properties": {"snapshot_lineage_id": {"minLength": 1}}},
+        {"properties": {"loaded_manifest_sha256": {"minLength": 1}}},
+        {"required": ["generation_instance_id"]},
+    ]},
+]
 _IMPACT_PROPERTIES = {
     "opened": {
         "type": ["array", "null"], "maxItems": 16,
@@ -79,8 +94,9 @@ _IMPACT_PROPERTIES = {
             "type": "object", "additionalProperties": False,
             "properties": {
                 **_RECEIPT_FIELDS, "chunk_sha256s": {"type": "array", "minItems": 1, "items": _DIGEST},
-                **_DERIVED_RECEIPT_FIELDS, **_DERIVED_OPTIONAL,
+                **_DERIVED_RECEIPT_FIELDS, **_DERIVED_OPTIONAL, **_BINDING_FIELDS,
             },
+            "anyOf": _BINDING_RULE,
             "oneOf": [
                 {"required": list(_RECEIPT_FIELDS),
                  "not": {"anyOf": [{"required": [k]} for k in sorted(_DERIVED_ONLY_KEYS | {"kind", "unit_id"})]}},

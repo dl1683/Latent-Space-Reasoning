@@ -161,6 +161,8 @@ def _encode_musique_queries(
             guard.checkpoint("before_model_load", force_poll=True)
         try:
             tok_m = AutoTokenizer.from_pretrained(str(nomic_snap), local_files_only=True, trust_remote_code=True)
+            if guard is not None:
+                guard.pace()  # honor any latched pause (host RAM / thermal) before the model allocates
             model = AutoModel.from_pretrained(
                 str(nomic_snap), local_files_only=True, trust_remote_code=True
             ).to(device).eval()
