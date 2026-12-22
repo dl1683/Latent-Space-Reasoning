@@ -162,7 +162,7 @@ class ActiveDenseCompactionTests(unittest.TestCase):
         uid_path = self._dense_dir(self.index) / "dense_uid.npy"
         with uid_path.open("ab") as fh:
             fh.write(b"unexpected trailing data")
-        with self.assertRaisesRegex(ValueError, "dense_uid.npy has trailing bytes"):
+        with self.assertRaisesRegex(ValueError, "dense_uid.npy has .*trailing bytes"):
             AtlasSnapshot.load(self.index)
 
     def test_dense_reload_admission_keeps_free_ram_reserve(self) -> None:
@@ -312,12 +312,26 @@ class ActiveDenseCompactionTests(unittest.TestCase):
             loaded = AtlasSnapshot.load(self.index)
         n, n_active, dim = len(loaded._active), loaded._n_active, self.encoder.dim
         block = min(n_active, snapshot_module._DENSE_BLOCK_ROWS)
-        self.assertIn(2 * n * dim * 4 + 2 * block * dim * 4 + 2 * dim * 8 + block * dim * 8
+        self.assertIn(2 * n * dim * 4 + 2 * block * dim * 4 + block * 8 + 2 * dim * 8 + block * dim * 8
                       + snapshot_module._DENSE_RELOAD_OVERHEAD_BYTES, admitted)
         # The in-loop FP64 live-row sum is bitwise equal to the canonical post-load chunked sum.
         np.testing.assert_array_equal(
             loaded._live_x_sum, snapshot_module._sum_rows_f64(loaded._X, np.flatnonzero(loaded._active)))
         self.assertEqual(snapshot_module._DENSE_BLOCK_ROWS, 4096)  # == _sum_rows_f64's chunk_size (parity)
+        uid_path = arrays / "dense_uid.npy"
+        uid_original = uid_path.read_bytes()
+        uid_path.write_bytes(b"\x93NUMPY\x02\x00" + (2**32 - 1).to_bytes(4, "little") + b"{}")
+        with self.assertRaisesRegex(ValueError, f"dense_uid.npy declares a {2**32 - 1}-byte .npy header"):
+            AtlasSnapshot.load(self.index)
+        # A wrong-shape header with no array payload must fail on its shape, before any payload read/allocation.
+        with uid_path.open("wb") as fh:
+            np.lib.format.write_array_header_1_0(
+                fh, {"descr": np.dtype(np.int64).str, "fortran_order": False,
+                     "shape": (n_active + 1,)},
+            )
+        with self.assertRaisesRegex(ValueError, "dense_uid.npy must be int64 of shape"):
+            AtlasSnapshot.load(self.index)
+        uid_path.write_bytes(uid_original)
         for name in ("raw_x.npy", "z_epoch.npy"):
             path = arrays / name
             original = path.read_bytes()

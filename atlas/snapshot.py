@@ -805,12 +805,13 @@ def _active_dense_reload_peak_bytes(n: int, block: int, dim: int) -> int:
     [block, dim] read buffers, the in-loop FP64 [dim] live-row sum, the FP64 [dim] block-sum reduction output
     that coexists with it, the larger of the two per-block transients (bool [block, dim] finiteness mask, or a
     worst-case FP64 [block, dim] cast for the block sum; never live together), and a fixed object overhead."""
-    return (2 * n * dim * 4 + 2 * block * dim * 4 + 2 * dim * 8 + max(block * dim, block * dim * 8)
+    return (2 * n * dim * 4 + 2 * block * dim * 4 + block * 8 + 2 * dim * 8
+            + max(block * dim, block * dim * 8)
             + _DENSE_RELOAD_OVERHEAD_BYTES)
 
 
-def _open_npy_rows(fh: Any, name: str, rows: int, dim: int) -> None:
-    """Read and validate a C-ordered float32 [rows, dim] .npy header, leaving `fh` at the row data."""
+def _open_npy_header(fh: Any, name: str) -> tuple[tuple[int, ...], bool, np.dtype]:
+    """Read a bounded NPY header and return (shape, fortran_order, dtype), leaving `fh` at array data."""
     version = np.lib.format.read_magic(fh)
     spec = {(1, 0): ("<H", np.lib.format.read_array_header_1_0),
             (2, 0): ("<I", np.lib.format.read_array_header_2_0)}.get(version)
@@ -827,13 +828,34 @@ def _open_npy_rows(fh: Any, name: str, rows: int, dim: int) -> None:
         raise ValueError(f"{name} declares a {header_len}-byte .npy header > {_NPY_MAX_HEADER_BYTES} (fail-closed)")
     fh.seek(-len_size, 1)
     shape, fortran_order, dtype = read_header(fh)
+    return tuple(shape), bool(fortran_order), dtype
+
+
+def _open_npy_rows(fh: Any, name: str, rows: int, dim: int) -> None:
+    """Read and validate a C-ordered float32 [rows, dim] .npy header, leaving `fh` at the row data."""
+    shape, fortran_order, dtype = _open_npy_header(fh, name)
     if dtype != np.float32 or tuple(shape) != (rows, dim) or fortran_order:
         raise ValueError(f"{name} must be float32 of shape ({rows}, {dim}) (got {dtype} {tuple(shape)}"
                          f"{', fortran order' if fortran_order else ''})")
 
 
+def _open_npy_int64_vector(fh: Any, name: str, count: int) -> None:
+    """Read and validate a C-ordered int64 [count] .npy header before any payload allocation/read."""
+    shape, fortran_order, dtype = _open_npy_header(fh, name)
+    if dtype != np.int64 or shape != (count,) or fortran_order:
+        raise ValueError(f"{name} must be int64 of shape ({count},) (got {dtype} {shape}"
+                         f"{', fortran order' if fortran_order else ''})")
+
+
 def _read_npy_rows_into(fh: Any, name: str, out: np.ndarray) -> np.ndarray:
     """Fill the C-contiguous float32 view `out` from `fh` in place (no allocation); fail closed on truncation."""
+    if out.nbytes and fh.readinto(memoryview(out).cast("B")) != out.nbytes:
+        raise ValueError(f"{name} is truncated (fail-closed)")
+    return out
+
+
+def _read_npy_int64_into(fh: Any, name: str, out: np.ndarray) -> np.ndarray:
+    """Fill an int64 vector view from `fh` in place; fail closed on truncation."""
     if out.nbytes and fh.readinto(memoryview(out).cast("B")) != out.nbytes:
         raise ValueError(f"{name} is truncated (fail-closed)")
     return out
@@ -5298,31 +5320,35 @@ class AtlasSnapshot:
             if _array_sha256(expected_dense_uids) != meta["active_dense_rows"]["unit_ids_sha256"]:
                 raise ValueError("active.npy IDs do not match the active-only dense manifest digest")
         if load_dense and fmt == FORMAT_V6_ACTIVE_DENSE:
-            # Keep the scatter map private and require the NPY stream to end exactly after the array.
-            # The generic `col()` path may mmap large files, leaving an on-disk mutable array in the
-            # loader's write-index path.
+            # Validate the UID header before reading any payload. The full private scatter map is already
+            # derived from active.npy, so stream the redundant sidecar in admitted bounded chunks and compare
+            # it directly. Never let an untrusted NPY shape control an allocation or the live scatter indices.
             dense_uid_path = adir / "dense_uid.npy"
-            with open(dense_uid_path, "rb") as uid_fh:
-                dense_uids = np.load(uid_fh, allow_pickle=False)
-                if uid_fh.read(1):
-                    raise ValueError("dense_uid.npy has trailing bytes (fail-closed)")
             spec = meta["active_dense_rows"]
             assert expected_dense_uids is not None
-            if dense_uids.dtype != np.int64 or tuple(dense_uids.shape) != (self._n_active,):
-                raise ValueError(
-                    f"dense_uid.npy must be int64 of shape ({self._n_active},) "
-                    f"(got {dense_uids.dtype} {tuple(dense_uids.shape)})"
-                )
-            if not np.array_equal(dense_uids, expected_dense_uids):
-                raise ValueError("dense_uid.npy must exactly match active IDs in ascending order")
             # Packed rows stream through plain file handles (whatever `mmap` is) in bounded blocks, so the
             # only full-size FP32 matrices are the two admitted [n, dim] destinations.
-            with open(adir / "raw_x.npy", "rb") as raw_fh, open(adir / "z_epoch.npy", "rb") as z_fh:
+            with open(dense_uid_path, "rb") as uid_fh, open(adir / "raw_x.npy", "rb") as raw_fh, \
+                    open(adir / "z_epoch.npy", "rb") as z_fh:
+                _open_npy_int64_vector(uid_fh, "dense_uid.npy", self._n_active)
                 _open_npy_rows(raw_fh, "raw_x.npy", self._n_active, self.dim)
                 _open_npy_rows(z_fh, "z_epoch.npy", self._n_active, self.dim)
                 block = min(self._n_active, _DENSE_BLOCK_ROWS)
                 _admit_dense_host_bytes(_active_dense_reload_peak_bytes(n, block, self.dim),
                                         "active-only dense reload")
+                uid_buf = np.empty(block, dtype=np.int64)
+                uid_blk = uid_buf
+                uid_digest = hashlib.sha256()
+                for s in range(0, self._n_active, _DENSE_BLOCK_ROWS):
+                    e = min(s + _DENSE_BLOCK_ROWS, self._n_active)
+                    uid_blk = _read_npy_int64_into(uid_fh, "dense_uid.npy", uid_buf[:e - s])
+                    uid_digest.update(memoryview(uid_blk).cast("B"))
+                    if not np.array_equal(uid_blk, expected_dense_uids[s:e]):
+                        raise ValueError("dense_uid.npy must exactly match active IDs in ascending order")
+                _reject_npy_trailing_bytes(uid_fh, "dense_uid.npy")
+                if uid_digest.hexdigest() != spec["unit_ids_sha256"]:
+                    raise ValueError("active-only dense rows do not match their manifest digests")
+                del uid_blk, uid_buf
                 X = np.zeros((n, self.dim), dtype=np.float32)
                 Zb = np.zeros((n, self.dim), dtype=np.float32)
                 raw_buf = np.empty((block, self.dim), dtype=np.float32)  # reused: never a third live block
@@ -5349,8 +5375,7 @@ class AtlasSnapshot:
                 del raw_blk, z_blk, raw_buf, z_buf  # release the block buffers before any post-load work
                 _reject_npy_trailing_bytes(raw_fh, "raw_x.npy")
                 _reject_npy_trailing_bytes(z_fh, "z_epoch.npy")
-            if (_array_sha256(dense_uids) != spec["unit_ids_sha256"]
-                    or h_raw.hexdigest() != spec["raw_x_sha256"]
+            if (h_raw.hexdigest() != spec["raw_x_sha256"]
                     or h_z.hexdigest() != spec["z_epoch_sha256"]):
                 raise ValueError("active-only dense rows do not match their manifest digests")
             self._X, self._Zb = X, Zb
