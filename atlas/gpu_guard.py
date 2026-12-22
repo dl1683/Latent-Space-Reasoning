@@ -98,6 +98,29 @@ def _host_ram_used_gib() -> float:
     return used
 
 
+def _host_ram_available_gib() -> float:
+    """Host physical RAM available for a new allocation (GiB); unreadable telemetry fails closed."""
+    if os.name == "nt":
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            raise RuntimeError("GlobalMemoryStatusEx failed (fail-closed).")
+        available = int(st.ullAvailPhys) / 2**30
+    else:
+        kib: dict[str, int] = {}
+        with open(_PROC_MEMINFO, encoding="ascii") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                if key == "MemAvailable":
+                    kib[key] = int(rest.split()[0])
+        if "MemAvailable" not in kib:
+            raise RuntimeError(f"{_PROC_MEMINFO} lacks MemAvailable (fail-closed).")
+        available = kib["MemAvailable"] / 2**20
+    if not math.isfinite(available) or available < 0.0:
+        raise RuntimeError(f"Invalid available host RAM reading {available!r} GiB (fail-closed).")
+    return available
+
+
 def resolve_nvidia_smi_index(cuda_device: int = 0) -> int:
     """Resolve PyTorch CUDA device ordinal to exact nvidia-smi GPU index via UUID (fail-closed)."""
     import torch

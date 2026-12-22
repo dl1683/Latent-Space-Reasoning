@@ -729,6 +729,7 @@ def _array_sha256(array: np.ndarray) -> str:
 
 
 _DENSE_BLOCK_ROWS = 4096  # packed active dense rows gathered, hashed, written or scattered per block
+_DENSE_RAM_RESERVE_BYTES = 2 * 2**30  # keep 2 GiB free after dense reload/build temporary allocations
 
 
 def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
@@ -737,12 +738,11 @@ def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
     retaining the detail-bank allocator's 2 GiB free-RAM reserve. Unreadable telemetry fails closed."""
     if nbytes <= 0:
         return
-    from .gpu_guard import WORKSTATION_RAM_GIB, _host_ram_used_gib
-    from .world_state import _BANK_RAM_RESERVE_BYTES, _host_ram_bytes
+    from .gpu_guard import WORKSTATION_RAM_GIB, _host_ram_available_gib, _host_ram_used_gib
 
     try:
         used = float(_host_ram_used_gib())
-        _, available = _host_ram_bytes()
+        available = float(_host_ram_available_gib()) * 2**30
     except Exception as e:
         raise MemoryError(f"host RAM telemetry unavailable before {label} (fail-closed): {e}") from e
     ceiling = WORKSTATION_RAM_GIB["pace"]
@@ -750,10 +750,10 @@ def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
     if not projected < ceiling:
         raise MemoryError(f"{label} needs ~{nbytes} bytes with {used:.2f} GiB host RAM in use: projected "
                           f"{projected:.2f} GiB >= {ceiling:.2f} GiB ceiling (fail-closed)")
-    if int(available) - nbytes < _BANK_RAM_RESERVE_BYTES:
+    if int(available) - nbytes < _DENSE_RAM_RESERVE_BYTES:
         free_after = int(available) - nbytes
         raise MemoryError(f"{label} needs ~{nbytes} bytes with {int(available)} bytes available: projected free "
-                          f"{free_after} bytes < {_BANK_RAM_RESERVE_BYTES} byte reserve (fail-closed)")
+                          f"{free_after} bytes < {_DENSE_RAM_RESERVE_BYTES} byte reserve (fail-closed)")
 
 
 class _PackedDenseRows:

@@ -166,15 +166,13 @@ class ActiveDenseCompactionTests(unittest.TestCase):
             AtlasSnapshot.load(self.index)
 
     def test_dense_reload_admission_keeps_free_ram_reserve(self) -> None:
-        from atlas import world_state
+        with (mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0),
+              mock.patch("atlas.gpu_guard._host_ram_available_gib", return_value=2.0)):
+            with self.assertRaisesRegex(MemoryError, "byte reserve"):
+                snapshot_module._admit_dense_host_bytes(1, "test allocation")
 
-        with mock.patch.object(world_state, "_host_ram_bytes", lambda: (1 << 30, 2 * (1 << 30))):
-            with mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0):
-                with self.assertRaisesRegex(MemoryError, "byte reserve"):
-                    snapshot_module._admit_dense_host_bytes(1, "test allocation")
-
-        with mock.patch.object(world_state, "_host_ram_bytes", lambda: (1 << 30, 3 * (1 << 30))):
-            with mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0):
+        with (mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0),
+              mock.patch("atlas.gpu_guard._host_ram_available_gib", return_value=3.0)):
                 snapshot_module._admit_dense_host_bytes(1, "test allocation")
 
     def test_dense_free_load_still_binds_active_uid_set_to_manifest(self) -> None:
