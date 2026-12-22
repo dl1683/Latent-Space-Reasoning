@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import secrets
 import shutil
+import struct
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
@@ -725,6 +726,116 @@ def _array_sha256(array: np.ndarray) -> str:
     if contiguous.nbytes == 0:
         return hashlib.sha256(b"").hexdigest()
     return hashlib.sha256(memoryview(contiguous).cast("B")).hexdigest()
+
+
+_DENSE_BLOCK_ROWS = 4096  # packed active dense rows gathered, hashed, written or scattered per block
+
+
+def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
+    """Fail closed (MemoryError) BEFORE a dense FP32 host allocation of `nbytes`: host RAM in use plus
+    `nbytes` must stay below the workstation admission ceiling (gpu_guard's 52 GiB pacing threshold).
+    This is a used-RAM ceiling check; unreadable telemetry also fails closed."""
+    if nbytes <= 0:
+        return
+    from .gpu_guard import WORKSTATION_RAM_GIB, _host_ram_used_gib
+
+    try:
+        used = float(_host_ram_used_gib())
+    except Exception as e:
+        raise MemoryError(f"host RAM telemetry unavailable before {label} (fail-closed): {e}") from e
+    ceiling = WORKSTATION_RAM_GIB["pace"]
+    projected = used + nbytes / 2**30
+    if not projected < ceiling:
+        raise MemoryError(f"{label} needs ~{nbytes} bytes with {used:.2f} GiB host RAM in use: projected "
+                          f"{projected:.2f} GiB >= {ceiling:.2f} GiB ceiling (fail-closed)")
+
+
+class _PackedDenseRows:
+    """Active rows `src[uids]` of a float32 [N, dim] matrix, gathered _DENSE_BLOCK_ROWS at a time (never one
+    full packed copy). `digest()` checks finiteness and hashes the packed bytes (equal to _array_sha256 of
+    the materialized pack); `write_npy()` streams np.save's exact .npy bytes and re-verifies that digest,
+    failing closed if the rows changed in between."""
+
+    def __init__(self, src: np.ndarray, uids: np.ndarray) -> None:
+        self.src, self.uids = src, uids
+        self.shape = (int(uids.shape[0]), int(src.shape[1]))
+        self.sha256: str | None = None
+
+    def _blocks(self) -> Iterator[np.ndarray]:
+        for s in range(0, self.shape[0], _DENSE_BLOCK_ROWS):
+            yield np.ascontiguousarray(self.src[self.uids[s:s + _DENSE_BLOCK_ROWS]], dtype=np.float32)
+
+    def digest(self) -> str:
+        h = hashlib.sha256()
+        for blk in self._blocks():
+            if not np.all(np.isfinite(blk)):
+                raise ValueError("active-only dense packing requires finite active FP32 rows")
+            h.update(memoryview(blk).cast("B"))
+        self.sha256 = h.hexdigest()
+        return self.sha256
+
+    def write_npy(self, fh: Any) -> None:
+        np.lib.format.write_array_header_1_0(fh, {
+            "descr": np.lib.format.dtype_to_descr(np.dtype(np.float32)),
+            "fortran_order": False, "shape": self.shape,
+        })
+        h = hashlib.sha256()
+        for blk in self._blocks():
+            buf = memoryview(blk).cast("B")
+            h.update(buf)
+            fh.write(buf)
+        if self.sha256 is None or h.hexdigest() != self.sha256:
+            raise ValueError("active dense rows changed between digest and write (fail-closed)")
+
+
+_NPY_MAX_HEADER_BYTES = 65536  # np.save headers are < 4 KiB; anything near this bound is malformed
+
+
+_DENSE_RELOAD_OVERHEAD_BYTES = 64 * 1024  # array headers, hash states, iterator scratch (measured ~2-4 KiB)
+
+
+def _active_dense_reload_peak_bytes(n: int, block: int, dim: int) -> int:
+    """Peak host bytes of the active-only dense reload: two FP32 [n, dim] destinations, two reused FP32
+    [block, dim] read buffers, the in-loop FP64 [dim] live-row sum, the FP64 [dim] block-sum reduction output
+    that coexists with it, the larger of the two per-block transients (bool [block, dim] finiteness mask, or a
+    worst-case FP64 [block, dim] cast for the block sum; never live together), and a fixed object overhead."""
+    return (2 * n * dim * 4 + 2 * block * dim * 4 + 2 * dim * 8 + max(block * dim, block * dim * 8)
+            + _DENSE_RELOAD_OVERHEAD_BYTES)
+
+
+def _open_npy_rows(fh: Any, name: str, rows: int, dim: int) -> None:
+    """Read and validate a C-ordered float32 [rows, dim] .npy header, leaving `fh` at the row data."""
+    version = np.lib.format.read_magic(fh)
+    spec = {(1, 0): ("<H", np.lib.format.read_array_header_1_0),
+            (2, 0): ("<I", np.lib.format.read_array_header_2_0)}.get(version)
+    if spec is None:
+        raise ValueError(f"{name} has unsupported .npy version {version} (fail-closed)")
+    len_fmt, read_header = spec
+    # Bound the declared header length BEFORE numpy reads (and allocates) it: a crafted length must fail closed.
+    len_size = struct.calcsize(len_fmt)
+    raw_len = fh.read(len_size)
+    if len(raw_len) != len_size:
+        raise ValueError(f"{name} has a truncated .npy header (fail-closed)")
+    header_len = struct.unpack(len_fmt, raw_len)[0]
+    if header_len > _NPY_MAX_HEADER_BYTES:
+        raise ValueError(f"{name} declares a {header_len}-byte .npy header > {_NPY_MAX_HEADER_BYTES} (fail-closed)")
+    fh.seek(-len_size, 1)
+    shape, fortran_order, dtype = read_header(fh)
+    if dtype != np.float32 or tuple(shape) != (rows, dim) or fortran_order:
+        raise ValueError(f"{name} must be float32 of shape ({rows}, {dim}) (got {dtype} {tuple(shape)}"
+                         f"{', fortran order' if fortran_order else ''})")
+
+
+def _read_npy_rows_into(fh: Any, name: str, out: np.ndarray) -> np.ndarray:
+    """Fill the C-contiguous float32 view `out` from `fh` in place (no allocation); fail closed on truncation."""
+    if out.nbytes and fh.readinto(memoryview(out).cast("B")) != out.nbytes:
+        raise ValueError(f"{name} is truncated (fail-closed)")
+    return out
+
+
+def _reject_npy_trailing_bytes(fh: Any, name: str) -> None:
+    if fh.read(1):
+        raise ValueError(f"{name} has unexpected trailing bytes (fail-closed)")
 
 
 def _select_topk_row_tiebreak(
@@ -4562,20 +4673,23 @@ class AtlasSnapshot:
                     )
                 if dense_uids.shape != (self._n_active,):
                     raise ValueError("active mask count does not match the dense row pack count")
-                raw_active = np.ascontiguousarray(self._X[dense_uids], dtype=np.float32)
-                z_active = np.ascontiguousarray(self._Zb[dense_uids], dtype=np.float32)
-                if not np.all(np.isfinite(raw_active)) or not np.all(np.isfinite(z_active)):
-                    raise ValueError("active-only dense packing requires finite active FP32 rows")
+                # Two bounded passes (digest now, write in the column loop): one block of each matrix
+                # is ever resident, never a full packed FP32 copy.
+                _admit_dense_host_bytes(2 * min(len(dense_uids), _DENSE_BLOCK_ROWS) * self.dim * 4,
+                                        "active-only dense packing")
+                raw_active = _PackedDenseRows(self._X, dense_uids)
+                z_active = _PackedDenseRows(self._Zb, dense_uids)
+                raw_sha, z_sha = raw_active.digest(), z_active.digest()
                 active_dense_spec = {
                     "schema": _ACTIVE_DENSE_SCHEMA,
                     "rows": int(dense_uids.shape[0]),
                     "dim": int(self.dim),
                     "dtype": "float32",
                     "unit_ids_sha256": _array_sha256(dense_uids),
-                    "raw_x_sha256": _array_sha256(raw_active),
-                    "z_epoch_sha256": _array_sha256(z_active),
+                    "raw_x_sha256": raw_sha,
+                    "z_epoch_sha256": z_sha,
                 }
-                dense_cols: dict[str, np.ndarray] = {
+                dense_cols: dict[str, Any] = {
                     "raw_x": raw_active,
                     "z_epoch": z_active,
                     "dense_uid": dense_uids,
@@ -4770,7 +4884,10 @@ class AtlasSnapshot:
                 try:
                     for name, arr in arrays.items():
                         with open(adir / f"{name}.npy", "wb") as fh:
-                            np.save(fh, np.ascontiguousarray(arr), allow_pickle=False)
+                            if isinstance(arr, _PackedDenseRows):
+                                arr.write_npy(fh)
+                            else:
+                                np.save(fh, np.ascontiguousarray(arr), allow_pickle=False)
                             fh.flush()
                             os.fsync(fh.fileno())
                     # Timestamped right before the swap, so a slow column write cannot eat the
@@ -5176,8 +5293,6 @@ class AtlasSnapshot:
                 raise ValueError("active.npy IDs do not match the active-only dense manifest digest")
         if load_dense and fmt == FORMAT_V6_ACTIVE_DENSE:
             dense_uids = col("dense_uid")
-            raw_active = col("raw_x")
-            z_active = col("z_epoch")
             spec = meta["active_dense_rows"]
             assert expected_dense_uids is not None
             if dense_uids.dtype != np.int64 or tuple(dense_uids.shape) != (self._n_active,):
@@ -5187,26 +5302,42 @@ class AtlasSnapshot:
                 )
             if not np.array_equal(dense_uids, expected_dense_uids):
                 raise ValueError("dense_uid.npy must exactly match active IDs in ascending order")
-            if raw_active.dtype != np.float32 or tuple(raw_active.shape) != (self._n_active, self.dim):
-                raise ValueError(
-                    f"raw_x.npy must be float32 of shape ({self._n_active}, {self.dim}) "
-                    f"(got {raw_active.dtype} {tuple(raw_active.shape)})"
-                )
-            if z_active.dtype != np.float32 or tuple(z_active.shape) != (self._n_active, self.dim):
-                raise ValueError(
-                    f"z_epoch.npy must be float32 of shape ({self._n_active}, {self.dim}) "
-                    f"(got {z_active.dtype} {tuple(z_active.shape)})"
-                )
-            if not np.all(np.isfinite(raw_active)) or not np.all(np.isfinite(z_active)):
-                raise ValueError("active-only dense FP32 rows must be finite")
+            # Packed rows stream through plain file handles (whatever `mmap` is) in bounded blocks, so the
+            # only full-size FP32 matrices are the two admitted [n, dim] destinations.
+            with open(adir / "raw_x.npy", "rb") as raw_fh, open(adir / "z_epoch.npy", "rb") as z_fh:
+                _open_npy_rows(raw_fh, "raw_x.npy", self._n_active, self.dim)
+                _open_npy_rows(z_fh, "z_epoch.npy", self._n_active, self.dim)
+                block = min(self._n_active, _DENSE_BLOCK_ROWS)
+                _admit_dense_host_bytes(_active_dense_reload_peak_bytes(n, block, self.dim),
+                                        "active-only dense reload")
+                X = np.zeros((n, self.dim), dtype=np.float32)
+                Zb = np.zeros((n, self.dim), dtype=np.float32)
+                raw_buf = np.empty((block, self.dim), dtype=np.float32)  # reused: never a third live block
+                z_buf = np.empty((block, self.dim), dtype=np.float32)
+                h_raw, h_z = hashlib.sha256(), hashlib.sha256()
+                # FP64 live-row sum accumulated in-loop over the same ascending-uid 4096-row chunks that
+                # _sum_rows_f64(X, active) would gather: bitwise equal, with no post-load block re-gather.
+                live_x_sum_v6 = np.zeros(self.dim, dtype=np.float64)
+                raw_blk = z_blk = None
+                for s in range(0, self._n_active, _DENSE_BLOCK_ROWS):
+                    e = min(s + _DENSE_BLOCK_ROWS, self._n_active)
+                    raw_blk = _read_npy_rows_into(raw_fh, "raw_x.npy", raw_buf[:e - s])
+                    z_blk = _read_npy_rows_into(z_fh, "z_epoch.npy", z_buf[:e - s])
+                    if not np.all(np.isfinite(raw_blk)) or not np.all(np.isfinite(z_blk)):
+                        raise ValueError("active-only dense FP32 rows must be finite")
+                    h_raw.update(memoryview(raw_blk).cast("B"))
+                    h_z.update(memoryview(z_blk).cast("B"))
+                    live_x_sum_v6 += np.sum(raw_blk, axis=0, dtype=np.float64)
+                    X[dense_uids[s:e]] = raw_blk
+                    Zb[dense_uids[s:e]] = z_blk
+                del raw_blk, z_blk, raw_buf, z_buf  # release the block buffers before any post-load work
+                _reject_npy_trailing_bytes(raw_fh, "raw_x.npy")
+                _reject_npy_trailing_bytes(z_fh, "z_epoch.npy")
             if (_array_sha256(dense_uids) != spec["unit_ids_sha256"]
-                    or _array_sha256(raw_active) != spec["raw_x_sha256"]
-                    or _array_sha256(z_active) != spec["z_epoch_sha256"]):
+                    or h_raw.hexdigest() != spec["raw_x_sha256"]
+                    or h_z.hexdigest() != spec["z_epoch_sha256"]):
                 raise ValueError("active-only dense rows do not match their manifest digests")
-            self._X = np.zeros((n, self.dim), dtype=np.float32)
-            self._Zb = np.zeros((n, self.dim), dtype=np.float32)
-            self._X[dense_uids] = raw_active
-            self._Zb[dense_uids] = z_active
+            self._X, self._Zb = X, Zb
         elif load_dense and self._is_q8:
             self._load_v4_dense(col, n)
         elif load_dense:
@@ -5276,7 +5407,8 @@ class AtlasSnapshot:
                 if ok:
                     self.postings.setdefault(voc[tid], {})[uid] = w
         if load_dense and self._n_active > 0 and not self._is_q8:
-            self._live_x_sum = _sum_rows_f64(self._X, np.flatnonzero(active_mask))
+            self._live_x_sum = (live_x_sum_v6 if fmt == FORMAT_V6_ACTIVE_DENSE
+                                else _sum_rows_f64(self._X, np.flatnonzero(active_mask)))
 
         if _LINE_HASH_KEY_REDACTED in meta:  # current layout: always redacted (v2) digests
             lh_key, lh_files, lh_version = _LINE_HASH_KEY_REDACTED, _LINE_HASH_FILES_REDACTED, _LINE_HASH_VERSION_REDACTED

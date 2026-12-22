@@ -1477,6 +1477,95 @@ class TestBoundStatePinAndBoundedBank(unittest.TestCase):
         with self.assertRaisesRegex(StaleWorldStateError, "bound_state_sha256"):
             art.validate_against_snapshot(snap)  # standalone: the rolled-back artifact matches the snapshot, not its pin
 
+    def test_withdrawal_during_extract_rows_hash_fails_closed(self):
+        """TOCTOU: withdrawing the requested unit while extract_rows hashes/copies the bank must not leak its row."""
+        X = np.random.default_rng(16).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        real_sha = world_state._compute_bank_sha256
+        for kw in ({}, {"snapshot": snap}):
+            with self.subTest(with_snapshot=bool(kw)):
+                art = _synthetic_bound(snap, K=4, L=2)
+                bank = art.bind_detail_bank(snap)
+                unit = int(bank.unit_ids[0])  # the requested row's unit
+
+                def withdraw_mid_hash(*a, _art=art, _unit=unit, **k):
+                    if not _art.tombstoned_dirty:
+                        _art.withdraw_units([_unit])
+                    return real_sha(*a, **k)
+
+                with mock.patch.object(world_state, "_compute_bank_sha256", side_effect=withdraw_mid_hash):
+                    with self.assertRaisesRegex(StaleWorldStateError, "tombstoned|changed"):
+                        bank.extract_rows([0], art, **kw)
+                self.assertTrue(art.tombstoned_dirty)  # the withdrawal really landed mid-call
+
+    def test_withdrawal_during_final_array_equal_fails_closed_without_snapshot(self):
+        """The requested unit withdrawn inside the post-copy validate's np.array_equal (after its tombstone check
+        already passed) must not release the row: the final fence under the withdrawal lock catches it."""
+        X = np.random.default_rng(18).standard_normal((6, 16)).astype(np.float32)
+        snap = _stub_snapshot(X)
+        art = _synthetic_bound(snap, K=4, L=2)
+        bank = art.bind_detail_bank(snap)
+        unit, real_eq, bank_eqs = int(bank.unit_ids[0]), np.array_equal, []
+
+        def withdraw_on_final_eq(a, b, *args, **kw):
+            if b is bank.unit_ids:  # validate's unit_ids comparison: 1st = fail-fast, 2nd = post-copy
+                bank_eqs.append(1)
+                if len(bank_eqs) == 2:
+                    art.withdraw_units([unit])
+            return real_eq(a, b, *args, **kw)
+
+        with mock.patch.object(world_state.np, "array_equal", side_effect=withdraw_on_final_eq):
+            with self.assertRaisesRegex(StaleWorldStateError, "changed during extract_rows"):
+                bank.extract_rows([0], art)
+        self.assertEqual(len(bank_eqs), 2)
+        self.assertTrue(art.tombstoned_dirty)  # the withdrawal really landed inside the final validation
+
+    def test_generation_advance_or_retirement_during_fence_lock_wait_fails_closed(self):
+        """The snapshot generation and requested-unit liveness are read INSIDE the release fence: a data_version
+        advance (or the requested unit retired) while extract_rows waits on the withdrawal lock must not release."""
+        X = np.random.default_rng(19).standard_normal((6, 16)).astype(np.float32)
+
+        def advance(s, _u):
+            s.data_version += 1
+
+        def retire(s, u):
+            s.active_ids.discard(u)
+
+        for race in (advance, retire):
+            with self.subTest(race=race.__name__):
+                snap = _stub_snapshot(X)
+                art = _synthetic_bound(snap, K=4, L=2)
+                bank = art.bind_detail_bank(snap)
+                unit, real_lock, waiting = int(bank.unit_ids[0]), threading.RLock(), threading.Event()
+
+                class _SignalingLock:  # signals when a caller starts waiting, then blocks on the real lock
+                    def __enter__(self):
+                        waiting.set()
+                        return real_lock.__enter__()
+
+                    def __exit__(self, *exc):
+                        return real_lock.__exit__(*exc)
+
+                result: dict = {}
+
+                def worker():
+                    try:
+                        result["out"] = bank.extract_rows([0], art, snapshot=snap)
+                    except BaseException as e:  # noqa: BLE001 - surfaced to the main thread below
+                        result["err"] = e
+
+                with real_lock:
+                    object.__setattr__(art, "_withdraw_lock", _SignalingLock())
+                    t = threading.Thread(target=worker)
+                    t.start()
+                    self.assertTrue(waiting.wait(30))  # worker passed validation and now contends on the fence
+                    race(snap, unit)
+                t.join(30)
+                self.assertFalse(t.is_alive())
+                self.assertNotIn("out", result)
+                self.assertIsInstance(result.get("err"), StaleWorldStateError)
+                self.assertIn("changed during extract_rows", str(result["err"]))
+
     def test_withdrawal_or_rollback_during_snapshot_read_fails_standalone_validation(self):
         """validate_against_snapshot re-pins AFTER the snapshot read: a withdrawal (pin moves, tombstoned) or a
         withdrawal rolled back (content no longer matches the pin) racing the row decode fails closed."""
@@ -1703,6 +1792,26 @@ class TestBoundStatePinAndBoundedBank(unittest.TestCase):
         with mock.patch.object(world_state, "_host_ram_bytes", mock.Mock(side_effect=OSError("no used"))):
             with self.assertRaisesRegex(MemoryError, "telemetry unavailable"):
                 world_state._admit_bank_ram(6, 16, 4, 4096, None)
+
+    def test_ram_ceiling_env_override_is_downward_only(self):
+        GiB = 1024 ** 3
+        env = world_state._BANK_RAM_CEILING_ENV
+        with mock.patch.object(world_state, "_host_ram_bytes", lambda: (50 * GiB, 77 * GiB)):
+            world_state._check_bank_ram_headroom(GiB, "default")  # 51 GiB <= 52 GiB hardcoded cap
+            with self.assertRaisesRegex(MemoryError, "used-RAM ceiling"):
+                world_state._check_bank_ram_headroom(3 * GiB, "default")  # 53 GiB > 52 GiB
+            with mock.patch.dict(os.environ, {env: str(1024 * GiB)}):  # upward override is clamped
+                with self.assertRaisesRegex(MemoryError, f"used-RAM ceiling {52 * GiB} "):
+                    world_state._check_bank_ram_headroom(3 * GiB, "raised")
+            with mock.patch.dict(os.environ, {env: str(50 * GiB + GiB // 2)}):  # downward override is respected
+                with self.assertRaisesRegex(MemoryError, f"used-RAM ceiling {50 * GiB + GiB // 2} "):
+                    world_state._check_bank_ram_headroom(GiB, "lowered")
+            with mock.patch.dict(os.environ, {env: "52GiB"}):  # malformed override fails closed as MemoryError
+                with self.assertRaisesRegex(MemoryError, "not an integer byte count"):
+                    world_state._check_bank_ram_headroom(GiB, "malformed")
+            with mock.patch.dict(os.environ, {env: ""}):  # set-but-empty is not "unset": fails closed
+                with self.assertRaisesRegex(MemoryError, "not an integer byte count"):
+                    world_state._check_bank_ram_headroom(GiB, "empty")
 
     def test_ram_recheck_fails_closed_mid_decode(self):
         GiB = 1024 ** 3

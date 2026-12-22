@@ -558,8 +558,9 @@ def _bank_transient_bytes(rows: int, d: int, decode_itemsize: int) -> int:
 
 def _check_bank_ram_headroom(need: int, ctx: str) -> None:
     """Fail closed (MemoryError) unless `need` more bytes fit BOTH available host RAM minus
-    _BANK_RAM_RESERVE_BYTES AND the host used-RAM ceiling (_BANK_RAM_USED_CEILING_BYTES, overridable via
-    $ATLAS_DETAIL_BANK_RAM_CEILING_BYTES): used + need <= ceiling. Unreadable telemetry fails closed."""
+    _BANK_RAM_RESERVE_BYTES AND the host used-RAM ceiling (_BANK_RAM_USED_CEILING_BYTES; the
+    $ATLAS_DETAIL_BANK_RAM_CEILING_BYTES override can only lower it, never raise it): used + need <= ceiling.
+    Unreadable telemetry fails closed."""
     try:
         available = int(_available_ram_bytes())
         used = int(_host_ram_bytes()[0])
@@ -569,7 +570,11 @@ def _check_bank_ram_headroom(need: int, ctx: str) -> None:
         raise MemoryError(f"detail bank needs ~{need} bytes but only {available} available with a "
                           f"{_BANK_RAM_RESERVE_BYTES}-byte reserve ({ctx}; fail-closed)")
     env = os.environ.get(_BANK_RAM_CEILING_ENV)
-    ceiling = int(env) if env else _BANK_RAM_USED_CEILING_BYTES
+    try:
+        # Unset -> default; set (even to "") -> must parse, so an empty override fails closed below.
+        ceiling = _BANK_RAM_USED_CEILING_BYTES if env is None else min(int(env), _BANK_RAM_USED_CEILING_BYTES)
+    except ValueError as e:
+        raise MemoryError(f"${_BANK_RAM_CEILING_ENV}={env!r} is not an integer byte count ({ctx}; fail-closed)") from e
     if used + need > ceiling:
         raise MemoryError(f"detail bank needs ~{need} bytes with {used} host RAM in use > used-RAM ceiling "
                           f"{ceiling} ({ctx}; fail-closed)")
@@ -1319,9 +1324,13 @@ class BoundLatentBank:
         reinterpretation restored before the next check could otherwise leak into the copy. The rows are
         therefore indexed from fresh float32/int64 views over the backing `bytes`, laid out by the shapes
         pinned at binding, whose full SHA-256 must equal bank_sha256 (O(N d) per call).
+
+        A cheap pin check fails fast before hashing; the full artifact + snapshot validation runs AFTER the private
+        copy, immediately before returning, so a unit withdrawn (or the generation rotated) while the bytes were
+        hashed/copied fails closed instead of leaking its row.
         """
         rows = np.array(rows, dtype=np.int64, copy=True).reshape(-1)  # private: caller edits cannot reach it
-        self.validate(artifact, snapshot=snapshot)
+        self.validate(artifact)  # fail fast (no snapshot decode); authoritative revalidation follows the copy
         d_raw, ids_raw = _backing_bytes(self.D_norm), _backing_bytes(self.unit_ids)
         if d_raw is None or ids_raw is None:
             raise StaleWorldStateError("detail bank arrays are not backed by immutable bytes")
@@ -1336,7 +1345,28 @@ class BoundLatentBank:
             raise StaleWorldStateError("detail bank bytes fail their SHA-256 (tampered or reinterpreted)")
         if rows.size == 0 or rows.min() < 0 or rows.max() >= view.shape[0]:
             raise IndexError(f"rows must be non-empty and within [0, {view.shape[0]})")
-        return np.ascontiguousarray(view[rows], dtype=np.float32)  # fancy-index copy
+        out = np.ascontiguousarray(view[rows], dtype=np.float32)  # fancy-index private copy
+        req_units = ids[rows].tolist()  # from the hash-verified canonical view, outside the fence
+        self.validate(artifact, snapshot=snapshot)  # TOCTOU: withdrawal/rotation during hash+copy fails closed
+        # Final release fence under withdraw_units' own lock: a withdrawal landing inside the validation above
+        # (e.g. during its np.array_equal) has fully committed or not started. The snapshot generation and the
+        # requested units' liveness are read INSIDE the lock, so a rotation or retirement landing while this call
+        # waited on it fails closed. Plain attribute/dict/byte reads only (no NumPy method calls).
+        with artifact._withdraw_lock:
+            mask_raw = _backing_bytes(artifact.active_mask)
+            stale = (mask_raw is None or b"\x00" in mask_raw
+                     or artifact._bound_state_sha256 != self.artifact_sha256
+                     or artifact.meta.get("snapshot_input_sha256") != self.snapshot_input_sha256
+                     or self.D_norm.dtype != np.float32)
+            if not stale and snapshot is not None:
+                gen = (int(snapshot.epoch_id), int(snapshot.data_version))
+                live = getattr(snapshot, "_active", None)
+                stale = (gen != (artifact.meta.get("epoch_id"), artifact.meta.get("data_version"))
+                         or (any(not (0 <= u < len(live) and bool(live[u])) for u in req_units) if live is not None
+                             else any(u not in snapshot.active_ids for u in req_units)))
+            if stale:
+                raise StaleWorldStateError("artifact or detail bank changed during extract_rows; rows not released")
+        return out
 
     def validate(self, artifact: WorldStateArtifact, *, snapshot: Any = None, verify_bytes: bool = False) -> None:
         """Fail closed unless this bank still matches `artifact` (and `snapshot`'s generation, if given).

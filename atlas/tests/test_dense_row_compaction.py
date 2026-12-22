@@ -278,6 +278,36 @@ class ActiveDenseCompactionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported manifest format"):
                 AtlasSnapshot.load(self.index)
 
+    def test_packed_reload_rejects_trailing_bytes_and_oversized_headers_and_admits_exact_peak(self) -> None:
+        snap = self._build()
+        snap.maintain(withdraw_sources=["docs/c.md"])
+        snap.save(self.index)
+        snap.compact_retired_dense_rows(self.index)
+        arrays = self._dense_dir(self.index)
+        admitted: list[int] = []
+        with mock.patch.object(snapshot_module, "_admit_dense_host_bytes",
+                               side_effect=lambda nbytes, label: admitted.append(nbytes)):
+            loaded = AtlasSnapshot.load(self.index)
+        n, n_active, dim = len(loaded._active), loaded._n_active, self.encoder.dim
+        block = min(n_active, snapshot_module._DENSE_BLOCK_ROWS)
+        self.assertIn(2 * n * dim * 4 + 2 * block * dim * 4 + 2 * dim * 8 + block * dim * 8
+                      + snapshot_module._DENSE_RELOAD_OVERHEAD_BYTES, admitted)
+        # The in-loop FP64 live-row sum is bitwise equal to the canonical post-load chunked sum.
+        np.testing.assert_array_equal(
+            loaded._live_x_sum, snapshot_module._sum_rows_f64(loaded._X, np.flatnonzero(loaded._active)))
+        self.assertEqual(snapshot_module._DENSE_BLOCK_ROWS, 4096)  # == _sum_rows_f64's chunk_size (parity)
+        for name in ("raw_x.npy", "z_epoch.npy"):
+            path = arrays / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"\x00\x00\x00\x00")
+            with self.assertRaisesRegex(ValueError, f"{name} has unexpected trailing bytes"):
+                AtlasSnapshot.load(self.index)
+            # v2 magic declaring a 4 GiB header must fail before numpy reads (allocates) the header.
+            path.write_bytes(b"\x93NUMPY\x02\x00" + (2**32 - 1).to_bytes(4, "little") + b"{}")
+            with self.assertRaisesRegex(ValueError, f"{name} declares a {2**32 - 1}-byte .npy header"):
+                AtlasSnapshot.load(self.index)
+            path.write_bytes(original)
+
 
 if __name__ == "__main__":
     unittest.main()

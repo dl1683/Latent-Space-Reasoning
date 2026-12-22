@@ -223,6 +223,39 @@ class WspBridgeOperator:
         )
 
 
+def _symmetric_ridge_core(
+    F: np.ndarray, y: np.ndarray, r: int, lam: float,
+    Fc: np.ndarray | None = None, beta: float = 0.0,
+) -> np.ndarray:
+    """Exact argmin over symmetric Theta [r, r] of
+    ||F vec(Theta) - y||^2 + lam ||Theta||_F^2 + beta ||Fc vec(Theta)||^2   (vec = row-major reshape).
+
+    Theta is parameterized by v in R^{r(r+1)/2} over the orthonormal symmetric basis
+    {E_ii} U {(E_ij + E_ji) / sqrt(2), i < j}, so ||Theta||_F^2 == ||v||_2^2 and the ridge term is
+    unchanged. Each feature row A projects to <A, B_k>_F = (A_ij + A_ji) * (1/2 on the diagonal,
+    1/sqrt(2) off it); the solve is float64 and Theta is rebuilt exactly symmetric.
+    """
+    iu, ju = np.triu_indices(r)
+    diag = iu == ju
+    proj_w = np.where(diag, 0.5, math.sqrt(0.5))
+    recon_w = np.where(diag, 1.0, math.sqrt(0.5))
+
+    def project(M: np.ndarray) -> np.ndarray:
+        A = np.asarray(M, dtype=np.float64).reshape(-1, r, r)
+        return (A[:, iu, ju] + A[:, ju, iu]) * proj_w
+
+    G = project(F)
+    H = G.T @ G + lam * np.eye(len(iu), dtype=np.float64)
+    if Fc is not None:
+        Gc = project(Fc)
+        H = H + beta * (Gc.T @ Gc)
+    v = np.linalg.solve(H, G.T @ np.asarray(y, dtype=np.float64))
+    Theta = np.zeros((r, r), dtype=np.float64)
+    Theta[iu, ju] = v * recon_w
+    Theta[ju, iu] = v * recon_w
+    return Theta
+
+
 @dataclass(frozen=True)
 class WspContrastiveMetric:
     """Whitened, preservation-constrained closed-form directed routing metric (Astra WSP #2).
@@ -233,6 +266,7 @@ class WspContrastiveMetric:
          D = (1/N) sum u_i (u_p - u_n)^T = U S V^T
       3. Closed-form preservation-constrained solve for r x r core Theta:
          theta* = (F^T Omega F + lam I + beta F_c^T F_c)^{-1} F^T Omega y
+         (symmetric=True solves the same objective exactly over symmetric Theta; _symmetric_ridge_core)
       4. Exact low-rank post-encoder weight update:
          Delta_W_src = Q @ Theta^T @ P^T @ W0,  W_src = W0 + Delta_W_src,  W_dst = W0
          s(i, j) = (W_src (z_i - mu))^T (W_dst (z_j - mu)) = u_i^T (I + P Theta Q^T) u_j
@@ -302,21 +336,21 @@ class WspContrastiveMetric:
         base_margin = np.sum(u_i * diff_pn, axis=1)
         y = margin - base_margin
 
-        H = F.T @ F + lam * np.eye(r * r, dtype=np.float64)
-        rhs = F.T @ y
-
         # Preservation penalty: F_c theta ~ 0 on ordinary retrieval control pairs
+        Fc = None
         if preserve_pairs is not None and len(preserve_pairs[0]) > 0:
             ca_idx, cb_idx = preserve_pairs
             ac = U_all[ca_idx] @ P
             bc = U_all[cb_idx] @ Q
             Fc = (ac[:, :, None] * bc[:, None, :]).reshape(len(ca_idx), r * r)
-            H = H + beta_preserve * (Fc.T @ Fc)
 
-        theta = np.linalg.solve(H, rhs)
-        Theta = theta.reshape(r, r)
-        if symmetric:
-            Theta = 0.5 * (Theta + Theta.T)
+        if symmetric:  # exact constrained optimum over Theta = Theta^T (not solve-then-symmetrize)
+            Theta = _symmetric_ridge_core(F, y, r, lam, Fc, beta_preserve)
+        else:
+            H = F.T @ F + lam * np.eye(r * r, dtype=np.float64)
+            if Fc is not None:
+                H = H + beta_preserve * (Fc.T @ Fc)
+            Theta = np.linalg.solve(H, F.T @ y).reshape(r, r)
 
         # Exact low-rank post-encoder weight update: Delta_W_src = Q @ Theta^T @ P^T @ W0
         # Wait: verify row/col convention!

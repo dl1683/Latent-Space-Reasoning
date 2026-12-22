@@ -566,9 +566,23 @@ class GatedReaderTest(unittest.TestCase):
                 with self.assertRaisesRegex(StaleWorldStateError, "dtypes"):
                     LatentMemoryInput.from_world_state(art, bank, witness_rows=[4, 1], snapshot=snap)
             bank.D_norm.dtype = np.float32
-            # Flipped after the checks: rows still come from the canonical float32 bytes.
+            # Flipped inside the bank hash and left flipped: extract_rows' post-copy validation fails closed.
             with mock.patch.object(art, "content_sha256", side_effect=restoring_sha), \
                     mock.patch.object(WS, "_compute_bank_sha256", side_effect=flip_inside_bank_hash):
+                with self.assertRaisesRegex(StaleWorldStateError, "dtypes"):
+                    LatentMemoryInput.from_world_state(art, bank, witness_rows=[4, 1], snapshot=snap)
+            self.assertEqual(bank.D_norm.dtype, np.int32)  # the flip really landed mid-extraction
+            bank.D_norm.dtype = np.float32
+
+            def restore_then_validate(self_, *a, **kw):
+                bank.D_norm.dtype = np.float32
+                return real_validate(self_, *a, **kw)
+
+            # Flipped inside the hash, restored before every later check: rows still come from the canonical
+            # float32 bytes, never from the int32 reinterpretation live during the copy.
+            with mock.patch.object(art, "content_sha256", side_effect=restoring_sha), \
+                    mock.patch.object(WS, "_compute_bank_sha256", side_effect=flip_inside_bank_hash), \
+                    mock.patch.object(BoundLatentBank, "validate", autospec=True, side_effect=restore_then_validate):
                 mem = LatentMemoryInput.from_world_state(art, bank, witness_rows=[4, 1], snapshot=snap)
             np.testing.assert_array_equal(mem.witness_slots.numpy(), want)
         finally:

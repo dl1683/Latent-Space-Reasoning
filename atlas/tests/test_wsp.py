@@ -179,6 +179,45 @@ class TestWspPrimitives(unittest.TestCase):
             m2 = WspContrastiveMetric.load(p)
             self.assertAlmostEqual(s_weight, m2.score_pair(Z[0], Z[40]), places=5)
 
+    def test_symmetric_metric_core_is_the_constrained_ridge_optimum(self) -> None:
+        from atlas.wsp import _symmetric_ridge_core
+
+        rng = np.random.default_rng(57)
+        r, T, C, lam, beta = 4, 30, 12, 1.0, 2.0
+        bilinear = lambda a, b: (a[:, :, None] * b[:, None, :]).reshape(len(a), r * r)
+        # Asymmetric features: a_t != b_t, so vec(a b^T) has no symmetric structure
+        F = bilinear(rng.standard_normal((T, r)), rng.standard_normal((T, r)) + 0.5)
+        Fc = bilinear(rng.standard_normal((C, r)), rng.standard_normal((C, r)))
+        y = rng.standard_normal(T)
+
+        def objective(Theta: np.ndarray) -> float:
+            t = Theta.reshape(-1)
+            return float(np.sum((F @ t - y) ** 2) + lam * t @ t + beta * np.sum((Fc @ t) ** 2))
+
+        Theta = _symmetric_ridge_core(F, y, r, lam, Fc, beta)
+        self.assertTrue(np.array_equal(Theta, Theta.T))
+        # Reference: raw upper-triangle parameters via the duplication matrix vec(Theta) = Dup @ t
+        iu, ju = np.triu_indices(r)
+        Dup = np.zeros((r * r, len(iu)))
+        Dup[iu * r + ju, np.arange(len(iu))] = 1.0
+        Dup[ju * r + iu, np.arange(len(iu))] = 1.0
+        K = F.T @ F + lam * np.eye(r * r) + beta * (Fc.T @ Fc)
+        t_ref = np.linalg.solve(Dup.T @ K @ Dup, Dup.T @ F.T @ y)
+        np.testing.assert_allclose(Theta.reshape(-1), Dup @ t_ref, rtol=1e-10, atol=1e-12)
+        # Solve-unconstrained-then-symmetrize is feasible but strictly worse on this problem
+        theta_u = np.linalg.solve(K, F.T @ y).reshape(r, r)
+        gap = objective(0.5 * (theta_u + theta_u.T)) - objective(Theta)
+        self.assertGreater(gap, 1e-3 * objective(Theta))
+
+        Z = rng.standard_normal((60, 12))
+        idx = np.arange(20)
+        metric = WspContrastiveMetric.fit_closed_form(
+            Z, idx, idx + 20, idx + 40, preserve_pairs=(idx[:10], idx[10:] + 20), rank=4, lam=1.0,
+            symmetric=True,
+        )
+        self.assertTrue(np.array_equal(metric.Theta, metric.Theta.T))
+        self.assertTrue(np.array_equal(metric.P, metric.Q))
+
     def test_p1_weight_patch_apply_is_transactional_on_error(self) -> None:
         import torch
         from atlas.wsp import WspWeightPatch
