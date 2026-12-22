@@ -84,6 +84,30 @@ class CoreReadSessionTests(unittest.TestCase):
                 lambda source_id, source_version, start, end: changed[start:end],
             )
 
+    def test_exported_receipt_cannot_suppress_across_independent_same_version_lineages(self):
+        initial = self.atlas.orient("regional planning incident timeline", k=4, n_seeds=8, steps=0)
+        selected = next(p for p in initial.pointers if p.source_id == "src/a.txt")
+        session = CoreReadSession(self.atlas, initial, lambda _s, _v, start, end: self.raw[start:end])
+        self.assertIsNotNone(session.read(selected))
+        receipt = session.core_opened[0]
+        self.assertEqual(receipt["snapshot_lineage_id"], self.atlas.snapshot.lineage_id)
+        self.assertEqual(receipt["loaded_manifest_sha256"], self.atlas.snapshot._loaded_manifest_sha256)
+
+        other = Atlas(encoder=HashingEncoder(dim=32))
+        other.maintain(
+            add_or_edit_sources=[("src/a.txt", self.raw), ("src/b.txt", b"unrelated notes " * 40)],
+            rotate_epoch=True,
+            max_subspans=1,
+            min_bytes=1,
+            max_bytes=512,
+            overlap_bytes=0,
+        )
+        self.assertEqual((other.snapshot.epoch_id, other.snapshot.data_version),
+                         (self.atlas.snapshot.epoch_id, self.atlas.snapshot.data_version))
+        self.assertNotEqual(other.snapshot.lineage_id, self.atlas.snapshot.lineage_id)
+        with self.assertRaisesRegex(ValueError, "snapshot lineage/manifest identity"):
+            other.orient("regional planning incident timeline", opened=[receipt], k=4, n_seeds=8, steps=0)
+
     def test_unverified_host_bytes_never_create_receipt(self):
         initial = self.atlas.orient("regional planning", k=2, n_seeds=4, steps=0)
         selected = initial.pointers[0]

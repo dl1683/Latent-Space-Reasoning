@@ -16,10 +16,10 @@ _DERIVED_RECEIPT_FIELDS = (
 )
 # The ONE canonical JSON receipt shape (CLI `--opened-json` and MCP `opened` share it).
 RAW_RECEIPT_KEYS = frozenset(_RECEIPT_FIELDS)
-RAW_RECEIPT_OPTIONAL = frozenset({"chunk_sha256s"})
+RAW_RECEIPT_OPTIONAL = frozenset({"chunk_sha256s", "snapshot_lineage_id", "loaded_manifest_sha256"})
 DERIVED_RECEIPT_KEYS = frozenset(_DERIVED_RECEIPT_FIELDS)
-DERIVED_RECEIPT_OPTIONAL = frozenset({"unit_id", "kind"})
-RAW_RECEIPT_ONLY_KEYS = (RAW_RECEIPT_KEYS - DERIVED_RECEIPT_KEYS) | RAW_RECEIPT_OPTIONAL
+DERIVED_RECEIPT_OPTIONAL = frozenset({"unit_id", "kind", "snapshot_lineage_id", "loaded_manifest_sha256"})
+RAW_RECEIPT_ONLY_KEYS = (RAW_RECEIPT_KEYS - DERIVED_RECEIPT_KEYS) | {"chunk_sha256s"}
 DERIVED_ONLY_KEYS = DERIVED_RECEIPT_KEYS - RAW_RECEIPT_KEYS
 _LOCATOR_RE = re.compile(r"(pdf:page|docx:para)=(0|[1-9][0-9]*)")  # used with fullmatch: no \n slack
 _HEX = frozenset("0123456789abcdef")
@@ -91,6 +91,17 @@ def normalize_json_opened_receipts(
             digests = [r["sha256"], *chunks]
         if not all(is_hex64(h) for h in digests):
             raise ValueError("receipt digests must be 64-char lowercase hex")
+        has_lineage = "snapshot_lineage_id" in r
+        has_manifest = "loaded_manifest_sha256" in r
+        if has_lineage != has_manifest:
+            raise ValueError("snapshot receipt binding must include both lineage and loaded manifest identity")
+        if has_lineage:
+            if not isinstance(r["snapshot_lineage_id"], str):
+                raise ValueError("receipt snapshot_lineage_id must be a string")
+            if r["loaded_manifest_sha256"] != "" and not is_hex64(r["loaded_manifest_sha256"]):
+                raise ValueError("receipt loaded_manifest_sha256 must be empty or a lowercase SHA-256 digest")
+            if not r["snapshot_lineage_id"] and not r["loaded_manifest_sha256"]:
+                raise ValueError("receipt snapshot binding cannot have both identities empty")
         out.append(r)
     return out
 
@@ -178,6 +189,8 @@ class CoreReadSession:
         if str(getattr(orientation, "loaded_manifest_sha256", "")) != str(
                 getattr(state, "loaded_manifest_sha256", "")):
             raise StaleCoreGeneration("orientation manifest does not match the pinned Atlas generation")
+        self._snapshot_lineage_id = str(getattr(state, "snapshot_lineage_id", ""))
+        self._loaded_manifest_sha256 = str(getattr(state, "loaded_manifest_sha256", ""))
         self._fetch_range = fetch_range
         self._verified_reader = verified_reader
         self._max_calls = calls
@@ -377,6 +390,9 @@ class CoreReadSession:
                     "data_version": self.data_version,
                     "chunk_sha256s": [digest],
                 }
+            if self._snapshot_lineage_id or self._loaded_manifest_sha256:
+                row["snapshot_lineage_id"] = self._snapshot_lineage_id
+                row["loaded_manifest_sha256"] = self._loaded_manifest_sha256
             with self._lock:
                 self._require_current()
                 self._read_units[unit_id] = len(self._opened)

@@ -116,6 +116,8 @@ class _OpenedReceipt:
     epoch_id: int
     data_version: int
     chunk_sha256s: tuple[str, ...] | None = None
+    snapshot_lineage_id: str | None = None
+    loaded_manifest_sha256: str | None = None
 
     @property
     def kind(self) -> str:
@@ -148,6 +150,8 @@ class _DerivedReceipt:
     data_version: int
     unit_id: int | None = None
     digest_ambiguous: bool = False
+    snapshot_lineage_id: str | None = None
+    loaded_manifest_sha256: str | None = None
 
     @property
     def kind(self) -> str:
@@ -192,10 +196,18 @@ def _parse_derived_fields(fields: Mapping[str, Any], what: str) -> _DerivedRecei
     uid = fields.get("unit_id")
     if uid is not None and (not _is_strict_int(uid) or uid < 0):
         raise ValueError(f"{what}.unit_id must be a non-negative strict integer")
+    lineage, manifest_sha = fields.get("snapshot_lineage_id"), fields.get("loaded_manifest_sha256")
+    if ("snapshot_lineage_id" in fields) != ("loaded_manifest_sha256" in fields):
+        raise ValueError(f"{what} snapshot binding must include both lineage and loaded manifest identity")
+    if lineage is not None and (not isinstance(lineage, str) or
+                                (manifest_sha != "" and not _is_hex64(manifest_sha)) or
+                                (not lineage and not manifest_sha)):
+        raise ValueError(f"{what} has invalid snapshot lineage/manifest identity")
     return _DerivedReceipt(
         source_id=src, file_sha256=fields["file_sha256"], extractor_spec_sha256=fields["extractor_spec_sha256"],
         locator=fields["locator"], utf8_start=int(a), utf8_end=int(b), derived_span_sha256=fields["derived_span_sha256"],
         epoch_id=int(ep), data_version=int(dv), unit_id=None if uid is None else int(uid),
+        snapshot_lineage_id=lineage, loaded_manifest_sha256=manifest_sha,
     )
 
 
@@ -234,11 +246,15 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
                 f"opened[{i}] must be a complete 6-field pointer receipt, not a bare source_id string"
             )
         manifest = None
+        snapshot_lineage_id = loaded_manifest_sha256 = None
         if isinstance(item, DerivedPointer):
             out.append(_parse_derived_fields(_derived_fields_of(item), f"opened[{i}]"))
             continue
         if isinstance(item, _DerivedReceipt):  # re-validated; verification owns digest_ambiguous
             fields = {k: getattr(item, k) for k in _DERIVED_RECEIPT_KEYS}
+            if item.snapshot_lineage_id is not None:
+                fields.update(snapshot_lineage_id=item.snapshot_lineage_id,
+                              loaded_manifest_sha256=item.loaded_manifest_sha256)
             out.append(_parse_derived_fields({**fields, "unit_id": item.unit_id}, f"opened[{i}]"))
             continue
         if isinstance(item, Mapping) and (
@@ -259,6 +275,8 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
             sha256 = item["sha256"]
             epoch_id = item["epoch_id"]
             data_version = item["data_version"]
+            snapshot_lineage_id = item.get("snapshot_lineage_id")
+            loaded_manifest_sha256 = item.get("loaded_manifest_sha256")
         elif isinstance(item, tuple):
             if len(item) != 6:
                 raise ValueError(
@@ -275,6 +293,8 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
             sha256 = getattr(item, "sha256")
             epoch_id = getattr(item, "epoch_id")
             data_version = getattr(item, "data_version")
+            snapshot_lineage_id = getattr(item, "snapshot_lineage_id", None)
+            loaded_manifest_sha256 = getattr(item, "loaded_manifest_sha256", None)
         else:
             raise ValueError(
                 f"opened[{i}] must be a 6-field dict, 6-tuple, or Pointer receipt (got {type(item).__name__})"
@@ -289,6 +309,13 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
             raise ValueError(f"opened[{i}].sha256 must be a 64-char lowercase hex digest")
         if not (_is_strict_int(epoch_id) and _is_strict_int(data_version)) or epoch_id < 0 or data_version < 0:
             raise ValueError(f"opened[{i}] epoch_id/data_version must be non-negative integers")
+        if (snapshot_lineage_id is None) != (loaded_manifest_sha256 is None):
+            raise ValueError(f"opened[{i}] snapshot binding must include both lineage and loaded manifest identity")
+        if snapshot_lineage_id is not None and (
+                not isinstance(snapshot_lineage_id, str)
+                or (loaded_manifest_sha256 != "" and not _is_hex64(loaded_manifest_sha256))
+                or (not snapshot_lineage_id and not loaded_manifest_sha256)):
+            raise ValueError(f"opened[{i}] has invalid snapshot lineage/manifest identity")
         out.append(_OpenedReceipt(
             source_id=source_id,
             byte_start=int(byte_start),
@@ -296,6 +323,7 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
             sha256=sha256,
             epoch_id=int(epoch_id),
             data_version=int(data_version), chunk_sha256s=manifest,
+            snapshot_lineage_id=snapshot_lineage_id, loaded_manifest_sha256=loaded_manifest_sha256,
         ))
     return tuple(out)
 
@@ -687,6 +715,10 @@ def _verify_opened(
                 f"data_version={r.data_version}), pinned snapshot has "
                 f"(epoch={state.epoch_id}, data_version={state.data_version})"
             )
+        if r.snapshot_lineage_id is not None and (
+                r.snapshot_lineage_id != state.snapshot_lineage_id
+                or r.loaded_manifest_sha256 != state.loaded_manifest_sha256):
+            raise ValueError(f"opened[{i}] snapshot lineage/manifest identity does not match the pinned snapshot")
         si = src_to_idx.get(r.source_id)
         if si is None:
             label = _safe_error_source_label(r.source_id, tv)
@@ -1155,6 +1187,7 @@ class _EnginePinState:
     source_obs: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
     tokenizer_version: int = TOKENIZER_VERSION_V1  # the lineage's lexical tokenizer (vocab / postings / queries)
     loaded_manifest_sha256: str = ""  # bare sha256 of the manifest this pin's snapshot was loaded from
+    snapshot_lineage_id: str = ""  # persisted lineage / fresh in-memory snapshot identity
     dense_loaded: bool = True  # False: BM25-only (`load_dense=False`) pin with no dense rows at all
     # INT8 (FORMAT_V4) pins: active-position unit-norm codes + float32 inv norms (read-only; zero-copy
     # over an all-active mmapped generation). `z_matrix` is then an `Int8UnitRows` decoding view that is
@@ -2584,6 +2617,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             source_obs=MappingProxyType(frozen.source_census),
             tokenizer_version=int(frozen.tokenizer_version),
             loaded_manifest_sha256=str(getattr(snapshot, "_loaded_manifest_sha256", "")),
+            snapshot_lineage_id=str(getattr(snapshot, "lineage_id", "")),
             dense_loaded=bool(getattr(frozen, "dense_loaded", True)),
             dense_storage="int8" if q8 else "fp32",
             z_q8=z_q8,
