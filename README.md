@@ -80,9 +80,10 @@ if result.pointers:
 ```
 
 `CoreReadSession.core_opened` receipts include both `snapshot_lineage_id` and
-`loaded_manifest_sha256` (empty only for an in-memory snapshot with no loaded
-manifest). Reusing one of these receipts against a different pinned snapshot is
-rejected even when `(epoch_id, data_version)` match. Legacy or manually supplied
+`loaded_manifest_sha256` (empty when the pinned snapshot has no loaded manifest,
+such as a freshly built in-memory Atlas). Reusing one of these receipts against
+a different pinned snapshot is rejected even when `(epoch_id, data_version)` match.
+Legacy or manually supplied
 receipts without this binding remain accepted for compatibility and therefore do
 not carry this cross-snapshot protection.
 
