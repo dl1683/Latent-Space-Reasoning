@@ -167,13 +167,14 @@ Agents do not always think to use a new tool. To make it a habit, put this in th
 > read the spans it points to, and use Grep only for anything it does not cover. The paths it returns are
 > relative to the current working directory.
 
-In our tests with Claude Code, the agent used the tool in 21 of 21 runs when this text was sent along with
-the question, and in 12 of 21 runs without it.
-
 ## 5. Keep everything up to date
 
-**The code and this guide.** Before each session, run `cd ~/Latent-Space-Reasoning && git pull` to get the
-latest fixes and updates.
+**The code and this guide.** Before each session, run this. It gets the latest fixes and updates, then runs the
+self-test to check that Atlas still works on your machine:
+
+`cd ~/Latent-Space-Reasoning && git pull && .venv/bin/python -m atlas.selftest`
+
+If the self-test fails, see [If something goes wrong](#if-something-goes-wrong).
 
 **Your index.** When your files change, run the first command from step 2 again. It still hashes every file
 (SHA-256) to detect edits, but skips chunking and embedding for unchanged content. Your agent sees the update
@@ -186,8 +187,8 @@ is a quick pilot: it shows whether Atlas looks worth it for your kind of work, b
 benchmark.
 
 1. **Pick five questions.** Choose things you would really ask your agent about this folder. Word two of them
-   differently from how the files put it, because that is where results differed most in our tests. Before you
-   run anything, **write down what a right answer must contain**, so you judge both rounds the same way.
+   differently from how the files put it. Before you run anything, **write down what a right answer must
+   contain**, so you judge both rounds the same way.
 2. **Round one, without Atlas.** Atlas must not be connected. Do this round before step 3, or disconnect it
    first (`claude mcp remove atlas -s local`, `codex mcp remove atlas`, switch it off in Cursor, or delete the
    `atlas` entry from `opencode.json` for OpenCode), and leave out the instruction text from step 4. Ask each question in a new session.
@@ -211,10 +212,9 @@ Good to know:
 - Judge by the total over all your questions. The same question can cost very different amounts from one run to
   the next.
 - If several of you are testing, have about half do round two first, so the order evens out.
-- Atlas has a cost of its own. In Claude Code, having it connected added about 1,500 tokens to every request, and
-  each search result was about 3,700 tokens. It pays off in either of two ways: it saves more searching or spend
-  than that overhead at the same answer quality, or it gives measurably better or more complete answers at
-  comparable spend.
+- Atlas has a cost of its own: its tool description and search results add tokens to the session. It pays off
+  in either of two ways: it saves more searching or spend than that overhead at the same answer quality, or it
+  gives measurably better or more complete answers at comparable spend.
 - Building the index costs time and disk space on your machine, not tokens. Report those separately (the
   template has a line for them).
 - Either index will do to start. The semantic index (below) is the project's own baseline, so repeat round two
@@ -305,17 +305,17 @@ For Cursor, running the step 3 command again replaces the file. For OpenCode, de
 
 ## What was checked
 
-Last checked on 18 December 2026 against the project's commit `04c38b9`, except OpenCode, which was checked separately
-on 22 December 2026.
+Last checked on 22 December 2026 against the project's commit `29548aa`. OpenCode was checked separately, on
+Windows, and the semantic section was last run at commit `04c38b9`.
 
 | Setup | What was run |
 |---|---|
-| macOS 26.3 on Apple Silicon, Python 3.14.2 | Every terminal command in this guide, as written, in a fresh home folder. The self-test was also run with Python 3.12.9. |
-| Claude Code 2.1.352 | Step 3, the connection check, and a real question answered through the tool. |
+| macOS 26.3.2 on Apple Silicon, Python 3.14.2 | Every terminal command in steps 1 to 5 except OpenCode's, and in the troubleshooting table, as written, in a fresh home folder. The self-test was also run with Python 3.12.9. |
+| Claude Code 2.1.353 | Step 3, the connection check, and a real question answered through the tool. |
 | Codex CLI 0.171.0 | Step 3, and a real question answered through the tool. |
 | Cursor 3.0.16 | The file from step 3 matches the format the app expects, and it started the server correctly when another agent used it. **Not yet run inside Cursor.** |
 | OpenCode 2.1.1 | On Windows 11 in Git Bash, with a one-file sample folder and a system Python instead of `.venv`: `mcp add` worked and `mcp list` reached `connected`. In one run each, `deepseek-v4.1-flash-free` answered a question through the tool, but `nemotron-3.5-lightning-free` failed to call it. **Not yet run on macOS.** |
 | Linux, and the rest of this guide on Windows | Not tested. |
 
-The timings for the 6,000-file and 68,000-file folders, and the Claude Code figures in steps 4 and 6, were
-measured at an earlier commit (`31fd05c`). `/cost` is typed inside Claude Code and was not part of these checks.
+The timings for the 6,000-file and 68,000-file folders were measured at an earlier commit (`31fd05c`). `/cost`
+is typed inside Claude Code and was not part of these checks.
