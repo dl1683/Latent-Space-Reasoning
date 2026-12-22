@@ -210,6 +210,13 @@ class GpuGuardContractTests(unittest.TestCase):
             g.checkpoint("f", force_poll=True)
         self.assertEqual(q.call_count, 4)
 
+    def test_stop_latches_burst_deadline_when_watchdog_missed_final_tick(self) -> None:
+        g, _, _ = self._guard(max_burst_seconds=1.0)
+        g.t_start = perf_counter() - 2.0  # the watchdog did not observe this overrun before shutdown
+        with self.assertRaisesRegex(RuntimeError, "burst deadline exceeded at shutdown"):
+            g.stop(raise_on_trip=True)
+        self.assertIn("burst deadline exceeded at shutdown", g._trip_reason)
+
     # ---- host RAM -----------------------------------------------------------------------------
     def test_ram_workstation_defaults_env_precedence_and_invalid_config(self) -> None:
         g, _, r = self._guard(ram=8.0)

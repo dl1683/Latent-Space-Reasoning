@@ -431,6 +431,11 @@ class GpuThermalGuard:
             still_alive = wd.is_alive()
             if not still_alive:
                 self._watchdog = None
+        # The watchdog can be asleep when a short/late-ending burst exits. Check the absolute burst bound
+        # after joining it so a successful context-manager exit cannot race past the last watchdog tick.
+        deadline_trip = self._deadline_error("at shutdown")
+        if deadline_trip is not None:
+            self._latch(deadline_trip)
         with self._lock:
             self._burst_active = False
             if self._burst_cooldown_final is None:
