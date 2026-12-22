@@ -2992,6 +2992,68 @@ class EdgeEconomicsPinTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "immutable serving pin copy"):
                 _capture_engine_pin(snap)
 
+    def test_lexical_postings_build_is_admitted_before_corpus_sized_allocation(self) -> None:
+        from atlas import engine
+
+        atlas = Atlas(encoder=HashingEncoder(dim=32, seed=19))
+        atlas.maintain(add_or_edit_sources=[(f"p{i}.txt", f"shared row{i}".encode()) for i in range(3)])
+        state = atlas.head().payload
+        huge = replace(state, tok_off=state.tok_off * 10**10)  # projected size only; nothing is allocated
+        expected = engine._BinaryBM25(state)
+        with patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0):
+            with patch.object(engine.np, "repeat") as repeat:
+                with self.assertRaisesRegex(RuntimeError, "lexical postings build"):
+                    atlas._bm25_for(huge)
+                repeat.assert_not_called()
+            self.assertFalse(atlas._bm25_inflight)  # a refused build never wedges later readers
+        with patch("atlas.gpu_guard._host_ram_used_gib", side_effect=AssertionError("small build sampled RAM")):
+            built = atlas._bm25_for(state)
+        self.assertGreater(built.post_pos.size, 0)
+        for name in ("df", "off", "post_pos", "dl"):
+            np.testing.assert_array_equal(getattr(built, name), getattr(expected, name))
+
+    def test_lexical_admission_counts_rows_and_vocabulary_not_only_tokens(self) -> None:
+        import tracemalloc
+        from atlas import engine, gpu_guard
+
+        atlas = Atlas(encoder=HashingEncoder(dim=32, seed=19))
+        atlas.maintain(add_or_edit_sources=[("p.txt", b"shared row")])
+        base = atlas.head().payload
+
+        def one_token_rows(n: int, v: int, tokens_per_row: int = 1):
+            return replace(
+                base, active_ids=np.arange(n, dtype=np.int32),
+                tok_off=np.arange(n + 1, dtype=np.int64) * tokens_per_row,
+                tok_tid=(np.arange(n * tokens_per_row) % v).astype(np.int32),
+                vocab=[f"t{i}" for i in range(v)], vocab_len=v,
+                p_sha=np.array([f"{i:064x}" for i in range(n)], dtype="S64"),
+            )
+
+        wide = one_token_rows(262_144, 262_144)
+        self.assertLess(wide.tok_tid.size * engine._BM25_BUILD_BYTES_PER_TOKEN, engine._BM25_ADMIT_MIN_BYTES)
+        near_ceiling = gpu_guard.WORKSTATION_RAM_GIB["pace"] - 0.05
+        # Token-free rows still pay for digest grouping, so they are admitted too.
+        for state in (wide, one_token_rows(262_144, 1, tokens_per_row=0)):
+            with patch("atlas.gpu_guard._host_ram_used_gib", return_value=near_ceiling):
+                with self.assertRaisesRegex(RuntimeError, "lexical postings build"):
+                    engine._BinaryBM25(state)
+
+        # The projection bounds the real constructor peak (the second shape is dominated by the vocabulary).
+        for state in (wide, one_token_rows(16_384, 131_072)):
+            with self.subTest(n=state.n_active, v=state.vocab_len):
+                projected: list[int] = []
+                with patch.object(engine, "_BM25_ADMIT_MIN_BYTES", 0), patch(
+                    "atlas.gpu_guard.admit_host_ram_allocation", side_effect=lambda nbytes, label: projected.append(nbytes),
+                ):
+                    tracemalloc.start()
+                    try:
+                        engine._BinaryBM25(state)
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                self.assertEqual(len(projected), 1)
+                self.assertGreaterEqual(projected[0], peak)
+
 
 # --------------------------------------------------------------------------- Track A V3e-Retrieval (Rev 13)
 

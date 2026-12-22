@@ -1507,6 +1507,17 @@ def _sorted_contains(arr: np.ndarray, value: int) -> bool:
     return i < arr.size and int(arr[i]) == int(value)
 
 
+# Conservative peak host bytes while `_BinaryBM25` builds, summed over three independent size terms (tracemalloc,
+# whole constructor). Token: int64 repeat/gather/key columns + `np.unique` working set (96-104).
+_BM25_BUILD_BYTES_PER_TOKEN = 128
+# Active row: S64 digest gather + `np.unique` sort/inverse, group order/offsets, `dl` and offsets (329 with no tokens).
+_BM25_BUILD_BYTES_PER_ROW = 384
+# Vocabulary entry: `lookup` dict + boxed ids at a dict resize (104), then `df`/`off` (`np.bincount`/`cumsum`).
+_BM25_BUILD_BYTES_PER_VOCAB = 128
+# Smaller builds skip admission: no telemetry call, and lexical fallback survives on a host near its ceiling.
+_BM25_ADMIT_MIN_BYTES = 64 * 2**20
+
+
 class _BinaryBM25:
     """Compact binary (tf=1) BM25 over one pin's persisted unit token ids (zero raw reads)."""
 
@@ -1514,18 +1525,25 @@ class _BinaryBM25:
         self.n = state.n_active
         self.tokenizer_version = int(state.tokenizer_version)  # every lexical consumer of this pin uses it
         v = max(int(state.vocab_len), 1)
-        self.lookup = {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
         act = np.asarray(state.active_ids, dtype=np.int64)  # ACTIVE ids only: tombstones never enter
-        owner = tid = np.zeros(0, dtype=np.int64)
+        total = 0
         if state.tok_off is not None and state.tok_tid is not None and act.size:
             starts = np.asarray(state.tok_off[act], dtype=np.int64)
             lens = np.asarray(state.tok_off[act + 1], dtype=np.int64) - starts
             total = int(lens.sum())
-            if total > 0:
-                pos = np.repeat(np.arange(act.size, dtype=np.int64), lens)
-                gather = np.arange(total, dtype=np.int64) + np.repeat(starts - (np.cumsum(lens) - lens), lens)
-                key = np.unique(pos * v + np.asarray(state.tok_tid[gather], dtype=np.int64))
-                owner, tid = key // v, key % v
+        # Admit before the first vocabulary- or token-sized allocation; token-free rows still pay for grouping.
+        build_bytes = (total * _BM25_BUILD_BYTES_PER_TOKEN + int(act.size) * _BM25_BUILD_BYTES_PER_ROW
+                       + v * _BM25_BUILD_BYTES_PER_VOCAB)
+        if build_bytes >= _BM25_ADMIT_MIN_BYTES:
+            from atlas.gpu_guard import admit_host_ram_allocation
+            admit_host_ram_allocation(build_bytes, "lexical postings build")
+        self.lookup = {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
+        owner = tid = np.zeros(0, dtype=np.int64)
+        if total > 0:
+            pos = np.repeat(np.arange(act.size, dtype=np.int64), lens)
+            gather = np.arange(total, dtype=np.int64) + np.repeat(starts - (np.cumsum(lens) - lens), lens)
+            key = np.unique(pos * v + np.asarray(state.tok_tid[gather], dtype=np.int64))
+            owner, tid = key // v, key % v
         self.dl = np.bincount(owner, minlength=self.n).astype(np.float64)
         self.avgdl = float(self.dl.mean()) if self.n else 1.0
         self.df = np.bincount(tid, minlength=v)
