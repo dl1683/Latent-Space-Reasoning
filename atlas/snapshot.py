@@ -767,6 +767,7 @@ _WHITEN_FIT_SQUARES = 12
 # paths, digests and membership entries of one unit in the moment forest.
 _ROTATE_ROW_BYTES = 768
 _MOMENT_ROW_BYTES = 768
+_ACTIVE_SCAN_ROWS = 65536  # mask rows per pre-admission scan block (rounded to whole 16-leaf moment parents)
 # The moment fit keeps its last FP64 finiteness-scan chunk alive, plus one id, digest and rank per row.
 _MOMENT_SCAN_ROWS = 4096
 _MOMENT_FIT_ROW_BYTES = 256
@@ -792,14 +793,15 @@ def _rotation_dense_peak_bytes(
     """Peak incremental dense host bytes of an epoch rotation over `n` active of `n_total` rows.
 
     `detach` is every column copied or rebuilt beside its predecessor. On top of it (and the retained
-    whitener) the phases run one after another, so the peak is the largest of: the opt-in whitener fit; the
-    streamed row blocks; the moment fit; filling the moment forest; dense graph retrieval. The full FP32
-    `Z_act` lives from the row blocks through the moment fit, the `moment_blocks` accumulators from the forest
-    on. `moment_features` / `graph_topk` = 0 disable their phases. The sparse lexical structures (postings,
+    whitener and active row ids) the phases run one after another, so the peak is the largest of: the opt-in
+    whitener fit; the streamed row blocks; the moment fit; filling the moment forest; dense graph retrieval.
+    The full FP32 `Z_act` lives from the row blocks through the moment fit, the `moment_blocks` accumulators from the
+    forest on. `moment_features` / `graph_topk` = 0 disable their phases. The sparse lexical structures (postings,
     signatures, CSR scores) scale with the text, not with the dense columns, and are not part of this."""
     n_total = n if n_total is None else n_total
     square = dim * dim * 8 if whiten else 0
-    base = detach + square + n_total * _ROTATE_ROW_BYTES + _DENSE_RELOAD_OVERHEAD_BYTES
+    active_idx_bytes = n * np.dtype(np.intp).itemsize  # `active_arr`, resident through every phase
+    base = detach + square + active_idx_bytes + n_total * _ROTATE_ROW_BYTES + _DENSE_RELOAD_OVERHEAD_BYTES
     f = min(moment_features, n)
     z_act = n * dim * 4 if f else 0
     phases = [z_act + min(n, _DECODE_CHUNK_ROWS) * dim * _ROTATE_BLOCK_CELL_BYTES]
@@ -4397,19 +4399,41 @@ class AtlasSnapshot:
         candidate._rotate_epoch_in_place(bump_version=bump_version, rebuild_graph=rebuild_graph)
         self._adopt_mutable(candidate)
 
-    def _rotation_peak_bytes(self, active_arr: np.ndarray, *, rebuild_graph: bool) -> int:
-        """`_rotation_dense_peak_bytes` of rotating this snapshot over the active rows `active_arr`."""
+    def _count_active_and_moment_blocks(self) -> tuple[int, int]:
+        """(active rows, moment forest blocks of `_block_path_for` over them: root + parents + leaves), counted
+        from the mask with bounded scratch so a rotation can be admitted before any row-id array exists.
+        Every scan block starts on a parent boundary, so no leaf or parent is counted twice."""
+        if self.enable_moments and self.moment_leaf_size <= 0:
+            raise ValueError("moment_leaf_size must be positive when moments are enabled")
+        leaf = max(self.moment_leaf_size, 1)  # unused for blocks when moments are disabled
+        parent = 16 * leaf
+        step = parent * max(1, _ACTIVE_SCAN_ROWS // parent)
+        n_active = blocks = 0
+        for a in range(0, self._n, step):
+            mask = self._active[a : min(a + step, self._n)]
+            count = int(np.count_nonzero(mask))
+            n_active += count
+            if not (self.enable_moments and count):
+                continue
+            full, tail = divmod(mask.shape[0], leaf)
+            leaves = np.zeros(-(-mask.shape[0] // parent) * 16, dtype=bool)
+            if full:  # an oversized leaf cannot be a reshape dimension, even of an empty prefix
+                leaves[:full] = mask[: full * leaf].reshape(full, leaf).any(axis=1)
+            if tail:
+                leaves[full] = mask[full * leaf :].any()
+            blocks += int(np.count_nonzero(leaves)) + int(np.count_nonzero(leaves.reshape(-1, 16).any(axis=1)))
+        return n_active, blocks + 1 if blocks else 0
+
+    def _rotation_peak_bytes(self, n_active: int, moment_blocks: int, *, rebuild_graph: bool) -> int:
+        """`_rotation_dense_peak_bytes` (active row ids included) of rotating this snapshot over `n_active`
+        rows in `moment_blocks` moment blocks."""
         detach = sum(getattr(self, name).nbytes for name in ("_Zb", "_Zb_inv", "_p_epoch", "_p_dv")
                      if name in self._shared and getattr(self, name) is not None)
         detach += self._adj_dst.nbytes + self._adj_w.nbytes + self._adj_len.nbytes  # always rebuilt
-        blocks = 0
-        if self.enable_moments and active_arr.size:
-            leaves = np.unique(active_arr // self.moment_leaf_size)
-            blocks = 1 + int(leaves.size) + int(np.unique(leaves // 16).size)  # `_block_path_for`
         graph = rebuild_graph and self.max_degree > 0
         return _rotation_dense_peak_bytes(
-            int(active_arr.shape[0]), self.dim, detach=detach, whiten=self.whiten, n_total=self._n,
-            moment_features=self.moment_features if self.enable_moments else 0, moment_blocks=blocks,
+            n_active, self.dim, detach=detach, whiten=self.whiten, n_total=self._n,
+            moment_features=self.moment_features if self.enable_moments else 0, moment_blocks=moment_blocks,
             graph_topk=self.dense_candidates + 1 if graph else 0, q8=self._is_q8,
         )
 
@@ -4423,8 +4447,10 @@ class AtlasSnapshot:
         and raw rows are streamed in `_DECODE_CHUNK_ROWS` blocks (never one full decoded matrix). A later
         failure leaves `self` half rotated: only call this on a candidate the caller discards on error.
         """
+        n_active, blocks = self._count_active_and_moment_blocks()
+        _admit_dense_host_bytes(self._rotation_peak_bytes(n_active, blocks, rebuild_graph=rebuild_graph),
+                                "epoch rotation")
         active_arr = np.flatnonzero(self._active[: self._n])
-        _admit_dense_host_bytes(self._rotation_peak_bytes(active_arr, rebuild_graph=rebuild_graph), "epoch rotation")
         # A rotated epoch is no longer any manifest on disk (apply_whitening has no other clear):
         # never stamp the pre-rotation digest onto the new pin; save() re-stamps a committed one.
         self._loaded_manifest_sha256 = ""

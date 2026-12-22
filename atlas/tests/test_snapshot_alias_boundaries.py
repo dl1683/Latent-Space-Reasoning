@@ -435,6 +435,73 @@ class TestDenseRamAdmission(unittest.TestCase):
                 self.assertEqual(snap.epoch_id, live0['epoch_id'] + 1)
                 self._assert_state(frozen, frozen0)
 
+    def test_rotation_is_refused_before_the_active_row_ids_are_materialized(self):
+        for storage in _STORAGES:
+            with self.subTest(storage=storage):
+                snap = _dense_snapshot(20, dense_storage=storage, retire=(3, 11))
+                frozen = snap.freeze()
+                live0, frozen0 = _state(snap), _state(frozen)
+                with mock.patch.object(snapshot_module, '_admit_dense_host_bytes',
+                                       side_effect=MemoryError('insufficient headroom')) as admit, \
+                        mock.patch.object(np, 'flatnonzero', side_effect=AssertionError(
+                            'flatnonzero entered before RAM admission')) as ids, \
+                        self.assertRaisesRegex(MemoryError, 'insufficient headroom'):
+                    snap._rotate_epoch_locked()
+                ids.assert_not_called()
+                self.assertEqual(admit.call_count, 1)
+                self.assertEqual(admit.call_args.args[1], 'epoch rotation')
+                self._assert_state(snap, live0)
+                self._assert_state(frozen, frozen0)
+
+    def test_active_and_moment_block_counts_match_the_materialized_ids(self):
+        rng = np.random.default_rng(3)
+        for leaf in (1, 2, 7, 128):
+            parent = 16 * leaf
+            n = 5 * parent + 2 * leaf + leaf // 2 + 1  # partial parent and, for leaf > 1, a partial leaf
+            masks = {
+                'empty': [], 'first row': [0], 'last row': [n - 1], 'tail': range(5 * parent, n),
+                'parent edges': [parent - 1, parent, 3 * parent - 1, 3 * parent],
+                'sparse': rng.choice(n, 9, replace=False), 'full': range(n),
+            }
+            for scan_rows in (1, 2 * parent, snapshot_module._ACTIVE_SCAN_ROWS):  # one / two / many parents
+                for name, rows in masks.items():
+                    for size in (n, 0) if name == 'empty' else (n,):
+                        with self.subTest(leaf=leaf, scan_rows=scan_rows, mask=name, n=size):
+                            snap = AtlasSnapshot.__new__(AtlasSnapshot)
+                            snap._n, snap.moment_leaf_size, snap.enable_moments = size, leaf, True
+                            snap._active = np.zeros(n + 50, dtype=bool)
+                            snap._active[list(rows)] = True
+                            snap._active[n:] = True  # spare capacity past `_n` is never counted
+                            if size == 0:
+                                snap._active[:] = True
+                            act = np.flatnonzero(snap._active[:size])
+                            leaves = np.unique(act // leaf)
+                            want = 1 + leaves.size + np.unique(leaves // 16).size if act.size else 0
+                            with mock.patch.object(snapshot_module, '_ACTIVE_SCAN_ROWS', scan_rows):
+                                self.assertEqual(snap._count_active_and_moment_blocks(), (act.size, want))
+                                snap.enable_moments = False
+                                self.assertEqual(snap._count_active_and_moment_blocks(), (act.size, 0))
+
+    def test_nonpositive_moment_leaf_size_is_refused_before_sizing(self):
+        for leaf in (0, -1):
+            with self.subTest(leaf=leaf):
+                snap = _dense_snapshot(20)
+                snap.enable_moments, snap.moment_leaf_size = True, leaf
+                live0 = _state(snap)
+                with mock.patch.object(snapshot_module, '_admit_dense_host_bytes') as admit, \
+                        self.assertRaisesRegex(ValueError, 'moment_leaf_size must be positive'):
+                    snap._rotate_epoch_locked()
+                admit.assert_not_called()
+                self._assert_state(snap, live0)
+                snap.enable_moments = False  # the leaf size is irrelevant without moments
+                self.assertEqual(snap._count_active_and_moment_blocks(), (20, 0))
+
+    def test_oversized_moment_leaf_size_counts_one_leaf(self):
+        snap = AtlasSnapshot.__new__(AtlasSnapshot)
+        snap._n, snap.moment_leaf_size, snap.enable_moments = 1, 2**63, True
+        snap._active = np.ones(1, dtype=bool)
+        self.assertEqual(snap._count_active_and_moment_blocks(), (1, 3))  # root + parent + leaf
+
     def test_late_graph_view_rejection_leaves_a_direct_rotation_unapplied(self):
         for storage in _STORAGES:
             with self.subTest(storage=storage):
