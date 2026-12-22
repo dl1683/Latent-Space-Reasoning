@@ -153,6 +153,30 @@ class ActiveDenseCompactionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "do not match their manifest digests"):
             AtlasSnapshot.load(self.index)
 
+    def test_loader_rejects_trailing_bytes_after_dense_uid_array(self) -> None:
+        snap = self._build()
+        snap.save(self.index)
+        snap.maintain(withdraw_sources=["docs/c.md"])
+        snap.save(self.index)
+        snap.compact_retired_dense_rows(self.index)
+        uid_path = self._dense_dir(self.index) / "dense_uid.npy"
+        with uid_path.open("ab") as fh:
+            fh.write(b"unexpected trailing data")
+        with self.assertRaisesRegex(ValueError, "dense_uid.npy has trailing bytes"):
+            AtlasSnapshot.load(self.index)
+
+    def test_dense_reload_admission_keeps_free_ram_reserve(self) -> None:
+        from atlas import world_state
+
+        with mock.patch.object(world_state, "_host_ram_bytes", lambda: (1 << 30, 2 * (1 << 30))):
+            with mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0):
+                with self.assertRaisesRegex(MemoryError, "byte reserve"):
+                    snapshot_module._admit_dense_host_bytes(1, "test allocation")
+
+        with mock.patch.object(world_state, "_host_ram_bytes", lambda: (1 << 30, 3 * (1 << 30))):
+            with mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0):
+                snapshot_module._admit_dense_host_bytes(1, "test allocation")
+
     def test_dense_free_load_still_binds_active_uid_set_to_manifest(self) -> None:
         snap = self._build()
         snap.maintain(withdraw_sources=["docs/c.md"])

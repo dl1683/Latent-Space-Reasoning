@@ -733,14 +733,16 @@ _DENSE_BLOCK_ROWS = 4096  # packed active dense rows gathered, hashed, written o
 
 def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
     """Fail closed (MemoryError) BEFORE a dense FP32 host allocation of `nbytes`: host RAM in use plus
-    `nbytes` must stay below the workstation admission ceiling (gpu_guard's 52 GiB pacing threshold).
-    This is a used-RAM ceiling check; unreadable telemetry also fails closed."""
+    `nbytes` must stay below the workstation admission ceiling (gpu_guard's 52 GiB pacing threshold), while
+    retaining the detail-bank allocator's 2 GiB free-RAM reserve. Unreadable telemetry fails closed."""
     if nbytes <= 0:
         return
     from .gpu_guard import WORKSTATION_RAM_GIB, _host_ram_used_gib
+    from .world_state import _BANK_RAM_RESERVE_BYTES, _host_ram_bytes
 
     try:
         used = float(_host_ram_used_gib())
+        _, available = _host_ram_bytes()
     except Exception as e:
         raise MemoryError(f"host RAM telemetry unavailable before {label} (fail-closed): {e}") from e
     ceiling = WORKSTATION_RAM_GIB["pace"]
@@ -748,6 +750,10 @@ def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
     if not projected < ceiling:
         raise MemoryError(f"{label} needs ~{nbytes} bytes with {used:.2f} GiB host RAM in use: projected "
                           f"{projected:.2f} GiB >= {ceiling:.2f} GiB ceiling (fail-closed)")
+    if int(available) - nbytes < _BANK_RAM_RESERVE_BYTES:
+        free_after = int(available) - nbytes
+        raise MemoryError(f"{label} needs ~{nbytes} bytes with {int(available)} bytes available: projected free "
+                          f"{free_after} bytes < {_BANK_RAM_RESERVE_BYTES} byte reserve (fail-closed)")
 
 
 class _PackedDenseRows:
@@ -5292,7 +5298,14 @@ class AtlasSnapshot:
             if _array_sha256(expected_dense_uids) != meta["active_dense_rows"]["unit_ids_sha256"]:
                 raise ValueError("active.npy IDs do not match the active-only dense manifest digest")
         if load_dense and fmt == FORMAT_V6_ACTIVE_DENSE:
-            dense_uids = col("dense_uid")
+            # Keep the scatter map private and require the NPY stream to end exactly after the array.
+            # The generic `col()` path may mmap large files, leaving an on-disk mutable array in the
+            # loader's write-index path.
+            dense_uid_path = adir / "dense_uid.npy"
+            with open(dense_uid_path, "rb") as uid_fh:
+                dense_uids = np.load(uid_fh, allow_pickle=False)
+                if uid_fh.read(1):
+                    raise ValueError("dense_uid.npy has trailing bytes (fail-closed)")
             spec = meta["active_dense_rows"]
             assert expected_dense_uids is not None
             if dense_uids.dtype != np.int64 or tuple(dense_uids.shape) != (self._n_active,):
@@ -5328,8 +5341,11 @@ class AtlasSnapshot:
                     h_raw.update(memoryview(raw_blk).cast("B"))
                     h_z.update(memoryview(z_blk).cast("B"))
                     live_x_sum_v6 += np.sum(raw_blk, axis=0, dtype=np.float64)
-                    X[dense_uids[s:e]] = raw_blk
-                    Zb[dense_uids[s:e]] = z_blk
+                    # Scatter only through the private IDs derived from this snapshot's validated active mask.
+                    # dense_uid.npy was equality-checked above, but it may be mmap-backed and mutable on disk.
+                    # Never let a post-check file mutation redirect writes in the live snapshot arrays.
+                    X[expected_dense_uids[s:e]] = raw_blk
+                    Zb[expected_dense_uids[s:e]] = z_blk
                 del raw_blk, z_blk, raw_buf, z_buf  # release the block buffers before any post-load work
                 _reject_npy_trailing_bytes(raw_fh, "raw_x.npy")
                 _reject_npy_trailing_bytes(z_fh, "z_epoch.npy")

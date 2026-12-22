@@ -1359,11 +1359,22 @@ class BoundLatentBank:
                      or artifact.meta.get("snapshot_input_sha256") != self.snapshot_input_sha256
                      or self.D_norm.dtype != np.float32)
             if not stale and snapshot is not None:
-                gen = (int(snapshot.epoch_id), int(snapshot.data_version))
-                live = getattr(snapshot, "_active", None)
-                stale = (gen != (artifact.meta.get("epoch_id"), artifact.meta.get("data_version"))
-                         or (any(not (0 <= u < len(live) and bool(live[u])) for u in req_units) if live is not None
-                             else any(u not in snapshot.active_ids for u in req_units)))
+                # Atlas.refresh adopts a new snapshot under its own lock. Epoch/version can repeat across a
+                # replacement, so fence the complete pointer-side identity (including content digest and
+                # encoder) while holding the lock used by refresh. The artifact lock is acquired first here;
+                # refresh never acquires it, so this order cannot form a cycle with snapshot maintenance.
+                snapshot_lock = getattr(snapshot, "_lock", None)
+                if snapshot_lock is None:
+                    stale = True
+                else:
+                    with snapshot_lock:
+                        header = _snapshot_header(snapshot)
+                        stale = any(header.get(key) != artifact.meta.get(key) for key in
+                                    ("epoch_id", "data_version", "snapshot_sha256", "encoder_id"))
+                        live = getattr(snapshot, "_active", None)
+                        if not stale:
+                            stale = (any(not (0 <= u < len(live) and bool(live[u])) for u in req_units)
+                                     if live is not None else any(u not in snapshot.active_ids for u in req_units))
             if stale:
                 raise StaleWorldStateError("artifact or detail bank changed during extract_rows; rows not released")
         return out

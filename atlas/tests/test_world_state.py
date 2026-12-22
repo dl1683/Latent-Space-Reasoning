@@ -109,7 +109,7 @@ class _CountingCorpus:
 def _stub_snapshot(X: np.ndarray, encoder_id: str = "stub-enc"):
     ptr = lambda u: SimpleNamespace(source_id=f"s{u % 97}", byte_start=u, byte_end=u + 1, sha256="0" * 64)
     return SimpleNamespace(epoch_id=1, data_version=1, encoder_id=encoder_id, dim=X.shape[1],
-                           active_ids=set(range(len(X))), _pointer_at=ptr, _raw_x=X)
+                           active_ids=set(range(len(X))), _pointer_at=ptr, _raw_x=X, _lock=threading.RLock())
 
 
 class TestCompilerStreaming(unittest.TestCase):
@@ -1531,7 +1531,14 @@ class TestBoundStatePinAndBoundedBank(unittest.TestCase):
         def retire(s, u):
             s.active_ids.discard(u)
 
-        for race in (advance, retire):
+        def same_version_replacement(s, _u):
+            # A refresh can replace content without advancing epoch/data_version in a stubbed or
+            # malformed publication. The final fence must use snapshot identity, not just counters.
+            s._pointer_at = lambda uid: SimpleNamespace(
+                source_id=f"replacement-{uid}", byte_start=uid, byte_end=uid + 1, sha256="1" * 64
+            )
+
+        for race in (advance, retire, same_version_replacement):
             with self.subTest(race=race.__name__):
                 snap = _stub_snapshot(X)
                 art = _synthetic_bound(snap, K=4, L=2)

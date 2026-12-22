@@ -218,6 +218,14 @@ class TestWspPrimitives(unittest.TestCase):
         self.assertTrue(np.array_equal(metric.Theta, metric.Theta.T))
         self.assertTrue(np.array_equal(metric.P, metric.Q))
 
+    def test_symmetric_ridge_core_accepts_zero_rank_whitening_only_case(self) -> None:
+        from atlas.wsp import _symmetric_ridge_core
+
+        # rank=0 is a valid no-contrast/whitening-only setting. The empty design must
+        # produce an empty symmetric operator rather than failing reshape(-1, 0, 0).
+        theta = _symmetric_ridge_core(np.empty((3, 0)), np.zeros(3), 0, 1.0)
+        self.assertEqual(theta.shape, (0, 0))
+
     def test_p1_weight_patch_apply_is_transactional_on_error(self) -> None:
         import torch
         from atlas.wsp import WspWeightPatch

@@ -241,7 +241,9 @@ def _symmetric_ridge_core(
     recon_w = np.where(diag, 1.0, math.sqrt(0.5))
 
     def project(M: np.ndarray) -> np.ndarray:
-        A = np.asarray(M, dtype=np.float64).reshape(-1, r, r)
+        # Spell out the sample count so the empty r=0 design remains well-defined.
+        # NumPy cannot infer -1 when the requested trailing product is also zero.
+        A = np.asarray(M, dtype=np.float64).reshape(M.shape[0], r, r)
         return (A[:, iu, ju] + A[:, ju, iu]) * proj_w
 
     G = project(F)
