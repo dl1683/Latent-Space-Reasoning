@@ -1108,6 +1108,15 @@ def _pin_column(view: np.ndarray, dtype: Any, cached: Any) -> np.ndarray:
     return out
 
 
+def _pin_column_copy_bytes(view: np.ndarray, dtype: Any, cached: Any) -> int:
+    """Bytes `_pin_column` will allocate under its current alias/ownership policy."""
+    if _is_readonly_memmap(view, dtype):
+        return 0
+    if view.flags.owndata and view.dtype == np.dtype(dtype) and cached is not view:
+        return 0
+    return int(view.size) * np.dtype(dtype).itemsize
+
+
 @dataclass(frozen=True, slots=True)
 class _DeferredRawRows:
     """Lazy raw-row access to one immutable CoW snapshot generation."""
@@ -2549,12 +2558,30 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         n = int(frozen._n)
         _, _, active_view, z_view, id_to_pos_view = frozen._z_views()
         cache = snapshot._zcache
+        # A warm live cache must be copied so the pin does not share cache ownership. Check before
+        # the first copy; the host-used sample already includes the old pin during Reader.refresh().
+        pin_copy_bytes = _pin_column_copy_bytes(active_view, np.int32, None if cache is None else cache[2])
+        pin_copy_bytes += _pin_column_copy_bytes(id_to_pos_view, np.int32, None if cache is None else cache[4])
+        q8 = getattr(frozen, "dense_storage", "fp32") == "int8"
+        if q8:
+            pin_copy_bytes += _pin_column_copy_bytes(z_view, np.int8, None if cache is None else cache[3])
+            inv_view = frozen._z_inv_view()
+            inv_cache = None if cache is None or len(cache) < 6 else cache[5]
+            pin_copy_bytes += _pin_column_copy_bytes(inv_view, np.float32, inv_cache)
+        elif not _is_readonly_f32_memmap(z_view) and not (
+            z_view.flags.owndata
+            and z_view.dtype == np.float32
+            and (snapshot._zcache is None or snapshot._zcache[3] is not z_view)
+        ):
+            pin_copy_bytes += int(z_view.nbytes)
+        if pin_copy_bytes:
+            from atlas.gpu_guard import admit_host_ram_allocation
+            admit_host_ram_allocation(pin_copy_bytes, "immutable serving pin copy")
         # Membership columns follow the z policy: a warm pin copies the live cache's arrays, a cold pin
         # adopts the frozen view's private ones, so nothing reachable from the live snapshot aliases them.
         active_ids = _pin_column(active_view, np.int32, None if cache is None else cache[2])
         id_to_pos = _pin_column(id_to_pos_view, np.int32, None if cache is None else cache[4])
         active_set = _PinnedActive(active_ids, id_to_pos)
-        q8 = getattr(frozen, "dense_storage", "fp32") == "int8"
         z_q8 = z_inv = None
         if q8:
             z_q8 = _pin_column(z_view, np.int8, None if cache is None else cache[3])

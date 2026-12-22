@@ -2956,6 +2956,23 @@ class AtlasSnapshot:
         if c is not None and c[0] == self.data_version and c[1] == self._n:
             return c if len(c) == 6 else (*c, None)
         n = self._n
+        active_count = int(np.count_nonzero(self._active[:n]))
+        dense_bytes = 0
+        if self.dense_loaded:
+            if self._is_q8:
+                codes, inv = self._Zb, self._Zb_inv
+                if not (active_count == n and not codes.flags.writeable and not inv.flags.writeable):
+                    dense_bytes = active_count * (int(self.dim) * np.dtype(np.int8).itemsize
+                                                   + np.dtype(np.float32).itemsize)
+            elif not (active_count == n and not self._Zb.flags.writeable):
+                dense_bytes = active_count * int(self.dim) * np.dtype(np.float32).itemsize
+        # `flatnonzero` first creates int64 IDs, then `astype` creates the retained int32 IDs while
+        # that temporary is still alive. Admit both at peak, plus the persistent id_to_pos column.
+        projected = (active_count * (np.dtype(np.int64).itemsize + np.dtype(np.int32).itemsize)
+                     + n * np.dtype(np.int32).itemsize + dense_bytes)
+        if projected:
+            from atlas.gpu_guard import admit_host_ram_allocation
+            admit_host_ram_allocation(projected, "active-row serving view gather")
         ids = np.flatnonzero(self._active[:n]).astype(np.int32)
         if self._is_q8:
             codes, inv = self._Zb, self._Zb_inv

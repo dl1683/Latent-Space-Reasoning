@@ -96,12 +96,9 @@ def _build_identity(*, snap: Any, model_dir: Path, mean_keep: int, max_per_head:
 def _admit_host_bytes(nbytes: int, label: str) -> None:
     """Fail closed BEFORE host allocation: live host RAM (which already counts every block loaded so far)
     plus `nbytes` must stay below the workstation RAM admit ceiling (52 GiB pacing threshold)."""
-    from atlas.gpu_guard import WORKSTATION_RAM_GIB, _host_ram_used_gib
+    from atlas.gpu_guard import admit_host_ram_allocation
 
-    ceiling = WORKSTATION_RAM_GIB["pace"]
-    projected = _host_ram_used_gib() + int(nbytes) / 2**30
-    if not projected < ceiling:
-        raise RuntimeError(f"projected host RAM {projected:.2f} GiB >= {ceiling:.2f} GiB before {label}; refusing")
+    admit_host_ram_allocation(int(nbytes), label)
 
 
 def _load_and_validate_block(pt_path: Path, *, blk: dict[str, Any], build_identity_sha256: str,

@@ -2977,6 +2977,21 @@ class EdgeEconomicsPinTests(unittest.TestCase):
         warm_pin.z_matrix[0, 0] = cached_before[0, 0] + 1.0
         np.testing.assert_array_equal(cached_z, cached_before)
 
+    def test_warm_pin_copy_is_admitted_before_refresh_pin_allocation(self) -> None:
+        from atlas.engine import _capture_engine_pin
+
+        enc = HashingEncoder(dim=8, seed=19)
+        units = [chunk_bytes(f"pin_{i}.txt", f"pin row {i}".encode())[0] for i in range(2)]
+        routing = np.eye(2, 8, dtype=np.float32)
+        snap = AtlasSnapshot.build_from_precomputed(
+            units, routing, [row[None, :] for row in routing], encoder_id=enc.model_id,
+            enable_moments=False, max_degree=0,
+        )
+        snap._z_views()  # warm cache forces a private pin copy
+        with patch("atlas.gpu_guard._host_ram_used_gib", return_value=52.0):
+            with self.assertRaisesRegex(RuntimeError, "immutable serving pin copy"):
+                _capture_engine_pin(snap)
+
 
 # --------------------------------------------------------------------------- Track A V3e-Retrieval (Rev 13)
 
@@ -6968,6 +6983,23 @@ class Commit3aZeroCopyMmapPinTests(unittest.TestCase):
         writer = Atlas(encoder=enc)
         writer.maintain(add_or_edit_sources=_corpus(80), rotate_epoch=True)
         return writer, enc
+
+    def test_refresh_admission_precedes_new_pin_while_old_generation_remains_live(self) -> None:
+        writer, enc = self._writer()
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "idx"
+            writer.save(d)
+            reader = Atlas.load(d, enc, mmap=True)
+            old_pin = reader.head()
+            writer.maintain(add_or_edit_sources=[("late/refresh.txt", b"new active refresh row")])
+            writer.save(d)
+            with patch("atlas.gpu_guard._host_ram_used_gib", return_value=52.0):
+                with self.assertRaisesRegex(RuntimeError, "active-row serving view gather"):
+                    reader.refresh(d)
+            self.assertIs(reader.head(), old_pin)
+            self.assertEqual(reader.head().payload.data_version, old_pin.payload.data_version)
+            del reader, old_pin, writer
+            gc.collect()  # release Windows generation mappings before TemporaryDirectory cleanup
 
     def test_all_active_pin_is_zero_copy_and_tombstones_keep_alignment(self) -> None:
         writer, enc = self._writer()

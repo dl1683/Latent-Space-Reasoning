@@ -121,6 +121,22 @@ def _host_ram_available_gib() -> float:
     return available
 
 
+def admit_host_ram_allocation(nbytes: int, label: str, *, ceiling_gib: float | None = None) -> None:
+    """Fail closed before a host allocation that would cross the workstation RAM ceiling.
+
+    `used` is sampled at the call site, so already-resident generations and caches are included. This
+    is deliberately an allocation admission check, not a guarantee against unrelated concurrent growth.
+    """
+    if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
+        raise ValueError("host allocation size must be a non-negative integer byte count")
+    ceiling = WORKSTATION_RAM_GIB["pace"] if ceiling_gib is None else float(ceiling_gib)
+    if not math.isfinite(ceiling) or ceiling <= 0:
+        raise ValueError("host RAM ceiling must be a finite positive GiB value")
+    projected = _host_ram_used_gib() + nbytes / 2**30
+    if not projected < ceiling:
+        raise RuntimeError(f"projected host RAM {projected:.2f} GiB >= {ceiling:.2f} GiB before {label}; refusing")
+
+
 def resolve_nvidia_smi_index(cuda_device: int = 0) -> int:
     """Resolve PyTorch CUDA device ordinal to exact nvidia-smi GPU index via UUID (fail-closed)."""
     import torch

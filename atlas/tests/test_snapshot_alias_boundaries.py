@@ -77,6 +77,19 @@ class TestAliasBoundaries(unittest.TestCase):
         AtlasSnapshot._build_edges_for_units(live, [0])
         self.assertEqual(live.rows[0], {1: .25})
 
+    def test_active_dense_gather_is_admitted_before_allocation(self):
+        snap = _corpus_snapshot(["alpha", "beta"], dim=8, dense_candidates=2, max_degree=0)
+        self.assertIsNone(snap._zcache)
+        active = int(np.count_nonzero(snap._active[:snap._n]))
+        old_estimate = active * 4 + snap._n * 4 + active * snap.dim * 4
+        correct_peak = old_estimate + active * 8  # simultaneous int64 flatnonzero + int32 cast
+        between_estimates_gib = 52.0 - (old_estimate + correct_peak) / 2 / 2**30
+        with mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=between_estimates_gib):
+            with self.assertRaisesRegex(RuntimeError, "active-row serving view gather"):
+                snap._z_views_full()
+        # The rejection occurs before the active-row cache is published.
+        self.assertIsNone(snap._zcache)
+
 
 def _corpus_snapshot(texts, *, seed=0, dim=16, **kw):
     """Real snapshot over one-unit sources (identical texts get identical routing vectors)."""
