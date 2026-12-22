@@ -802,9 +802,10 @@ _DENSE_RELOAD_OVERHEAD_BYTES = 64 * 1024  # array headers, hash states, iterator
 
 def _active_dense_reload_peak_bytes(n: int, block: int, dim: int) -> int:
     """Peak host bytes of the active-only dense reload: two FP32 [n, dim] destinations, two reused FP32
-    [block, dim] read buffers, the in-loop FP64 [dim] live-row sum, the FP64 [dim] block-sum reduction output
-    that coexists with it, the larger of the two per-block transients (bool [block, dim] finiteness mask, or a
-    worst-case FP64 [block, dim] cast for the block sum; never live together), and a fixed object overhead."""
+    [block, dim] read buffers, one bounded int64 UID-sidecar buffer (summed conservatively though its lifetime is
+    separate), the in-loop FP64 [dim] live-row sum, the FP64 [dim] block-sum reduction output that coexists with it,
+    the larger of two per-block transients (bool [block, dim] finiteness mask or a worst-case FP64 [block, dim]
+    cast for the block sum; never live together), and a fixed object overhead."""
     return (2 * n * dim * 4 + 2 * block * dim * 4 + block * 8 + 2 * dim * 8
             + max(block * dim, block * dim * 8)
             + _DENSE_RELOAD_OVERHEAD_BYTES)
