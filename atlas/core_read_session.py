@@ -238,6 +238,10 @@ class CoreReadSession:
     def _require_current(self) -> None:
         if self._unfenced_head() is not self._pin:
             raise StaleCoreGeneration("Atlas generation changed during the read session")
+        state = self._pin.payload
+        if (str(getattr(state, "snapshot_lineage_id", "")) != self._snapshot_lineage_id
+                or str(getattr(state, "loaded_manifest_sha256", "")) != self._loaded_manifest_sha256):
+            raise StaleCoreGeneration("Atlas snapshot identity changed during the read session")
 
     @property
     def core_opened(self) -> list[dict[str, Any]]:

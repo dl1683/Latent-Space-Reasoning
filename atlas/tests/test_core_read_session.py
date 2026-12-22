@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import tempfile
 import threading
 import unittest
 
@@ -113,6 +114,25 @@ class CoreReadSessionTests(unittest.TestCase):
         self.assertNotEqual(other.snapshot.lineage_id, self.atlas.snapshot.lineage_id)
         with self.assertRaisesRegex(ValueError, "snapshot lineage/manifest identity"):
             other.orient("regional planning incident timeline", opened=[receipt], k=4, n_seeds=8, steps=0)
+
+    def test_same_generation_save_invalidates_session_bound_to_old_manifest(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.atlas.save(root)
+            atlas = Atlas.load(root, HashingEncoder(dim=32))
+            query = "regional planning incident timeline"
+            result = atlas.orient(query, k=4, n_seeds=8, steps=0)
+            selected = next(pointer for pointer in result.pointers if pointer.source_id == "src/a.txt")
+            session = CoreReadSession(atlas, result, lambda _s, _v, start, end: self.raw[start:end])
+            self.assertIsNotNone(session.read(selected))
+            old_manifest = session.core_opened[0]["loaded_manifest_sha256"]
+
+            atlas.save(root)
+
+            self.assertNotEqual(atlas.head().payload.loaded_manifest_sha256, old_manifest)
+            with self.assertRaisesRegex(StaleCoreGeneration, "snapshot identity changed"):
+                session.core_opened
+            with self.assertRaisesRegex(StaleCoreGeneration, "snapshot identity changed"):
+                session.orient(query, k=4, n_seeds=8, steps=0)
 
     def test_unverified_host_bytes_never_create_receipt(self):
         initial = self.atlas.orient("regional planning", k=2, n_seeds=4, steps=0)
