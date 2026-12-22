@@ -738,16 +738,24 @@ def fit_ridge_bridge(reader: GatedLatentReader, encode: Callable[[str], list[int
 
 @torch.no_grad()
 def install_random_bridge(reader: GatedLatentReader, D: torch.Tensor, seed: int = 0) -> dict[int, tuple]:
-    """Scale-matched random bridge (centered prediction norm matched, fitted bias kept); returns saved weights."""
+    """Scale-matched random bridge with the fitted bridge's mean output preserved; returns saved weights."""
     saved = {}
-    Xc = (D - D.mean(0, keepdim=True)).double()
+    D64 = D.detach().to(device="cpu", dtype=torch.float64)
+    mu = D64.mean(0)
+    Xc = D64 - mu
     for i, l in enumerate(reader.attach_layers):
         br = reader.adapters[str(l)].bridge
         saved[l] = (br.weight.detach().clone(), br.bias.detach().clone())
         W = br.weight.detach().double().cpu()
+        b = br.bias.detach().double().cpu()
         R = torch.randn(W.shape, generator=torch.Generator().manual_seed(seed + i), dtype=torch.float64)
         scale = (Xc @ W.T).norm(dim=-1).mean() / (Xc @ R.T).norm(dim=-1).mean().clamp_min(1e-30)
-        br.weight.copy_((R * scale).to(br.weight))
+        R_scaled = R * scale
+        # Match both centered output scale and the trained bridge's mean output. Keeping b unchanged
+        # would shift the random control by (R_scaled - W) @ mean(D), confounding the comparison.
+        b_random = b + (W - R_scaled) @ mu
+        br.weight.copy_(R_scaled.to(br.weight))
+        br.bias.copy_(b_random.to(br.bias))
     return saved
 
 

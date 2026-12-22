@@ -74,7 +74,7 @@ def _maxdiff(a, b) -> float:
 def _stub_snapshot(X: np.ndarray):
     ptr = lambda u: SimpleNamespace(source_id=f"s{u}", byte_start=u, byte_end=u + 1, sha256="0" * 64)
     return SimpleNamespace(epoch_id=1, data_version=1, encoder_id="stub-enc", dim=X.shape[1],
-                           active_ids=set(range(len(X))), _pointer_at=ptr, _raw_x=X)
+                           active_ids=set(range(len(X))), _pointer_at=ptr, _raw_x=X, _lock=threading.RLock())
 
 
 def _custody(seed: int = 0, n: int = 6, K: int = 4):
@@ -343,6 +343,35 @@ class GatedReaderTest(unittest.TestCase):
             mse_mean = float(((H_tr[l].mean(0) - H_te[l]) ** 2).mean())  # train-mean predictor
             self.assertLess(mse_fit, 0.35 * mse_rnd, (l, mse_fit, mse_rnd))
             self.assertLess(mse_fit, 0.75 * mse_mean, (l, mse_fit, mse_mean))  # uses D, not just the mean
+
+    def test_random_bridge_preserves_fitted_mean_and_centered_scale(self):
+        from atlas.benchmarks.eval_gated_reader_swap import install_random_bridge, restore_bridge
+
+        reader = self._reader()
+        rng = np.random.default_rng(123)
+        D = torch.as_tensor(rng.normal(loc=0.7, scale=1.3, size=(48, D_ATLAS)), dtype=torch.float32)
+        before = {}
+        with torch.no_grad():
+            for layer in reader.attach_layers:
+                bridge = reader.adapters[str(layer)].bridge
+                bridge.bias.copy_(torch.linspace(-0.4, 0.6, bridge.bias.numel()))
+                predicted = bridge(D).double()
+                before[layer] = (predicted.mean(0), (predicted - predicted.mean(0)).norm(dim=-1).mean(),
+                                 bridge.weight.detach().clone(), bridge.bias.detach().clone())
+            saved = install_random_bridge(reader, D, seed=712)
+            for layer in reader.attach_layers:
+                bridge = reader.adapters[str(layer)].bridge
+                predicted = bridge(D).double()
+                mean, centered_norm, _, _ = before[layer]
+                self.assertTrue(torch.allclose(predicted.mean(0), mean, rtol=1e-6, atol=1e-6))
+                self.assertTrue(torch.allclose((predicted - predicted.mean(0)).norm(dim=-1).mean(),
+                                               centered_norm, rtol=1e-6, atol=1e-6))
+            restore_bridge(reader, saved)
+            for layer in reader.attach_layers:
+                bridge = reader.adapters[str(layer)].bridge
+                _, _, weight, bias = before[layer]
+                self.assertTrue(torch.equal(bridge.weight, weight))
+                self.assertTrue(torch.equal(bridge.bias, bias))
 
     # ------------------------------------------------------------- custody
     def test_from_world_state_extracts_G_and_D_norm_rows(self):
