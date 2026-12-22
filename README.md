@@ -79,6 +79,13 @@ if result.pointers:
         result = session.orient_after_read("Which sources discuss token refresh?", k=8)
 ```
 
+`CoreReadSession.core_opened` receipts include both `snapshot_lineage_id` and
+`loaded_manifest_sha256` (empty only for an in-memory snapshot with no loaded
+manifest). Reusing one of these receipts against a different pinned snapshot is
+rejected even when `(epoch_id, data_version)` match. Legacy or manually supplied
+receipts without this binding remain accepted for compatibility and therefore do
+not carry this cross-snapshot protection.
+
 ## Evidence custody
 
 Pointers are a raw-or-derived tagged union tied to one immutable generation `(epoch_id, data_version)`. A pointer's SHA-256 verifies exact bytes when opened by the host; it does not prove the source is still current on disk. Logical withdrawal excludes retired sources from refreshed serving generations without guaranteeing immediate physical erasure of old rows or superseded generations. See [ARCHITECTURE.md](ARCHITECTURE.md) for the normative custody contract.
