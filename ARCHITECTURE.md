@@ -406,11 +406,14 @@ a **proposal**, not a measured saving or an adopted token budget. Any net token 
 ### 4.7 Verified impact orientation [Shipped]
 
 After a read or edit, default and lean MCP accept `opened` and `follow_id`. The `atlas.cli orient` equivalents are
-`--opened-json` and `--follow-id` (`833e6a0b`). Each receipt binds its identity to the pinned snapshot `(epoch_id, data_version)`:
+`--opened-json` and `--follow-id` (`833e6a0b`). Every receipt binds its content identity to `(epoch_id, data_version)`:
 raw receipts bind `(source_id, byte_start, byte_end, sha256)`, while derived container receipts bind `pdf:page=N` or
 `docx:para=N` locators (DOCX extracted via ZIP/XML without separate table coordinates), derived UTF-8 offsets, file digest,
-derived span digest, and pinned extractor digest. Repeated digests reject ambiguous string selectors fail-closed, while exact
-identities and receipt indexes remain usable. Only the host can attest that it read those bytes.
+derived span digest, and pinned extractor digest. Receipts emitted by `CoreReadSession` additionally bind the snapshot
+`lineage_id` and loaded-manifest SHA-256, preventing reuse across distinct lineages even when epoch and data version match.
+For compatibility, legacy or manually supplied receipts without that optional pair remain accepted and lack this
+cross-lineage protection. Repeated digests reject ambiguous string selectors fail-closed, while exact identities and receipt
+indexes remain usable. Only the host can attest that it read those bytes.
 
 - Match one indexed chunk or the complete source against its census digest. Supplying `chunk_sha256s` selects
   **only** manifest verification. Ordered chunks must exactly tile the span at one version. For multiple chunks,
