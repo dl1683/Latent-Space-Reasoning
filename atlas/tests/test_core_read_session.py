@@ -92,6 +92,12 @@ class CoreReadSessionTests(unittest.TestCase):
         receipt = session.core_opened[0]
         self.assertEqual(receipt["snapshot_lineage_id"], self.atlas.snapshot.lineage_id)
         self.assertEqual(receipt["loaded_manifest_sha256"], self.atlas.snapshot._loaded_manifest_sha256)
+        with self.assertRaisesRegex(ValueError, "invalid snapshot lineage/manifest identity"):
+            self.atlas.orient(
+                "regional planning incident timeline",
+                opened=[dict(receipt, snapshot_lineage_id=None, loaded_manifest_sha256=None)],
+                k=4, n_seeds=8, steps=0,
+            )
 
         other = Atlas(encoder=HashingEncoder(dim=32))
         other.maintain(

@@ -196,12 +196,14 @@ def _parse_derived_fields(fields: Mapping[str, Any], what: str) -> _DerivedRecei
     uid = fields.get("unit_id")
     if uid is not None and (not _is_strict_int(uid) or uid < 0):
         raise ValueError(f"{what}.unit_id must be a non-negative strict integer")
+    has_lineage = "snapshot_lineage_id" in fields
+    has_manifest = "loaded_manifest_sha256" in fields
     lineage, manifest_sha = fields.get("snapshot_lineage_id"), fields.get("loaded_manifest_sha256")
-    if ("snapshot_lineage_id" in fields) != ("loaded_manifest_sha256" in fields):
+    if has_lineage != has_manifest:
         raise ValueError(f"{what} snapshot binding must include both lineage and loaded manifest identity")
-    if lineage is not None and (not isinstance(lineage, str) or
-                                (manifest_sha != "" and not _is_hex64(manifest_sha)) or
-                                (not lineage and not manifest_sha)):
+    if has_lineage and (not isinstance(lineage, str) or
+                        (manifest_sha != "" and not _is_hex64(manifest_sha)) or
+                        (not lineage and not manifest_sha)):
         raise ValueError(f"{what} has invalid snapshot lineage/manifest identity")
     return _DerivedReceipt(
         source_id=src, file_sha256=fields["file_sha256"], extractor_spec_sha256=fields["extractor_spec_sha256"],
@@ -247,6 +249,7 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
             )
         manifest = None
         snapshot_lineage_id = loaded_manifest_sha256 = None
+        has_lineage = has_manifest = False
         if isinstance(item, DerivedPointer):
             out.append(_parse_derived_fields(_derived_fields_of(item), f"opened[{i}]"))
             continue
@@ -277,6 +280,8 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
             data_version = item["data_version"]
             snapshot_lineage_id = item.get("snapshot_lineage_id")
             loaded_manifest_sha256 = item.get("loaded_manifest_sha256")
+            has_lineage = "snapshot_lineage_id" in item
+            has_manifest = "loaded_manifest_sha256" in item
         elif isinstance(item, tuple):
             if len(item) != 6:
                 raise ValueError(
@@ -295,6 +300,8 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
             data_version = getattr(item, "data_version")
             snapshot_lineage_id = getattr(item, "snapshot_lineage_id", None)
             loaded_manifest_sha256 = getattr(item, "loaded_manifest_sha256", None)
+            has_lineage = hasattr(item, "snapshot_lineage_id")
+            has_manifest = hasattr(item, "loaded_manifest_sha256")
         else:
             raise ValueError(
                 f"opened[{i}] must be a 6-field dict, 6-tuple, or Pointer receipt (got {type(item).__name__})"
@@ -309,9 +316,9 @@ def _parse_opened_receipts(opened: Any) -> tuple[_AnyReceipt, ...]:
             raise ValueError(f"opened[{i}].sha256 must be a 64-char lowercase hex digest")
         if not (_is_strict_int(epoch_id) and _is_strict_int(data_version)) or epoch_id < 0 or data_version < 0:
             raise ValueError(f"opened[{i}] epoch_id/data_version must be non-negative integers")
-        if (snapshot_lineage_id is None) != (loaded_manifest_sha256 is None):
+        if has_lineage != has_manifest:
             raise ValueError(f"opened[{i}] snapshot binding must include both lineage and loaded manifest identity")
-        if snapshot_lineage_id is not None and (
+        if has_lineage and (
                 not isinstance(snapshot_lineage_id, str)
                 or (loaded_manifest_sha256 != "" and not _is_hex64(loaded_manifest_sha256))
                 or (not snapshot_lineage_id and not loaded_manifest_sha256)):
