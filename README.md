@@ -1,8 +1,16 @@
 # Latent Space Reasoning — Free-Flowing Latent Atlas
 
-Latent Atlas is a persistent local representation of a changing corpus. `maintain()` updates the representation as files are added, edited, or withdrawn. `orient()` reads that persistent state locally — with zero raw file reads and zero cloud calls — to guide any calling harness toward relevant evidence via dumb, hash-verified pointers. The calling harness opens and verifies raw source spans using its own tools.
+**Give your AI agent a map of everything you have, so it doesn't have to start blind.**
 
-The long-term research goal ([GOAL.md](GOAL.md)) is one multimodal model with optional persistent latent memory in the same call. The current shipped implementation demonstrates persistent navigation, maintenance, and custody mechanisms; reliable grounded-answer superiority and lifecycle cost savings over strong search remain open research questions.
+Today, fresh coding and research agent sessions start cold: rediscovering folder structure, grepping blindly, and re-reading unchanged files across tasks. Latent Atlas keeps a **persistent, local map of your whole changing corpus**, and every pointer it returns carries a SHA-256 hash of the exact source bytes. It plugs into Claude Code, Codex CLI, Cursor, OpenCode, or any other stdio MCP client. **[Connect your agent →](docs/MCP_SETUP.md)**
+
+- **`maintain()` keeps the map current** as files are added, edited, or withdrawn, reusing work for unchanged content.
+- **`orient()` answers "where should I look?"** from the saved map, with zero raw file reads. Your agent then opens and verifies the exact source spans with its own tools.
+- **Atlas itself makes zero cloud calls** to index or orient. Your agent's own model provider still sees whatever the agent sends it.
+
+**Where this is going.** The Atlas is the first step toward [the goal](GOAL.md): one multimodal model that reasons directly in a persistent latent space over everything you have, with memory as an optional part of the same call. The question changes from *"did I happen to search for the right words?"* to *"everything is already in: what matters, how does it fit together, and what is missing?"*
+
+**Where it is today.** Persistent navigation, maintenance, and evidence custody work now. Reliably better grounded answers and lifecycle cost savings over strong search are still open research questions. The wins, ties, and losses so far are [below](#current-empirical-boundary), and [testing it on your own work](CONTRIBUTING.md) helps settle them.
 
 ## Current capability
 
@@ -17,10 +25,11 @@ The long-term research goal ([GOAL.md](GOAL.md)) is one multimodal model with op
 |---|---|---|
 | Anchored coding (12 tasks, with identifiers) | `bounded_rrf` raised `H_recall@8` `0.264 -> 0.542` and complete sets `0/12 -> 4/12` | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
 | Identifier-free coding (12 tasks, 33M `bge-small`) | All 15 frozen scoring arms scored **0/12** complete sets (`H_recall@8 <= 0.083`) | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
-| G4 scripted multi-hop prose (8 opens) | Atlas `24.5%` vs iterative hybrid `25.2%` (`-0.7 pp`, 95% CI `[-5.9, +4.3]`), `2.11x` hybrid wall time | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
-| 8B replay selection & compression (720 Qs) | Bounded fusion + heading links `359 -> 491 -> 561`; `104/106` matched disagreements already had complete pools; fixed directory + `block4` reached `585/720` in `15.70 MB` + manifest | [embedding_engine_fusion.md](atlas/benchmarks/embedding_engine_fusion.md), [portable_subspace.md](atlas/benchmarks/portable_subspace.md) |
+| G4 scripted multi-hop prose (8 opens) | Zero-overlap recall: Atlas `24.5%` vs iterative hybrid `25.2%` (`-0.7 pp`, 95% CI `[-5.9, +4.3]`), `2.11x` hybrid wall time | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
+| 8B replay selection & compression (720 Qs) | Bounded fusion + heading links, unrestricted complete sets: `359 -> 491 -> 561 / 720`; at matched caps: `359 -> 467 -> 526`, tying matched-cap hybrid at `526/720`; `104/106` matched disagreements already had complete pools; fixed directory + `block4` reached `585/720` in `15.70 MB` + manifest | [embedding_engine_fusion.md](atlas/benchmarks/embedding_engine_fusion.md), [portable_subspace.md](atlas/benchmarks/portable_subspace.md) |
 | Incremental maintenance & churn | G4 recall matched rebuild (`171/248` vs `170/248` complete); separate synthetic post-grace collection reclaimed `480.9 MB` but left `2,304` retired rows in the current generation. Synthetic maintain + collection was `4.82x` its fresh-build comparator, not G4-comparable | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
 | Native reader & isolated KV shortcuts | R16 rank-1 edit failed transfer (`89/192` across all arms); R25 (`80783cde197b`, official verdict **`MIXED_OR_UNRESOLVED`**) measured order contrast `kappa = +9.06` > content `mu = +4.77`, prompting engineering retirement of all tested full-depth isolated and fixed-reference KV shortcuts | [LESSONS.md](LESSONS.md), [DESIGN.md](DESIGN.md) |
+| R58 Stage 1 Wave A, compact orientation (`Mini Dog`, 66 SEC filings, 8 task families) | Built in `1.70 s` lexical / `3.62 s` SVD. Blinded preference went `8/8` to the two orientation arms combined; lexical passed `+28%` subquestions (`32/55` vs `25/55`) at `-17.9%` spend each. **Promotion blocked:** both arms failed the `>20%` spend and wall-time reduction gates (spend `+5.1%` lexical / `-1.2%` SVD; wall `+11.1%` / `+8.1%`), with `0/8` useful completions in every arm, blind search included. Next: Round 59 at `9,288` files | [LESSONS.md](LESSONS.md), [DESIGN.md](DESIGN.md) |
 
 ## Quick start (CPU-only, deterministic hash backend)
 
@@ -95,7 +104,8 @@ Pointers are a raw-or-derived tagged union tied to one immutable generation `(ep
 
 - [GOAL.md](GOAL.md) — mission and end-goal capability acceptance gates.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — exact shipped implementation, CLI/MCP surfaces, and custody contract.
-- [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — step-by-step: attach the MCP server to Claude Code, Codex or Cursor, check that it works, and measure whether it saves tokens.
+- [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — step-by-step: attach the MCP server to Claude Code, Codex CLI, Cursor, or OpenCode, check that it works, and measure whether it gives you higher intelligence per dollar.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contributor guide: new contributors are expected to load the full project state and run real MCP dogfooding tests.
 - [DESIGN.md](DESIGN.md) — active research architecture, economic boundaries, and decision gates.
 - [LESSONS.md](LESSONS.md) — durable empirical findings, falsified dead ends, and reopening conditions.
 - [experiments/EXPERIMENTS.md](experiments/EXPERIMENTS.md) & [experiments/ledger.jsonl](experiments/ledger.jsonl) — empirical experiment log and machine-readable ledger.

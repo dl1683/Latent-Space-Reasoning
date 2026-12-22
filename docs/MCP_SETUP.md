@@ -1,7 +1,7 @@
 # Try Atlas search with your AI agent, and measure whether it pays off
 
 Atlas builds a search index of a folder of text files on your computer. Your AI agent (Claude Code, Codex,
-Cursor) can then ask it "where is this discussed?" and get back a short list of files and line numbers to open,
+Cursor, OpenCode) can then ask it "where is this discussed?" and get back a short list of files and line numbers to open,
 instead of searching the whole folder itself.
 
 Atlas itself runs on your machine and sends nothing over the internet. Your agent is a separate matter: if it
@@ -9,12 +9,20 @@ uses a hosted model, the model's provider receives your questions, Atlas's resul
 opens, just as it does when the agent reads files without Atlas. Check that this is allowed before you connect
 a folder of private files.
 
-The question to answer is simple: **does Atlas make your agent cheaper without making its answers worse?**
+The question to answer is simple: **does Atlas give you higher intelligence per dollar?** There are two ways to win:
+
+- **Stronger, more complete grounded answers at equal or comparable spend**, including solving things your agent
+  misses without Atlas.
+- **Matched grounded quality at lower cost and wall time.**
+
 Steps 1 to 5 set it up. Steps 6 and 7 are the test itself and how to report it. Every command is copy and
 paste. The only things you change are `/path/to/your/folder` and the example questions.
 
 **You need:** a Mac or Linux terminal, `git`, Python 3.11 or newer (check with `python3 --version`), and a
 folder of text files to search, such as code, notes, Markdown or emails saved as text.
+
+**No paid agent?** OpenCode offers free models, so you can do everything here, including the comparison, for $0. See
+[OpenCode in step 3](#3-connect-your-agent).
 
 ## 1. Get the code and check it works
 
@@ -118,6 +126,23 @@ EOF
 Then open your folder in Cursor and go to Cursor Settings, then **Tools & MCPs**. `atlas` should be listed under
 Installed MCP Servers with one tool. Switch it on if it is off.
 
+**OpenCode**
+
+```bash
+cd /path/to/your/folder
+opencode mcp add atlas -- "$HOME/Latent-Space-Reasoning/.venv/bin/python" -B -m atlas.mcp_orient --index "$HOME/atlas-index" --bounded-rrf --lean-mcp
+opencode mcp list
+```
+
+The first `opencode` command saves the server in `opencode.json` inside your folder. The second should show `atlas` as
+`connected`. If it says `pending`, wait a few seconds and run it again.
+
+To see the free models, run `opencode models` and look for names ending in `-free`, such as
+`opencode/deepseek-v4.1-flash-free` or `opencode/nemotron-3.5-lightning-free`. To ask one a question in a new session,
+run `opencode run -m opencode/deepseek-v4.1-flash-free "your question"`. The list changes, because free models are
+offered for a limited time. Some of their providers keep your prompts or use them to improve their models, so read the
+[model terms](https://opencode.ai/docs/zen/) before you use private files.
+
 **Any other agent** that supports MCP servers over stdio: give it the same command and arguments as in the
 Cursor file above.
 
@@ -135,7 +160,7 @@ The agent should call `atlas_orient` (it may ask your permission first), get bac
 If the answer comes from the right file, it works.
 
 Agents do not always think to use a new tool. To make it a habit, put this in the folder's instruction file
-(`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex, a rule for Cursor):
+(`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex and OpenCode, a rule for Cursor):
 
 > A tool named atlas_orient is available. It searches a prebuilt index of exactly these documents and returns
 > ranked pointers (file path plus line span) instead of text. Call it first to find the relevant files, then
@@ -150,8 +175,9 @@ the question, and in 12 of 21 runs without it.
 **The code and this guide.** Before each session, run `cd ~/Latent-Space-Reasoning && git pull` to get the
 latest fixes and updates.
 
-**Your index.** When your files change, run the first command from step 2 again. It only re-reads what changed,
-and your agent sees the update without a restart. Adding one file to a 6,000-file folder took 3.7 seconds.
+**Your index.** When your files change, run the first command from step 2 again. It still hashes every file
+(SHA-256) to detect edits, but skips chunking and embedding for unchanged content. Your agent sees the update
+without a restart. Adding one file to a 6,000-file folder took 3.7 seconds.
 
 ## 6. Run the comparison
 
@@ -163,17 +189,22 @@ benchmark.
    differently from how the files put it, because that is where results differed most in our tests. Before you
    run anything, **write down what a right answer must contain**, so you judge both rounds the same way.
 2. **Round one, without Atlas.** Atlas must not be connected. Do this round before step 3, or disconnect it
-   first (`claude mcp remove atlas -s local`, `codex mcp remove atlas`, or switch it off in Cursor), and leave
-   out the instruction text from step 4. Ask each question in a new session.
+   first (`claude mcp remove atlas -s local`, `codex mcp remove atlas`, switch it off in Cursor, or delete the
+   `atlas` entry from `opencode.json` for OpenCode), and leave out the instruction text from step 4. Ask each question in a new session.
 3. **Round two, with Atlas.** Connect it (step 3) and add the instruction text (step 4). Ask the same five
    questions, worded exactly the same, each in a new session, with the same model as round one. This round
    measures Atlas and the instruction together, which is how you would use them.
-4. **After every session, write down:** what it cost, and whether the answer was right. In round two, also note
+4. **After every session, write down:** what it cost, how long it took, and whether the answer was right. In round two, also note
    whether the agent called `atlas_orient`.
 
 What it cost: in Claude Code, type `/cost` before you close the session and copy the cost and token figures. In
 other agents, use whatever cost or token figure the session shows. If yours shows none, write "not measured".
 You can also note how many tool calls the agent made, but that is not a measure of cost.
+
+**Run it for $0, and test a bigger question.** With a free OpenCode model, both rounds cost nothing, so compare answer
+quality, tokens and time instead of dollars. If you also have a frontier model, run the same five questions with and
+without Atlas on both. That shows whether Atlas lifts weaker, free models more than frontier ones, which we do not know
+yet. Do the step 4 check with each model first, because some free models struggle to call tools.
 
 Good to know:
 
@@ -181,7 +212,9 @@ Good to know:
   the next.
 - If several of you are testing, have about half do round two first, so the order evens out.
 - Atlas has a cost of its own. In Claude Code, having it connected added about 1,500 tokens to every request, and
-  each search result was about 3,700 tokens. It pays off only if it saves more searching than that.
+  each search result was about 3,700 tokens. It pays off in either of two ways: it saves more searching or spend
+  than that overhead at the same answer quality, or it gives measurably better or more complete answers at
+  comparable spend.
 - Building the index costs time and disk space on your machine, not tokens. Report those separately (the
   template has a line for them).
 - Either index will do to start. The semantic index (below) is the project's own baseline, so repeat round two
@@ -192,6 +225,7 @@ Good to know:
 Fill in this template and send it to whoever asked you to test, or share it with the maintainers in a
 [new issue](https://github.com/dl1683/Latent-Space-Reasoning/issues/new). Results from your own folder contain
 your file names and words from your documents, so remove anything private first.
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for what feedback is most useful and how to contribute changes.
 
 ```
 Atlas comparison (pilot)
@@ -210,7 +244,9 @@ Q4:
 Q5:
 
 Totals: without ____ | with ____
+Wall time: without ____ | with ____ (all five sessions added up, or "not measured")
 Verdict: cheaper / about the same / dearer, and quality same / better / worse
+Higher intelligence per dollar? stronger answers at similar spend / same quality for less / neither
 Problems or surprises:
 ```
 
@@ -264,11 +300,13 @@ cd ~/Latent-Space-Reasoning
 
 Then do step 3 again with `atlas-index-semantic` in place of `atlas-index`. If you already connected the first
 index, remove it first: `claude mcp remove atlas -s local` for Claude Code, `codex mcp remove atlas` for Codex.
-For Cursor, running the step 3 command again replaces the file.
+For Cursor, running the step 3 command again replaces the file. For OpenCode, delete the `atlas` entry from
+`opencode.json`.
 
 ## What was checked
 
-Last checked on 18 December 2026 against the project's commit `04c38b9`.
+Last checked on 18 December 2026 against the project's commit `04c38b9`, except OpenCode, which was checked separately
+on 22 December 2026.
 
 | Setup | What was run |
 |---|---|
@@ -276,7 +314,8 @@ Last checked on 18 December 2026 against the project's commit `04c38b9`.
 | Claude Code 2.1.352 | Step 3, the connection check, and a real question answered through the tool. |
 | Codex CLI 0.171.0 | Step 3, and a real question answered through the tool. |
 | Cursor 3.0.16 | The file from step 3 matches the format the app expects, and it started the server correctly when another agent used it. **Not yet run inside Cursor.** |
-| Linux, Windows | Not tested. |
+| OpenCode 2.1.1 | On Windows 11 in Git Bash, with a one-file sample folder and a system Python instead of `.venv`: `mcp add` worked and `mcp list` reached `connected`. In one run each, `deepseek-v4.1-flash-free` answered a question through the tool, but `nemotron-3.5-lightning-free` failed to call it. **Not yet run on macOS.** |
+| Linux, and the rest of this guide on Windows | Not tested. |
 
 The timings for the 6,000-file and 68,000-file folders, and the Claude Code figures in steps 4 and 6, were
 measured at an earlier commit (`31fd05c`). `/cost` is typed inside Claude Code and was not part of these checks.
