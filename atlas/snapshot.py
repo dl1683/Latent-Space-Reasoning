@@ -756,6 +756,102 @@ def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
                           f"{free_after} bytes < {_DENSE_RAM_RESERVE_BYTES} byte reserve (fail-closed)")
 
 
+_WHITEN_FIT_CHUNK_ROWS = 8192  # row chunk passed to `fit_shrinkage_whitener`
+# Peak bytes per matrix cell of one rotation row block (FP64 decode + validation / centering / quantization
+# temporaries), per cell of one whitener-fit row chunk, and FP64 [dim, dim] matrices alive in that fit
+# (scatter, covariances, shrunk copy, eigenvectors, LAPACK syevd workspace, W).
+_ROTATE_BLOCK_CELL_BYTES = 40  # worst case: `center_matrix`'s fallback when every INT8 row is degenerate
+_WHITEN_FIT_CELL_BYTES = 32
+_WHITEN_FIT_SQUARES = 12
+# Per-row vectors and containers: offsets, id lists, norms / masks and signature holders of one rotated row;
+# paths, digests and membership entries of one unit in the moment forest.
+_ROTATE_ROW_BYTES = 768
+_MOMENT_ROW_BYTES = 768
+# The moment fit keeps its last FP64 finiteness-scan chunk alive, plus one id, digest and rank per row.
+_MOMENT_SCAN_ROWS = 4096
+_MOMENT_FIT_ROW_BYTES = 256
+# Moment fit per [features, features] pair: the FP64 anchor difference and its square (per dimension), then
+# the distance, triangle-index and median vectors.
+_MOMENT_PAIR_CELL_BYTES = 16
+_MOMENT_PAIR_BYTES = 48
+# Dense graph retrieval: target rows per batch, candidate columns per block (FP32 storage; INT8 decodes
+# `_DECODE_CHUNK_ROWS`), bytes per score cell (FP32 scores, their negation, int64 partition indices), per
+# decoded INT8 candidate cell, per query-batch cell, and per retained / merged top-k entry.
+_EDGE_BATCH_ROWS = 256
+_EDGE_COL_BLOCK = 65536
+_EDGE_SCORE_CELL_BYTES = 16
+_EDGE_DECODE_CELL_BYTES = 12
+_EDGE_QUERY_CELL_BYTES = 12
+_EDGE_TOPK_BYTES = 96
+
+
+def _rotation_dense_peak_bytes(
+    n: int, dim: int, *, detach: int, whiten: bool, n_total: int | None = None, moment_features: int = 0,
+    moment_blocks: int = 0, graph_topk: int = 0, q8: bool = False,
+) -> int:
+    """Peak incremental dense host bytes of an epoch rotation over `n` active of `n_total` rows.
+
+    `detach` is every column copied or rebuilt beside its predecessor. On top of it (and the retained
+    whitener) the phases run one after another, so the peak is the largest of: the opt-in whitener fit; the
+    streamed row blocks; the moment fit; filling the moment forest; dense graph retrieval. The full FP32
+    `Z_act` lives from the row blocks through the moment fit, the `moment_blocks` accumulators from the forest
+    on. `moment_features` / `graph_topk` = 0 disable their phases. The sparse lexical structures (postings,
+    signatures, CSR scores) scale with the text, not with the dense columns, and are not part of this."""
+    n_total = n if n_total is None else n_total
+    square = dim * dim * 8 if whiten else 0
+    base = detach + square + n_total * _ROTATE_ROW_BYTES + _DENSE_RELOAD_OVERHEAD_BYTES
+    f = min(moment_features, n)
+    z_act = n * dim * 4 if f else 0
+    phases = [z_act + min(n, _DECODE_CHUNK_ROWS) * dim * _ROTATE_BLOCK_CELL_BYTES]
+    if whiten:
+        phases.append(min(n, _WHITEN_FIT_CHUNK_ROWS) * dim * _WHITEN_FIT_CELL_BYTES + _WHITEN_FIT_SQUARES * square)
+    forest = 0
+    if f:
+        anchors = f * dim * 20  # gathered FP32 rows, their FP64 copy and the map's own
+        phases.append(z_act + anchors + f * f * (dim * _MOMENT_PAIR_CELL_BYTES + _MOMENT_PAIR_BYTES)
+                      + min(n, _MOMENT_SCAN_ROWS) * dim * 8 + n * _MOMENT_FIT_ROW_BYTES)
+        forest = f * dim * 8 + moment_blocks * f * (dim + 1) * 8 + n * _MOMENT_ROW_BYTES
+        phases.append(forest + f * dim * 24)  # one unit's kernel differences and outer product
+    if graph_topk and n > 1:
+        rows, cols = min(n, _EDGE_BATCH_ROWS), min(n, _DECODE_CHUNK_ROWS if q8 else _EDGE_COL_BLOCK)
+        view = n * (dim + 4 if q8 else dim * 4) + n * 12 + n_total * 4  # packed active rows + id maps
+        phases.append(forest + view + rows * cols * _EDGE_SCORE_CELL_BYTES
+                      + (cols * dim * _EDGE_DECODE_CELL_BYTES if q8 else 0)
+                      + rows * (dim * _EDGE_QUERY_CELL_BYTES + min(graph_topk, n) * _EDGE_TOPK_BYTES))
+    return base + max(phases)
+
+
+def _fold_rows(block: np.ndarray, total: np.ndarray | None) -> np.ndarray:
+    """Continue a row-by-row axis-0 sum over a PRIVATE `block` (its first row is overwritten): folding
+    consecutive blocks adds the rows in the same order as one full-matrix sum."""
+    if total is not None:
+        block[0] += total
+    return np.add.reduce(block, axis=0)
+
+
+class _ActiveRawRows:
+    """Row-sliceable view of a snapshot's canonical raw rows `uids` (FP64 X_hat for INT8 storage, FP32 rows
+    otherwise): each slice is gathered / decoded on demand, so an epoch fit never holds the full matrix."""
+
+    def __init__(self, snap: "AtlasSnapshot", uids: np.ndarray) -> None:
+        self.snap, self.uids = snap, uids
+        self.shape = (int(uids.shape[0]), int(snap.dim))
+        self.dtype = np.dtype(np.float64 if snap._is_q8 else np.float32)
+
+    def __getitem__(self, rows: slice) -> np.ndarray:
+        return self.snap._decode_x_rows(self.uids[rows], dtype=self.dtype)
+
+    def mean(self, axis: int = 0) -> np.ndarray:
+        """`ndarray.mean(axis=0)` in the rows' own dtype, one block at a time."""
+        if axis != 0:
+            raise ValueError("_ActiveRawRows.mean supports axis=0 only")
+        total: np.ndarray | None = None
+        for a in range(0, self.shape[0], _DECODE_CHUNK_ROWS):
+            total = _fold_rows(self[a : a + _DECODE_CHUNK_ROWS], total)
+        assert total is not None
+        return (total / self.shape[0]).astype(self.dtype, copy=False)
+
+
 class _PackedDenseRows:
     """Active rows `src[uids]` of a float32 [N, dim] matrix, gathered _DENSE_BLOCK_ROWS at a time (never one
     full packed copy). `digest()` checks finiteness and hashes the packed bytes (equal to _array_sha256 of
@@ -2578,15 +2674,10 @@ class AtlasSnapshot:
         derived_meta = self._check_unit_kind(unit)
         uid = self._n
         need = uid + 1
-        self._active = _grow(self._active, need, False)
         dense = self.dense_loaded  # dense-free (v1 BM25-only load): no x / z / sub-span rows at all
-        if dense:
-            self._own("_X", "_X_inv")
-            self._X = _grow(self._X, need)
-            self._Zb = _grow(self._Zb, need)
-            if self._is_q8:
-                self._X_inv = _grow(self._X_inv, need)
-                self._Zb_inv = _grow(self._Zb_inv, need)
+        if dense:  # RAM admission first: a rejected append has mutated nothing
+            self._reserve_dense_row(need)
+        self._active = _grow(self._active, need, False)
         self._p_src = _grow(self._p_src, need)
         self._p_ver = _grow(self._p_ver, need)
         self._p_b0 = _grow(self._p_b0, need)
@@ -2655,6 +2746,34 @@ class AtlasSnapshot:
         self._n_active += 1
         self._n = need
         return uid
+
+    def _reserve_dense_row(self, need: int) -> None:
+        """Make the dense columns privately writable with leading capacity >= `need`.
+
+        Each column is reallocated at most once (growth already detaches it from any frozen view), and the
+        summed bytes of every new array are admitted before the first allocation or `_shared` change."""
+        plan: list[str] = []
+        nbytes = 0
+        for name in ("_X", "_X_inv", "_Zb", "_Zb_inv"):
+            arr = getattr(self, name)
+            if arr is None:  # FP32 storage has no inv-norm columns
+                continue
+            cap = arr.shape[0]
+            if need > cap:
+                rows = max(int(need), 2 * cap, 16)  # `_grow`'s amortized capacity
+            elif not arr.flags.writeable or (name in ("_X", "_X_inv") and name in self._shared):
+                rows = cap
+            else:
+                continue
+            plan.append(name)
+            nbytes += rows * int(np.prod(arr.shape[1:], dtype=np.int64)) * arr.itemsize
+        if not plan:
+            return
+        _admit_dense_host_bytes(nbytes, "dense row append")
+        for name in plan:
+            arr = getattr(self, name)
+            setattr(self, name, _grow(arr, need) if need > arr.shape[0] else np.array(arr))
+            self._shared.discard(name)
 
     def _check_unit_kind(self, unit: RawUnit) -> tuple[str, str, str] | None:
         """None for a raw unit; the validated `(locator, file_sha256, spec)` row of a derived one."""
@@ -2775,13 +2894,18 @@ class AtlasSnapshot:
             self._owned_terms = set()
             return view
 
-    def _fork_mutable(self) -> "AtlasSnapshot":
+    def _fork_mutable(self, *, fork_moments: bool = True) -> "AtlasSnapshot":
         """Create a cheap mutable candidate for transactional maintenance.
 
         Append-only columns and untouched graph/posting containers stay shared;
         fields that maintenance may rewrite below the current unit count detach
         on first write. Small lookup tables and counters are copied eagerly, and
         the additive moment forest has its own block-level copy-on-write fork.
+        ``fork_moments=False`` is for rotation-only candidates, which rebind
+        ``moments`` to a new forest and never write the old one: sharing it by
+        reference leaves even the live forest's copy-on-write flags untouched.
+        Discarding a forking candidate leaves the live forest's contents and
+        storage intact but marked shared (its next write copies once).
         The caller must hold ``_lock`` until it either adopts or discards the
         candidate.
         """
@@ -2811,7 +2935,7 @@ class AtlasSnapshot:
             # Maintenance removes old source entries and appends only to new
             # entries; existing per-source lists are never mutated in place.
             source_to_units=defaultdict(list, self.source_to_units),
-            moments=self.moments.fork() if self.moments is not None else None,
+            moments=self.moments.fork() if fork_moments and self.moments is not None else self.moments,
             # Own save lineage: a candidate whose commit fails must not advance the live CAS base.
             _disk_bases=dict(self.__dict__.get("_disk_bases", {})),
         )
@@ -2871,7 +2995,7 @@ class AtlasSnapshot:
             out[~ok] = X[~ok]
         return out
 
-    def _fit_epoch_center(self, X: np.ndarray) -> None:
+    def _fit_epoch_center(self, X: np.ndarray | _ActiveRawRows) -> None:
         """Freeze mu_e (and, if enabled, the shrinkage whitener W_e) from raw unit vectors X.
 
         INT8 storage passes the canonical float64 X_hat rows. A degenerate epoch (no rows, a single
@@ -2880,7 +3004,7 @@ class AtlasSnapshot:
         if self._is_q8:
             self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
             n = int(X.shape[0])
-            mu64 = _sum_rows_f64(X) / n if n else np.zeros(self.dim, dtype=np.float64)
+            mu64 = _sum_rows_f64(X, chunk_size=_DECODE_CHUNK_ROWS) / n if n else np.zeros(self.dim, dtype=np.float64)
             max_disp = 0.0
             for a in range(0, n, _DECODE_CHUNK_ROWS):
                 blk = np.asarray(X[a : a + _DECODE_CHUNK_ROWS], dtype=np.float64) - mu64
@@ -2900,7 +3024,8 @@ class AtlasSnapshot:
                 and self.whiten_shrinkage.lower() == "median_ridge"
             )
         ):
-            _, W, strength = fit_shrinkage_whitener(X, shrinkage=self.whiten_shrinkage)
+            _, W, strength = fit_shrinkage_whitener(
+                X, shrinkage=self.whiten_shrinkage, chunk_size=_WHITEN_FIT_CHUNK_ROWS)
             self.whiten_w0 = W.astype(np.float32)
             if isinstance(self.whiten_shrinkage, str) and self.whiten_shrinkage.lower() == "median_ridge":
                 self.whiten_lambda = strength
@@ -3254,7 +3379,7 @@ class AtlasSnapshot:
         n_act = len(active_ids_arr)
         act = self._active
         Zf = self._Zb
-        col_block = 65536
+        col_block = _EDGE_COL_BLOCK
         if getattr(self, "dense_storage", "fp32") == "int8":
             # Never multiply raw INT8 codes: decode rows on access (<= 4096-row candidate blocks).
             Z = Int8UnitRows(Z, self._z_inv_view())
@@ -3264,7 +3389,7 @@ class AtlasSnapshot:
         pos_cache: dict[str, dict[int, int]] = {}
 
         # Process dense candidate retrieval in bounded batches to cap RAM
-        batch = 256
+        batch = _EDGE_BATCH_ROWS
         lex_batch = 64
         valid_targets = [int(u) for u in target_uids if self._is_active(int(u))]
         use_csr = _force_lexical_csr
@@ -3740,10 +3865,10 @@ class AtlasSnapshot:
             raise ValueError("apply_whitening: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         with self._lock:
             self._ensure_raw_q8_validated()
-            candidate = self._fork_mutable()
+            candidate = self._fork_mutable(fork_moments=False)
             candidate.whiten = True
             candidate.whiten_shrinkage = shrinkage
-            candidate._rotate_epoch_locked(rebuild_graph=rebuild_graph)
+            candidate._rotate_epoch_in_place(rebuild_graph=rebuild_graph)
             self._adopt_mutable(candidate)
 
     def maintain(
@@ -4092,7 +4217,7 @@ class AtlasSnapshot:
 
             # 5. Optional epoch rotation (re-centers mu_e, refreshes IDF, compacts base graph)
             if rotate_epoch:
-                self._rotate_epoch_locked(bump_version=self.data_version == v_start)
+                self._rotate_epoch_in_place(bump_version=self.data_version == v_start)
 
             # 6. Replace the reuse-key table: surviving rows (unit-id order) + fresh rows of appended units.
             if not keys_valid or (staged_new_units and staged_keys is None):
@@ -4265,11 +4390,41 @@ class AtlasSnapshot:
     def _rotate_epoch_locked(
         self, *, bump_version: bool = True, rebuild_graph: bool = True
     ) -> None:
+        """Rotate this snapshot's epoch transactionally: ANY failure, however late (e.g. the graph's own
+        serving-view admission), leaves it exactly as it was. Callers that already work on a discardable
+        candidate use `_rotate_epoch_in_place`, which needs no second fork."""
+        candidate = self._fork_mutable(fork_moments=False)
+        candidate._rotate_epoch_in_place(bump_version=bump_version, rebuild_graph=rebuild_graph)
+        self._adopt_mutable(candidate)
+
+    def _rotation_peak_bytes(self, active_arr: np.ndarray, *, rebuild_graph: bool) -> int:
+        """`_rotation_dense_peak_bytes` of rotating this snapshot over the active rows `active_arr`."""
+        detach = sum(getattr(self, name).nbytes for name in ("_Zb", "_Zb_inv", "_p_epoch", "_p_dv")
+                     if name in self._shared and getattr(self, name) is not None)
+        detach += self._adj_dst.nbytes + self._adj_w.nbytes + self._adj_len.nbytes  # always rebuilt
+        blocks = 0
+        if self.enable_moments and active_arr.size:
+            leaves = np.unique(active_arr // self.moment_leaf_size)
+            blocks = 1 + int(leaves.size) + int(np.unique(leaves // 16).size)  # `_block_path_for`
+        graph = rebuild_graph and self.max_degree > 0
+        return _rotation_dense_peak_bytes(
+            int(active_arr.shape[0]), self.dim, detach=detach, whiten=self.whiten, n_total=self._n,
+            moment_features=self.moment_features if self.enable_moments else 0, moment_blocks=blocks,
+            graph_topk=self.dense_candidates + 1 if graph else 0, q8=self._is_q8,
+        )
+
+    def _rotate_epoch_in_place(
+        self, *, bump_version: bool = True, rebuild_graph: bool = True
+    ) -> None:
         """Rebuild frozen epoch parameters Theta_{e+1} cleanly from surviving active units.
 
         Shared containers are rebound (never cleared in place) so frozen views of the
-        previous epoch stay intact.
+        previous epoch stay intact. The dense peak of every phase is admitted before anything is mutated,
+        and raw rows are streamed in `_DECODE_CHUNK_ROWS` blocks (never one full decoded matrix). A later
+        failure leaves `self` half rotated: only call this on a candidate the caller discards on error.
         """
+        active_arr = np.flatnonzero(self._active[: self._n])
+        _admit_dense_host_bytes(self._rotation_peak_bytes(active_arr, rebuild_graph=rebuild_graph), "epoch rotation")
         # A rotated epoch is no longer any manifest on disk (apply_whitening has no other clear):
         # never stamp the pre-rotation digest onto the new pin; save() re-stamps a committed one.
         self._loaded_manifest_sha256 = ""
@@ -4279,7 +4434,6 @@ class AtlasSnapshot:
             self.data_version += 1
         self._zcache = None  # Z changes under the same (data_version, n) key
         n_all = self._n
-        active_arr = np.flatnonzero(self._active[:n_all])
         active = active_arr.tolist()
         n = len(active)
         self.epoch_unit_count = n
@@ -4308,14 +4462,8 @@ class AtlasSnapshot:
                 self._live_x_sum = np.zeros(self.dim, dtype=np.float64)
             return
 
-        if self._is_q8:
-            X_act = self._decode_x_rows(active_arr)  # canonical float64 X_hat (validated)
-            self._fit_epoch_center(X_act)
-            self._live_x_sum = np.sum(X_act, axis=0, dtype=np.float64)  # reuse: no second decode
-        else:
-            X_act = np.asarray(self._X[active_arr], dtype=np.float32)
-            self._fit_epoch_center(X_act)
-            self._live_x_sum = X_act.sum(axis=0, dtype=np.float64)
+        x_rows = _ActiveRawRows(self, active_arr)
+        self._fit_epoch_center(x_rows)
 
         # Recompute epoch IDF on surviving units only (vectorized df over token CSR)
         idf: dict[str, float] = {}
@@ -4339,17 +4487,26 @@ class AtlasSnapshot:
         tid_parts: list[np.ndarray] = []
         w_parts: list[np.ndarray] = []
         new_sigs: dict[int, dict[str, float]] = {}
-        if self._is_q8:
-            Z_act = np.empty((n, self.dim), dtype=np.float32)
-            for a in range(0, n, _DECODE_CHUNK_ROWS):
-                sel = active_arr[a : a + _DECODE_CHUNK_ROWS]
-                zq, zi = quantize_unit_int8(self.center_matrix(X_act[a : a + sel.shape[0]]))
+        Z_act = np.empty((n, self.dim), dtype=np.float32) if self.enable_moments else None  # moment fit only
+        live_sum: np.ndarray | None = None
+        for a in range(0, n, _DECODE_CHUNK_ROWS):
+            sel = active_arr[a : a + _DECODE_CHUNK_ROWS]
+            x_blk = x_rows[a : a + _DECODE_CHUNK_ROWS]
+            z_blk = self.center_matrix(x_blk)
+            live_sum = _fold_rows(x_blk.astype(np.float64, copy=False), live_sum)
+            del x_blk
+            if self._is_q8:
+                zq, zi = quantize_unit_int8(z_blk)
                 self._Zb[sel], self._Zb_inv[sel] = zq, zi
-                Z_act[a : a + sel.shape[0]] = dequantize_unit_int8(zq, zi)
-            del X_act
-        else:
-            Z_act = self.center_matrix(X_act)
-            self._Zb[active_arr] = Z_act
+                if Z_act is not None:
+                    Z_act[a : a + sel.shape[0]] = dequantize_unit_int8(zq, zi)
+                del zq, zi  # never alive beside the next block's centering or the moment fit
+            else:
+                self._Zb[sel] = z_blk
+                if Z_act is not None:
+                    Z_act[a : a + sel.shape[0]] = z_blk
+            del z_blk
+        self._live_x_sum = live_sum
         for u in range(n_all):
             if active_mask[u]:
                 sig = self._compute_sparse_sig(self._tokens_at(u), allow_novel=False)
@@ -4377,6 +4534,7 @@ class AtlasSnapshot:
                 n_features=n_feat,
                 seed=20261202 + self.epoch_id,
             )
+            del Z_act
             self.moments = MomentForest(self.moment_map, value_dim=self.dim)
             for u in active:
                 self._moment_add(u)

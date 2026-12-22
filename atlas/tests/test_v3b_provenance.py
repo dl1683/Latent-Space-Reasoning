@@ -2015,7 +2015,11 @@ class Rev2MicroFixTests(unittest.TestCase):
         srv = OrientServer(Atlas.load(self.dir, ENC), output_style="pointers_only", **kw)
         normal = _bl(srv.call_orient({"query": "beta zephyr routing", "k": 3}))
         stale = _bl(srv._stale_generation_response())
-        self.assertEqual(set(stale["snapshot"]), set(normal["snapshot"]))
+        # The accepted pin's identity is released only with a successful answer, never with an abort.
+        identity = {"snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id"}
+        self.assertEqual(set(normal["snapshot"]) & identity, {"snapshot_lineage_id", "loaded_manifest_sha256"})
+        self.assertEqual(set(stale["snapshot"]) & identity, set())
+        self.assertEqual(set(stale["snapshot"]), set(normal["snapshot"]) - identity)
         self.assertNotIn("generation_changed", stale["snapshot"])
         self.assertEqual(stale["pointers"], [])
         self.assertTrue(stale["snapshot"]["partial"])
@@ -2026,6 +2030,10 @@ class Rev2MicroFixTests(unittest.TestCase):
         self.assertEqual(again, stale)
         compact = _bl(OrientServer(Atlas.load(self.dir, ENC), **kw)._stale_generation_response())
         self.assertTrue(compact["snapshot"]["generation_changed"])
+        self.assertEqual(set(compact["snapshot"]) & identity, set())
+        unpublished = _bl(OrientServer(_build(), output_style="pointers_only", **kw).call_orient(
+            {"query": "beta zephyr routing", "k": 3}))
+        self.assertEqual(set(unpublished["snapshot"]) & identity, identity)
 
     def test_commit1b_tools_list_single_pin_and_generic_digest_fallback(self) -> None:
         srv = OrientServer(Atlas.load(self.dir, ENC), lean_mcp=True, evidence_set=True, hybrid_bm25=True)

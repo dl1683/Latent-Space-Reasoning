@@ -454,6 +454,44 @@ def _lean_result_fields(res: Any) -> dict[str, Any]:
     }
 
 
+def _head_payload(atlas: Any) -> Any:
+    """The currently published pin state, or None for a backend atlas without a publication head."""
+    head = getattr(atlas, "head", None)
+    return getattr(head(), "payload", None) if callable(head) else None
+
+
+def _accepted_identity(res: Any, *states: Any) -> dict[str, str]:
+    """Receipt binding of the pin `res` was accepted on (`CoreReadSession` semantics), or {}.
+
+    Manifest and generation are the result's own accepted-pin values; only the lineage comes from a
+    captured pin state, and only from one that provably IS that pin. A newer head never matches."""
+    manifest = str(getattr(res, "loaded_manifest_sha256", "") or "")
+    generation = "" if manifest else str(getattr(res, "generation_instance_id", "") or "")
+    if not manifest and not generation:
+        return {}  # no accepted pin (fenced / churned read)
+    for state in states:
+        if state is None or (state.epoch_id, state.data_version) != (res.epoch_id, res.data_version):
+            continue
+        if (state.loaded_manifest_sha256 == manifest if manifest
+                else state.generation_instance_id == generation):
+            identity = {"snapshot_lineage_id": str(state.snapshot_lineage_id), "loaded_manifest_sha256": manifest}
+            if generation:
+                identity["generation_instance_id"] = generation
+            return identity
+    return {}
+
+
+def _is_unbound(res: Any, identity: Mapping[str, str], *states: Any) -> bool:
+    """True when a non-empty answer matched none of the captured publication heads (publications landed on
+    both sides of its read): its receipts would carry no generation binding, so it must not be served.
+    A fenced read (no pin, no pointers), an empty snapshot and a backend atlas without heads are not."""
+    if identity or all(state is None for state in states):
+        return False
+    pinned = getattr(res, "loaded_manifest_sha256", "") or getattr(res, "generation_instance_id", "")
+    n_units = int(getattr(getattr(res, "funnel", None), "n_active_units", 0) or 0)
+    return bool(getattr(res, "pointers", ())) or bool(pinned and n_units > 0)
+
+
 def _route_ms(funnel: Any) -> float | None:
     """Backend-reported route_ms when a finite non-negative number, else None."""
     v = funnel.get("route_ms") if isinstance(funnel, Mapping) else None
@@ -1092,7 +1130,7 @@ class OrientServer:
         """Brand-new empty partial answer: no pointer or content from any generation is released."""
         note = "ORIENTATION_ABORTED: the on-disk snapshot changed during this query; retry."
         if self.lean_mcp and self.output_style == "pointers_only":
-            # pointers_only keeps its exact snapshot keys, always with null identity/counts: the
+            # pointers_only keeps its exact non-identity snapshot keys, always with null identity/counts: the
             # generation changed mid-query, so no head (accepted, fenced or rejected) is read and no
             # epoch/version/count of any pin is released. `partial` + zero pointers mark the abort.
             ident: dict[str, Any] = {"epoch_id": None, "data_version": None, "n_sources": None, "n_units": None}
@@ -1159,6 +1197,7 @@ class OrientServer:
         abort_reason = ""
         backend_invocations, total_backend_ms = 0, 0.0
         tier1_receipt: dict[str, Any] | None = None
+        identity: dict[str, str] = {}  # the accepted pin's receipt binding, captured before the lock is released
         work = dict.fromkeys(_TIER1_WORK_COUNTERS, 0)  # accumulated over EVERY attempt, discarded ones included
         try:
             is_tier1 = getattr(self.backend, "kind", None) == "tier1"  # a raising `kind` still releases the lock
@@ -1167,6 +1206,7 @@ class OrientServer:
                     stale, abort_reason = True, "refresh_failed"
                     break
                 generation = self._adopted_disk_token
+                state0 = _head_payload(self.atlas)
                 t0 = time.perf_counter()  # after acquisition: backend execution only, never queue wait
                 try:
                     call = self.backend.orient(
@@ -1209,6 +1249,13 @@ class OrientServer:
                     break  # a raw-source read is terminal: never retry it away
                 call = None
             adopted_before_abort = self._adopted_disk_token is not None
+            if not stale:  # a publication may have landed on either side of the accepted read
+                state1 = _head_payload(self.atlas)
+                identity = _accepted_identity(call[0], state0, state1)
+                if _is_unbound(call[0], identity, state0, state1):
+                    stale, abort_reason = True, "generation_changed"
+                    call = None  # release the discarded result (never served)
+            state0 = state1 = None
         except BaseException:
             if abort_reason:  # an earlier returned attempt was discarded as stale: its work must not vanish
                 self._write_stale_abort_receipt(
@@ -1291,6 +1338,8 @@ class OrientServer:
         n_units = int(funnel.get("n_active_units", getattr(res.funnel, "n_active_units", 0)))
         n_sources = int(getattr(res, "active_source_count", 0) or 0)
         accepted_folders = tuple(getattr(res, "active_folder_counts", ()) or ())
+        if n_units <= 0:  # an empty snapshot stays identity-free
+            identity = {}
         # Lean wire first: it never builds the legacy payload / folder census / backend metadata below.
         if self.lean_mcp:
             matched_all = list(getattr(res, "pointer_matched_terms", ()) or ())
@@ -1357,11 +1406,12 @@ class OrientServer:
                     "partial": partial,
                     "top_k_only": True,
                     "live_disk": False,
+                    **identity,
                 },
             }
             zero_terms = list(getattr(res, "zero_hit_terms", ()) or ())
             uncov = list(getattr(res, "uncovered_terms", ()) or ())
-            if self.output_style != "pointers_only":  # pointers_only keeps its exact contract
+            if self.output_style != "pointers_only":  # pointers_only keeps its exact contract (+ identity)
                 n_observed = getattr(res, "n_observed_sources", None)
                 if n_observed is not None and int(n_observed) != n_sources:
                     bl_payload["snapshot"]["n_observed_sources"] = int(n_observed)
@@ -1447,7 +1497,7 @@ class OrientServer:
             "backend": self._public_backend_name(),
             "backend_wall_ms": float(elapsed_ms), "route_ms": route_ms, "orient_ms": float(elapsed_ms),
             "encode_ms": float(getattr(res, "encode_ms", 0.0)),
-            "epoch_id": d["epoch_id"], "data_version": d["data_version"],
+            "epoch_id": d["epoch_id"], "data_version": d["data_version"], **identity,
             "n_active_units": n_units, "n_active_sources": n_sources, "folder_counts": pinned_folders,
             "pointer_roles": d["pointer_roles"], "pointer_scores": d["pointer_scores"],
             "tier1_memory_status": tier1_memory_status,
@@ -1477,7 +1527,7 @@ class OrientServer:
             if not pointers:
                 compact_payload["orientation_text"] = d["orientation_text"]
             compact_payload.update({key: payload[key] for key in (
-                "partial", "atlas_version", "epoch_id", "data_version", "orient_ms",
+                "partial", "atlas_version", "epoch_id", "data_version", *identity, "orient_ms",
             )})
             payload = compact_payload
         text = d["orientation_text"]

@@ -43,6 +43,17 @@ def _bl(resp: dict) -> dict:
     return json.loads(resp["content"][0]["text"])
 
 
+_IDENTITY_KEYS = ("snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id")
+
+
+def _identity(state) -> dict[str, str]:
+    """The receipt binding of a pin: a manifest names itself, an unpublished generation its instance id."""
+    out = {key: getattr(state, key) for key in _IDENTITY_KEYS[:2]}
+    if not state.loaded_manifest_sha256:
+        out[_IDENTITY_KEYS[2]] = state.generation_instance_id
+    return out
+
+
 class _MockNativeReader:
     def __init__(self) -> None:
         self.calls = 0
@@ -146,6 +157,7 @@ class McpOrientTests(unittest.TestCase):
 
     def test_discarded_attempt_work_counters_carry_forward_and_persist_on_stale_abort(self) -> None:
         atlas, pin = self._atlas(), "a" * 64
+        object.__setattr__(atlas.head().payload, "loaded_manifest_sha256", pin)  # the head IS the accepted pin
 
         class _ReaderEveryAttempt(_MockTier1Backend):
             def orient(self, query: str, **kw: Any):
@@ -2480,8 +2492,9 @@ class CartographerV2Tests(unittest.TestCase):
         self.assertLess(encoded(compact), encoded(full) * 0.75)
         self.assertEqual(set(compact), {
             "pointers", "additional_sources", "warnings", "atlas_version", "epoch_id", "data_version",
-            "partial", "orient_ms",
+            "partial", "orient_ms", *_IDENTITY_KEYS,
         })
+        self.assertEqual({key: compact[key] for key in _IDENTITY_KEYS}, _identity(atlas.head().payload))
         for key in ("orientation_text", "sibling_sources", "pointer_terms", "pointer_roles", "pointer_scores",
                     "pointer_dup_counts", "partial_flag", "path_census", "folder_counts", "unlisted_siblings",
                     "backend_wall_ms", "tier1_memory_status"):
@@ -4327,6 +4340,7 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
                     "beta/notes.md": b"Independent migration notes.\n",
                 })
                 backend = PublishingBackend(local, evidence_set=True, hybrid_bm25=True, fusion_mode="rrf")
+                accepted = _identity(local.head().payload)
                 server = OrientServer(
                     local, backend=backend, evidence_set=True, hybrid_bm25=True,
                     fusion_mode="rrf", lean_mcp=lean, output_style="compact_facts",
@@ -4336,6 +4350,9 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
                 old = local.head().payload
                 version = sc["snapshot"] if lean else sc
                 self.assertEqual((version["epoch_id"], version["data_version"]), (old.epoch_id, old.data_version - 1))
+                # The accepted pin's identity, never the newer live head's.
+                self.assertEqual({key: version.get(key) for key in _IDENTITY_KEYS}, accepted)
+                self.assertNotEqual(accepted["generation_instance_id"], old.generation_instance_id)
                 if lean:
                     self.assertEqual(sc["snapshot"]["n_sources"], 2)
                     self.assertEqual(sc["snapshot"]["n_units"], 2)
@@ -4685,7 +4702,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
             atlas.snapshot._p_lend[:] = 0
         return atlas
 
-    def _golden(self, style: str, *, legacy: bool, hit: bool) -> dict:
+    def _golden(self, style: str, *, legacy: bool, hit: bool, identity: dict[str, str]) -> dict:
         third = {"source_id": "notes/third.md", "byte_start": 0, "byte_end": 38,
                  "sha256": "7143ab44918bdfb22ad0c0a0556a1c2015ce2d8fef1e7c49eb59f7e9ac418c1d",
                  "epoch_id": 1, "data_version": 1}
@@ -4705,7 +4722,7 @@ class V3dChannelAndContractTests(unittest.TestCase):
             pointers.append(item)
         payload: dict[str, Any] = {"pointers": pointers, "snapshot": {
             "epoch_id": 1, "data_version": 1, "n_sources": 3, "n_units": 3,
-            "partial": False, "top_k_only": True, "live_disk": False,
+            "partial": False, "top_k_only": True, "live_disk": False, **identity,
         }}
         if style == "pointers_only":
             return payload
@@ -4727,7 +4744,8 @@ class V3dChannelAndContractTests(unittest.TestCase):
                 opt_in = OrientServer(atlas, output_style=style, include_structured_content=True, **kw)
                 for query, hit in (("cobalt retention ledger", True), ("zzzzqqqnothing", False)):
                     with self.subTest(style=style, legacy=legacy, query=query):
-                        expected = self._golden(style, legacy=legacy, hit=hit)
+                        expected = self._golden(style, legacy=legacy, hit=hit,
+                                                identity=_identity(atlas.head().payload))
                         out = default.call_orient({"query": query, "k": 2})
                         self.assertEqual(out["content"][0]["text"], _wire(expected))  # exact bytes
                         self.assertEqual(_bl(out), expected)
@@ -4966,10 +4984,12 @@ class V3dChannelAndContractTests(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         self._atlas().save(tmp / "idx")
+        identity = _identity(Atlas.load(tmp / "idx", HashingEncoder(dim=64)).head().payload)
+        self.assertEqual(set(identity), set(_IDENTITY_KEYS[:2]))  # a saved generation names its manifest only
         base = ("--evidence-set", "--hybrid-bm25", "--lean-mcp")
         _, listing, call, bad = self._stdio(tmp / "idx", *base)
         self.assertNotIn("outputSchema", json.dumps(listing))
-        self.assertEqual(_bl(call["result"]), self._golden("compact_facts", legacy=False, hit=True))
+        self.assertEqual(_bl(call["result"]), self._golden("compact_facts", legacy=False, hit=True, identity=identity))
         self.assertEqual(bad["error"]["code"], -32602)
         _, listing_on, call_on, bad_on = self._stdio(tmp / "idx", *base, "--structured-content")
         self.assertNotIn("outputSchema", json.dumps(listing_on))
@@ -6356,6 +6376,133 @@ class CoverageReportAndLeanPayloadTests(cc._CorpusCase):
                                     {lineage: "x", manifest: "A" * 64}, {lineage: "x", manifest: "\n"},
                                     {lineage: "x", manifest: "", generation: ""}):
                             check(name, {**legacy, **bad}, schema_ok=False, served=False)
+
+    # Every successful wire: (server kwargs, where the snapshot identity lives in the payload).
+    _SURFACES = (
+        ({"lean_mcp": True, "output_style": "compact_facts"}, "snapshot"),
+        ({"lean_mcp": True, "output_style": "free_form"}, "snapshot"),
+        ({"lean_mcp": True, "output_style": "pointers_only"}, "snapshot"),
+        ({}, None),
+        ({"compact": True}, None),
+    )
+
+    @staticmethod
+    def _answer(server: OrientServer, args: dict) -> dict:
+        out = server.call_orient(args)
+        return out["structuredContent"] if "structuredContent" in out else _bl(out)
+
+    def _bound_receipt(self, payload: dict, where: str | None, source_id: str) -> dict:
+        """The receipt a caller builds from one MCP answer: six pointer fields + the emitted identity."""
+        self.assertEqual(json.dumps(payload).count('"snapshot_lineage_id"'), 1)  # once per response
+        meta = payload[where] if where else payload
+        pointer = next(p for p in payload["pointers"] if p["source_id"] == source_id)
+        return {**{key: pointer[key] for key in (
+            "source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")},
+            **{key: meta[key] for key in _IDENTITY_KEYS if key in meta}}
+
+    def test_emitted_identity_round_trips_and_rejects_a_same_counter_rebuild(self) -> None:
+        enc = HashingEncoder(dim=64)
+        edited = {**FILES, "beta/code.py": b"def quasarbridge_route():\n    return 'handshake with another gateway'\n"}
+        idx, args = self.index.parent / "same_counter_idx", {"query": "zephyrlink gateway refund", "k": 3}
+        cited = "alpha/policy.txt"
+        for kw, where in self._SURFACES:
+            for published in (True, False):
+                with self.subTest(surface=kw, published=published):
+                    def rebuild(files: dict[str, bytes]) -> Atlas:
+                        """A from-scratch in-place rebuild: counters restart at e1.v1."""
+                        fresh = Atlas(AtlasSnapshot.build_from_sources(sorted(files.items()), enc), enc)
+                        if not published:
+                            return fresh
+                        fresh.save(idx)
+                        return Atlas.load(idx, enc)
+
+                    if published:
+                        shutil.rmtree(idx, ignore_errors=True)
+                    first = rebuild(FILES)
+                    server = OrientServer(first, **kw)
+                    receipt = self._bound_receipt(self._answer(server, args), where, cited)
+                    bound = {key: receipt[key] for key in _IDENTITY_KEYS if key in receipt}
+                    self.assertEqual(bound, _identity(first.head().payload))
+                    self.assertEqual("generation_instance_id" in bound, not published)
+                    self.assertEqual(bool(bound["loaded_manifest_sha256"]), published)
+                    legacy = {k: v for k, v in receipt.items() if k not in _IDENTITY_KEYS}
+                    for own in (receipt, legacy):  # same generation: bound and legacy receipts both serve
+                        again = self._answer(server, {**args, "opened": [own]})
+                        self.assertTrue(again["pointers"])
+                        self.assertNotIn(cited, [p["source_id"] for p in again["pointers"]])
+
+                    second = rebuild(edited)
+                    if not published:  # a published rebuild is adopted from disk by the same warm server
+                        server = OrientServer(second, **kw)
+                    new = self._bound_receipt(self._answer(server, args), where, cited)
+                    self.assertEqual({k: v for k, v in new.items() if k not in _IDENTITY_KEYS}, legacy)
+                    self.assertEqual((new["epoch_id"], new["data_version"]), (1, 1))  # nothing else tells them apart
+                    self.assertNotEqual({key: new[key] for key in _IDENTITY_KEYS if key in new}, bound)
+                    with self.assertRaisesRegex(mcp_orient.RpcError, "Invalid opened receipts"):
+                        server.call_orient({**args, "opened": [receipt]})
+                    self.assertTrue(self._answer(server, {**args, "opened": [new]})["pointers"])
+
+    def test_publications_around_the_accepted_read_bind_it_or_fail_closed(self) -> None:
+        class Publishing(AtlasBackend):
+            before = after = False
+
+            def publish(self, name: str):
+                self.atlas.maintain(add_or_edit_sources=[(f"later/{name}.md", b"Unrelated later publication.\n")])
+
+            def orient(self, query, **kwargs):
+                if self.before:
+                    self.publish("before")
+                self.accepted = _identity(self.atlas.head().payload)
+                out = super().orient(query, **kwargs)
+                if self.after:
+                    self.publish("after")
+                self.n_pointers = len(out[0].pointers)
+                return out
+
+        enc = HashingEncoder(dim=64)
+        for i, (kw, where) in enumerate(self._SURFACES):
+            for query, hit in (("zephyrlink gateway refund", True), ("zzzzqqqnothing", False)):
+                for before, after in ((True, False), (False, True), (True, True)):
+                    with self.subTest(surface=kw, hit=hit, before=before, after=after):
+                        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(FILES.items()), enc), enc)
+                        backend = Publishing(atlas)
+                        backend.before, backend.after = before, after
+                        path = self.index.parent / f"unbound_{i}_{hit}_{before}_{after}.jsonl"
+                        server = OrientServer(atlas, backend=backend, receipt_path=path, run_id="unbound", **kw)
+                        out = server.call_orient({"query": query, "k": 3})
+                        row = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+                        if hit:
+                            self.assertGreater(backend.n_pointers, 0)  # the discarded answer was a real one
+                        if before and after:  # neither captured head is the accepted pin
+                            self.assertEqual(out, server._stale_generation_response())
+                            self.assertEqual((row["event"], row["abort_reason"]),
+                                             ("stale_aborted", "generation_changed"))
+                            for key in _IDENTITY_KEYS:
+                                self.assertNotIn(key, json.dumps(out))
+                        else:
+                            payload = out["structuredContent"] if "structuredContent" in out else _bl(out)
+                            meta = payload[where] if where else payload
+                            self.assertEqual({key: meta.get(key) for key in _IDENTITY_KEYS}, backend.accepted)
+                            self.assertEqual(len(payload["pointers"]), backend.n_pointers)
+                            self.assertNotEqual(row.get("event"), "stale_aborted")
+
+    def test_identity_is_absent_from_empty_and_unaccepted_answers(self) -> None:
+        enc = HashingEncoder(dim=64)
+        args = {"query": "zephyrlink gateway refund", "k": 3}
+        for kw, where in self._SURFACES:
+            with self.subTest(surface=kw):
+                atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(FILES.items()), enc), enc)
+                server = OrientServer(atlas, **kw)
+                self.assertIn("snapshot_lineage_id", json.dumps(self._answer(server, args)))
+                seq = atlas._publication.begin_commit()  # fenced: no pin is accepted
+                fenced = json.dumps(self._answer(server, args))
+                atlas._publication.abort_commit(seq, disk_unchanged=True)
+                stale = json.dumps(server._stale_generation_response())
+                atlas.maintain(withdraw_sources=sorted(FILES))
+                empty = json.dumps(self._answer(server, args))
+                for key in _IDENTITY_KEYS:
+                    for wire in (fenced, stale, empty):
+                        self.assertNotIn(key, wire)
 
     def test_top_contributors_report_a_dominant_source(self) -> None:
         for i in range(5):

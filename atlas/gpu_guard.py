@@ -232,7 +232,8 @@ class GpuThermalGuard:
 
     HARD_MAX_TEMP_C = 76.0
     MIN_POLL_INTERVAL_S = 1.0
-    MAX_POLL_INTERVAL_S = 3600.0
+    MAX_POLL_INTERVAL_S = 15.0
+    MAX_SAMPLE_AGE_S = 30.0  # absolute staleness ceiling of a cached checkpoint, whatever the poll interval
 
     def __init__(
         self, *, gpu_index: int = 0, max_temp_c: float = 74.0, soft_temp_c: float = 70.0,
@@ -348,8 +349,8 @@ class GpuThermalGuard:
         """One transaction under _poll_lock (then _lock): poll, RAM read, validate, append, publish trip.
 
         A forced poll queued behind the watchdog therefore sees its trip (and raises without polling) and samples
-        stay chronological. A telemetry-read failure latches the sticky trip before re-raising; any other failure
-        is latched and returned.
+        stay chronological. A telemetry-read failure, or an interrupt of the RAM read / validation, latches the
+        sticky trip before re-raising; any other failure is latched and returned.
         """
         with self._poll_lock:
             with self._lock:
@@ -363,18 +364,24 @@ class GpuThermalGuard:
                 raise
             ram: float | None = None
             err: str | None = None
+            interrupt: BaseException | None = None
             try:
                 ram = self._read_ram(label)
                 self._validate(t, label, ram)
                 if check_deadline:
                     err = self._deadline_error("in watchdog")
-            except BaseException as exc:
+            except Exception as exc:
                 err = str(exc) or repr(exc)
+            except BaseException as exc:
+                interrupt, err = exc, f"Host RAM read interrupted at {label!r} (fail-closed): {exc!r}"
             with self._lock:
                 self._append_sample_locked(t, ram)
                 if err is not None and self._trip_reason is None:
                     self._trip_reason = err
-                return t, self._trip_reason
+                trip = self._trip_reason
+            if interrupt is not None:  # never downgraded to a returned trip (a RuntimeError at the caller)
+                raise interrupt
+            return t, trip
 
     @staticmethod
     def _new_agg() -> dict[str, Any]:
@@ -465,26 +472,43 @@ class GpuThermalGuard:
         return t
 
     def stop(self, *, raise_on_trip: bool = False) -> None:
-        """Stop background watchdog cleanly; optionally raise if an in-flight trip occurred."""
+        """Stop background watchdog cleanly; optionally raise if an in-flight trip occurred.
+
+        An untripped active burst takes one final serialized poll once the watchdog has joined, so an excursion
+        after its last tick still latches. A failed poll, an interrupted join or a watchdog that outlives its join
+        latches too, and is raised only through `raise_on_trip` (never over a context-body exception, whatever the
+        join or poll raised); burst cleanup always completes."""
         self._stop_evt.set()
         wd = self._watchdog
         still_alive = False
-        if wd is not None:
-            wd.join(timeout=5.0)
-            still_alive = wd.is_alive()
-            if not still_alive:
+        try:
+            if wd is not None:
+                wd.join(timeout=5.0)
+                still_alive = wd.is_alive()
+                if still_alive:
+                    self._latch("GPU watchdog thread still alive after 5.0s shutdown join (fail-closed).")
+            # The watchdog can be asleep when a short/late-ending burst exits. Check the absolute burst bound
+            # after joining it so a successful context-manager exit cannot race past the last watchdog tick.
+            deadline_trip = self._deadline_error("at shutdown")
+            if deadline_trip is not None:
+                self._latch(deadline_trip)
+            with self._lock:
+                final_poll = self._burst_active and self._trip_reason is None and not still_alive
+            if final_poll:  # a hung watchdog may hold _poll_lock, so only after a clean join
+                self._poll_and_record("shutdown", check_deadline=True)
+        except BaseException as exc:
+            self._latch(f"GPU burst shutdown failed (fail-closed): {exc!r}")  # no-op when the poll latched it
+            if raise_on_trip and not isinstance(exc, Exception):
+                raise  # a clean exit still honors an interrupt; unwinding keeps the body's own exception
+        finally:
+            if wd is not None and not wd.is_alive():
                 self._watchdog = None
-        # The watchdog can be asleep when a short/late-ending burst exits. Check the absolute burst bound
-        # after joining it so a successful context-manager exit cannot race past the last watchdog tick.
-        deadline_trip = self._deadline_error("at shutdown")
-        if deadline_trip is not None:
-            self._latch(deadline_trip)
-        with self._lock:
-            self._burst_active = False
-            if self._burst_cooldown_final is None:
-                self._burst_cooldown_final = self.cooldown_pauses - self._burst_cooldown_start
-            self._life_agg["prev"] = None
-            trip = self._trip_reason
+            with self._lock:
+                self._burst_active = False
+                if self._burst_cooldown_final is None:
+                    self._burst_cooldown_final = self.cooldown_pauses - self._burst_cooldown_start
+                self._life_agg["prev"] = None
+                trip = self._trip_reason
         if raise_on_trip and still_alive:
             raise RuntimeError("GPU watchdog thread still alive after 5.0s shutdown join (fail-closed).")
         if raise_on_trip and trip is not None:
@@ -516,7 +540,7 @@ class GpuThermalGuard:
         if last is None:
             raise RuntimeError(f"GPU telemetry missing at {label!r} (fail-closed).")
         age = time.perf_counter() - last.timestamp
-        if age > max(self.poll_interval_s * 4.0, 5.0):
+        if age > min(max(self.poll_interval_s * 4.0, 5.0), self.MAX_SAMPLE_AGE_S):
             raise RuntimeError(f"GPU telemetry stale at {label!r}: age={age:.1f}s (fail-closed).")
         return last
 

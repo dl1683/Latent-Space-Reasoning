@@ -183,8 +183,9 @@ class GpuGuardContractTests(unittest.TestCase):
         self.assertEqual([gg.GpuThermalGuard(poll_interval_s=v).poll_interval_s for v in (0.1, 1.0, 3.0)],
                          [1.0, 1.0, 3.0])
         self.assertEqual(gg.GpuThermalGuard().poll_interval_s, 1.0)
-        self.assertEqual(gg.GpuThermalGuard(poll_interval_s=3600.0).poll_interval_s, 3600.0)
-        for kw in ({"poll_interval_s": 1e30}, {"poll_interval_s": 3600.5}, {"resume_temp_c": float("nan")},
+        self.assertEqual((gg.GpuThermalGuard.MAX_POLL_INTERVAL_S, gg.GpuThermalGuard.MAX_SAMPLE_AGE_S), (15.0, 30.0))
+        self.assertEqual(gg.GpuThermalGuard(poll_interval_s=15.0).poll_interval_s, 15.0)
+        for kw in ({"poll_interval_s": 1e30}, {"poll_interval_s": 3600.0}, {"poll_interval_s": 15.5}, {"resume_temp_c": float("nan")},
                    {"soft_temp_c": float("nan")}, {"soft_temp_c": float("inf")}, {"resume_temp_c": -float("inf")}):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 gg.GpuThermalGuard(**kw)
@@ -217,6 +218,171 @@ class GpuGuardContractTests(unittest.TestCase):
             g.stop(raise_on_trip=True)
         self.assertIn("burst deadline exceeded at shutdown", g._trip_reason)
 
+    def test_cached_checkpoint_staleness_is_capped_at_max_sample_age(self) -> None:
+        # (interval, limit): 4 polls with a 5 s floor, never beyond MAX_SAMPLE_AGE_S.
+        for interval, limit in ((1.0, 5.0), (3.0, 12.0), (15.0, 30.0)):
+            with self.subTest(interval=interval):
+                g, _, _ = self._guard(poll_interval_s=interval)
+                g._append_sample_locked(self._tel())
+                stamp = g.samples[-1].timestamp
+                gg.time.perf_counter = lambda: stamp + limit - 0.5
+                g.checkpoint("fresh")
+                gg.time.perf_counter = lambda: stamp + limit + 0.5
+                with self.assertRaisesRegex(RuntimeError, "telemetry stale at 'old'"):
+                    g.checkpoint("old")
+
+    def _assert_burst_closed(self, g: "gg.GpuThermalGuard") -> None:
+        self.assertFalse(g._burst_active)
+        self.assertEqual(g._burst_cooldown_final, 0)
+        self.assertIsNone(g._life_agg["prev"])
+        self.assertIsNone(g._watchdog)
+
+    def test_shutdown_poll_fails_closed_without_masking_the_body_exception(self) -> None:
+        # One excursion or telemetry failure that only the final shutdown poll can see.
+        cases = {
+            "thermal": ([self._tel(), self._tel(90.0)], 8.0, "thermal cutoff at 'shutdown'"),
+            "ram": ([self._tel(), self._tel()], [8.0, 60.0], "Host RAM cutoff at 'shutdown'"),
+            "smi": ([self._tel(), RuntimeError("smi gone")], 8.0, "poll failed at 'shutdown'.*smi gone"),
+            "ram_read": ([self._tel(), self._tel()], [8.0, OSError("no meminfo")], "unavailable at 'shutdown'"),
+        }
+        for name, (tels, ram, message) in cases.items():
+            for body_fails in (False, True):
+                with self.subTest(case=name, body_fails=body_fails):
+                    g, q, _ = self._guard(ram=list(ram) if isinstance(ram, list) else ram)
+                    q.side_effect = list(tels)
+                    expected = (KeyError, "body") if body_fails else (RuntimeError, message)
+                    with self.assertRaisesRegex(*expected):
+                        with g:
+                            if body_fails:
+                                raise KeyError("body")
+                    self.assertEqual(q.call_count, 2)
+                    self.assertRegex(g._trip_reason, message)  # latched either way
+                    self._assert_burst_closed(g)
+                    with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+                        g.checkpoint("after")
+                    g.stop()  # the burst is closed: a repeated stop never polls again
+                    self.assertEqual(q.call_count, 2)
+
+    def test_shutdown_never_repolls_a_tripped_or_overrun_burst(self) -> None:
+        g, q, r = self._guard()
+        g.admit()
+        g._latch("synthetic trip")
+        with self.assertRaisesRegex(RuntimeError, "synthetic trip"):
+            g.stop(raise_on_trip=True)
+        self.assertEqual((q.call_count, r.call_count), (1, 1))
+        self._assert_burst_closed(g)
+        g, q, _ = self._guard(max_burst_seconds=1.0)
+        g.admit()
+        g.t_start -= 2.0
+        with self.assertRaisesRegex(RuntimeError, "burst deadline exceeded at shutdown"):
+            g.stop(raise_on_trip=True)
+        self.assertEqual(q.call_count, 1)
+        self._assert_burst_closed(g)
+
+    def test_shutdown_enforces_the_deadline_crossed_during_its_own_poll(self) -> None:
+        g, q, _ = self._guard(max_burst_seconds=100.0)
+        g.admit()
+
+        def slow_poll(**_: object) -> "gg.GpuTelemetry":
+            g.t_start -= 200.0
+            return self._tel()
+
+        q.side_effect = slow_poll
+        with self.assertRaisesRegex(RuntimeError, "burst deadline exceeded"):
+            g.stop(raise_on_trip=True)
+        self._assert_burst_closed(g)
+
+    def test_shutdown_skips_the_poll_when_the_watchdog_did_not_join(self) -> None:
+        g, q, _ = self._guard()
+        g.admit()
+        g._stop_evt.set()
+        g._watchdog.join(5.0)
+        g._watchdog = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
+        with self.assertRaisesRegex(RuntimeError, "still alive"):  # it may hold _poll_lock: polling could hang
+            g.stop(raise_on_trip=True)
+        self.assertEqual(q.call_count, 1)
+        self.assertFalse(g._burst_active)
+
+    def test_watchdog_join_timeout_is_a_sticky_trip(self) -> None:
+        for body_fails in (False, True):
+            with self.subTest(body_fails=body_fails):
+                g, q, _ = self._guard()
+                with self.assertRaisesRegex(*((KeyError, "body") if body_fails else (RuntimeError, "still alive"))):
+                    with g:
+                        g._stop_evt.set()
+                        g._watchdog.join(5.0)
+                        g._watchdog = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
+                        if body_fails:
+                            raise KeyError("body")
+                self.assertRegex(g._trip_reason, "still alive after 5.0s shutdown join")
+                self.assertFalse(g._burst_active)
+                for force in (False, True):
+                    with self.assertRaisesRegex(RuntimeError, "Watchdog tripped.*still alive"):
+                        g.checkpoint("after", force_poll=force)
+                self.assertEqual(q.call_count, 1)
+
+    def test_shutdown_interrupt_never_replaces_the_body_exception(self) -> None:
+        for body_fails in (False, True):
+            with self.subTest(body_fails=body_fails):
+                g, q, _ = self._guard()
+                q.side_effect = [self._tel(), KeyboardInterrupt("ctrl-c")]
+                # Unwinding keeps the body's exception; a clean exit still honors the interrupt.
+                with self.assertRaises(KeyError if body_fails else KeyboardInterrupt):
+                    with g:
+                        if body_fails:
+                            raise KeyError("body")
+                self.assertEqual(q.call_count, 2)
+                self.assertRegex(g._trip_reason, "poll failed at 'shutdown'.*KeyboardInterrupt")
+                self._assert_burst_closed(g)
+                with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+                    g.checkpoint("after")
+
+    def test_shutdown_ram_reader_interrupt_propagates_only_on_a_clean_exit(self) -> None:
+        for body_fails in (False, True):
+            with self.subTest(body_fails=body_fails):
+                g, q, r = self._guard(ram=[8.0, KeyboardInterrupt("ctrl-c")])
+                with self.assertRaises(KeyError if body_fails else KeyboardInterrupt):
+                    with g:
+                        if body_fails:
+                            raise KeyError("body")
+                self.assertEqual((q.call_count, r.call_count, len(g.samples)), (2, 2, 2))
+                self.assertRegex(g._trip_reason, "RAM read interrupted at 'shutdown'.*KeyboardInterrupt")
+                self._assert_burst_closed(g)
+                with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+                    g.checkpoint("after")
+
+    def test_forced_poll_ram_reader_interrupt_latches_and_propagates(self) -> None:
+        g, q, _ = self._guard(ram=[8.0, KeyboardInterrupt()])
+        g.admit()
+        with self.assertRaises(KeyboardInterrupt):
+            g.checkpoint("force", force_poll=True)
+        self.assertRegex(g._trip_reason, "RAM read interrupted at 'force'.*KeyboardInterrupt")
+        g.stop()
+        self.assertEqual(q.call_count, 2)
+        self._assert_burst_closed(g)
+
+    def test_shutdown_join_interrupt_latches_and_never_replaces_the_body_exception(self) -> None:
+        for body_fails in (False, True):
+            for alive in (False, True):
+                with self.subTest(body_fails=body_fails, alive=alive):
+                    g, q, _ = self._guard()
+                    with self.assertRaises(KeyError if body_fails else KeyboardInterrupt):
+                        with g:
+                            g._stop_evt.set()
+                            g._watchdog.join(5.0)
+                            g._watchdog = wd = SimpleNamespace(
+                                join=Mock(side_effect=KeyboardInterrupt("ctrl-c")), is_alive=lambda: alive)
+                            if body_fails:
+                                raise KeyError("body")
+                    self.assertRegex(g._trip_reason, "shutdown failed.*KeyboardInterrupt")
+                    self.assertFalse(g._burst_active)
+                    self.assertEqual(g._burst_cooldown_final, 0)
+                    self.assertIsNone(g._life_agg["prev"])
+                    self.assertIs(g._watchdog, wd if alive else None)
+                    self.assertEqual(q.call_count, 1)  # the unjoined watchdog may hold _poll_lock: never polled
+                    with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
+                        g.checkpoint("after")
+
     # ---- host RAM -----------------------------------------------------------------------------
     def test_ram_workstation_defaults_env_precedence_and_invalid_config(self) -> None:
         g, _, r = self._guard(ram=8.0)
@@ -225,7 +391,7 @@ class GpuGuardContractTests(unittest.TestCase):
         g.checkpoint("f", force_poll=True)
         g.pace(sleep_s=0.0, max_wait_s=0.0)
         g.stop(raise_on_trip=True)
-        self.assertEqual(r.call_count, 3)  # admission + forced poll + pace all read host RAM
+        self.assertEqual(r.call_count, 4)  # admission + forced poll + pace + shutdown poll all read host RAM
         self.assertEqual(g.summary()["peak_ram_gib"], 8.0)
         g, _, _ = self._guard(ram=[OSError("no telemetry")])
         with self.assertRaisesRegex(RuntimeError, "RAM telemetry unavailable at 'admission'"):
@@ -329,18 +495,18 @@ class GpuGuardContractTests(unittest.TestCase):
         g, _, _ = self._guard(ram=16.0, max_ram_gib=16.0)
         with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'admission'"):
             g.admit()
-        g, q, _ = self._guard(ram=[8.0, 9.0, 17.0], max_ram_gib=16.0)
+        g, q, _ = self._guard(ram=[8.0, 8.5, 9.0, 17.0], max_ram_gib=16.0)
         g.admit()
-        g.stop(raise_on_trip=True)  # real watchdog never polled (1s period); drive it synchronously instead
+        g.stop(raise_on_trip=True)  # real watchdog never polled (1s period), only the 8.5 GiB shutdown poll ran
         g._stop_evt = SimpleNamespace(wait=Mock(side_effect=[False, False, False]))
         g._watchdog_loop()  # 9.0 GiB ok, then 17.0 GiB trips and the loop exits
-        self.assertEqual(q.call_count, 3)
+        self.assertEqual(q.call_count, 4)
         self.assertIn("Host RAM cutoff at 'watchdog'", g._trip_reason)
         with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
             g.checkpoint("after")
         with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
             g.checkpoint("after", force_poll=True)
-        self.assertEqual(q.call_count, 3)  # sticky trip blocks fresh polls
+        self.assertEqual(q.call_count, 4)  # sticky trip blocks fresh polls
         self.assertEqual(g.summary()["peak_ram_gib"], 17.0)
         g, q, _ = self._guard(ram=[20.0], max_ram_gib=16.0)
         with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'force'"):
