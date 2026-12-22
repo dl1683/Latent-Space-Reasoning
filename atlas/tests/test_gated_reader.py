@@ -2759,6 +2759,18 @@ class GatedReaderTest(unittest.TestCase):
         from atlas.benchmarks import eval_gated_reader_swap as S
         S._fused_sdpa_preflight(S._tiny_donor().config, device="cpu")  # GQA shapes + mask build; math backend
 
+    def test_swap_outputs_are_guarded_before_model_or_gpu_work(self):
+        from atlas.benchmarks import eval_gated_reader_swap as S
+        for mode in ("swap", "ladder"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                out = os.path.join(directory, "already-existing.json")
+                with open(out, "x", encoding="utf-8") as fh:
+                    fh.write("keep")
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    S.main(["--mode", mode, "--device", "cuda", "--out", out])
+                with open(out, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "keep")
+
     def test_swap_gpu_session_uses_canonical_cuda_admission(self):
         from atlas import gpu_guard
         from atlas.benchmarks import eval_gated_reader_swap as S

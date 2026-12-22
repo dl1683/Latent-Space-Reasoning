@@ -103,6 +103,7 @@ import numpy as np
 import torch
 
 from atlas.gated_reader import GatedLatentReader, LatentMemoryInput, extract_attached_prerope_kv, fit_wsp_bridge
+from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT = ROOT / "data_local/gate3_gated_reader_swap.json"
@@ -1325,6 +1326,7 @@ def run_ladder_smoke_tiny(pairs: Sequence[SwapPair] | None = None) -> dict[str, 
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically replace an internal resumable checkpoint (not a final benchmark receipt)."""
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
         with open(tmp, "x", encoding="utf-8") as fh:
@@ -1424,12 +1426,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.out = DEFAULT_LADDER_OUT if args.mode == "ladder" else DEFAULT_OUT
 
     if args.mode == "ladder":
+        if not args.smoke_tiny:
+            args.out = fresh_untracked_output_path(args.out)
         return _main_ladder(args)
     if args.smoke_tiny:
         res = run_smoke_tiny()
         print(json.dumps({"seconds": round(res["seconds"], 3), "validation": res["validation"],
                           "verdict": res["verdict"], "tuned": res["tuned"]}, indent=2))
         return 0
+    args.out = fresh_untracked_output_path(args.out)
 
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
@@ -1504,8 +1509,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gc.collect()
             if args.device == "cuda":
                 torch.cuda.empty_cache()  # before the session releases the lease and .gpu_job.lock
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    write_text_exclusive(args.out, json.dumps(res, indent=2))
     summary = {k: {m: v[m] for m in ("flips", "anti_flips", "ties", "n", "n_nontie", "p_value_nontie", "p_fixed18",
                                      "paired_acc", "mean_margin_shift")}
                for k, v in res["arms"].items()}
@@ -1598,8 +1602,7 @@ def _main_ladder(args: argparse.Namespace) -> int:
             gc.collect()
             if args.device == "cuda":
                 torch.cuda.empty_cache()  # before the session releases the lease and .gpu_job.lock
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    write_text_exclusive(args.out, json.dumps(res, indent=2))
     print(json.dumps({**_ladder_summary(res), "out": str(args.out)}, indent=2))
     return 0
 
