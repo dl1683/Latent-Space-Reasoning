@@ -2,11 +2,11 @@
 
 Commands:
   python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|qwen|harrier|auto] [--deep --kv-model <snap>]
-      [--[no-]containers]
+      [--[no-]containers] [--exclude <pattern>...] [--no-gitignore] [--include-secrets]
   python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--deep --kv-model <snap> | --sig-2hop]
       [--evidence-set [--fusion-mode tail_lift] [--hybrid-bm25 | --bm25-only] [--dedup-revisions] [--max-per-source N]]
   python -m atlas maintain <atlas_dir>  [--add <path>...] [--sync <dir>] [--withdraw <source_id>...] [--enrich] [--rotate]
-      [--[no-]containers]
+      [--[no-]containers] [--exclude <pattern>...] [--no-gitignore] [--include-secrets]
   python -m atlas info     <atlas_dir>  [--deep]
 
 Tier 1 (optional persistent KV checkpoints) lives in `--kv-dir` (default: the bank recorded in
@@ -20,12 +20,16 @@ output only when a Tier-1 flag is passed.
 `locator` + `utf8_start/utf8_end` + `derived_span_sha256`) when the container policy is on: a fresh
 `build` defaults to on (off with Tier-1, which has no derived ingestion); an in-place `build` and
 `maintain` inherit the index's persisted policy; `--containers` / `--no-containers` override it.
+
+Scans skip generated directories, credential files and whatever the corpus's `.gitignore` files
+exclude. The scan flags are not stored in the index: pass the same ones on every `maintain --sync`,
+which retires any indexed source the current flags exclude.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 import hashlib
 import json
 import os
@@ -35,8 +39,8 @@ import sys
 from typing import Any
 
 from .chunk import (
-    _canonical_compare_str, _is_link_or_junction, container_kind, reject_protected_eval_path, scan_directory_sources,
-    unique_sources,
+    _canonical_compare_str, _is_link_or_junction, _within, compile_exclude_globs, container_kind,
+    reject_protected_eval_path, scan_directory_sources, standalone_file_excluded, target_excluded, unique_sources,
 )
 from .embed import (
     Encoder,
@@ -332,6 +336,37 @@ def _census_skip_sha256(meta: Mapping[str, Any], include_containers: bool = Fals
     return out
 
 
+# ---------------------------------------------------------------------- scan flags
+
+
+def add_scan_flags(p: argparse.ArgumentParser) -> None:
+    """The corpus-scan exclusion flags shared by every command that reads a corpus."""
+    p.add_argument("--exclude", metavar="PATTERN", action="append", default=[],
+                   help="skip matching files/directories (repeatable; '/'-separated, exact case; no '/': any "
+                        "depth, with '/': relative to the corpus root; '**' spans directories; trailing '/': "
+                        "directories only). Not stored in the index: pass it on every run")
+    p.add_argument("--gitignore", action=argparse.BooleanOptionalAction, default=True,
+                   help="apply the .gitignore files at and below the corpus root (default: on)")
+    p.add_argument("--include-secrets", action="store_true", default=False,
+                   help="also index credential files (.env, *.pem, *.key, SSH keys, ...), skipped by default")
+
+
+def scan_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Validated `scan_directory_sources` keywords of the scan flags; SystemExit on a bad pattern,
+    before anything is scanned or written."""
+    globs = tuple(getattr(args, "exclude", None) or ())
+    try:
+        compile_exclude_globs(globs)
+    except ValueError as exc:
+        raise SystemExit(f"--exclude: {exc} (fail-closed)") from exc
+    if os.name == "nt" and (bad := [g for g in globs if "\\" in g]):
+        # A backslash is a literal character, which no Windows file name holds: the pattern would
+        # silently exclude nothing.
+        raise SystemExit(f"--exclude: use '/' as the separator in {bad[0]!r} (fail-closed)")
+    return {"exclude_globs": globs, "respect_gitignore": bool(getattr(args, "gitignore", True)),
+            "ignore_secrets": not getattr(args, "include_secrets", False)}
+
+
 # ---------------------------------------------------------------------- container policy + coverage
 
 
@@ -540,9 +575,16 @@ def _error_protected(active: set[str], error_paths: list[str]) -> set[str]:
 
 
 def _within_any(path: Path, roots: tuple[Path, ...]) -> bool:
-    from .chunk import _within
-
     return any(_within(path, r) for r in roots)
+
+
+def _unique_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
+    """`paths` without repeats, first occurrence kept. Keyed by exact-case spelling: Windows `Path`
+    equality folds case, which would drop one of two directories differing only in case."""
+    unique: dict[str, Path] = {}
+    for p in paths:
+        unique.setdefault(_canonical_compare_str(p), p)
+    return tuple(unique.values())
 
 
 def _is_link(p: Path) -> bool:
@@ -592,21 +634,45 @@ def _read_direct_add(rp: Path, protected: tuple[Path, ...], *, container: bool =
 def _read_add_targets(
     paths: list[Path], base: Path | None, protected: tuple[Path, ...], excl: tuple[str, ...],
     *, include_containers: bool = False, scan_stats: dict[str, Any] | None = None,
+    sync_root: Path | None = None, scan_opts: Mapping[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bytes]], list[str]]:
     """Validate and read every --add target against ONE attempt's protected dirs: (sources, empty ids).
     Two --add paths mapping to one source_id (even byte-identical or empty) are ambiguous.
     `include_containers` (the resolved policy) admits `.pdf` / `.docx` as container sources;
-    `scan_stats` (optional) accumulates every directory target's scan diagnostics."""
+    `scan_stats` (optional) accumulates every directory target's scan diagnostics.
+
+    `scan_opts` (`scan_options`) applies to every target. A target at or inside `sync_root` is judged
+    as part of that corpus (its `.gitignore` files, directory defaults and root-relative patterns), so
+    an --add never brings back what --sync excludes; any other directory is its own root, and any
+    other file is judged on its source id alone. A directory containing `sync_root` is scanned without
+    it: that corpus is read once, by --sync, under its own root-relative rules. An excluded target is
+    skipped unopened, with a note on stderr."""
+    opts = dict(scan_opts or {})
     added: list[tuple[str, bytes]] = []
     added_empty: list[str] = []
     for p in paths:
         rp = _validated_target(p, protected, "--add")
+        sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
+        policy_root = sync_root if sync_root is not None and _within(rp, sync_root) else None
+        try:
+            if policy_root is not None:
+                skipped = target_excluded(rp, policy_root, is_dir=rp.is_dir(), exclude_paths=excl, **opts)
+            else:
+                skipped = rp.is_file() and standalone_file_excluded(
+                    sid, exclude_globs=opts.get("exclude_globs", ()), ignore_secrets=opts.get("ignore_secrets", True))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"maintain --add: {exc}") from exc
+        if skipped:
+            print(f"atlas: NOTE: --add {p} skipped: excluded by the scan policy (.gitignore, --exclude, "
+                  "generated-directory or credential-file defaults)", file=sys.stderr)
+            continue
         if rp.is_dir():
             dstats: dict[str, Any] = {}
+            contains_sync = policy_root is None and sync_root is not None and _within(sync_root, rp)
             try:
                 dscan = scan_directory_sources(
-                    str(rp), exclude_paths=excl, expected_root=rp, include_containers=include_containers,
-                    scan_stats=dstats,
+                    str(rp), exclude_paths=(*excl, str(sync_root)) if contains_sync else excl, expected_root=rp,
+                    include_containers=include_containers, scan_stats=dstats, policy_root=policy_root, **opts,
                 )
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"maintain --add: {exc}") from exc
@@ -615,7 +681,6 @@ def _read_add_targets(
             added.extend(dscan.sources)
             added_empty.extend(dscan.empty)
         elif rp.is_file():
-            sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
             # `container` is passed only when set, so text reads keep the 2-argument form.
             is_container = include_containers and container_kind(sid) is not None
             raw = _read_direct_add(rp, protected, container=True) if is_container else _read_direct_add(rp, protected)
@@ -679,11 +744,110 @@ def _tier1_attachment_changed(atlas_dir: Path, explicit: Path | None, kv_pinned:
             or (not attached and (kv_pinned / "HEAD").exists()))
 
 
+class _Tier1BankUnavailable(_Tier1AttachmentChanged):
+    """A Tier-1 bank this command must keep in step is missing or corrupt (fail closed)."""
+
+
+def _path_present(path: Path) -> bool:
+    """Whether anything (even a dangling link) is at `path`; an unverifiable path raises."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise _Tier1BankUnavailable(f"cannot verify Tier-1 KV bank path {path}: {exc} (fail-closed)") from exc
+    return True
+
+
+def _tier1_bank_expected(atlas_dir: Path, *candidates: Path) -> bool:
+    """A usable bank must exist: one is linked (even if its directory is gone), or something is
+    already at a candidate path. Only an unlinked, absent path means "no Tier-1"."""
+    return _linked_kv_dir(atlas_dir) is not None or any(_path_present(Path(c)) for c in candidates)
+
+
+def _bypassed_default_bank(atlas_dir: Path, explicit: Path | None, kv_pinned: Path) -> Path | None:
+    """The default bank directory an explicit --kv-dir would silently leave behind: something exists
+    there, no link names the attached bank, and it is not the selected directory itself."""
+    if explicit is None or _linked_kv_dir(atlas_dir) is not None:
+        return None
+    default = _default_kv_dir(atlas_dir)
+    if not _path_present(default) or _canonical_compare_str(default.resolve()) == _canonical_compare_str(kv_pinned):
+        return None
+    return default
+
+
+def _open_verified_bank(kv_dir: Path) -> KvBankStore:
+    try:
+        return KvBankStore.open_existing(kv_dir)
+    except Exception as exc:
+        raise _Tier1BankUnavailable(f"Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
+
+
+def _bank_identity(store: KvBankStore) -> tuple[str, str, str, str]:
+    """Which bank instance `store` has open: canonical path, model fingerprint, and the SHA-256 of
+    the exact on-disk bytes of HEAD and of the generation manifest it names. The fingerprint alone
+    names the model, so a different bank built for the same model shares it. Raises when the files
+    are unreadable or no longer the generation `store` opened."""
+    opened = store.head().manifest.manifest_sha256
+    try:
+        head = store.head_path.read_bytes()
+        named = json.loads(head)["manifest"]
+        manifest = (store.manifests_dir / f"{opened}.json").read_bytes()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise _Tier1BankUnavailable(f"Tier-1 KV bank at {store.root} is unavailable: {exc} (fail-closed)") from exc
+    if named != opened:
+        raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+    return (_canonical_compare_str(store.root.resolve()), store.fingerprint,
+            hashlib.sha256(head).hexdigest(), hashlib.sha256(manifest).hexdigest())
+
+
+def open_expected_bank(atlas_dir: Path, explicit: Path | None, kv_pinned: Path, *, create: bool) -> KvBankStore | None:
+    """Attachment state before a scan: the opened bank when one is expected, or None when there is
+    none (`create`, i.e. --kv-model, may then make it under the writer lock). An expected bank with a
+    missing or corrupt HEAD is refused, never recreated or treated as "no Tier-1"; so is an explicit
+    path that does not exist without `create`, and any explicit path while an unlinked default bank
+    exists elsewhere (one command revokes in one bank, so the default would keep retired units)."""
+    try:
+        if (default := _bypassed_default_bank(atlas_dir, explicit, kv_pinned)) is not None:
+            _open_verified_bank(default)
+            raise SystemExit(f"{atlas_dir} has an unlinked default Tier-1 bank at {default}; refusing --kv-dir "
+                             f"{explicit}: its retired units would not be revoked there (omit --kv-dir to use it, "
+                             "or remove it first; fail-closed)")
+        if _tier1_bank_expected(atlas_dir, _resolve_kv_dir(atlas_dir, explicit), kv_pinned):
+            return _open_verified_bank(kv_pinned)
+    except _Tier1BankUnavailable as exc:
+        raise SystemExit(str(exc)) from exc
+    if explicit is not None and not create:
+        raise SystemExit(f"no Tier-1 KV bank at --kv-dir {explicit}; creating one needs --kv-model (fail-closed)")
+    return None
+
+
+def check_tier1_fence(
+    atlas_dir: Path, explicit: Path | None, kv_pinned: Path, store: KvBankStore | None, *,
+    expected_identity: tuple[str, str, str, str] | None = None,
+) -> None:
+    """Re-check the pinned attachment (call under the Tier-0 writer lock, before any revocation or
+    publication): the same bank must still be attached and readable, and none may have appeared
+    where there was none (nor at the default path beside an explicit one). `expected_identity` (a
+    pinned `_bank_identity`) also refuses a bank replaced or advanced under the same model
+    fingerprint. Raises `_Tier1AttachmentChanged`."""
+    if (_tier1_attachment_changed(atlas_dir, explicit, kv_pinned, store is not None)
+            or _bypassed_default_bank(atlas_dir, explicit, kv_pinned) is not None):
+        raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+    if store is not None:
+        fresh = _open_verified_bank(kv_pinned)
+        if (fresh.fingerprint != store.fingerprint
+                or (expected_identity is not None and _bank_identity(fresh) != expected_identity)):
+            raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+    elif _tier1_bank_expected(atlas_dir, _resolve_kv_dir(atlas_dir, explicit), kv_pinned):
+        raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+
+
 def _protected_ids(active: set[str], scan_root: Path, protected: tuple[Path, ...]) -> set[str]:
     """Active source_ids that lie under a protected dir nested inside the scan root (e.g. an
     Atlas or KV dir previously self-ingested under a non-ignored name). Exact case: these are
     retired FIRST, so a distinct file in a case-sensitive directory must never alias in."""
-    from .chunk import _norm_compare_path, _within
+    from .chunk import _norm_compare_path
 
     root = _norm_compare_path(scan_root)  # a `\\?\` spelling on either side never breaks containment
     prefixes = [
@@ -693,17 +857,42 @@ def _protected_ids(active: set[str], scan_root: Path, protected: tuple[Path, ...
     return {sid for sid in active if _under_prefix(_sid_key(sid), prefixes)}
 
 
-def _revoke_replaced(atlas_dir: Path, new_snapshot: AtlasSnapshot, kv_dir: Path) -> dict[str, Any] | None:
+def _revoke_replaced(
+    atlas_dir: Path, new_snapshot: AtlasSnapshot, kv_dir: Path, *, explicit: Path | None = None,
+    expected_bank: tuple[str, str, str, str] | None = None,
+) -> dict[str, Any] | None:
     """In-place rebuild: revoke every old active binding absent from the new snapshot in the
     attached bank BEFORE the new Tier-0 manifest is swapped in (fail closed on a crash). Run as
     `save(before_replace=...)`, i.e. under the Tier-0 writer lock, so the old snapshot read here
-    is exactly the one being replaced."""
-    if not (Path(atlas_dir) / "manifest.json").exists() or not (kv_dir / "HEAD").exists():
+    is exactly the one being replaced.
+
+    `expected_bank` is the `_bank_identity` pinned at `kv_dir` before the scan (None: there was no
+    bank), never re-derived here: a pinned bank that is gone, unreadable, replaced or advanced
+    raises, and so does one that appeared where none was pinned, or at the unlinked default path
+    beside an `explicit` --kv-dir. Loading the old snapshot takes time, so all of it is checked again
+    right before the revocation."""
+    def verified_bank() -> KvBankStore | None:
+        if _bypassed_default_bank(atlas_dir, explicit, kv_dir) is not None:
+            raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+        if expected_bank is None:
+            if _tier1_bank_expected(atlas_dir, kv_dir):
+                raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+            return None
+        store = _open_verified_bank(kv_dir)  # reopened each time: never judged by an earlier handle
+        if _bank_identity(store) != expected_bank:
+            raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+        return store
+
+    if verified_bank() is None:
         return None
+    if not (Path(atlas_dir) / "manifest.json").exists():
+        return None  # nothing is being replaced
     old = AtlasSnapshot.load(atlas_dir)
     new_bindings = {new_snapshot._pointer_at(int(u)).binding_sha256 for u in new_snapshot.active_ids}
     gone = [p for p in (old._pointer_at(int(u)) for u in old.active_ids) if p.binding_sha256 not in new_bindings]
-    return revoke_tier1(KvBankStore.open_existing(kv_dir), gone, reason="atlas build: in-place rebuild")
+    store = verified_bank()
+    assert store is not None  # `expected_bank` is set here
+    return revoke_tier1(store, gone, reason="atlas build: in-place rebuild")
 
 
 def _make_kv_reader(model_dir: Path) -> NativeKvReader:
@@ -739,13 +928,22 @@ def _kv_model_fingerprint(model_dir: Path) -> str:
     return model_fingerprint(model_dir, sink_ids)
 
 
-def _open_or_create_store(kv_dir: Path, reader: NativeKvReader) -> KvBankStore:
-    if (kv_dir / "HEAD").exists():
-        store = KvBankStore.open_existing(kv_dir)
-        if store.fingerprint != reader.fingerprint:
-            raise SystemExit(f"Tier-1 bank at {kv_dir} was built under a different model fingerprint.")
-        return store
-    return KvBankStore(kv_dir, fingerprint=reader.fingerprint)
+def _open_or_create_store(
+    atlas_dir: Path, explicit: Path | None, kv_pinned: Path, reader: NativeKvReader, store: KvBankStore | None,
+    *, expected_identity: tuple[str, str, str, str] | None = None,
+) -> KvBankStore:
+    """The bank this command writes, linked to `atlas_dir`: the `store` attached before the scan, or
+    a first creation when there was none. Creation and the link write share the Tier-0 writer lock
+    with a re-check of the pinned attachment, so a bank a peer attached meanwhile is never
+    overwritten and one that vanished is never recreated."""
+    with _save_lock(atlas_dir):
+        check_tier1_fence(atlas_dir, explicit, kv_pinned, store, expected_identity=expected_identity)
+        if store is None:
+            store = KvBankStore(kv_pinned, fingerprint=reader.fingerprint)
+        elif store.fingerprint != reader.fingerprint:
+            raise SystemExit(f"Tier-1 bank at {kv_pinned} was built under a different model fingerprint.")
+        _write_kv_link_locked(atlas_dir, kv_pinned)
+    return store
 
 
 def _tier1_info(kv_dir: Path, *, model_dir: Path | None = None) -> dict[str, Any]:
@@ -793,6 +991,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
                          help="index .pdf/.docx as derived container sources (default: the existing index's "
                               "policy; fresh: on, off with Tier-1)")
+    add_scan_flags(p_build)
 
     p_orient = sub.add_parser("orient", help="Orient over an existing Latent Atlas (zero raw file reads)")
     p_orient.add_argument("atlas_dir", type=Path)
@@ -831,6 +1030,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_tier1_flags(p_maint, deep_help="Also encode new units into the Tier-1 bank (needs --kv-model)")
     p_maint.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
                          help="index .pdf/.docx as derived container sources (default: the persisted policy)")
+    add_scan_flags(p_maint)
 
     p_info = sub.add_parser("info", help="Show manifest metadata and active counts")
     p_info.add_argument("atlas_dir", type=Path)
@@ -858,6 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--max-per-source requires --evidence-set")
         if args.max_per_source is not None and args.max_per_source < 0:
             parser.error("--max-per-source must be >= 0 (0 = uncapped)")
+    scan_opts = scan_options(args) if args.cmd in ("build", "maintain") else {}
     tier1_flags = args.deep or args.kv_dir is not None or args.kv_model is not None
     kv_dir = _resolve_kv_dir(args.out if args.cmd == "build" else args.atlas_dir, args.kv_dir)
 
@@ -933,16 +1134,25 @@ def main(argv: list[str] | None = None) -> int:
         build_stats: dict[str, Any] = {}
         if not args.corpus_dir.is_dir():
             raise SystemExit(f"corpus_dir {args.corpus_dir} is not a directory")
-        # The Atlas and KV dirs are never corpus: pruned from the scan, and never the scan root.
-        protected = (args.out.resolve(), kv_dir.resolve())
+        # The Atlas and KV dirs (selected and default) are never corpus: pruned from the scan, and
+        # never the scan root. The bank path is pinned once; every later use takes the pin.
+        kv_pinned = kv_dir.resolve()
+        protected = _unique_paths((args.out.resolve(), kv_pinned, _default_kv_dir(args.out).resolve()))
         excl = tuple(str(pp) for pp in protected)
         corpus_p = args.corpus_dir.resolve()
         if _within_any(corpus_p, protected):
             raise SystemExit(f"build: corpus_dir {corpus_p} is inside --out or the Tier-1 KV directory")
+        attached = open_expected_bank(args.out, args.kv_dir, kv_pinned, create=tier1)
+        try:  # pinned before the scan; `_revoke_replaced` accepts only this exact bank
+            pinned_bank = None if attached is None else _bank_identity(attached)
+        except _Tier1AttachmentChanged as exc:
+            raise SystemExit(f"build: {exc}") from exc
+        custom_scan = bool(scan_opts["exclude_globs"]) or not (
+            scan_opts["respect_gitignore"] and scan_opts["ignore_secrets"])
         try:  # root-handle mismatch / unavailable verifier: fail closed before any write
-            if tier1:
+            if tier1 or custom_scan:
                 scan = scan_directory_sources(str(corpus_p), exclude_paths=excl, expected_root=corpus_p,
-                                              scan_stats=build_stats)
+                                              scan_stats=build_stats, include_containers=policy, **scan_opts)
                 if scan.errors:
                     details = "; ".join(f"{sid}: {msg}" for sid, msg in scan.errors)
                     raise OSError(f"directory scan failed: {details}")
@@ -954,7 +1164,8 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     enc,
                 )
-                reject_derived_tier1(atlas.snapshot, what="build --deep")  # before save / revocation
+                if tier1:
+                    reject_derived_tier1(atlas.snapshot, what="build --deep")  # before save / revocation
             else:
                 atlas = Atlas.build_directory(
                     corpus_p, encoder=enc, exclude_paths=excl, expected_root=corpus_p,
@@ -971,12 +1182,16 @@ def main(argv: list[str] | None = None) -> int:
         revoked: list[dict[str, Any] | None] = [None]
 
         def revoke_before_swap(_token: str) -> None:
-            revoked[0] = _revoke_replaced(args.out, atlas.snapshot, kv_dir)
+            check_tier1_fence(args.out, args.kv_dir, kv_pinned, attached)
+            pins = {key: v for key, v in (("explicit", args.kv_dir), ("expected_bank", pinned_bank)) if v is not None}
+            revoked[0] = _revoke_replaced(args.out, atlas.snapshot, kv_pinned, **pins)
 
         try:
             manifest = atlas.save(args.out, before_replace=revoke_before_swap)
         except SnapshotConflict as exc:
             raise SystemExit(f"build: {args.out} changed during the rebuild; retry ({exc})") from exc
+        except _Tier1AttachmentChanged as exc:
+            raise SystemExit(f"build: {exc}") from exc
         replaced = revoked[0]
         rep = atlas.snapshot.drift_report()
         out: dict[str, Any] = {
@@ -992,8 +1207,10 @@ def main(argv: list[str] | None = None) -> int:
         if tier1:
             reader = _make_kv_reader(args.kv_model)
             try:
-                store = _open_or_create_store(kv_dir, reader)
-                _link_kv_dir(args.out, kv_dir)
+                try:
+                    store = _open_or_create_store(args.out, args.kv_dir, kv_pinned, reader, attached)
+                except _Tier1AttachmentChanged as exc:
+                    raise SystemExit(f"build: {exc}") from exc
                 out["tier1"] = sync_tier1(
                     atlas.snapshot, store, reader, sources_text=dict(sources), tier0_dir=args.out
                 )
@@ -1067,9 +1284,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "maintain":
-        # Every corpus read happens inside the pinned attempt, before any KV bank is opened,
-        # created, or relinked: a protected-path rejection or handle retarget exits with zero
-        # KV/manifest side effects.
+        # Every corpus read happens inside the pinned attempt, before any KV bank is created,
+        # written, or relinked: a protected-path rejection or handle retarget exits with zero
+        # KV/manifest side effects. An attached bank is opened first, so a missing or corrupt one
+        # refuses before the scan.
         base = args.root.resolve() if args.root else None
         # Generation pin: the Tier-1 attachment, the unchanged-skip census, the --sync scan, the
         # --add bytes, the loaded snapshot, the delta and the encoder all come from ONE manifest
@@ -1080,6 +1298,7 @@ def main(argv: list[str] | None = None) -> int:
         churn = f"maintain{' --sync' if args.sync is not None else ''}: concurrent snapshot update during scan; retry"
         enc: Encoder | None = None
         enc_key: tuple[Any, Any] | None = None
+        bank_seen: Path | None = None  # an attached bank of an earlier attempt: it may never just vanish
         for attempt in range(1, _PIN_ATTEMPTS + 1):
             raw_pre = _read_manifest_bytes(args.atlas_dir / "manifest.json")
             if raw_pre is None:
@@ -1101,9 +1320,20 @@ def main(argv: list[str] | None = None) -> int:
                 # Same guard as `build` and `Atlas.maintain`: Tier-1 bank init/revocation share
                 # the Tier-0 writer lock, so a co-located bank would self-deadlock on `_save_lock`.
                 raise ValueError("atlas_dir must differ from the Tier-1 KV bank directory (--kv-dir)")
-            protected = (args.atlas_dir.resolve(), kv_pinned)
+            protected = _unique_paths(
+                (args.atlas_dir.resolve(), kv_pinned, _default_kv_dir(args.atlas_dir).resolve()))
             excl = tuple(str(pp) for pp in protected)
             sync_p = _validated_target(args.sync, protected, "--sync") if args.sync is not None else None
+            store = open_expected_bank(args.atlas_dir, args.kv_dir, kv_pinned, create=args.kv_model is not None)
+            if store is not None:
+                bank_seen = kv_pinned
+            elif bank_seen is not None:
+                raise SystemExit(f"maintain: Tier-1 KV bank at {bank_seen} is unavailable: it disappeared during "
+                                 "this run (fail-closed)")
+            try:  # the exact bank this attempt may revoke in, pinned before the scan
+                pinned_bank = None if store is None else _bank_identity(store)
+            except _Tier1AttachmentChanged as exc:
+                raise SystemExit(f"maintain: {exc}") from exc
             if sync_p is not None:
                 skip_sha = (None if (args.deep or args.kv_model is not None)
                             else _census_skip_sha256(pre_meta, include_containers=policy))
@@ -1111,7 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
                 try:  # a missing / mistyped / redirected --sync root or custody violation retires nothing
                     scan = scan_directory_sources(
                         str(sync_p), exclude_paths=excl, expected_root=sync_p, skip_unchanged_sha256=skip_sha,
-                        include_containers=policy, scan_stats=sync_stats,
+                        include_containers=policy, scan_stats=sync_stats, **scan_opts,
                     )
                 except (OSError, ValueError) as exc:
                     raise SystemExit(f"maintain --sync: {exc}") from exc
@@ -1119,7 +1349,7 @@ def main(argv: list[str] | None = None) -> int:
             # Read inside the attempt (after the scan, before the pin check): a retry never
             # submits bytes read under a superseded generation.
             added, added_empty = _read_add_targets(args.add, base, protected, excl, include_containers=policy,
-                                                   scan_stats=scan_stats)
+                                                   scan_stats=scan_stats, sync_root=sync_p, scan_opts=scan_opts)
             snap = AtlasSnapshot.load(args.atlas_dir)  # no encoder yet: a newer generation never validates
             if snap._loaded_manifest_sha256 != pre_token:
                 if attempt == _PIN_ATTEMPTS:
@@ -1186,8 +1416,8 @@ def main(argv: list[str] | None = None) -> int:
             clash = sorted({sid for sid, _ in adds} & set(withdraws))
             if clash:
                 raise SystemExit(f"maintain: source_id(s) both added and withdrawn: {clash[:3]}")
-            # The encoder is derived from THIS generation (reused while its id and dim hold), and
-            # an existing bank is always attached so retirements revoke automatically.
+            # The encoder is derived from THIS generation (reused while its id and dim hold); the bank
+            # opened above is always attached so retirements revoke automatically.
             key = (pre_meta.get("encoder_id"), pre_meta.get("dim"))
             if enc is None or key != enc_key:
                 enc = _infer_encoder_from_manifest(
@@ -1198,7 +1428,6 @@ def main(argv: list[str] | None = None) -> int:
                 except ValueError as exc:
                     raise SystemExit(f"maintain: {exc}") from exc
                 enc_key = key
-            store = KvBankStore.open_existing(kv_pinned) if (kv_pinned / "HEAD").exists() else None
             atlas = Atlas.from_loaded_snapshot(snap, enc, kv_store=store)
             # Effective, not requested, changes: an absent withdrawal or an already-recorded empty
             # source changes nothing, so the engine never saves (no CAS). A head committed (or a
@@ -1207,18 +1436,22 @@ def main(argv: list[str] | None = None) -> int:
                 args.enrich or args.rotate
                 or _effective_changes(snap, adds, withdraws, empties, include_containers=policy)
             )
-            if no_op and (
-                _manifest_bytes_token(args.atlas_dir) != pre_token
-                or _tier1_attachment_changed(args.atlas_dir, args.kv_dir, kv_pinned, store is not None)
-            ):
-                if attempt == _PIN_ATTEMPTS:
-                    raise SystemExit(churn)
-                continue
+            if no_op:
+                stale = _manifest_bytes_token(args.atlas_dir) != pre_token
+                try:
+                    check_tier1_fence(args.atlas_dir, args.kv_dir, kv_pinned, store, expected_identity=pinned_bank)
+                except _Tier1BankUnavailable as exc:
+                    raise SystemExit(f"maintain: {exc}") from exc
+                except _Tier1AttachmentChanged:
+                    stale = True
+                if stale:
+                    if attempt == _PIN_ATTEMPTS:
+                        raise SystemExit(churn)
+                    continue
             break
 
         def before_commit() -> None:  # under the Tier-0 writer lock, before any revocation or swap
-            if _tier1_attachment_changed(args.atlas_dir, args.kv_dir, kv_pinned, atlas.kv_store is not None):
-                raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
+            check_tier1_fence(args.atlas_dir, args.kv_dir, kv_pinned, atlas.kv_store, expected_identity=pinned_bank)
 
         if args.deep or args.kv_model is not None:
             # Tier-1 has no derived ingestion: refuse BEFORE any bank creation, relink, maintenance
@@ -1238,17 +1471,14 @@ def main(argv: list[str] | None = None) -> int:
                 if args.kv_model is None:
                     parser.error("--deep requires --kv-model")
                 reader = _make_kv_reader(args.kv_model)  # slow: loaded outside the writer lock
-                # Bank creation and the link write share the Tier-0 writer lock, and the pinned
-                # attachment is re-checked first: a bank a peer linked meanwhile is never
-                # overwritten (a relink after this lock releases is caught by `before_commit`).
-                with _save_lock(args.atlas_dir):
-                    if _tier1_attachment_changed(args.atlas_dir, args.kv_dir, kv_pinned, store is not None):
-                        raise SystemExit("maintain: Tier-1 bank attachment changed concurrently; retry")
-                    if store is None:
-                        store = KvBankStore(kv_pinned, fingerprint=reader.fingerprint)
-                    elif store.fingerprint != reader.fingerprint:
-                        raise SystemExit(f"Tier-1 bank at {kv_pinned} was built under a different model fingerprint.")
-                    _write_kv_link_locked(args.atlas_dir, kv_pinned)
+                # A relink after this call's writer lock releases is caught by `before_commit`.
+                try:
+                    store = _open_or_create_store(args.atlas_dir, args.kv_dir, kv_pinned, reader, store,
+                                                  expected_identity=pinned_bank)
+                    if pinned_bank is None:  # just created by this command
+                        pinned_bank = _bank_identity(store)
+                except _Tier1AttachmentChanged as exc:
+                    raise SystemExit(f"maintain: {exc}") from exc
                 atlas.kv_store, atlas.kv_reader = store, reader
             # Each maintain is one durable transaction (fenced save, then adoption).
             try:
@@ -1264,6 +1494,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 revocation = atlas.last_tier1_revocation
                 if args.sync is not None and not args.rotate and rep.recommend_rotate:
+                    if revocation is not None and store is not None:
+                        # That revocation may have advanced the bank. `store` holds the generation it
+                        # published, and `_bank_identity` raises unless the disk still names it.
+                        pinned_bank = _bank_identity(store)
                     rep = atlas.maintain(rotate_epoch=True, persist_dir=args.atlas_dir, before_commit=before_commit)
             except _Tier1AttachmentChanged as exc:
                 raise SystemExit(f"maintain: {exc}") from exc

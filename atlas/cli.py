@@ -2,6 +2,7 @@
 
   python -m atlas.cli maintain <corpus_dir> --index <atlas_dir> [--encoder auto|bge|nomic|qwen|harrier|hashing] [--salient] [--[no-]containers]
                                [--onnx-model <bge.onnx> [--fast-cpu] [--batch-size N]] [--max-subspans N] [--max-bytes N] [--[no-]moments]
+                               [--exclude PATTERN]... [--no-gitignore] [--include-secrets]
   python -m atlas.cli orient   "<query>"    --index <atlas_dir> [--k 10] [--max-per-source 2 (soft cap)] [--sig-2hop | --salient] [--json]
                                [--tail-lift | --bounded-rrf | --evidence-set --hybrid-bm25 --folder-diversity --fusion-mode rrf|tail_lift|bounded_rrf]
 
@@ -22,12 +23,13 @@ import sys
 from typing import Any
 
 from .__main__ import (
-    _Tier1AttachmentChanged, _auto_encoder_name, _census_skip_sha256, _default_kv_dir,
-    _infer_encoder_from_manifest, _linked_kv_dir, _make_encoder, _onnx_encoder, _tier1_attachment_changed,
-    coverage_summary, default_build_dim, emit_coverage_warnings, manifest_dense_storage, resolve_container_policy,
-    verify_snapshot_encoder,
+    _Tier1AttachmentChanged, _auto_encoder_name, _bank_identity, _census_skip_sha256, _default_kv_dir,
+    _infer_encoder_from_manifest, _make_encoder, _onnx_encoder, _resolve_kv_dir, _unique_paths, add_scan_flags,
+    check_tier1_fence, coverage_summary, default_build_dim, emit_coverage_warnings, manifest_dense_storage,
+    open_expected_bank, resolve_container_policy, scan_options, verify_snapshot_encoder,
 )
-from .chunk import _IGNORE_DIRS, container_kind, scan_directory_sources, sha256_bytes, unique_sources
+from .__main__ import _linked_kv_dir  # noqa: F401  (used by `atlas.shell` through this module)
+from .chunk import _IGNORE_DIRS, IgnorePolicyError, container_kind, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import (
     HARRIER_NATIVE_DIM, ONNX_MAX_BATCH, Encoder, OnnxCpuEncoder, discover_default_bge_snapshot,
     discover_default_nomic_snapshot, validate_encoder_for_snapshot,
@@ -35,7 +37,6 @@ from .embed import (
 from .extract import ExtractorUnavailableError
 from .core_read_session import is_derived_receipt_mapping, normalize_json_opened_receipts
 from .engine import Atlas, _normalize_orient_options
-from .kv_reader import KvBankStore
 from .salient import (
     BGE_QUERY_PREFIX, LocalTokenStateEncoder, SalientBank, StaleSalientBankError, expected_provenance_map,
     merge_salient_hop2, public_pointers,
@@ -332,7 +333,7 @@ def _load_bank(path: Path, *, allow_stale: bool = False) -> SalientBank | None:
 def _scan_corpus(
     corpus: Path, exclude_dirs: tuple[Path, ...], *, scan_stats: dict[str, Any] | None = None,
     include_containers: bool = False, skip_unchanged_sha256: dict[str, str] | None = None,
-    unchanged_out: list[str] | None = None,
+    unchanged_out: list[str] | None = None, scan_opts: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bytes]], list[str], set[str], list[str]]:
     """`scan_directory_sources` with `exclude_dirs` pruned BEFORE any file bytes are read.
     Returns `(sources, empty_ids, excluded_ids, read_errors)`: bytes are actually read, so a
@@ -340,11 +341,12 @@ def _scan_corpus(
     so every active source absent from the read, empty, and unchanged lists (deleted, oversized,
     binary, symlinked, excluded) is retired. `unchanged_out` receives sources whose manifest SHA
     matched during a streaming scan; their bytes are not retained. `scan_stats` is forwarded to the scanner
-    (diagnostic counts only); `include_containers` admits `.pdf` / `.docx` as container sources."""
+    (diagnostic counts only); `include_containers` admits `.pdf` / `.docx` as container sources;
+    `scan_opts` holds the scan-flag keywords (`scan_options`)."""
     scan = scan_directory_sources(
         str(corpus), max_file_bytes=_MAX_FILE_BYTES, ignore_dirs=_SKIP_DIRS,
         exclude_paths=tuple(str(p) for p in exclude_dirs), scan_stats=scan_stats,
-        include_containers=include_containers, skip_unchanged_sha256=skip_unchanged_sha256,
+        include_containers=include_containers, skip_unchanged_sha256=skip_unchanged_sha256, **(scan_opts or {}),
     )
     if unchanged_out is not None:
         unchanged_out.extend(scan.unchanged)
@@ -357,6 +359,7 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit(f"corpus_dir {corpus} is not a directory")
     if index == corpus or corpus.is_relative_to(index):
         raise SystemExit(f"--index ({index}) must not equal or contain corpus_dir ({corpus})")
+    scan_opts = scan_options(args)
     _pin_index_settings(index, args)  # fast fail: before the lockfile is created or anything is scanned
     index.mkdir(parents=True, exist_ok=True)
     with _cli_maintain_lock(index):
@@ -380,22 +383,17 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         # A pre-custody bank on disk is never reused: it is rebuilt (redacted, withheld-filtered) below.
         keep_salient = bool(args.salient or salient_path.exists())
         manifest_exists = pinned_meta is not None  # the generation pinned under the lock (no re-read)
-        linked_kv = _linked_kv_dir(index)
         default_kv = _default_kv_dir(index)
-        # The attachment is pinned ONCE, before scanning: every later use opens the pinned canonical path and
-        # `before_commit` re-checks it under the writer lock, so a bank attached or relinked meanwhile aborts
-        # the commit instead of silently missing this maintain's revocations.
-        kv_pinned = (linked_kv if linked_kv is not None else default_kv).resolve()
-        kv_dir = kv_pinned if linked_kv is not None or default_kv.exists() else None
-        kv_store: KvBankStore | None = None
-        if kv_dir is not None:
-            # Fail closed if a linked or default Tier-1 KV bank exists but is unavailable/corrupted
-            try:
-                kv_store = KvBankStore.open_existing(kv_dir)
-            except Exception as exc:
-                raise SystemExit(f"Linked Tier-1 KV bank at {kv_dir} is unavailable: {exc} (fail-closed)") from exc
-        kv_attached = kv_store is not None  # captured with the pin: the fresh-index path never attaches it
-        excludes = tuple(p.resolve() for p in (index, kv_dir, default_kv) if p is not None)
+        # The attachment is pinned ONCE, before scanning: every later use takes the pinned canonical path
+        # and `before_commit` re-checks it under the writer lock, so a bank attached, relinked or lost
+        # meanwhile aborts the commit instead of silently missing this maintain's revocations.
+        kv_pinned = _resolve_kv_dir(index, None).resolve()
+        kv_store = open_expected_bank(index, None, kv_pinned, create=False)
+        try:
+            pinned_bank = None if kv_store is None else _bank_identity(kv_store)
+        except _Tier1AttachmentChanged as exc:
+            raise SystemExit(f"maintain: {exc}") from exc
+        excludes = _unique_paths((index, kv_pinned, default_kv.resolve()))
         # A fresh index defaults on, except with --salient (its token-state bank has no derived support).
         policy, policy_origin = resolve_container_policy(
             getattr(args, "containers", None), pinned_meta, fresh_default=not getattr(args, "salient", False),
@@ -414,10 +412,13 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             None if (pinned_meta is None or policy_changed_before_scan or keep_salient)
             else _census_skip_sha256(pinned_meta, include_containers=policy)
         )
-        sources, empty_ids, excluded_ids, read_errors = _scan_corpus(
-            corpus, excludes, scan_stats=scan_stats, include_containers=policy,
-            skip_unchanged_sha256=skip_sha, unchanged_out=unchanged_ids,
-        )
+        try:
+            sources, empty_ids, excluded_ids, read_errors = _scan_corpus(
+                corpus, excludes, scan_stats=scan_stats, include_containers=policy,
+                skip_unchanged_sha256=skip_sha, unchanged_out=unchanged_ids, scan_opts=scan_opts,
+            )
+        except IgnorePolicyError as exc:
+            raise SystemExit(f"Refusing maintain: {exc}") from exc
         try:
             sources = unique_sources(sources, what="corpus scan")
         except ValueError as exc:
@@ -474,15 +475,15 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
         report = None
         saved = False
         policy_changed = policy != snap.include_containers
+
+        def before_commit(_token: str = "") -> None:  # under the Tier-0 writer lock, before any revocation or swap
+            check_tier1_fence(index, None, kv_pinned, kv_store, expected_identity=pinned_bank)
+
         if changed or gone or empties or policy_changed:
             # Only a never-fitted epoch (fresh bootstrap / empty build) rotates on first ingest; an epoch
             # whose live rows were all withdrawn keeps its frozen center and restored moment anchors.
             first = snap._n_active == 0 and snap.epoch_unit_count == 0
             before = (snap.epoch_id, snap.data_version)
-
-            def before_commit() -> None:  # under the Tier-0 writer lock, before any revocation or swap
-                if _tier1_attachment_changed(index, None, kv_pinned, kv_attached):
-                    raise _Tier1AttachmentChanged("Tier-1 bank attachment changed concurrently; retry")
 
             try:
                 report = atlas.maintain(
@@ -500,7 +501,9 @@ def _maintain(args: argparse.Namespace) -> dict[str, Any]:
             saved = (report.epoch_id, report.data_version) != before
         if not saved and not manifest_exists:
             try:
-                atlas.save(index)
+                atlas.save(index, before_replace=before_commit)
+            except _Tier1AttachmentChanged as exc:
+                raise SystemExit(f"maintain: {exc}") from exc
             except SnapshotConflict as exc:
                 raise SystemExit(f"maintain: {index} was created concurrently; retry ({exc})") from exc
             saved = True
@@ -758,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
     p_m.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
                      help="index .pdf/.docx as derived container sources (default: the index's persisted "
                           "policy; a fresh index: on, unless --salient)")
+    add_scan_flags(p_m)
     p_m.add_argument("--dim", type=int, default=None,
                      help="routing width for a NEW index (default: 384 for bge/--onnx-model, else 256)")
     p_m.add_argument("--dense-storage", choices=DENSE_STORAGE_MODES, default=None,

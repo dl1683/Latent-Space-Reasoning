@@ -2429,10 +2429,12 @@ class V3dHandleBoundCustodyTests(unittest.TestCase):
             self._assert_refused(idx, "maintain", str(idx), "--add", str(self.other))
 
     def test_nested_atlas_and_kv_dirs_are_never_ingested(self) -> None:
+        from atlas.kv_reader import KvBankStore
+
         idx = self.corpus / "idx"  # non-ignored names nested inside the corpus
         kv = self.corpus / "idx.kv"
         self._build_idx(idx)
-        kv.mkdir()
+        KvBankStore(kv, fingerprint=hashlib.sha256(b"fp").hexdigest())
         (kv / "bank_notes.md").write_bytes(b"KvBankText42 inside the kv dir\n")
         self._build_idx(idx)  # in-place rebuild: idx/ now exists inside the corpus
         expected = ["docs/victim.md", "keep.md"]

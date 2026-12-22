@@ -1258,8 +1258,29 @@ _IGNORE_DIRS = (
     ".venv",
     "venv",
     "data_local",
-    ".atlas",  # nested Atlas indexes are never corpus content (matched case-insensitively)
+    # Generated output, build products and tool caches (never source material).
+    ".next",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    "target",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".eggs",
 )
+# Credential files excluded by default (`ignore_secrets`), by file name, case-insensitively: `.env` and
+# `.env.*` except these templates, private-key / keystore suffixes, and default SSH private-key names.
+_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults"})
+_SECRET_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+_SECRET_FILE_NAMES = frozenset({".env", "id_rsa", "id_ed25519"})
 # Protected evaluator directories: never scanned (whatever `ignore_dirs` a caller passes) and never
 # accepted as, or inside, an explicit corpus root or direct file addition. Matched case-insensitively.
 PROTECTED_EVAL_DIRS = frozenset({"sealed_gold", "gold_standard"})
@@ -1667,6 +1688,322 @@ def _read_scanned_file(
         raise OSError(f"{path}: file modified concurrently during scan")
 
 
+# ------------------------------------------------------------------ scan exclusion policy
+
+
+GITIGNORE_NAME = ".gitignore"
+MAX_GITIGNORE_BYTES = 1 << 20
+
+
+class IgnorePolicyError(CustodyViolationError):
+    """The exclusion policy could not be evaluated (unreadable, linked, oversized, non-UTF-8 or
+    malformed `.gitignore`). Aborts the whole scan: never a per-file error, never "no rules"."""
+
+
+def _is_secret_file_name(name: str) -> bool:
+    low = name.lower()
+    return (low in _SECRET_FILE_NAMES or low.endswith(_SECRET_FILE_SUFFIXES)
+            or (low.startswith(".env.") and low not in _ENV_TEMPLATES))
+
+
+def _compile_component(glob: str, *, escapes: bool) -> str | re.Pattern[str]:
+    """One path component of a pattern: the literal string itself, or a compiled regex for `*`, `?`
+    and `[...]` (`!` / `^` negate). Exact case. `escapes`: a backslash quotes the next character
+    (`.gitignore`); otherwise it is an ordinary character. ValueError on malformed syntax."""
+    parts: list[str | None] = [""]  # regex text between `*` wildcards (None marks one `*`)
+    literal: list[str] = []
+    wild = False
+    i, n = 0, len(glob)
+    while i < n:
+        c = glob[i]
+        i += 1
+        if c == "\\" and escapes:
+            if i == n:
+                raise ValueError("trailing backslash")
+            c = glob[i]
+            i += 1
+        elif c == "*":
+            wild = True
+            if parts[-1] != "" or len(parts) == 1:
+                parts += [None, ""]
+            continue
+        elif c == "?":
+            wild = True
+            parts[-1] += "."
+            continue
+        elif c == "[":
+            wild = True
+            negate = i < n and glob[i] in "!^"
+            i += negate
+            items: list[tuple[str, bool]] = []  # (character, quoted)
+            first = True
+            while True:
+                if i >= n:
+                    raise ValueError("unterminated character class")
+                c = glob[i]
+                i += 1
+                if c == "]" and not first:
+                    break
+                first = False
+                if c == "[" and i < n and glob[i] in ":.=":
+                    raise ValueError("unsupported POSIX character class")
+                quoted = c == "\\" and escapes
+                if quoted:
+                    if i >= n:
+                        raise ValueError("unterminated character class")
+                    c = glob[i]
+                    i += 1
+                items.append((c, quoted))
+            body, k = "", 0
+            while k < len(items):
+                lo = items[k][0]
+                if k + 2 < len(items) and items[k + 1] == ("-", False):
+                    hi = items[k + 2][0]
+                    if hi < lo:
+                        raise ValueError("reversed character range")
+                    body += f"{re.escape(lo)}-{re.escape(hi)}"
+                    k += 3
+                else:
+                    body += _class_escape(lo)
+                    k += 1
+            parts[-1] += f"[{'^' if negate else ''}{body}]"
+            continue
+        literal.append(c)
+        parts[-1] += re.escape(c)
+    if not wild:
+        return "".join(literal)
+    # Each `*` takes the shortest text up to the next fixed part, atomically: no backtracking blow-up.
+    fixed = [p for p in parts if p is not None]
+    rx = fixed[0]
+    if len(fixed) > 1:
+        rx += "".join(f"(?>.*?{p})" for p in fixed[1:-1]) + ".*" + fixed[-1]
+    return re.compile(rx, re.DOTALL)
+
+
+def _class_escape(c: str) -> str:
+    return "\\" + c if c in "\\]^-[&~|" else c
+
+
+@dataclass(frozen=True)
+class _PathRule:
+    """One compiled pattern over the components of a root-relative path. `segments` holds literal
+    strings, component regexes, and None for `**` (zero or more components). An unanchored rule has
+    one segment and is tested against the entry's own name."""
+
+    segments: tuple[str | re.Pattern[str] | None, ...]
+    anchored: bool
+    dir_only: bool
+    negated: bool = False
+
+    def matches(self, parts: tuple[str, ...], is_dir: bool) -> bool:
+        if self.dir_only and not is_dir:
+            return False
+        segs = self.segments
+        if not self.anchored:
+            return _component_matches(segs[0], parts[-1])
+        # Greedy two-pointer match: only the latest `**` is ever revisited (no exponential retry).
+        si = pi = 0
+        star, mark = -1, 0
+        while pi < len(parts):
+            if si < len(segs) and segs[si] is None:
+                star, mark = si, pi
+                si += 1
+            elif si < len(segs) and _component_matches(segs[si], parts[pi]):
+                si += 1
+                pi += 1
+            elif star >= 0:
+                mark += 1
+                si, pi = star + 1, mark
+            else:
+                return False
+        return all(s is None for s in segs[si:])
+
+
+def _component_matches(seg: str | re.Pattern[str] | None, name: str) -> bool:
+    if seg is None:
+        return True
+    return seg == name if isinstance(seg, str) else seg.fullmatch(name) is not None
+
+
+def _compile_path_rule(pattern: str, *, escapes: bool, negated: bool = False) -> _PathRule:
+    """Shared grammar of `.gitignore` lines and `exclude_globs`: a trailing `/` matches directories
+    only; a leading or inner `/` anchors to the base; `**` as a whole component spans components."""
+    body = pattern
+    dir_only = body.endswith("/")
+    if dir_only:
+        body = body[:-1]
+    anchored = "/" in body
+    if body.startswith("/"):
+        body = body[1:]
+    raw = body.split("/")
+    if any(seg == "" for seg in raw):
+        raise ValueError("empty path component")
+    segs = [None if seg == "**" and anchored else _compile_component(seg, escapes=escapes) for seg in raw]
+    if escapes and len(segs) > 1 and segs[-1] is None:
+        segs.append(_compile_component("*", escapes=True))  # Git: `dir/**` is everything INSIDE dir
+    return _PathRule(tuple(segs), anchored, dir_only, negated)
+
+
+def parse_gitignore(text: str) -> tuple[_PathRule, ...]:
+    """Rules of one `.gitignore`, in file order (the last matching rule wins).
+
+    Supported subset of the Git pattern format: blank lines and `#` comments; unquoted trailing
+    spaces dropped; backslash escapes (`\\ `, `\\#`, `\\!`, ...); `!` negation; a leading or inner `/`
+    anchors to the containing directory, otherwise the name matches at any depth; a trailing `/`
+    matches directories only; `*`, `?` and `[...]` within one component; `**` as a whole component
+    spans components (`dir/**`: everything inside `dir`). Matching is exact-case. Differences from
+    Git: rules apply to tracked files too; global, `info/exclude` and parent-of-root ignore files
+    are never consulted; patterns Git silently ignores as invalid (unterminated or reversed
+    classes, a trailing backslash, empty components), POSIX classes such as `[[:alpha:]]`, and NUL
+    bytes (anywhere, comments included: the file is not text) raise ValueError."""
+    if (nul := text.find("\x00")) >= 0:
+        raise ValueError(f"line {text.count(chr(10), 0, nul) + 1}: NUL byte")
+    rules: list[_PathRule] = []
+    for lineno, line in enumerate(text.removeprefix("\ufeff").split("\n"), 1):
+        line = line.removesuffix("\r")
+        end = i = 0
+        while i < len(line):  # drop trailing spaces unless backslash-quoted
+            if line[i] == "\\":
+                i = min(i + 2, len(line))
+                end = i
+            else:
+                i += 1
+                if line[i - 1] != " ":
+                    end = i
+        line = line[:end]
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        body = line[1:] if negated else line
+        if body in ("", "/"):
+            continue  # names nothing
+        try:
+            rules.append(_compile_path_rule(body, escapes=True, negated=negated))
+        except ValueError as exc:
+            raise ValueError(f"line {lineno}: {exc} in {line[:200]!r}") from exc
+    return tuple(rules)
+
+
+def compile_exclude_globs(patterns: Iterable[str]) -> tuple[_PathRule, ...]:
+    """Compile explicit exclusion patterns; ValueError on a malformed one.
+
+    Patterns are matched on scanner source ids (POSIX separators) on every platform, exact-case: a
+    pattern without `/` matches any file or directory name at any depth, one with `/` is relative to
+    the root, `*` / `?` / `[...]` stay within one component, `**` spans zero or more components, and a
+    trailing `/` matches directories only. A backslash is an ordinary filename character: quote a
+    wildcard as `[*]`."""
+    if isinstance(patterns, (str, bytes)):
+        raise ValueError("exclude patterns must be a list of strings, not one string")
+    rules: list[_PathRule] = []
+    for pat in patterns:
+        if not isinstance(pat, str) or not pat or "\x00" in pat:
+            raise ValueError(f"invalid exclude pattern {pat!r}")
+        if any(seg in (".", "..") for seg in pat.split("/")):
+            raise ValueError(f"invalid exclude pattern {pat!r}: '.' and '..' components never match")
+        try:
+            rules.append(_compile_path_rule(pat, escapes=False))
+        except ValueError as exc:
+            raise ValueError(f"invalid exclude pattern {pat!r}: {exc}") from exc
+    return tuple(rules)
+
+
+# One directory's rules with the depth (component count) of that directory below the policy root.
+_IgnoreStack = tuple[tuple[int, tuple[_PathRule, ...]], ...]
+
+
+class _ScanPolicy:
+    """Name-based exclusions, decided on policy-root-relative components before anything is opened.
+
+    Precedence: directory names in `ignore_dirs` (plus the mandatory `.atlas` and protected
+    evaluator names), secret file names and `exclude_globs` always exclude; `.gitignore` rules come
+    last, so a `!` rule can only re-include what another `.gitignore` rule excluded."""
+
+    def __init__(
+        self, root: Path, *, ignore_dirs: Iterable[str] = (), exclude_paths: tuple[Path, ...] = (),
+        exclude_globs: Iterable[str] = (), respect_gitignore: bool = True, ignore_secrets: bool = True,
+    ) -> None:
+        self.root, self.exclude_paths = root, exclude_paths
+        self.skip = {d.lower() for d in ignore_dirs} | {".atlas"} | PROTECTED_EVAL_DIRS
+        self.globs = compile_exclude_globs(exclude_globs)
+        self.respect_gitignore, self.ignore_secrets = bool(respect_gitignore), bool(ignore_secrets)
+
+    def with_rules(self, directory: Path, depth: int, stack: _IgnoreStack, names: Iterable[str]) -> _IgnoreStack:
+        """`stack` plus the rules of `directory`'s own `.gitignore`, when `names` (its listing) has one."""
+        if not self.respect_gitignore or GITIGNORE_NAME not in names:
+            return stack
+        rules = self._read_gitignore(directory / GITIGNORE_NAME)
+        return (*stack, (depth, rules)) if rules else stack
+
+    def _read_gitignore(self, path: Path) -> tuple[_PathRule, ...]:
+        """Handle-bound, size-bounded, strict UTF-8 read of one enumerated `.gitignore`."""
+        try:
+            if _is_link_or_junction(path):
+                raise CustodyViolationError("is a symlink/junction")
+            stream, st, actual = _open_handle_bound(path)
+            with stream:
+                _verify_scanned_handle(actual, path, self.root, self.exclude_paths)
+                if st.st_size > MAX_GITIGNORE_BYTES:
+                    raise ValueError(f"exceeds {MAX_GITIGNORE_BYTES} bytes")
+                raw = stream.read(MAX_GITIGNORE_BYTES + 1)
+                _verify_scanned_handle(_canonical_handle_path(stream.fileno()), path, self.root, self.exclude_paths)
+            if len(raw) > MAX_GITIGNORE_BYTES:
+                raise ValueError(f"exceeds {MAX_GITIGNORE_BYTES} bytes")
+            return parse_gitignore(raw.decode("utf-8"))
+        except (OSError, ValueError) as exc:
+            raise IgnorePolicyError(f"cannot apply ignore rules from {path}: {exc} (fail-closed; fix the file "
+                                    "or disable .gitignore handling)") from exc
+
+    def excluded(self, parts: tuple[str, ...], is_dir: bool, stack: _IgnoreStack) -> bool:
+        """Whether one entry is excluded, given that none of its parent directories is."""
+        name = parts[-1]
+        if name.lower() in self.skip if is_dir else (self.ignore_secrets and _is_secret_file_name(name)):
+            return True
+        if any(rule.matches(parts, is_dir) for rule in self.globs):
+            return True
+        for depth, rules in reversed(stack):
+            for rule in reversed(rules):
+                if rule.matches(parts[depth:], is_dir):
+                    return not rule.negated
+        return False
+
+    def descend(self, parts: tuple[str, ...], *, is_dir: bool) -> _IgnoreStack | None:
+        """Walk from the policy root down to the entry `parts`: None if it or any parent directory is
+        excluded, else the rules inherited from every directory above it."""
+        stack: _IgnoreStack = ()
+        for i in range(len(parts)):
+            if self.respect_gitignore:
+                directory = self.root.joinpath(*parts[:i])
+                try:
+                    names = os.listdir(directory)
+                except OSError as exc:
+                    raise IgnorePolicyError(f"cannot list {directory} for ignore rules: {exc} (fail-closed)") from exc
+                stack = self.with_rules(directory, i, stack, names)
+            if self.excluded(parts[:i + 1], is_dir or i + 1 < len(parts), stack):
+                return None
+        return stack
+
+
+def target_excluded(
+    target: Path, policy_root: Path, *, is_dir: bool, exclude_paths: Iterable[str] = (),
+    exclude_globs: Iterable[str] = (), respect_gitignore: bool = True, ignore_secrets: bool = True,
+) -> bool:
+    """Whether a scan of `policy_root` would exclude `target` (resolved, at or inside it) or one of its
+    parent directories. Never opens `target`; raises like `scan_directory_sources` on policy failure."""
+    policy = _ScanPolicy(
+        policy_root, ignore_dirs=_IGNORE_DIRS, exclude_paths=tuple(Path(e).resolve() for e in exclude_paths),
+        exclude_globs=exclude_globs, respect_gitignore=respect_gitignore, ignore_secrets=ignore_secrets,
+    )
+    parts = _norm_compare_path(target).relative_to(_norm_compare_path(policy_root)).parts
+    return policy.descend(parts, is_dir=is_dir) is None
+
+
+def standalone_file_excluded(source_id: str, *, exclude_globs: Iterable[str] = (), ignore_secrets: bool = True) -> bool:
+    """Exclusion of one explicitly named file outside any scanned root: secret file names and
+    `exclude_globs`, judged on its source id. No directory defaults and no `.gitignore` discovery."""
+    policy = _ScanPolicy(Path(), exclude_globs=exclude_globs, respect_gitignore=False, ignore_secrets=ignore_secrets)
+    return policy.descend(tuple(source_id.split("/")), is_dir=False) is None
+
+
 @dataclass(frozen=True)
 class DirectoryScan:
     """One directory scan, separated so callers never mistake a read error for a deletion.
@@ -1698,6 +2035,10 @@ def scan_directory_sources(
     skip_unchanged_sha256: Mapping[str, str] | None = None,
     scan_stats: dict[str, Any] | None = None,
     include_containers: bool = False,
+    exclude_globs: Iterable[str] = (),
+    respect_gitignore: bool = True,
+    ignore_secrets: bool = True,
+    policy_root: str | Path | None = None,
 ) -> DirectoryScan:
     """The ONE canonical corpus scanner (text/code files, no domain filters).
 
@@ -1734,6 +2075,20 @@ def scan_directory_sources(
     unclassified (callers extract them), capped by the pinned `extract.MAX_CONTAINER_BYTES` instead
     of `max_file_bytes` on both the streamed-digest and the full-read path.
 
+    Name-based exclusions are decided before an entry is opened, and excluded entries appear in no
+    result list or counter (so a sync retires them if they were indexed): `ignore_dirs`, credential
+    file names (`ignore_secrets`, see `_is_secret_file_name`), `exclude_globs`
+    (`compile_exclude_globs`; ValueError if malformed) and, with `respect_gitignore`, the
+    `.gitignore` of the root and of every directory entered (`parse_gitignore` documents the
+    supported subset; no version-control tool is run). A `!` rule never re-includes anything the
+    first three exclude, nor a file whose parent directory is excluded. Each `.gitignore` is read
+    through a verified handle before its directory's entries are considered; one that is linked,
+    unreadable, over 1 MiB, not UTF-8 or malformed raises `IgnorePolicyError` (the scan aborts).
+
+    `policy_root` (an ancestor of `root`, default `root` itself) scans a subtree as part of a larger
+    corpus: patterns are relative to it, the `.gitignore` files from it down to `root` apply, and an
+    excluded `root` yields an empty scan. Source ids stay relative to `root`.
+
     `scan_stats` (optional, diagnostic only) is filled with `oversized` and `binary` exclusion
     counts and `excluded_by_ext` (lowercased extension -> count over every excluded file, `""` for
     none), plus `excluded_containers` (only when non-empty: canonical absolute path -> source_id of
@@ -1747,9 +2102,15 @@ def scan_directory_sources(
         raise FileNotFoundError(f"corpus root {root_p} does not exist")
     if not root_p.is_dir():
         raise NotADirectoryError(f"corpus root {root_p} is not a directory")
-    # A nested Atlas index is never corpus content; protected evaluator dirs are never scanned.
-    skip = {d.lower() for d in ignore_dirs} | {".atlas"} | PROTECTED_EVAL_DIRS
     excludes = tuple(Path(e).resolve() for e in exclude_paths)
+    policy_p = root_p if policy_root is None else Path(policy_root).resolve()
+    if not _within(root_p, policy_p):
+        raise ValueError(f"corpus root {root_p} is outside its policy root {policy_p}")
+    policy = _ScanPolicy(
+        policy_p, ignore_dirs=ignore_dirs, exclude_paths=excludes, exclude_globs=exclude_globs,
+        respect_gitignore=respect_gitignore, ignore_secrets=ignore_secrets,
+    )
+    prefix = _norm_compare_path(root_p).relative_to(_norm_compare_path(policy_p)).parts
     for ex in excludes:
         if _within(root_p, ex):
             raise ValueError(f"corpus root {root_p} is inside excluded path {ex}")
@@ -1807,20 +2168,28 @@ def scan_directory_sources(
             rel = str(name)
         errors.append((rel, str(exc)))
 
-    for dirpath, dirnames, filenames in os.walk(root_p, onerror=on_error, followlinks=False):
+    root_stack = policy.descend(prefix, is_dir=True)
+    # Rules inherited by each directory still to be visited, keyed by its `os.walk` spelling.
+    pending: dict[str, _IgnoreStack] = {} if root_stack is None else {str(root_p): root_stack}
+    walk = () if root_stack is None else os.walk(root_p, onerror=on_error, followlinks=False)
+    for dirpath, dirnames, filenames in walk:
         cur = Path(dirpath)
+        here = (*prefix, *cur.relative_to(root_p).parts)
+        # Before anything here is entered or admitted: a policy failure aborts the whole scan.
+        stack = policy.with_rules(cur, len(here), pending.pop(dirpath), (*dirnames, *filenames))
         kept = []
         for d in sorted(dirnames):
             cand = cur / d
-            if d.lower() in skip or outside_or_link(cand):
+            if policy.excluded((*here, d), True, stack) or outside_or_link(cand):
                 continue
             if excludes and any(_within(cand, ex) for ex in excludes):
                 continue
             kept.append(d)
+            pending[os.path.join(dirpath, d)] = stack
         dirnames[:] = kept
         for fn in sorted(filenames):
             fp = cur / fn
-            if outside_or_link(fp) or not fp.is_file():
+            if policy.excluded((*here, fn), False, stack) or outside_or_link(fp) or not fp.is_file():
                 continue
             rel = fp.relative_to(root_p).as_posix()
             is_container = bool(include_containers) and container_kind(fp) is not None

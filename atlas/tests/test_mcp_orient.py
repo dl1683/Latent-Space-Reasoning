@@ -3733,13 +3733,13 @@ class TailLiftAndLeanMcpTests(unittest.TestCase):
             "glacierant", "hollowbat", "ivoryeel", "junipercod", "krillhawk", "lichenram",
         ]
         atlas = self._build_atlas({
-            "target/all.md": (" ".join(terms) + "\n").encode(),
+            "docs_all/all.md": (" ".join(terms) + "\n").encode(),
             "notes/other.md": b"Independent background material.\n",
             "notes/misc.md": b"General architecture overview.\n",
         })
         query = " ".join(terms)
         res = atlas.orient(query, k=1)
-        self.assertEqual(res.pointers[0].source_id, "target/all.md")
+        self.assertEqual(res.pointers[0].source_id, "docs_all/all.md")
         self.assertEqual(len(res.pointer_matched_terms[0]), 12)
         self.assertEqual(res.pointer_q_overlap[0], 12)
         self.assertEqual(set(res.pointer_matched_terms[0]), set(terms))
