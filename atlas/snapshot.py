@@ -717,6 +717,7 @@ def _sum_rows_f64(
         stop = min(start + chunk_size, n_rows)
         rows = X[start:stop] if row_ids is None else X[np.asarray(row_ids[start:stop], dtype=np.int64)]
         total += np.sum(rows, axis=0, dtype=np.float64)
+        del rows  # a decoded block never coexists with its successor
     return total
 
 
@@ -775,6 +776,9 @@ _MOMENT_FIT_ROW_BYTES = 256
 # the distance, triangle-index and median vectors.
 _MOMENT_PAIR_CELL_BYTES = 16
 _MOMENT_PAIR_BYTES = 48
+# Mean-pooling one unit's stored multivectors into its moment value, per cell: the FP32 decode, its FP64 copy
+# and the finiteness mask.
+_MOMENT_VALUE_CELL_BYTES = 16
 # Dense graph retrieval: target rows per batch, candidate columns per block (FP32 storage; INT8 decodes
 # `_DECODE_CHUNK_ROWS`), bytes per score cell (FP32 scores, their negation, int64 partition indices), per
 # decoded INT8 candidate cell, per query-batch cell, and per retained / merged top-k entry.
@@ -788,22 +792,24 @@ _EDGE_TOPK_BYTES = 96
 
 def _rotation_dense_peak_bytes(
     n: int, dim: int, *, detach: int, whiten: bool, n_total: int | None = None, moment_features: int = 0,
-    moment_blocks: int = 0, graph_topk: int = 0, q8: bool = False,
+    moment_blocks: int = 0, moment_subspans: int = 0, graph_topk: int = 0, q8: bool = False, copy_z: bool = True,
 ) -> int:
     """Peak incremental dense host bytes of an epoch rotation over `n` active of `n_total` rows.
 
-    `detach` is every column copied or rebuilt beside its predecessor. On top of it (and the retained
-    whitener and active row ids) the phases run one after another, so the peak is the largest of: the opt-in
-    whitener fit; the streamed row blocks; the moment fit; filling the moment forest; dense graph retrieval.
-    The full FP32 `Z_act` lives from the row blocks through the moment fit, the `moment_blocks` accumulators from the
-    forest on. `moment_features` / `graph_topk` = 0 disable their phases. The sparse lexical structures (postings,
-    signatures, CSR scores) scale with the text, not with the dense columns, and are not part of this."""
+    `detach` is every column copied or rebuilt beside its predecessor. On top of it (and the retained whitener and
+    active row ids) the phases run one after another, so the peak is the largest of: the opt-in whitener fit; the
+    streamed row blocks; the moment fit; filling the moment forest; dense graph retrieval. The full FP32 `Z_act` lives
+    from the row blocks through the moment fit, the `moment_blocks` accumulators from the forest on (`copy_z=False`:
+    the fit reads the stored FP32 rows instead). Filling it pools at most `moment_subspans` multivectors at a time.
+    `moment_features` / `graph_topk` = 0 disable their phases. The sparse lexical structures (postings, signatures,
+    CSR scores) scale with the text, not with the dense columns, and are not part of this."""
     n_total = n if n_total is None else n_total
     square = dim * dim * 8 if whiten else 0
     active_idx_bytes = n * np.dtype(np.intp).itemsize  # `active_arr`, resident through every phase
-    base = detach + square + active_idx_bytes + n_total * _ROTATE_ROW_BYTES + _DENSE_RELOAD_OVERHEAD_BYTES
+    base = (detach + square + active_idx_bytes + n_total * _ROTATE_ROW_BYTES + dim * _EPOCH_VECTOR_CELL_BYTES
+            + _DENSE_RELOAD_OVERHEAD_BYTES)
     f = min(moment_features, n)
-    z_act = n * dim * 4 if f else 0
+    z_act = n * dim * 4 if f and copy_z else 0
     phases = [z_act + min(n, _DECODE_CHUNK_ROWS) * dim * _ROTATE_BLOCK_CELL_BYTES]
     if whiten:
         phases.append(min(n, _WHITEN_FIT_CHUNK_ROWS) * dim * _WHITEN_FIT_CELL_BYTES + _WHITEN_FIT_SQUARES * square)
@@ -813,14 +819,178 @@ def _rotation_dense_peak_bytes(
         phases.append(z_act + anchors + f * f * (dim * _MOMENT_PAIR_CELL_BYTES + _MOMENT_PAIR_BYTES)
                       + min(n, _MOMENT_SCAN_ROWS) * dim * 8 + n * _MOMENT_FIT_ROW_BYTES)
         forest = f * dim * 8 + moment_blocks * f * (dim + 1) * 8 + n * _MOMENT_ROW_BYTES
-        phases.append(forest + f * dim * 24)  # one unit's kernel differences and outer product
+        phases.append(forest + _moment_unit_bytes(f, dim, moment_subspans))
     if graph_topk and n > 1:
-        rows, cols = min(n, _EDGE_BATCH_ROWS), min(n, _DECODE_CHUNK_ROWS if q8 else _EDGE_COL_BLOCK)
-        view = n * (dim + 4 if q8 else dim * 4) + n * 12 + n_total * 4  # packed active rows + id maps
-        phases.append(forest + view + rows * cols * _EDGE_SCORE_CELL_BYTES
-                      + (cols * dim * _EDGE_DECODE_CELL_BYTES if q8 else 0)
-                      + rows * (dim * _EDGE_QUERY_CELL_BYTES + min(graph_topk, n) * _EDGE_TOPK_BYTES))
+        phases.append(forest + _graph_dense_peak_bytes(n, dim, n_total=n_total, topk=graph_topk, q8=q8))
     return base + max(phases)
+
+
+def _moment_unit_bytes(features: int, dim: int, subspans: int) -> int:
+    """Adding or removing one unit of at most `subspans` multivectors: pooling them into its value, then its
+    kernel differences and outer product."""
+    return max(features * dim * 24, subspans * dim * _MOMENT_VALUE_CELL_BYTES)
+
+
+def _graph_dense_peak_bytes(n: int, dim: int, *, n_total: int, topk: int, q8: bool) -> int:
+    """Dense graph retrieval over `n` active of `n_total` rows: the packed serving view and one query batch."""
+    rows, cols = min(n, _EDGE_BATCH_ROWS), min(n, _DECODE_CHUNK_ROWS if q8 else _EDGE_COL_BLOCK)
+    view = n * (dim + 4 if q8 else dim * 4) + n * 12 + n_total * 4  # packed active rows + id maps
+    return (view + rows * cols * _EDGE_SCORE_CELL_BYTES + (cols * dim * _EDGE_DECODE_CELL_BYTES if q8 else 0)
+            + rows * (dim * _EDGE_QUERY_CELL_BYTES + min(topk, n) * _EDGE_TOPK_BYTES))
+
+
+# Unit-level columns `_append_unit` grows one row at a time (name, fill), and the CSR offset columns.
+_UNIT_COLUMN_FILLS = (
+    ("_active", False), ("_X", 0), ("_Zb", 0), ("_X_inv", 0), ("_Zb_inv", 0), ("_p_src", 0), ("_p_ver", 0),
+    ("_p_b0", 0), ("_p_b1", 0), ("_p_lstart", 0), ("_p_lend", 0), ("_p_sha", b""), ("_p_epoch", 0), ("_p_dv", 0),
+    ("_adj_dst", -1), ("_adj_w", 0), ("_adj_len", 0),
+)
+_UNIT_OFFSET_COLUMNS = ("_mv_off", "_sig_off", "_tok_off")
+_MIN_COLUMN_ROWS = 16  # `_grow`'s smallest capacity
+# Unit staging, per matrix cell: `quantize_multivec` temporaries of one unit; routing rows beside their FP32
+# normalization, and beside `quantize_unit_int8` of the result. Per staged unit: the quantized pair's array
+# headers, tuples and index entries.
+_STAGE_MV_CELL_BYTES = 20
+_STAGE_NORM_CELL_BYTES = 16
+_STAGE_NORM_Q8_CELL_BYTES = 48
+_STAGE_ROW_BYTES = 512
+# Maintenance ingest: id lists, reuse keys and set / dict slots per table row; membership-map copies per table
+# row of a moment forest; the reverse edge scan per base cell; one delta-overlay edge.
+_INGEST_TABLE_ROW_BYTES = 160
+_INGEST_MEMBER_ROW_BYTES = 256
+_INCOMING_CELL_BYTES = 32
+_DELTA_EDGE_BYTES = 128
+# Provenance, which grows with the observed sources (0-byte ones included) and not with the units: one new or
+# rewritten census entry with its staging; one entry's slots in the copied census and line-digest tables; one
+# copied retirement record; one block's slots in the three tables of a forked moment forest.
+_CENSUS_ENTRY_BYTES = 1024
+_CENSUS_SLOT_BYTES = 128
+_RETIRED_ROW_BYTES = 96
+_MOMENT_FORK_BLOCK_BYTES = 384
+# Epoch vectors, which grow with the dimension and not with the rows: a snapshot's FP32 center and FP64 live sum,
+# plus one FP64 running total and one FP64 partial sum while a center or live sum is being replaced.
+_EPOCH_VECTOR_CELL_BYTES = 28
+
+
+def _dense_row_bytes(n: int, dim: int, q8: bool) -> int:
+    """`n` stored dense rows: FP32, or INT8 codes with their FP32 inverse norms."""
+    return n * (dim + 4 if q8 else dim * 4)
+
+
+def _moment_block_bound(n: int, leaf_size: int) -> int:
+    """Moment forest blocks over unit ids `0..n`: root + parents + leaves (`_block_path_for`)."""
+    leaves = -(-n // max(leaf_size, 1))
+    return 1 + leaves + -(-leaves // 16) if n else 0
+
+
+def _staging_encode_peak_bytes(
+    n_units: int, n_misses: int, dim: int, *, max_subspans: int, q8: bool, hit_subspans: int = 0, commit: int = 0,
+    provenance: int = 0,
+) -> int:
+    """Peak incremental dense host bytes of staging `n_units` units, `n_misses` of them freshly encoded.
+
+    The staged raw rows and quantized multivectors (int8 codes + FP16 scales) are held throughout. On top of them the
+    phases run one after another, so the peak is the largest of: one encoder chunk (FP32 routing and sub-span rows,
+    one unit being quantized); normalizing that chunk into the staged rows; centering ALL staged rows (reused ones
+    included) in chunks beside their centered twin; and `commit`, the caller's peak from there on beyond the held
+    arrays, its own epoch vectors included. `provenance` bytes (census tables) are added to every phase. Zero units
+    still stage minimum-capacity arrays and initialize the epoch vectors, so an admission is never empty. The encoder's internal workspace, the unit texts and the sparse lexical
+    structures are not part of this. Chunks follow `_DECODE_CHUNK_ROWS` at call time."""
+    raw = _dense_row_bytes(max(n_units, _MIN_COLUMN_ROWS), dim, q8)
+    held = (raw + max(n_misses * max_subspans + hit_subspans, _MIN_COLUMN_ROWS) * (dim + 2)
+            + n_units * _STAGE_ROW_BYTES + _DENSE_RELOAD_OVERHEAD_BYTES + provenance)
+    enc_chunk, cen_chunk = min(n_misses, _DECODE_CHUNK_ROWS), min(n_units, _DECODE_CHUNK_ROWS)
+    encode = enc_chunk * dim * 4 * (1 + max_subspans)
+    if enc_chunk:
+        encode += max_subspans * dim * _STAGE_MV_CELL_BYTES
+    normalize = enc_chunk * dim * (_STAGE_NORM_Q8_CELL_BYTES if q8 else _STAGE_NORM_CELL_BYTES)
+    center = raw + cen_chunk * dim * _ROTATE_BLOCK_CELL_BYTES
+    return held + max(dim * _EPOCH_VECTOR_CELL_BYTES + max(encode, normalize, center), commit)
+
+
+class _StagedMultivecs:
+    """Quantized multivectors of `n` units, written once each in unit order straight into the flat CSR columns
+    (codes, scales, offsets) a fresh snapshot adopts without a copy. `rows` bounds their total sub-span count."""
+
+    def __init__(self, n: int, dim: int, rows: int) -> None:
+        rows = max(rows, _MIN_COLUMN_ROWS)
+        self.q = np.zeros((rows, dim), dtype=np.int8)
+        self.s = np.zeros(rows, dtype=np.float16)
+        self.off = np.zeros(max(n + 1, _MIN_COLUMN_ROWS), dtype=np.int64)
+        self._n = 0
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __setitem__(self, i: int, pair: tuple[np.ndarray, np.ndarray]) -> None:
+        if i != self._n:
+            raise IndexError(f"multivectors must be staged in unit order (got {i}, expected {self._n})")
+        a = int(self.off[i])
+        b = a + pair[0].shape[0]
+        self.q[a:b], self.s[a:b] = pair
+        self.off[i + 1] = b
+        self._n = i + 1
+
+    def __getitem__(self, i: int) -> tuple[np.ndarray, np.ndarray]:
+        a, b = int(self.off[i]), int(self.off[i + 1])
+        return self.q[a:b], self.s[a:b]
+
+    def trim(self) -> None:
+        """Give the unused tail of the sub-span bound back, in place. Call before any row is viewed."""
+        rows = max(int(self.off[self._n]), _MIN_COLUMN_ROWS)
+        self.q.resize((rows, self.q.shape[1]), refcheck=False)
+        self.s.resize(rows, refcheck=False)
+
+
+def _encode_units_chunked(
+    encoder: Encoder, texts: Sequence[str], *, max_subspans: int, dim: int, X: np.ndarray, X_inv: np.ndarray | None,
+    mv_out: list[Any] | _StagedMultivecs, rows: np.ndarray | None = None,
+) -> None:
+    """Encode `texts` in `_DECODE_CHUNK_ROWS` chunks into caller-owned staging: text `i` fills row `rows[i]`
+    (default `i`) of `X` (FP32, or INT8 codes paired with `X_inv`) and `mv_out`.
+
+    A multivector may alias its routing row (`_encode_units_with` returns `routing[i:i+1]`), so every chunk is
+    validated, then its multivectors are quantized, and only then is routing normalized, out of place. No chunk array
+    outlives its iteration, and no texts means no encoder call. The caller owns the batch-size / recipe bracket around
+    the whole call."""
+    for a in range(0, len(texts), _DECODE_CHUNK_ROWS):
+        chunk = list(texts[a : a + _DECODE_CHUNK_ROWS])
+        m = len(chunk)
+        routing, multivecs = encoder.encode_units(chunk, max_subspans=max_subspans)
+        if len(routing) != m or len(multivecs) != m:
+            raise ValueError("encoder returned mismatched unit vector counts")
+        routing = np.asarray(routing, dtype=np.float32)
+        if routing.shape != (m, dim):
+            raise ValueError(f"encoder returned routing vectors of shape {routing.shape}, expected {(m, dim)}")
+        for shape in map(np.shape, multivecs):
+            if len(shape) != 2 or not 1 <= shape[0] <= max_subspans or shape[1] != dim:
+                raise ValueError(f"encoder returned a multivector of shape {shape}, expected "
+                                 f"[1..{max_subspans}, {dim}]")
+        sel = np.arange(a, a + m) if rows is None else rows[a : a + m]
+        for j, i in enumerate(sel.tolist()):
+            mv_out[i] = quantize_multivec(multivecs[j])
+        del multivecs
+        norms = np.maximum(np.linalg.norm(routing, axis=1, keepdims=True), 1e-12)
+        x = (routing / norms).astype(np.float32, copy=False)
+        del routing
+        if X_inv is None:
+            X[sel] = x
+        else:
+            X[sel], X_inv[sel] = quantize_unit_int8(x)
+        del x
+
+
+def _sum_rows_f64_streamed(rows: "_ActiveRawRows") -> np.ndarray:
+    """`_sum_rows_f64` of the materialized FP64 rows, bit for bit, decoding `_DECODE_CHUNK_ROWS` at a time: its
+    4096-row partial sums are folded row by row, so the result does not depend on the decode chunk."""
+    n = rows.shape[0]
+    total = np.zeros(rows.shape[1], dtype=np.float64)
+    for g in range(0, n, 4096):
+        stop, part = min(g + 4096, n), None
+        for a in range(g, stop, _DECODE_CHUNK_ROWS):
+            part = _fold_rows(rows[a : min(a + _DECODE_CHUNK_ROWS, stop)], part)
+        total += part
+    return total
 
 
 def _fold_rows(block: np.ndarray, total: np.ndarray | None) -> np.ndarray:
@@ -852,6 +1022,16 @@ class _ActiveRawRows:
             total = _fold_rows(self[a : a + _DECODE_CHUNK_ROWS], total)
         assert total is not None
         return (total / self.shape[0]).astype(self.dtype, copy=False)
+
+
+class _StagedQ8Rows:
+    """Row-sliceable FP64 X_hat view of staged INT8 codes and inverse norms, decoded per slice."""
+
+    def __init__(self, codes: np.ndarray, inv: np.ndarray) -> None:
+        self.codes, self.inv, self.shape = codes, inv, codes.shape
+
+    def __getitem__(self, rows: slice) -> np.ndarray:
+        return dequantize_unit_int8(self.codes[rows], self.inv[rows], dtype=np.float64)
 
 
 class _PackedDenseRows:
@@ -2896,18 +3076,18 @@ class AtlasSnapshot:
             self._owned_terms = set()
             return view
 
-    def _fork_mutable(self, *, fork_moments: bool = True) -> "AtlasSnapshot":
+    def _fork_mutable(self) -> "AtlasSnapshot":
         """Create a cheap mutable candidate for transactional maintenance.
 
         Append-only columns and untouched graph/posting containers stay shared;
         fields that maintenance may rewrite below the current unit count detach
-        on first write. Small lookup tables and counters are copied eagerly, and
-        the additive moment forest has its own block-level copy-on-write fork.
-        ``fork_moments=False`` is for rotation-only candidates, which rebind
-        ``moments`` to a new forest and never write the old one: sharing it by
-        reference leaves even the live forest's copy-on-write flags untouched.
-        Discarding a forking candidate leaves the live forest's contents and
-        storage intact but marked shared (its next write copies once).
+        on first write. Small lookup tables and counters are copied eagerly.
+        ``moments`` is the live forest itself, NOT a fork: forking marks the live
+        blocks shared, so ``_maintain_in_place`` forks it only once staging has
+        succeeded and it is about to write (a rotation rebinds a new forest).
+        A candidate discarded before that leaves even the live copy-on-write
+        flags untouched; later, contents and storage stay intact but marked
+        shared (the next live write copies once).
         The caller must hold ``_lock`` until it either adopts or discards the
         candidate.
         """
@@ -2937,7 +3117,6 @@ class AtlasSnapshot:
             # Maintenance removes old source entries and appends only to new
             # entries; existing per-source lists are never mutated in place.
             source_to_units=defaultdict(list, self.source_to_units),
-            moments=self.moments.fork() if fork_moments and self.moments is not None else self.moments,
             # Own save lineage: a candidate whose commit fails must not advance the live CAS base.
             _disk_bases=dict(self.__dict__.get("_disk_bases", {})),
         )
@@ -3011,6 +3190,7 @@ class AtlasSnapshot:
             for a in range(0, n, _DECODE_CHUNK_ROWS):
                 blk = np.asarray(X[a : a + _DECODE_CHUNK_ROWS], dtype=np.float64) - mu64
                 max_disp = max(max_disp, float(np.max(np.linalg.norm(blk, axis=1))))
+                del blk  # never alive beside the next decoded block
             if n == 0 or max_disp < 1e-6:
                 self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
                 return
@@ -3584,17 +3764,34 @@ class AtlasSnapshot:
         else:
             fp, tx_gen = _encoder_tx_state(encoder, _encoder_fingerprint)  # raises on an unstable capture
             gen_before = tx_gen
-        routing, multivecs = encoder.encode_units(texts, max_subspans=max_subspans)
+        kwargs = {**kwargs, "include_source_context": use_ctx, "max_subspans": max_subspans, "min_bytes": min_bytes,
+                  "max_bytes": max_bytes, "overlap_bytes": overlap_bytes}
+        # The whole build (encoding, centering, moments, graph) is admitted before the first encoder call.
+        # No units: no encoder call and no build phase, but the minimum staging and the census are still admitted.
+        n, dim = len(raw_units), int(encoder.dim)
+        probe = cls(dim=dim, encoder_id=encoder.model_id, **kwargs)  # validated, normalized build settings
+        q8 = probe._is_q8
+        need = _staging_encode_peak_bytes(
+            n, n, dim, max_subspans=max_subspans, q8=q8, commit=probe._fresh_build_peak_bytes(n) if n else 0,
+            provenance=probe._provenance_peak_bytes(len(sources) + len(empties)))
+        del probe  # sizing only: its epoch vectors never coexist with the real snapshot's
+        _admit_dense_host_bytes(need, "unit staging")
+        rows = max(n, _MIN_COLUMN_ROWS)
+        staged_x = np.zeros((rows, dim), dtype=np.int8 if q8 else np.float32)
+        staged_inv = np.zeros(rows, dtype=np.float32) if q8 else None
+        staged_mv = _StagedMultivecs(n, dim, n * max_subspans)
+        _encode_units_chunked(encoder, texts, max_subspans=max_subspans, dim=dim, X=staged_x, X_inv=staged_inv,
+                              mv_out=staged_mv)
         if gen_before is not None and _encoder_batch_gen(encoder) != gen_before:
-            raise ValueError(_FP_DRIFT_MSG)  # the batch size moved during the routing or sub-span pass
+            raise ValueError(_FP_DRIFT_MSG)  # the batch size moved during some chunk's routing or sub-span pass
         if fp is not None and _encoder_tx_state(encoder, _encoder_fingerprint) != (fp, tx_gen):
             # The recipe changed while encoding: the vectors may mix precisions, so build nothing.
             raise ValueError(_FP_DRIFT_MSG)
+        staged_mv.trim()
         snap = cls._build_precomputed_snapshot(
-            raw_units, routing, multivecs, encoder_id=encoder.model_id,
-            redacted_text_provenance=tv >= TOKENIZER_VERSION_V3,
-            **{**kwargs, "include_source_context": use_ctx, "max_subspans": max_subspans, "min_bytes": min_bytes,
-               "max_bytes": max_bytes, "overlap_bytes": overlap_bytes},
+            raw_units, staged_x if staged_inv is None else (staged_x, staged_inv), (), encoder_id=encoder.model_id,
+            redacted_text_provenance=tv >= TOKENIZER_VERSION_V3, pre_normalized=True,
+            pre_quantized_multivecs=staged_mv, **kwargs,
         )
         if fp is not None and not snap._is_q8:  # every unit is active, in unit-id order
             snap._reuse_keys = _unit_reuse_keys(raw_units, texts, fp, tv, use_ctx, max_subspans)
@@ -3637,7 +3834,8 @@ class AtlasSnapshot:
             raise ValueError("build_from_precomputed does not accept unverified derived units")
         snap = cls._build_precomputed_snapshot(
             units, routing_vecs, multivecs, encoder_id=encoder_id,
-            redacted_text_provenance=redacted_text_provenance, **kwargs,
+            redacted_text_provenance=redacted_text_provenance, pre_normalized=False,
+            pre_quantized_multivecs=None, **kwargs,
         )
         snap._backfill_untracked_census()
         return snap
@@ -3646,16 +3844,22 @@ class AtlasSnapshot:
     def _build_precomputed_snapshot(
         cls,
         units: Sequence[RawUnit],
-        routing_vecs: np.ndarray,
+        routing_vecs: np.ndarray | tuple[np.ndarray, np.ndarray],
         multivecs: Sequence[np.ndarray],
         *,
         encoder_id: str,
         redacted_text_provenance: bool,
+        pre_normalized: bool,
+        pre_quantized_multivecs: _StagedMultivecs | None,
         **kwargs: Any,
     ) -> "AtlasSnapshot":
         """Shared epoch-1 build over already-encoded units WITHOUT a census. `build_from_precomputed`
         (raw only, untracked backfill) and `build_from_sources` (which admitted every derived unit via
-        full extraction and writes the tracked census itself) are its only callers."""
+        full extraction and writes the tracked census itself) are its only callers.
+
+        `pre_normalized` rows are the caller's staged storage: private, already normalized `[>= N, d]` FP32 rows or
+        an INT8 `(codes, inv_norm)` pair, adopted as the raw columns without a copy. They come with
+        `pre_quantized_multivecs`, adopted as the multivector columns the same way, in place of `multivecs`."""
         kwargs.setdefault("tokenizer_version", TOKENIZER_VERSION_V2)
         tv = _check_tokenizer_version(kwargs["tokenizer_version"])
         if tv >= TOKENIZER_VERSION_V3 and redacted_text_provenance is not True:
@@ -3663,12 +3867,19 @@ class AtlasSnapshot:
                 "tokenizer v3 precomputed builds require redacted_text_provenance=True "
                 "(units and vectors derived from whole-source v3 redaction)"
             )
-        routing_vecs = np.asarray(routing_vecs, dtype=np.float32)
-        if routing_vecs.ndim != 2:
-            raise ValueError("routing_vecs must be 2D [N, d]")
-        n, d = routing_vecs.shape
-        if len(units) != n or len(multivecs) != n:
-            raise ValueError("units, routing_vecs, and multivecs must have equal length")
+        if pre_normalized != (pre_quantized_multivecs is not None):
+            raise ValueError("pre-normalized rows and pre-quantized multivectors must be staged together")
+        if pre_normalized:
+            n, d = len(units), int((routing_vecs[0] if isinstance(routing_vecs, tuple) else routing_vecs).shape[1])
+            if len(pre_quantized_multivecs) != n:
+                raise ValueError("units and pre-quantized multivectors must have equal length")
+        else:
+            routing_vecs = np.asarray(routing_vecs, dtype=np.float32)
+            if routing_vecs.ndim != 2:
+                raise ValueError("routing_vecs must be 2D [N, d]")
+            n, d = routing_vecs.shape
+            if len(units) != n or len(multivecs) != n:
+                raise ValueError("units, routing_vecs, and multivecs must have equal length")
 
         # Precomputed vectors have caller-defined encoding policy; default False unless explicitly opted in.
         kwargs.setdefault("include_source_context", False)
@@ -3680,7 +3891,7 @@ class AtlasSnapshot:
 
         if n == 0:
             return snap
-        snap._build_precomputed_units(units, routing_vecs, multivecs)
+        snap._build_precomputed_units(units, routing_vecs, multivecs, pre_quantized_multivecs)
         return snap
 
     def _revalidate_container_extractors(self) -> None:
@@ -3743,20 +3954,29 @@ class AtlasSnapshot:
             self.next_occurrence_id += 1
 
     def _build_precomputed_units(
-        self, units: Sequence[RawUnit], routing_vecs: np.ndarray, multivecs: Sequence[np.ndarray],
+        self, units: Sequence[RawUnit], routing_vecs: Any, multivecs: Sequence[np.ndarray],
+        pre_quantized: _StagedMultivecs | None = None,
     ) -> "AtlasSnapshot":
-        snap, n, d = self, routing_vecs.shape[0], routing_vecs.shape[1]
+        snap, n, d = self, len(units), self.dim
 
         timings = snap.build_timings
         t = time.perf_counter()
-        # Normalize raw endpoint-local vectors
-        norms = np.maximum(np.linalg.norm(routing_vecs, axis=1, keepdims=True), 1e-12)
-        X = (routing_vecs / norms).astype(np.float32)
+        X: Any = None
+        if pre_quantized is None:
+            # Normalize raw endpoint-local vectors
+            norms = np.maximum(np.linalg.norm(routing_vecs, axis=1, keepdims=True), 1e-12)
+            X = (routing_vecs / norms).astype(np.float32)
 
         # Freeze epoch center mu_e (+ optional shrinkage whitener W_e) and center all units
         x_rows: Any = X
         z_rows: Any = None
-        if snap._is_q8:
+        Z_all: Any = None
+        if pre_quantized is not None:
+            snap._center_staged_rows(routing_vecs, n)
+            x_rows, z_rows = (snap._X, snap._X_inv), (snap._Zb, snap._Zb_inv)
+            if not snap._is_q8:
+                X, Z_all, z_rows = snap._X, snap._Zb[:n], None
+        elif snap._is_q8:
             # The stored codes are the single source of truth: center, sum and fit on X_hat.
             Xq, Xi = quantize_unit_int8(X)
             X_hat = dequantize_unit_int8(Xq, Xi, dtype=np.float64)
@@ -3786,24 +4006,20 @@ class AtlasSnapshot:
             elif c >= 2:
                 snap.idf_epoch[w] = math.log((n + 1.0) / (c + 1.0)) + 1.0
 
+        if pre_quantized is not None:  # `_append_unit` then finds each unit's rows already in place
+            snap._mvq, snap._mvs, snap._mv_off = pre_quantized.q, pre_quantized.s, pre_quantized.off
         # Pre-size unit-level columns (amortized growth handles CSR payloads)
-        for name, fill in (
-            ("_active", False), ("_X", 0), ("_Zb", 0), ("_X_inv", 0), ("_Zb_inv", 0),
-            ("_p_src", 0), ("_p_ver", 0),
-            ("_p_b0", 0), ("_p_b1", 0), ("_p_lstart", 0), ("_p_lend", 0), ("_p_sha", b""),
-            ("_p_epoch", 0), ("_p_dv", 0),
-            ("_adj_dst", -1), ("_adj_w", 0), ("_adj_len", 0),
-        ):
+        for name, fill in _UNIT_COLUMN_FILLS:
             if getattr(snap, name) is not None:  # FP32 storage has no inv-norm columns
                 setattr(snap, name, _grow(getattr(snap, name), n, fill))
-        for name in ("_mv_off", "_sig_off", "_tok_off"):
+        for name in _UNIT_OFFSET_COLUMNS:
             setattr(snap, name, _grow(getattr(snap, name), n + 1))
         timings["tokenize_idf_s"] = time.perf_counter() - t
 
         # Populate unit tables
         t = time.perf_counter()
         for uid, u in enumerate(units):
-            q_mv, s_mv = quantize_multivec(multivecs[uid])
+            q_mv, s_mv = quantize_multivec(multivecs[uid]) if pre_quantized is None else pre_quantized[uid]
             sig = snap._compute_sparse_sig(tok_lists[uid], allow_novel=False)
             new_uid = snap._append_unit(
                 u,
@@ -3824,12 +4040,18 @@ class AtlasSnapshot:
         t = time.perf_counter()
         if snap.enable_moments and n > 0:
             n_feat = min(snap.moment_features, n)
+            if Z_all is None:  # streamed INT8 build: the fit is the only reader of the decoded z rows
+                Z_all = np.empty((n, d), dtype=np.float32)
+                for a in range(0, n, _DECODE_CHUNK_ROWS):
+                    b = min(a + _DECODE_CHUNK_ROWS, n)
+                    Z_all[a:b] = dequantize_unit_int8(snap._Zb[a:b], snap._Zb_inv[a:b])
             snap.moment_map = FixedPositiveRbfMap.fit(
                 Z_all,
                 unit_ids=[str(i) for i in range(n)],
                 n_features=n_feat,
                 seed=20261202 + snap.epoch_id,
             )
+            del Z_all
             snap.moments = MomentForest(snap.moment_map, value_dim=d)
             for uid in range(n):
                 snap._moment_add(uid)
@@ -3841,6 +4063,117 @@ class AtlasSnapshot:
             snap._build_edges_for_units(list(range(n)), to_base=True)
         timings["edges_s"] = time.perf_counter() - t
         return snap
+
+    def _center_staged_rows(self, staged: Any, n: int) -> None:
+        """Adopt `n` staged raw rows as this fresh snapshot's raw columns, freeze the epoch center on them and
+        write their centered rows, streaming `_DECODE_CHUNK_ROWS` blocks (never one decoded or centered copy)."""
+        self._X, self._X_inv = staged if self._is_q8 else (staged, None)
+        self._Zb = np.zeros_like(self._X)
+        rows: Any = self._X[:n]
+        if self._is_q8:
+            self._Zb_inv = np.zeros_like(self._X_inv)
+            rows = _ActiveRawRows(self, np.arange(n))
+        self._fit_epoch_center(rows)
+        self._live_x_sum = _sum_rows_f64_streamed(rows) if self._is_q8 else _sum_rows_f64(rows)
+        self._center_rows_into(rows, self._Zb, self._Zb_inv)
+
+    def _center_rows_into(self, rows: Any, Z: np.ndarray, Z_inv: np.ndarray | None) -> None:
+        """Center row-sliceable raw `rows` under the frozen epoch into `Z` (INT8 codes when paired with `Z_inv`)."""
+        n = int(rows.shape[0])
+        for a in range(0, n, _DECODE_CHUNK_ROWS):
+            b = min(a + _DECODE_CHUNK_ROWS, n)
+            z = self.center_matrix(rows[a:b])
+            if Z_inv is None:
+                Z[a:b] = z
+            else:
+                zq, zi = quantize_unit_int8(z)
+                Z[a:b], Z_inv[a:b] = zq, zi
+                del zq, zi  # never alive beside the next chunk's centering
+            del z
+
+    def _fresh_build_peak_bytes(self, n: int) -> int:
+        """Peak dense host bytes of building this EMPTY snapshot over `n` staged units, beyond their staged raw
+        rows and multivector columns: every other new column plus the epoch-fit, moment and graph phases."""
+        rows = max(n, _MIN_COLUMN_ROWS)
+        columns = [(name, rows) for name, _ in _UNIT_COLUMN_FILLS if name not in ("_X", "_X_inv")]
+        columns += [(name, max(n + 1, _MIN_COLUMN_ROWS)) for name in _UNIT_OFFSET_COLUMNS]
+        moments = self.moment_features if self.enable_moments else 0
+        return _rotation_dense_peak_bytes(
+            n, self.dim, detach=sum(k * self._column_row_bytes(name) for name, k in columns), whiten=self.whiten,
+            moment_features=moments, moment_blocks=_moment_block_bound(n, self.moment_leaf_size) if moments else 0,
+            moment_subspans=self.max_subspans, graph_topk=self.dense_candidates + 1 if self.max_degree > 0 else 0,
+            q8=self._is_q8, copy_z=self._is_q8,
+        )
+
+    def _column_row_bytes(self, name: str) -> int:
+        arr = getattr(self, name)  # None: FP32 storage has no inv-norm columns
+        return 0 if arr is None else int(np.prod(arr.shape[1:], dtype=np.int64)) * arr.itemsize
+
+    def _provenance_peak_bytes(self, n_touched: int) -> int:
+        """Peak host bytes of recording `n_touched` observed or withdrawn sources: their census entries, plus the
+        copy-on-write census, line-digest and retirement tables. Line digests themselves scale with the text."""
+        return (n_touched * _CENSUS_ENTRY_BYTES + (len(self.source_census) + n_touched) * _CENSUS_SLOT_BYTES
+                + len(self.retired_occurrences) * _RETIRED_ROW_BYTES)
+
+    def _ingest_peak_bytes(
+        self, n_new: int, mv_new: int, n_retired: int, mv_unit: int, *, rebuild_graph: bool = False,
+    ) -> int:
+        """Peak dense host bytes of committing `n_new` staged units (at most `mv_new` sub-spans) and retiring
+        `n_retired` (no new or retired unit holding more than `mv_unit` sub-spans), beyond the staged arrays: columns
+        that grow by doubling or detach from a shared / read-only backing, touched moment blocks, and the reverse edge
+        scan and graph repair. Without new units nothing is appended: a retirement rewrites only the active mask and
+        the graph rows, `rebuild_graph` (a full rebuild of every active row) only the graph rows, and a census-only
+        commit no column at all. An epoch rotation in the same call is admitted separately."""
+        need = self._n + n_new
+        if n_new:
+            wants = {name: need for name, _ in _UNIT_COLUMN_FILLS} | {name: need + 1 for name in _UNIT_OFFSET_COLUMNS}
+            wants |= {name: int(self._mv_off[self._n]) + mv_new for name in ("_mvq", "_mvs")}
+        else:
+            wants = dict.fromkeys(("_adj_dst", "_adj_w", "_adj_len") if n_retired or rebuild_graph else (), need)
+            if n_retired:
+                wants["_active"] = need
+        columns = largest = 0
+        for name, want in wants.items():
+            arr = getattr(self, name)
+            if arr is None:
+                continue
+            rows = cap = arr.shape[0]
+            if want > cap:
+                if name in ("_mvq", "_mvs"):  # appended a unit at a time: at most twice the final need
+                    rows = max(2 * want, _MIN_COLUMN_ROWS)
+                while rows < want:
+                    rows = max(2 * rows, _MIN_COLUMN_ROWS)
+            elif arr.flags.writeable and (name not in self._shared or name in ("_Zb", "_Zb_inv", "_p_epoch", "_p_dv")):
+                rows = 0  # written in place past the frozen rows; only a rotation rewrites below them
+            nbytes = rows * self._column_row_bytes(name)
+            columns, largest = columns + nbytes, max(largest, nbytes)
+        moments = 0
+        if self.moments is not None and (n_new or n_retired):
+            f = self.moments.key_map.output_dim
+            blocks = min(3 * (n_new + n_retired), _moment_block_bound(need, self.moment_leaf_size))
+            moments = (blocks * f * (self.dim + 1) * 8 + need * _INGEST_MEMBER_ROW_BYTES + n_new * _MOMENT_ROW_BYTES
+                       + _moment_unit_bytes(f, self.dim, mv_unit)
+                       + len(self.moments.block_ids) * _MOMENT_FORK_BLOCK_BYTES)
+        phases = [largest]  # the predecessor of the column being replaced
+        n_active = self._n_active + n_new
+        if self.max_degree > 0 and (n_new or n_retired or rebuild_graph):
+            if n_new or n_retired:  # a full rebuild adds no overlay row, it only drops them
+                overlay = min(need, max(4096, need // 8) + 1)  # `_delta_limit` rows, then folded into the base
+                columns += overlay * self.max_degree * _DELTA_EDGE_BYTES
+            if n_retired:
+                phases.append(self._n * self.max_degree * _INCOMING_CELL_BYTES)
+            if n_active > 1:
+                phases.append(_graph_dense_peak_bytes(n_active, self.dim, n_total=need, topk=self.dense_candidates + 1,
+                                                      q8=self._is_q8) + largest)
+        return (columns + moments + need * _INGEST_TABLE_ROW_BYTES + n_new * _ROTATE_ROW_BYTES
+                + self.dim * _EPOCH_VECTOR_CELL_BYTES + max(phases))
+
+    def _commit_peak_bytes(self, n_touched: int, n_retired: int, mv_unit: int, *, rebuild_graph: bool) -> int:
+        """Peak host bytes of a maintenance commit without new units: retiring `n_retired` units (none holding more
+        than `mv_unit` sub-spans), recording `n_touched` sources and, with `rebuild_graph`, rebuilding every active
+        graph row. Nothing is encoded or staged."""
+        return (self._ingest_peak_bytes(0, 0, n_retired, mv_unit, rebuild_graph=rebuild_graph)
+                + self._provenance_peak_bytes(n_touched) + _DENSE_RELOAD_OVERHEAD_BYTES)
 
     def _moment_value(self, uid: int) -> np.ndarray:
         a, b = int(self._mv_off[uid]), int(self._mv_off[uid + 1])
@@ -3867,7 +4200,7 @@ class AtlasSnapshot:
             raise ValueError("apply_whitening: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         with self._lock:
             self._ensure_raw_q8_validated()
-            candidate = self._fork_mutable(fork_moments=False)
+            candidate = self._fork_mutable()
             candidate.whiten = True
             candidate.whiten_shrinkage = shrinkage
             candidate._rotate_epoch_in_place(rebuild_graph=rebuild_graph)
@@ -4004,6 +4337,10 @@ class AtlasSnapshot:
             staged_keys: np.ndarray | None = None
             staged_lines: dict[str, tuple[bytes, ...]] = {}
             staged_containers: dict[str, dict[str, Any]] = {}
+            touched = {*add_ids, *empty_ids, *withdraw_ids}
+            retiring = [uid for sid in touched for uid in self.source_to_units.get(sid, ())]
+            # A retired unit keeps the width it was encoded with, whatever this call's limit is.
+            retired_width = max((int(self._mv_off[uid + 1]) - int(self._mv_off[uid]) for uid in retiring), default=0)
             if sources_frozen:
                 assert encoder is not None
                 tv = self.tokenizer_version
@@ -4046,9 +4383,26 @@ class AtlasSnapshot:
                                 if uid is not None:
                                     hits[i] = uid
                     misses = [i for i in range(len(staged_new_units)) if i not in hits]
+                    n_new, q8 = len(staged_new_units), self._is_q8
+                    hit_widths = [int(self._mv_off[uid + 1]) - int(self._mv_off[uid]) for uid in hits.values()]
+                    hit_subspans = sum(hit_widths)
+                    mv_unit = max([max_subspans, retired_width, *hit_widths])
+                    # Staging and commit are admitted before the first encoder call and the first staged row,
+                    # all-hit batches included.
+                    _admit_dense_host_bytes(_staging_encode_peak_bytes(
+                        n_new, len(misses), self.dim, max_subspans=max_subspans, q8=q8, hit_subspans=hit_subspans,
+                        commit=_dense_row_bytes(n_new, self.dim, q8) + self._ingest_peak_bytes(
+                            n_new, len(misses) * max_subspans + hit_subspans, len(retiring), mv_unit),
+                        provenance=self._provenance_peak_bytes(len(touched)),
+                    ), "unit staging")
+                    staged_X_new = np.empty((n_new, self.dim), dtype=np.int8 if q8 else np.float32)
+                    staged_X_inv = np.empty(n_new, dtype=np.float32) if q8 else None
+                    staged_mv_quant = [None] * n_new  # type: ignore[list-item]
                     if misses:
-                        routing, multivecs = encoder.encode_units(
-                            [texts[i] for i in misses], max_subspans=max_subspans,
+                        _encode_units_chunked(
+                            encoder, [texts[i] for i in misses], max_subspans=max_subspans, dim=self.dim,
+                            X=staged_X_new, X_inv=staged_X_inv, mv_out=staged_mv_quant,
+                            rows=np.asarray(misses, dtype=np.int64),
                         )
                     if gen_before is not None and _encoder_batch_gen(encoder) != gen_before:
                         raise ValueError(_FP_DRIFT_MSG)  # batch size moved mid-encode (ABA included)
@@ -4057,33 +4411,32 @@ class AtlasSnapshot:
                         # the new vectors may mix precisions (and with cached rows). Raise before any live state
                         # is touched; maintain() discards the candidate.
                         raise ValueError(_FP_DRIFT_MSG)
-                    staged_X_new = np.empty((len(staged_new_units), self.dim), dtype=np.float32)
-                    staged_mv_quant = [None] * len(staged_new_units)  # type: ignore[list-item]
-                    if misses:
-                        if len(routing) != len(misses) or len(multivecs) != len(misses):
-                            raise ValueError("encoder returned mismatched unit vector counts")
-                        norms = np.maximum(
-                            np.linalg.norm(routing, axis=1, keepdims=True), 1e-12
-                        )
-                        staged_X_new[misses] = (routing / norms).astype(np.float32)
-                        for j, i in enumerate(misses):
-                            staged_mv_quant[i] = quantize_multivec(multivecs[j])
-                    for i, uid in hits.items():  # stored normalized rows and quantized codes, verbatim
+                    for i, uid in hits.items():  # stored normalized rows and quantized codes, verbatim (FP32 only)
                         a, b = int(self._mv_off[uid]), int(self._mv_off[uid + 1])
                         staged_X_new[i] = self._X[uid]
                         staged_mv_quant[i] = (np.array(self._mvq[a:b]), np.array(self._mvs[a:b]))
-                    if self._is_q8:
+                    staged_Z_new = np.empty_like(staged_X_new)
+                    if staged_X_inv is not None:
                         # Stage the canonical codes: centering, the live sum and storage all use X_hat.
-                        xq, xi = quantize_unit_int8(staged_X_new)
-                        staged_x_hat = dequantize_unit_int8(xq, xi, dtype=np.float64)
-                        zq, zi = quantize_unit_int8(self.center_matrix(staged_x_hat))
-                        staged_q8 = (xq, xi, zq, zi)
-                        staged_Z_new = staged_X_new  # unused placeholder (rows come from staged_q8)
+                        staged_Z_inv = np.empty_like(staged_X_inv)
+                        self._center_rows_into(_StagedQ8Rows(staged_X_new, staged_X_inv), staged_Z_new, staged_Z_inv)
+                        staged_q8 = (staged_X_new, staged_X_inv, staged_Z_new, staged_Z_inv)
                     else:
-                        staged_Z_new = self.center_matrix(staged_X_new)
+                        self._center_rows_into(staged_X_new, staged_Z_new, None)
                     staged_toks = [
                         tuple(tokenize_generic(u.text, version=self.tokenizer_version)) for u in staged_new_units
                     ]
+
+            # The full rebuild of step 4; a rotation rebuilds (and admits) the graph itself.
+            rebuild_graph = ((enrich or new_edge_scorer is not None) and not rotate_epoch
+                             and not self._graph_storage_is_disabled())
+            if (touched or rebuild_graph) and not staged_new_units:
+                # Nothing to encode, so no staging admission; retiring units, recording sources (withdrawn, emptied
+                # or 0-byte ones) and rebuilding the graph, with or without touched sources, still are admitted
+                # before the first census entry or copied table.
+                _admit_dense_host_bytes(
+                    self._commit_peak_bytes(len(touched), len(retiring), retired_width, rebuild_graph=rebuild_graph),
+                    "maintenance commit")
 
             if self._active_dense_only_persistence and staged_containers:
                 raise ValueError(
@@ -4105,6 +4458,10 @@ class AtlasSnapshot:
                 if src_id in self.source_to_units:
                     to_withdraw.add(src_id)
             to_withdraw &= self.source_to_units.keys()
+
+            # Everything that can be refused is staged by now: only from here on is the forest written.
+            if self.moments is not None and (to_withdraw or staged_new_units):
+                self.moments = self.moments.fork()
 
             retired_uids: list[int] = []
             affected_neighbors: set[int] = set()
@@ -4395,7 +4752,7 @@ class AtlasSnapshot:
         """Rotate this snapshot's epoch transactionally: ANY failure, however late (e.g. the graph's own
         serving-view admission), leaves it exactly as it was. Callers that already work on a discardable
         candidate use `_rotate_epoch_in_place`, which needs no second fork."""
-        candidate = self._fork_mutable(fork_moments=False)
+        candidate = self._fork_mutable()
         candidate._rotate_epoch_in_place(bump_version=bump_version, rebuild_graph=rebuild_graph)
         self._adopt_mutable(candidate)
 
@@ -4424,6 +4781,15 @@ class AtlasSnapshot:
             blocks += int(np.count_nonzero(leaves)) + int(np.count_nonzero(leaves.reshape(-1, 16).any(axis=1)))
         return n_active, blocks + 1 if blocks else 0
 
+    def _max_active_subspans(self) -> int:
+        """Most multivectors held by one active unit, scanned in bounded blocks."""
+        widest = 0
+        for a in range(0, self._n, _ACTIVE_SCAN_ROWS):
+            b = min(a + _ACTIVE_SCAN_ROWS, self._n)
+            widths = np.diff(self._mv_off[a : b + 1]) * self._active[a:b]
+            widest = max(widest, int(widths.max()))
+        return widest
+
     def _rotation_peak_bytes(self, n_active: int, moment_blocks: int, *, rebuild_graph: bool) -> int:
         """`_rotation_dense_peak_bytes` (active row ids included) of rotating this snapshot over `n_active`
         rows in `moment_blocks` moment blocks."""
@@ -4434,6 +4800,7 @@ class AtlasSnapshot:
         return _rotation_dense_peak_bytes(
             n_active, self.dim, detach=detach, whiten=self.whiten, n_total=self._n,
             moment_features=self.moment_features if self.enable_moments else 0, moment_blocks=moment_blocks,
+            moment_subspans=self._max_active_subspans() if self.enable_moments else 0,
             graph_topk=self.dense_candidates + 1 if graph else 0, q8=self._is_q8,
         )
 

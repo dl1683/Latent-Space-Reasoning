@@ -1,8 +1,10 @@
 """Focused source-boundary regressions for snapshot row/callback isolation."""
+import contextlib
 import time
 import unittest
 import tracemalloc
 import weakref
+import zlib
 from copy import copy
 from unittest import mock
 
@@ -10,6 +12,7 @@ import numpy as np
 
 import atlas.snapshot as snapshot_module
 from atlas.chunk import RawUnit
+from atlas.embed import HashingEncoder
 from atlas.snapshot import AtlasSnapshot, default_edge_scorer, effective_df_cap
 
 
@@ -348,8 +351,8 @@ def _forest_cow(forest):
 
 
 class TestDenseRamAdmission(unittest.TestCase):
-    def _assert_state(self, snap, before):
-        after = _state(snap)
+    def _assert_state(self, snap, before, *, state=_state):
+        after = state(snap)
         for name, want in before.items():
             with self.subTest(field=name):
                 if isinstance(want, np.ndarray):
@@ -428,6 +431,9 @@ class TestDenseRamAdmission(unittest.TestCase):
                         snap.apply_whitening()
                     self._assert_state(snap, live0)
                     with self.assertRaisesRegex(MemoryError, 'epoch rotation'):
+                        snap.maintain(rotate_epoch=True)
+                    self._assert_state(snap, live0)
+                    with self.assertRaisesRegex(MemoryError, 'maintenance commit'):  # retires a unit first
                         snap.maintain(withdraw_sources=['s005'], rotate_epoch=True)
                     self._assert_state(snap, live0)
                 self._assert_state(frozen, frozen0)
@@ -736,6 +742,741 @@ class TestChunkedRotationParity(unittest.TestCase):
                     if moments:
                         np.testing.assert_array_equal(
                             fit.call_args.args[0], snap._z_epoch[np.flatnonzero(snap._active[:snap._n])])
+
+
+
+class _TableEncoder:
+    """Batch-invariant encoder without workspace of its own: each text maps to rows of a fixed table, with
+    non-unit norms. `alias` returns `routing[i:i+1]` views as multivectors; `zero` returns all-zero rows."""
+
+    def __init__(self, dim=16, *, spans=4, alias=False, zero=False, same=False):
+        self.dim, self.model_id, self.spans, self.alias = dim, f'table:{dim}', spans, alias
+        self.table = np.random.default_rng(5).standard_normal((67, dim)).astype(np.float32) * 3.0
+        if same:
+            self.table[:] = self.table[0]
+        if zero:
+            self.table[:] = 0.0
+        self.calls = []
+
+    def encode_units(self, texts, *, max_subspans=4):
+        self.calls.append(len(texts))
+        routing, mvs = np.empty((len(texts), self.dim), dtype=np.float32), []
+        for i, t in enumerate(texts):
+            h = zlib.crc32(t.encode())
+            routing[i] = self.table[h % 67]
+            if self.alias:
+                mvs.append(routing[i:i + 1])
+                continue
+            m = 1 + h % min(self.spans, max_subspans) if self.spans > 1 else 1
+            if self.spans == max_subspans > 4:  # peak tests: every unit carries the admitted maximum
+                m = max_subspans
+            mv = np.empty((m, self.dim), dtype=np.float32)
+            for k in range(m):
+                mv[k] = self.table[(h + k) % 67]
+            mvs.append(mv)
+        return routing, mvs
+
+
+class _CopyingEncoder(_TableEncoder):
+    """The unaliased twin of an aliasing encoder."""
+
+    def encode_units(self, texts, *, max_subspans=4):
+        routing, mvs = super().encode_units(texts, max_subspans=max_subspans)
+        return routing, [mv.copy() for mv in mvs]
+
+
+def _dots(ids, body=b'.'):
+    """Token-free one-unit sources."""
+    return [(f's{i:04d}', body) for i in ids]
+
+
+def _staged_state(snap):
+    """`_state` plus multivectors, offsets and moments; without the per-instance uuid."""
+    out, n = _state(snap), snap._n
+    del out['generation_instance_id'], out['shared']
+    out['_mv_off'] = np.array(snap._mv_off[:n + 1])
+    out['_mvq'], out['_mvs'] = (np.array(a[:int(snap._mv_off[n])]) for a in (snap._mvq, snap._mvs))
+    if snap.moments is not None:
+        for b, m in snap.moments._blocks.items():
+            out[f'moment {b}'] = np.concatenate([m.total.ravel(), m.mass, [m.count]])
+    return out
+
+
+def _committed_state(snap):
+    """`_state` plus the multivector, reuse-key and provenance tables a rolled-back maintain must not touch."""
+    out, n = _state(snap), snap._n
+    out['_mv_off'] = np.array(snap._mv_off[:n + 1])
+    out['_mvq'], out['_mvs'] = (np.array(a[:int(snap._mv_off[n])]) for a in (snap._mvq, snap._mvs))
+    out['reuse_keys'] = None if snap._reuse_keys is None else np.array(snap._reuse_keys)
+    out['census'] = {sid: dict(e) for sid, e in snap.source_census.items()}
+    out['line_hashes'] = dict(snap._active_line_hashes)
+    out['retired'] = [list(row) for row in snap.retired_occurrences]
+    out['next_occurrence_id'] = snap.next_occurrence_id
+    out['source_to_units'] = {sid: list(uids) for sid, uids in snap.source_to_units.items()}
+    return out
+
+
+class TestUnitStaging(unittest.TestCase):
+    _assert_state = TestDenseRamAdmission._assert_state
+
+    @staticmethod
+    def _chunks(rows):
+        return mock.patch.object(snapshot_module, '_DECODE_CHUNK_ROWS', rows)
+
+    @staticmethod
+    def _refuse():
+        return mock.patch.object(snapshot_module, '_admit_dense_host_bytes',
+                                 side_effect=MemoryError('insufficient headroom'))
+
+    @staticmethod
+    def _build(enc, n, body=b'.', **kw):
+        return AtlasSnapshot.build_from_sources(_dots(range(n), body), enc, **kw)
+
+    @staticmethod
+    def _spy(enc):
+        """Record batch sizes on the instance: its exact type, hence its reuse eligibility, is kept."""
+        return mock.patch.object(enc, 'encode_units', wraps=enc.encode_units)
+
+    # -- admission before encoding -----------------------------------------------------------------
+
+    def _assert_refused(self, admit, encode):
+        encode.assert_not_called()
+        self.assertEqual(admit.call_count, 1)
+        self.assertEqual(admit.call_args.args[1], 'unit staging')
+        self.assertGreater(admit.call_args.args[0], 0)
+
+    def test_refused_build_never_encodes(self):
+        for storage in _STORAGES:
+            with self.subTest(storage=storage):
+                enc = HashingEncoder(dim=16)
+                with self._refuse() as admit, self._spy(enc) as encode, \
+                        self.assertRaisesRegex(MemoryError, 'insufficient headroom'):
+                    self._build(enc, 20, dense_storage=storage)
+                self._assert_refused(admit, encode)
+
+    def test_refused_maintain_never_encodes_or_stages(self):
+        # Reuse needs FP32 keys, so INT8 storage only ever has the all-miss case.
+        cases = (('fp32', 'all-miss', range(20, 30), 10), ('fp32', 'mixed-hit', range(15, 25), 5),
+                 ('fp32', 'all-hit', range(5, 15), 0), ('int8', 'all-miss', range(15, 25), 10))
+        for storage, name, ids, misses in cases:
+            with self.subTest(storage=storage, case=name):
+                enc = HashingEncoder(dim=16)
+                snap = self._build(enc, 20, dense_storage=storage)
+                frozen = snap.freeze()
+                live0, frozen0 = _state(snap), _state(frozen)
+                project = mock.patch.object(snapshot_module, '_staging_encode_peak_bytes',
+                                            wraps=snapshot_module._staging_encode_peak_bytes)
+                with self._refuse() as admit, self._spy(enc) as encode, project as sized, \
+                        mock.patch.object(np, 'empty', side_effect=AssertionError('staged before admission')), \
+                        self.assertRaisesRegex(MemoryError, 'insufficient headroom'):
+                    snap.maintain(add_or_edit_sources=_dots(ids), encoder=enc)
+                self._assert_refused(admit, encode)
+                self.assertEqual(sized.call_args.args[:2], (10, misses))
+                self._assert_state(snap, live0)
+                self._assert_state(frozen, frozen0)
+                with self._spy(enc) as encode:  # still usable once RAM frees up
+                    snap.maintain(add_or_edit_sources=_dots(ids), encoder=enc)
+                self.assertEqual([len(c.args[0]) for c in encode.call_args_list], [misses] if misses else [])
+                self._assert_state(frozen, frozen0)
+
+    def test_withdraw_only_maintain_is_a_commit_and_not_a_staging_admission(self):
+        for storage in _STORAGES:
+            with self.subTest(storage=storage):
+                snap = self._build(HashingEncoder(dim=16), 5, dense_storage=storage)
+                live0 = _committed_state(snap)
+                with mock.patch.object(snapshot_module, '_staging_encode_peak_bytes',
+                                       side_effect=AssertionError('encoding was sized')):
+                    with self._refuse() as admit, self.assertRaisesRegex(MemoryError, 'insufficient headroom'):
+                        snap.maintain(withdraw_sources=['s0001'])
+                    self.assertEqual([c.args[1] for c in admit.call_args_list], ['maintenance commit'])
+                    self._assert_state(snap, live0, state=_committed_state)
+                    self.assertEqual(snap.maintain(withdraw_sources=['s0001']).retired_units, 1)
+                    with self._refuse() as admit:  # nothing observed or withdrawn: nothing to admit
+                        snap.maintain()
+                    admit.assert_not_called()
+
+    def test_commit_without_new_units_never_charges_untouched_columns(self):
+        for storage in _STORAGES:
+            with self.subTest(storage=storage):
+                snap = self._build(_TableEncoder(2048), 600, dense_storage=storage, enable_moments=False, max_degree=0)
+                view = snap.freeze()  # shares, and write-protects, every dense column
+                for edit in ({'empty_sources': ['e']}, {'withdraw_sources': ['s0001']}):
+                    with TestDenseRamAdmission._admissions() as admit:
+                        snap.maintain(**edit)
+                    self.assertEqual(admit.call_count, 1)
+                    self.assertLess(admit.call_args.args[0], snap._X.nbytes)
+                    self.assertIs(snap._X, view._X)
+
+    # -- chunked encoding --------------------------------------------------------------------------
+
+    def test_later_chunk_failure_leaves_live_and_frozen_snapshots_untouched(self):
+        def fail(routing, mvs):
+            raise RuntimeError('chunk two failed')
+
+        wide = np.ones((5, 16), dtype=np.float32)
+        faults = {
+            'encoder error': (fail, RuntimeError, 'chunk two failed'),
+            'missing row': (lambda r, m: (r[:-1], m), ValueError, 'mismatched unit vector counts'),
+            'missing multivector': (lambda r, m: (r, m[:-1]), ValueError, 'mismatched unit vector counts'),
+            'routing dim': (lambda r, m: (r[:, :-1], m), ValueError, 'routing vectors of shape'),
+            'no sub-span': (lambda r, m: (r, [m[0][:0], *m[1:]]), ValueError, 'multivector of shape'),
+            'extra sub-spans': (lambda r, m: (r, [wide, *m[1:]]), ValueError, 'multivector of shape'),
+            'sub-span dim': (lambda r, m: (r, [m[0][:, :-1], *m[1:]]), ValueError, 'multivector of shape'),
+        }
+        for storage in _STORAGES:
+            for name, (fault, error, message) in faults.items():
+                with self.subTest(storage=storage, fault=name), self._chunks(4):
+                    enc = _TableEncoder()
+                    snap = self._build(enc, 10, dense_storage=storage)
+                    self.assertIsNotNone(snap.moments)
+                    frozen = snap.freeze()
+                    live0, frozen0, forest0 = _committed_state(snap), _committed_state(frozen), _forest_cow(snap.moments)
+                    self.assertEqual(forest0[:3], (set(), False, False))
+                    real, calls = enc.encode_units, []
+
+                    def second_fails(texts, **kw):
+                        calls.append(len(texts))
+                        out = real(texts, **kw)
+                        return fault(*out) if len(calls) == 2 else out
+
+                    with mock.patch.object(enc, 'encode_units', second_fails):
+                        with self.assertRaisesRegex(error, message):
+                            snap.maintain(add_or_edit_sources=_dots(range(5, 17)), encoder=enc)
+                        self.assertEqual(calls, [4, 4])  # of three chunks
+                        self._assert_state(snap, live0, state=_committed_state)
+                        self._assert_state(frozen, frozen0, state=_committed_state)
+                        self.assertEqual(_forest_cow(snap.moments), forest0)
+                        calls.clear()
+                        with self.assertRaisesRegex(error, message):
+                            self._build(enc, 12, dense_storage=storage)
+
+    def test_failure_after_the_moment_writes_leaves_the_live_moments_intact(self):
+        for storage in _STORAGES:
+            for edit in ({'add_or_edit_sources': _dots(range(5, 12), b'!')}, {'withdraw_sources': ['s0003']}):
+                with self.subTest(storage=storage, edit=next(iter(edit))):
+                    enc = _TableEncoder()
+                    snap = self._build(enc, 10, dense_storage=storage)
+                    live0, forest0 = _committed_state(snap), _forest_cow(snap.moments)
+                    with mock.patch.object(AtlasSnapshot, '_apply_provenance', side_effect=RuntimeError('late')), \
+                            self.assertRaisesRegex(RuntimeError, 'late'):
+                        snap.maintain(encoder=enc, **edit)
+                    self._assert_state(snap, live0, state=_committed_state)
+                    self.assertEqual(_forest_cow(snap.moments)[3:], forest0[3:])  # storage and values
+
+    def test_built_multivectors_are_staged_in_the_adopted_columns(self):
+        for storage in _STORAGES:
+            for spans in (1, 4):
+                with self.subTest(storage=storage, spans=spans), self._chunks(7):
+                    staged, grown = [], []
+                    cls, grow = snapshot_module._StagedMultivecs, snapshot_module._grow
+
+                    def stage(*args):
+                        staged.append(cls(*args))
+                        return staged[-1]
+
+                    def grow_spy(arr, need, fill=0):
+                        out = grow(arr, need, fill)
+                        if out is not arr:
+                            grown.append(id(arr))
+                        return out
+
+                    enc = _TableEncoder(spans=spans)
+                    with mock.patch.object(snapshot_module, '_StagedMultivecs', stage), \
+                            mock.patch.object(snapshot_module, '_grow', grow_spy):
+                        snap = self._build(enc, 30, dense_storage=storage)
+                    (mv,) = staged
+                    for column, source in ((snap._mvq, mv.q), (snap._mvs, mv.s), (snap._mv_off, mv.off)):
+                        self.assertIs(column, source)
+                        self.assertNotIn(id(column), grown)
+                    self.assertEqual(snap._mvq.shape[0], int(snap._mv_off[30]))  # no spare rows kept
+                    _, mvs = enc.encode_units([f's{i:04d}\n.' for i in range(30)])
+                    for uid, rows in enumerate(mvs):
+                        q, scale = snapshot_module.quantize_multivec(rows)
+                        np.testing.assert_array_equal(snap._mv_q[uid], q)
+                        np.testing.assert_array_equal(snap._mv_s[uid], scale)
+
+    def test_each_decoded_block_dies_before_the_next_is_fetched(self):
+        refs, alive = [], []
+
+        class Rows:
+            shape = (30, 16)
+
+            def __getitem__(self, rows):
+                alive.append(sum(ref() is not None for ref in refs))
+                block = np.random.default_rng(rows.start).standard_normal((len(range(30)[rows]), 16))
+                refs.append(weakref.ref(block))
+                return block
+
+        self.assertEqual(snapshot_module._sum_rows_f64(Rows(), chunk_size=7).shape, (16,))
+        self.assertEqual(alive, [0] * 5)
+        # The epoch fit derives a centered FP64 block from each one: none may survive into the next decode.
+        snap = self._build(_TableEncoder(), 30, dense_storage='int8')
+        rows, norm, decode = snapshot_module._ActiveRawRows(snap, np.arange(30)), np.linalg.norm, snap._decode_x_rows
+        refs.clear()
+        alive.clear()
+
+        def norm_spy(block, *args, **kw):
+            refs.append(weakref.ref(block))
+            return norm(block, *args, **kw)
+
+        def decode_spy(idx, **kw):
+            alive.append(sum(ref() is not None for ref in refs))
+            block = decode(idx, **kw)
+            refs.append(weakref.ref(block))
+            return block
+
+        with self._chunks(7), mock.patch.object(np.linalg, 'norm', norm_spy), \
+                mock.patch.object(snap, '_decode_x_rows', decode_spy):
+            snap._fit_epoch_center(rows)
+        self.assertEqual(alive, [0] * 10)  # five blocks summed, then five measured
+
+    def test_batch_size_flip_between_chunks_aborts_the_whole_transaction(self):
+        for storage in _STORAGES:
+            with self.subTest(storage=storage), self._chunks(4):
+                enc, gen = _TableEncoder(), [0]
+                snap = self._build(enc, 10, dense_storage=storage)
+                live0, real = _state(snap), enc.encode_units
+
+                def flip(texts, **kw):
+                    calls.append(len(texts))
+                    gen[0] += len(calls) == 2  # only while the second chunk runs
+                    return real(texts, **kw)
+
+                state = lambda e, fingerprint: (fingerprint(e), gen[0])  # noqa: E731
+                with mock.patch.object(snapshot_module, '_encoder_batch_gen', lambda e: gen[0]), \
+                        mock.patch.object(snapshot_module, '_encoder_tx_state', state), \
+                        mock.patch.object(enc, 'encode_units', flip):
+                    calls = []
+                    with self.assertRaisesRegex(ValueError, 'ambient precision drift'):
+                        snap.maintain(add_or_edit_sources=_dots(range(5, 17)), encoder=enc)
+                    self.assertEqual(calls, [4, 4, 4])
+                    self._assert_state(snap, live0)
+                    calls = []
+                    with self.assertRaisesRegex(ValueError, 'ambient precision drift'):
+                        self._build(enc, 12, dense_storage=storage)
+                    self.assertEqual(calls, [4, 4, 4])
+
+    def test_aliased_multivectors_are_quantized_before_normalization(self):
+        for storage in _STORAGES:
+            with self.subTest(storage=storage), self._chunks(4):
+                snaps = []
+                for cls in (_TableEncoder, _CopyingEncoder):
+                    enc = cls(alias=True)
+                    snap = self._build(enc, 10, dense_storage=storage)
+                    snap.maintain(add_or_edit_sources=_dots(range(8, 18)), encoder=enc)
+                    snaps.append(snap)
+                got, want = map(_staged_state, snaps)
+                self._assert_same(got, want)
+                # Against the encoder's own rows: codes of the UNnormalized view, normalized X.
+                ids = [*range(10), *range(8, 18)]
+                routing, _ = enc.encode_units([f's{i:04d}\n.' for i in ids])
+                unit = routing / np.linalg.norm(routing, axis=1, keepdims=True)
+                for uid, row in enumerate(routing):
+                    q, scale = snapshot_module.quantize_multivec(row)
+                    np.testing.assert_array_equal(snaps[0]._mv_q[uid], q)
+                    np.testing.assert_array_equal(snaps[0]._mv_s[uid], scale)
+                want_x = unit if storage == 'fp32' else snapshot_module.quantize_unit_int8(unit)[0]
+                np.testing.assert_array_equal(snaps[0]._X[:20], want_x)
+
+    def _assert_same(self, got, want, *, atol=None):
+        self.assertEqual(got.keys(), want.keys())
+        for name, value in want.items():
+            with self.subTest(field=name):
+                if not isinstance(value, np.ndarray):
+                    self.assertEqual(got[name], value)
+                elif atol is None or value.dtype.kind != 'f':
+                    np.testing.assert_array_equal(got[name], value)
+                else:
+                    np.testing.assert_allclose(got[name], value, rtol=0, atol=atol)
+
+    # -- parity ------------------------------------------------------------------------------------
+
+    def test_chunked_build_matches_the_materialized_precomputed_build(self):
+        n = 30
+        for storage in _STORAGES:
+            for variant in ({}, {'zero': True}, {'same': True}):
+                for whiten in (False, True):
+                    with self.subTest(storage=storage, whiten=whiten, **variant):
+                        enc = _TableEncoder(**variant)
+                        # INT8 graph scoring already takes its column block from the chunk size, so only its
+                        # dot-product rounding would differ: compare that graph at equal chunks below.
+                        kw = dict(dense_storage=storage, whiten=whiten, max_degree=3 if storage == 'fp32' else 0)
+                        units = [snapshot_module.chunk_bytes(sid, data)[0] for sid, data in _dots(range(n), b'w1 x')]
+                        routing, mvs = enc.encode_units([f'{u.source_id}\n{u.text}' for u in units])
+                        want = AtlasSnapshot.build_from_precomputed(
+                            units, routing, mvs, tokenizer_version=3, redacted_text_provenance=True,
+                            encoder_id=enc.model_id, include_source_context=True, **kw)
+                        enc.calls.clear()
+                        with self._chunks(7):
+                            got = self._build(enc, n, b'w1 x', **kw)
+                        self.assertEqual(enc.calls, [7, 7, 7, 7, 2])
+                        self.assertEqual(got.whiten_w0 is None, want.whiten_w0 is None)
+                        if not whiten:
+                            self._assert_same(_staged_state(got), _staged_state(want))
+                            continue
+                        # Everything before the whitened centering is bit-identical; gemm rounding may depend on
+                        # the block's row count (the rotation parity tolerance).
+                        for name in ('_X', '_X_inv', 'mu_epoch', '_live_x_sum', 'whiten_w0', '_mvq', '_mvs'):
+                            if getattr(want, name) is not None:
+                                np.testing.assert_array_equal(getattr(got, name)[:n], getattr(want, name)[:n])
+                        np.testing.assert_allclose(got._z_epoch, want._z_epoch, rtol=0,
+                                                   atol=1e-2 if storage == 'int8' else 1e-5)
+
+    def test_int8_build_graph_matches_the_precomputed_build(self):
+        enc = _TableEncoder()
+        units = [snapshot_module.chunk_bytes(sid, data)[0] for sid, data in _dots(range(30), b'w1 x')]
+        routing, mvs = enc.encode_units([f'{u.source_id}\n{u.text}' for u in units])
+        kw = dict(dense_storage='int8', max_degree=3)
+        want = AtlasSnapshot.build_from_precomputed(
+            units, routing, mvs, tokenizer_version=3, redacted_text_provenance=True, encoder_id=enc.model_id,
+            include_source_context=True, **kw)
+        self.assertGreater(int(want._adj_len.sum()), 0)
+        self._assert_same(_staged_state(self._build(enc, 30, b'w1 x', **kw)), _staged_state(want))
+
+    def test_live_sum_matches_past_one_partial_sum_block(self):
+        codes, inv = snapshot_module.quantize_unit_int8(
+            np.random.default_rng(2).standard_normal((9000, 3)).astype(np.float32))
+        snap = AtlasSnapshot(dim=3, dense_storage='int8')
+        snap._X, snap._X_inv = codes, inv
+        rows = snapshot_module._ActiveRawRows(snap, np.arange(9000))
+        want = snapshot_module._sum_rows_f64(snapshot_module.dequantize_unit_int8(codes, inv, dtype=np.float64))
+        for step in (4096, 1000, 7000):
+            with self.subTest(step=step), self._chunks(step):
+                np.testing.assert_array_equal(snapshot_module._sum_rows_f64_streamed(rows), want)
+
+    def test_chunked_maintain_matches_one_chunk_and_the_direct_formulas(self):
+        cases = (('all-miss', range(20, 40), 20), ('mixed-hit', range(10, 30), 10), ('all-hit', range(20), 0))
+        for storage in _STORAGES:
+            for whiten in (False, True):
+                for name, ids, misses in cases:
+                    for zero in (False, True) if misses == 20 else (False,):
+                        with self.subTest(storage=storage, whiten=whiten, case=name, zero=zero):
+                            snaps = []
+                            for step in (4096, 7):
+                                # Reuse needs the built-in class and FP32; INT8 re-encodes every unit.
+                                enc = _TableEncoder(zero=True) if zero else HashingEncoder(dim=16)
+                                snap = self._build(enc, 20, b'w1 x', dense_storage=storage, whiten=whiten,
+                                                   max_degree=3 if storage == 'fp32' else 0)
+                                with self._chunks(step), self._spy(enc) as encode:
+                                    snap.maintain(add_or_edit_sources=_dots(ids, b'w1 x'), encoder=enc)
+                                want = 20 if storage == 'int8' else misses
+                                sizes = [len(c.args[0]) for c in encode.call_args_list]
+                                self.assertEqual(sizes, [min(step, want - a) for a in range(0, want, step)])
+                                snaps.append(snap)
+                            one, many = snaps
+                            if whiten:
+                                np.testing.assert_array_equal(many._X[:40], one._X[:40])
+                                np.testing.assert_allclose(many._z_epoch, one._z_epoch, rtol=0,
+                                                           atol=1e-2 if storage == 'int8' else 1e-5)
+                                continue
+                            self._assert_same(_staged_state(many), _staged_state(one))
+                            routing, mvs = enc.encode_units([f's{i:04d}\nw1 x' for i in ids])
+                            x = routing / np.maximum(np.linalg.norm(routing, axis=1, keepdims=True), 1e-12)
+                            if storage == 'int8':
+                                q, inv = snapshot_module.quantize_unit_int8(x)
+                                np.testing.assert_array_equal(many._X_inv[20:40], inv)
+                                x_hat = snapshot_module.dequantize_unit_int8(q, inv, dtype=np.float64)
+                                z, z_inv = snapshot_module.quantize_unit_int8(many.center_matrix(x_hat))
+                                np.testing.assert_array_equal(many._Zb_inv[20:40], z_inv)
+                            else:
+                                q, z = x, many.center_matrix(x)
+                            np.testing.assert_array_equal(many._X[20:40], q)
+                            np.testing.assert_array_equal(many._Zb[20:40], z)
+                            for j, mv in enumerate(mvs):
+                                np.testing.assert_array_equal(many._mv_q[20 + j], snapshot_module.quantize_multivec(mv)[0])
+
+    # -- measured peak -----------------------------------------------------------------------------
+
+    def _measured(self, call, *, whole=False, gate='unit staging'):
+        """(traced peak bytes from the `gate` admission to the end of `call`, bytes that one admission covered).
+
+        Nothing is stubbed but the RAM telemetry gates; later admissions are not credited. `whole` measures
+        from the start of `call` instead."""
+        seen = {}
+
+        def admit(nbytes, label):
+            if label == gate:
+                self.assertNotIn('admitted', seen)
+                seen['admitted'] = nbytes
+                if not whole:
+                    tracemalloc.reset_peak()
+                    seen['base'] = tracemalloc.get_traced_memory()[0]
+
+        with mock.patch.object(snapshot_module, '_admit_dense_host_bytes', side_effect=admit), \
+                mock.patch('atlas.gpu_guard.admit_host_ram_allocation'):
+            tracemalloc.start()
+            seen['base'] = tracemalloc.get_traced_memory()[0]
+            try:
+                result = call()
+                peak = tracemalloc.get_traced_memory()[1] - seen['base']
+            finally:
+                tracemalloc.stop()
+        del result
+        return peak, seen['admitted']
+
+    def _assert_covered(self, peak, admitted, *, tight=True):
+        self.assertLessEqual(peak, admitted)
+        if tight:
+            self.assertGreater(peak, admitted * self.MIN_FILL)  # an inflated projection would refuse healthy builds
+
+    MIN_FILL = 0.3
+    # (chunk rows, max_subspans, snapshot settings): encode, centering, whitening, moment and graph phases.
+    PEAK_CASES = (
+        ('chunked', 128, 4, dict(enable_moments=False, max_degree=0)),
+        ('one chunk, many sub-spans', 4096, 12, dict(enable_moments=False, max_degree=0)),
+        ('whitened', 128, 4, dict(enable_moments=False, max_degree=0, whiten=True)),
+        ('moments', 128, 4, dict(moment_features=48, moment_leaf_size=8, max_degree=0)),
+        ('graph', 128, 4, dict(enable_moments=False, max_degree=4)),
+    )
+
+    def _warm(self, storage):
+        enc = _TableEncoder()  # one-time lazy imports (SciPy from 64 graph rows on) are not workspace
+        self._build(enc, 80, dense_storage=storage, max_degree=2, whiten=True).maintain(
+            add_or_edit_sources=_dots(range(10, 30)), encoder=enc)
+
+    def test_admitted_build_peak_covers_the_measured_peak(self):
+        for storage in _STORAGES:
+            self._warm(storage)
+            for name, step, spans, kw in self.PEAK_CASES:
+                for zero in (False, True):
+                    with self.subTest(storage=storage, case=name, zero=zero), self._chunks(step):
+                        enc = _TableEncoder(256, spans=spans, zero=zero)
+                        peak, admitted = self._measured(
+                            lambda: self._build(enc, 600, dense_storage=storage, max_subspans=spans, **kw))
+                        # A degenerate INT8 epoch skips its admitted whitener fit.
+                        self._assert_covered(peak, admitted, tight=not zero)
+
+    def test_admitted_maintain_peak_covers_the_measured_peak(self):
+        for storage in _STORAGES:
+            self._warm(storage)
+            for name, step, spans, kw in self.PEAK_CASES:
+                for frozen in (False, True):
+                    with self.subTest(storage=storage, case=name, frozen=frozen), self._chunks(step):
+                        enc = _TableEncoder(256, spans=spans)
+                        snap = self._build(enc, 600, dense_storage=storage, max_subspans=spans, **kw)
+                        view = snap.freeze() if frozen else None
+                        peak, admitted = self._measured(  # 200 edits, 300 additions
+                            lambda: snap.maintain(add_or_edit_sources=_dots(range(400, 900)), encoder=enc))
+                        self._assert_covered(peak, admitted)
+                        del view
+
+    def test_admitted_reuse_peak_covers_the_measured_peak(self):
+        self._warm('fp32')
+        for name, ids, misses in (('all-hit', range(600), 0), ('mixed-hit', range(300, 900), 300)):
+            for step in (128, 4096):
+                with self.subTest(case=name, step=step), self._chunks(step):
+                    enc = HashingEncoder(dim=256)
+                    snap = self._build(enc, 600, enable_moments=False, max_degree=0)
+                    with self._spy(enc) as encode:
+                        peak, admitted = self._measured(
+                            lambda: snap.maintain(add_or_edit_sources=_dots(ids), encoder=enc))
+                    self.assertEqual(sum(len(c.args[0]) for c in encode.call_args_list), misses)
+                    self._assert_covered(peak, admitted)
+
+    def test_admitted_peak_covers_retiring_a_unit_wider_than_the_call_limit(self):
+        for storage in _STORAGES:
+            self._warm(storage)
+            for rotate in (False, True):
+                with self.subTest(storage=storage, rotate=rotate):
+                    enc = _TableEncoder(256, spans=256)
+                    snap = self._build(enc, 2, dense_storage=storage, max_subspans=256, moment_features=2, max_degree=0)
+                    self.assertEqual(np.diff(snap._mv_off[:3]).tolist(), [256, 256])
+                    if rotate:  # the surviving 256-row unit re-enters the new epoch's moments
+                        peak, admitted, _ = TestDenseRamAdmission._measured_rotation(self, snap)
+                    else:
+                        peak, admitted = self._measured(lambda: snap.maintain(
+                            add_or_edit_sources=_dots([1], b'!'), encoder=enc, max_subspans=1), whole=True)
+                        self.assertEqual(np.diff(snap._mv_off[:4]).tolist(), [256, 256, 1])
+                    self._assert_covered(peak, admitted)
+
+    _admissions = staticmethod(TestDenseRamAdmission._admissions)
+
+    def test_admitted_peak_covers_the_census_and_the_retirement_history(self):
+        kw = dict(enable_moments=False, max_degree=0)
+        # 5,460 fill an 8,192-slot dict: one more entry resizes the copy beside its predecessor.
+        for storage in _STORAGES:
+            self._warm(storage)
+            for n in (5000, 5460):
+                empties = [f'e{i:05d}' for i in range(n)]
+                enc = _TableEncoder(256)
+                with self.subTest(storage=storage, case='fresh build', empties=n):
+                    peak, admitted = self._measured(
+                        lambda: self._build(enc, 1, dense_storage=storage, empty_sources=empties, **kw), whole=True)
+                    self._assert_covered(peak, admitted)
+                for retired in (True, False):
+                    with self.subTest(storage=storage, case='append', empties=n, retired=retired):
+                        snap = self._build(enc, 1, dense_storage=storage, empty_sources=empties, **kw)
+                        if retired:
+                            snap.maintain(withdraw_sources=empties)
+                        self.assertEqual((len(snap.source_census), len(snap.retired_occurrences)),
+                                         (1, n) if retired else (n + 1, 0))
+                        peak, admitted = self._measured(
+                            lambda: snap.maintain(add_or_edit_sources=_dots([1]), encoder=enc), whole=True)
+                        self.assertEqual(snap._n, 2)
+                        self._assert_covered(peak, admitted)
+                with self.subTest(storage=storage, case='append beside new empties', empties=n):
+                    snap = self._build(enc, 1, dense_storage=storage, **kw)
+                    peak, admitted = self._measured(lambda: snap.maintain(
+                        add_or_edit_sources=_dots([1]), empty_sources=empties, encoder=enc), whole=True)
+                    self._assert_covered(peak, admitted)
+
+    def test_zero_unit_build_is_admitted_and_never_encodes(self):
+        for storage in _STORAGES:
+            self._warm(storage)
+            for dim, n_empty, whiten in ((16, 0, False), (2048, 0, True), (256, 5000, False)):
+                with self.subTest(storage=storage, dim=dim, empties=n_empty):
+                    enc, empties = _TableEncoder(dim), [f'e{i:05d}' for i in range(n_empty)]
+                    kw = dict(dense_storage=storage, empty_sources=empties, whiten=whiten)
+                    peak, admitted = self._measured(lambda: self._build(enc, 0, **kw), whole=True)
+                    self.assertGreater(admitted, 0)
+                    self._assert_covered(peak, admitted, tight=n_empty > 0)
+                    self.assertLess(admitted, 2 ** 23)  # no fit, moment or graph phase is charged
+                    snap = self._build(enc, 0, **kw)
+                    self.assertEqual((snap._n, len(snap.source_census), enc.calls), (0, n_empty, []))
+                    # Telemetry is really consulted: unreadable, it refuses even an empty build.
+                    with mock.patch('atlas.gpu_guard._host_ram_used_gib', side_effect=OSError('no telemetry')), \
+                            self.assertRaisesRegex(MemoryError, 'telemetry unavailable'):
+                        self._build(enc, 0, **kw)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _headroom(nbytes):
+        """Host RAM telemetry leaving `nbytes` above the free-RAM reserve."""
+        free = (snapshot_module._DENSE_RAM_RESERVE_BYTES + nbytes) / 2 ** 30
+        with mock.patch('atlas.gpu_guard._host_ram_used_gib', return_value=1.0), \
+                mock.patch('atlas.gpu_guard._host_ram_available_gib', return_value=free):
+            yield
+
+    def _assert_commit_admitted(self, make, edit, *, stats):
+        """`snap.maintain(**edit)` has no new units: its commit admission covers the measured peak, and unreadable
+        RAM telemetry refuses it with nothing changed."""
+        for whole in (True, False):
+            snap = make()
+            peak, admitted = self._measured(lambda: snap.maintain(**edit), whole=whole, gate='maintenance commit')
+            self.assertEqual((snap._n_active, len(snap.source_census)), stats)
+            self._assert_covered(peak, admitted, tight=whole)
+        snap = make()
+        live0, forest0 = _committed_state(snap), None if snap.moments is None else _forest_cow(snap.moments)
+        with mock.patch('atlas.gpu_guard._host_ram_used_gib', side_effect=OSError('no telemetry')) as telemetry, \
+                self.assertRaisesRegex(MemoryError, 'telemetry unavailable before maintenance commit'):
+            snap.maintain(**edit)
+        self.assertEqual(telemetry.call_count, 1)
+        self._assert_state(snap, live0, state=_committed_state)
+        if forest0 is not None:
+            self.assertEqual(_forest_cow(snap.moments), forest0)  # refused before the forest is even forked
+
+    def test_zero_byte_edit_retiring_a_wide_unit_is_admitted(self):
+        for storage in _STORAGES:
+            self._warm(storage)
+            enc = _TableEncoder(256, spans=256)
+
+            def make():
+                snap = self._build(enc, 2, dense_storage=storage, max_subspans=256, moment_features=2, max_degree=0)
+                self.assertEqual(np.diff(snap._mv_off[:3]).tolist(), [256, 256])
+                return snap
+
+            for name, edit in (('zero-byte edit', dict(add_or_edit_sources=[('s0001', b'')], encoder=enc)),
+                               ('emptied source', dict(empty_sources=['s0001']))):
+                with self.subTest(storage=storage, case=name):
+                    self._assert_commit_admitted(make, edit, stats=(1, 2))
+
+    def test_census_only_update_is_admitted(self):
+        empties = [f'e{i:05d}' for i in range(5000)]
+        for storage in _STORAGES:
+            self._warm(storage)
+            enc = _TableEncoder(256)
+            with self.subTest(storage=storage):
+                self._assert_commit_admitted(
+                    lambda: self._build(enc, 1, dense_storage=storage, enable_moments=False, max_degree=0),
+                    dict(empty_sources=empties), stats=(1, 5001))
+
+    def test_full_graph_rebuild_without_new_units_is_admitted(self):
+        def scorer(u, v, zu, zv, dsim, lsim, adj):
+            return 2.0 + dsim
+
+        def make():
+            return self._build(HashingEncoder(dim=8192), 32, dense_storage=storage, enable_moments=False, max_degree=3)
+
+        def state(snap):
+            return _committed_state(snap) | {'delta': {u: dict(r) for u, r in snap._delta_adj.items()},
+                                             'edge_scorer': snap.edge_scorer}
+
+        census = dict(empty_sources=['e'])
+        for storage in _STORAGES:
+            self._warm(storage)
+            for rebuild in (dict(enrich=True), dict(new_edge_scorer=scorer)):
+                make().maintain(**census, **rebuild)
+                for sources, n_census in ((census, 33), ({}, 32), (dict(withdraw_sources=['s0001']), 31)):
+                    edit = {**sources, **rebuild}
+                    with self.subTest(storage=storage, edit=sorted(edit)):
+                        n_active = 31 if 'withdraw_sources' in edit else 32
+                        self._assert_commit_admitted(make, edit, stats=(n_active, n_census))
+                        snap = make()
+                        frozen = snap.freeze()
+                        live0, frozen0 = state(snap), _state(frozen)
+                        with self._headroom(1_500_000):
+                            with self.assertRaisesRegex(MemoryError, 'maintenance commit'):
+                                snap.maintain(**edit)
+                            self._assert_state(snap, live0, state=state)
+                            self._assert_state(frozen, frozen0)
+                            snap.maintain(**census)  # without a rebuild the same census update still fits
+                        self.assertIn('e', snap.source_census)
+                        with TestDenseRamAdmission._admissions() as admit:  # a rotation admits its own graph
+                            snap.maintain(**rebuild, rotate_epoch=True)
+                        self.assertEqual([c.args[1] for c in admit.call_args_list], ['epoch rotation'])
+
+    def test_full_graph_rebuild_over_a_delta_overlay_is_admitted(self):
+        def make():
+            enc = HashingEncoder(dim=8192)
+            snap = self._build(enc, 32, dense_storage=storage, enable_moments=False, max_degree=3)
+            snap.maintain(add_or_edit_sources=_dots([32]), encoder=enc)
+            self.assertTrue(snap._delta_adj)
+            return snap
+
+        for storage in _STORAGES:
+            self._warm(storage)
+            make().maintain(enrich=True)
+            with self.subTest(storage=storage):
+                self._assert_commit_admitted(make, dict(enrich=True), stats=(33, 33))
+
+    def test_rebuild_request_without_a_graph_stays_a_census_commit(self):
+        for storage in _STORAGES:
+            with self.subTest(storage=storage):
+                snap = self._build(HashingEncoder(dim=8192), 32, dense_storage=storage, enable_moments=False,
+                                   max_degree=0)
+                with TestDenseRamAdmission._admissions() as admit:
+                    snap.maintain(empty_sources=['e'])
+                    snap.maintain(empty_sources=['f'], enrich=True)
+                plain, enriched = (c.args[0] for c in admit.call_args_list)
+                self.assertEqual(enriched - plain, snapshot_module._CENSUS_SLOT_BYTES)  # one more census entry
+                with TestDenseRamAdmission._admissions() as admit:
+                    snap.maintain(enrich=True)
+                admit.assert_not_called()
+
+    def test_admitted_build_peak_covers_high_dimensional_epoch_vectors(self):
+        kw = dict(enable_moments=False, max_degree=0, max_subspans=1)
+        for storage in _STORAGES:
+            self._warm(storage)
+            for n, dim in ((0, 8192), (0, 65536), (1, 32768), (1, 65536), (2, 65536)):
+                enc = HashingEncoder(dim=dim)
+                for whole in (True, False):
+                    with self.subTest(storage=storage, n=n, dim=dim, whole=whole):
+                        peak, admitted = self._measured(
+                            lambda: self._build(enc, n, dense_storage=storage, **kw), whole=whole)
+                        self._assert_covered(peak, admitted)
+
+    def test_sizing_snapshot_dies_before_the_build_is_admitted(self):
+        init, refs, alive = AtlasSnapshot.__init__, [], []
+
+        def init_spy(snap, *args, **kw):
+            refs.append(weakref.ref(snap))
+            init(snap, *args, **kw)
+
+        with mock.patch.object(AtlasSnapshot, '__init__', init_spy), \
+                mock.patch.object(snapshot_module, '_admit_dense_host_bytes',
+                                  side_effect=lambda *_: alive.append([ref() is not None for ref in refs])):
+            self._build(HashingEncoder(dim=16), 0)
+        self.assertEqual(alive, [[False]])
 
 
 if __name__ == '__main__':
