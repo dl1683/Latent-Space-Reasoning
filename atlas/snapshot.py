@@ -32,7 +32,7 @@ import shutil
 import struct
 import threading
 import time
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Sequence
 import uuid
 
 import numpy as np
@@ -338,39 +338,112 @@ def _encoder_texts(units: Sequence[RawUnit], use_ctx: bool, tokenizer_version: i
 _REUSE_SCHEMA_VERSION = 1
 _SUBSPAN_ALGORITHM_VERSION = 1
 _REUSE_KEY_BYTES = 32
+_KEY_TEXT_CHARS = 4096  # characters encoded at a time while hashing a key field of any length
 _REUSE_LOOKUP = True  # False: keys are still computed and persisted, but every unit is re-encoded
+
+
+def _utf8_slices(text: str) -> Iterator[bytes]:
+    """UTF-8 (`surrogatepass`) bytes of `text`, encoded `_KEY_TEXT_CHARS` characters at a time."""
+    return (text[a : a + _KEY_TEXT_CHARS].encode("utf-8", "surrogatepass")
+            for a in range(0, len(text), _KEY_TEXT_CHARS))
 
 
 def _reuse_key(
     source_id: str, raw_sha256: str, encoder_text: str, fingerprint: str,
     tokenizer_version: int, include_source_context: bool, max_subspans: int,
 ) -> bytes:
-    """SHA256 over a length-delimited canonical encoding of everything a unit's vectors depend on."""
+    """SHA256 over a length-delimited canonical encoding of everything a unit's vectors depend on. Fields are
+    streamed, so the scratch does not grow with the text or the source id."""
+    text_hash = hashlib.sha256()
+    for b in _utf8_slices(encoder_text):
+        text_hash.update(b)
     h = hashlib.sha256()
     for field in (
         str(_REUSE_SCHEMA_VERSION), source_id, raw_sha256,
-        hashlib.sha256(encoder_text.encode("utf-8", "surrogatepass")).hexdigest(),
+        text_hash.hexdigest(),
         fingerprint, str(int(tokenizer_version)), "1" if include_source_context else "0",
         str(int(max_subspans)), str(_SUBSPAN_ALGORITHM_VERSION),
     ):
-        b = field.encode("utf-8", "surrogatepass")
-        h.update(len(b).to_bytes(8, "big"))
-        h.update(b)
+        h.update(sum(map(len, _utf8_slices(field))).to_bytes(8, "big"))
+        for b in _utf8_slices(field):
+            h.update(b)
     return h.digest()
 
 
 def _unit_reuse_keys(
     units: Sequence[RawUnit], texts: Sequence[str], fingerprint: str,
-    tokenizer_version: int, include_source_context: bool, max_subspans: int,
+    tokenizer_version: int, include_source_context: bool, max_subspans: int, public_sources: Container[str],
 ) -> np.ndarray:
-    """Read-only uint8 [len(units), 32] key rows; withheld paths get the all-zero "no key" row."""
+    """Read-only uint8 [len(units), 32] key rows. A source missing from `public_sources` (those staging did not
+    find withheld, i.e. with line digests) gets the all-zero "no key" row; no path is parsed again here."""
     out = np.zeros((len(units), _REUSE_KEY_BYTES), dtype=np.uint8)
     for i, (u, t) in enumerate(zip(units, texts)):
-        if not is_withheld_path(u.source_id):
+        if u.source_id in public_sources:
             out[i] = np.frombuffer(_reuse_key(
                 u.source_id, u.sha256, t, fingerprint, tokenizer_version, include_source_context, max_subspans,
             ), dtype=np.uint8)
     out.setflags(write=False)
+    return out
+
+
+def _reuse_lookup_peak_bytes(n_rows: int, n_units: int) -> int:
+    """Peak host bytes of keying `n_units` staged units and `_reuse_hits` over a table of `n_rows` unit rows."""
+    return (n_units * _REUSE_UNIT_BYTES + min(n_rows, _ACTIVE_SCAN_ROWS) * _REUSE_SCAN_ROW_BYTES
+            + _DENSE_RELOAD_OVERHEAD_BYTES)
+
+
+def _reuse_hits(active: np.ndarray, keys: np.ndarray, staged: np.ndarray) -> dict[int, int]:
+    """{staged row -> active unit id} of the `staged` keys present in `keys` (one row per set bit of `active`, in
+    unit-id order; the highest id wins among equal keys). All-zero rows never match.
+
+    Only the staged keys are indexed. The table is scanned in `_ACTIVE_SCAN_ROWS` mask blocks, comparing the first
+    8 key bytes before any full key, so the workspace never grows with the table. `keys` is C-contiguous: its blocks
+    are views, never copies."""
+    keyed = np.any(staged, axis=1)
+    found: dict[bytes, int | None] = {k.tobytes(): None for k, ok in zip(staged, keyed) if ok}
+    if not found:
+        return {}
+    prefixes = np.sort(staged[keyed].view(np.uint64)[:, 0])
+    row = 0
+    for a in range(0, active.shape[0], _ACTIVE_SCAN_ROWS):
+        mask = active[a : a + _ACTIVE_SCAN_ROWS]
+        count = int(np.count_nonzero(mask))
+        block = keys[row : row + count]
+        row += count
+        prefix = block.view(np.uint64)[:, 0]
+        at = np.searchsorted(prefixes, prefix)
+        np.minimum(at, prefixes.shape[0] - 1, out=at)
+        matched = np.flatnonzero(prefixes[at] == prefix)
+        if matched.shape[0]:
+            uids = np.flatnonzero(mask)[matched]
+            for j, uid in zip(matched, uids):
+                k = block[j].tobytes()
+                if k in found:
+                    found[k] = a + int(uid)
+            del uids
+        del block, prefix, at, matched  # a block's scratch never coexists with its successor's
+    hits: dict[int, int] = {}
+    for i, k in enumerate(staged):
+        hit = found.get(k.tobytes())
+        if hit is not None:
+            hits[i] = hit
+    return hits
+
+
+def _surviving_reuse_keys(before: np.ndarray, after: np.ndarray, keys: np.ndarray) -> np.ndarray:
+    """The rows of `keys` (one per set bit of `before`, in unit-id order) whose units are still set in `after`, a
+    subset of `before`. Streams `_ACTIVE_SCAN_ROWS` blocks of both masks: beyond the returned table, the workspace
+    grows neither with the table nor with the number of retired units."""
+    if keys.shape[0] != int(np.count_nonzero(before)):
+        raise RuntimeError("reuse keys do not line up with the active mask (fail-closed)")
+    out = np.empty((int(np.count_nonzero(after)), _REUSE_KEY_BYTES), dtype=np.uint8)
+    row = kept = 0
+    for a in range(0, before.shape[0], _ACTIVE_SCAN_ROWS):
+        keep = after[a : a + _ACTIVE_SCAN_ROWS][before[a : a + _ACTIVE_SCAN_ROWS]]
+        n_keep = int(np.count_nonzero(keep))
+        np.compress(keep, keys[row : row + keep.shape[0]], axis=0, out=out[kept : kept + n_keep])
+        row, kept = row + keep.shape[0], kept + n_keep
+        del keep  # a block's scratch never coexists with its successor's
     return out
 
 
@@ -768,7 +841,11 @@ _WHITEN_FIT_SQUARES = 12
 # paths, digests and membership entries of one unit in the moment forest.
 _ROTATE_ROW_BYTES = 768
 _MOMENT_ROW_BYTES = 768
-_ACTIVE_SCAN_ROWS = 65536  # mask rows per pre-admission scan block (rounded to whole 16-leaf moment parents)
+_ACTIVE_SCAN_ROWS = 65536  # mask rows per bounded scan block (moment counting rounds to whole 16-leaf parents)
+# Reuse lookup: per staged unit, its key row, the key's index entry and its hit; per scanned table row, the key
+# prefix, its probe positions and values, and the matching row / unit ids.
+_REUSE_UNIT_BYTES = 320
+_REUSE_SCAN_ROW_BYTES = 40
 # The moment fit keeps its last FP64 finiteness-scan chunk alive, plus one id, digest and rank per row.
 _MOMENT_SCAN_ROWS = 4096
 _MOMENT_FIT_ROW_BYTES = 256
@@ -3794,7 +3871,7 @@ class AtlasSnapshot:
             pre_quantized_multivecs=staged_mv, **kwargs,
         )
         if fp is not None and not snap._is_q8:  # every unit is active, in unit-id order
-            snap._reuse_keys = _unit_reuse_keys(raw_units, texts, fp, tv, use_ctx, max_subspans)
+            snap._reuse_keys = _unit_reuse_keys(raw_units, texts, fp, tv, use_ctx, max_subspans, line_hashes)
         # Raw bytes are known here: replace the untracked backfill with tracked entries.
         units_per_source = Counter(u.source_id for u in raw_units)
         snap.source_census, snap._active_line_hashes, snap.next_occurrence_id = {}, {}, 1
@@ -4327,12 +4404,12 @@ class AtlasSnapshot:
             staged_mv_quant: list[tuple[np.ndarray, np.ndarray]] = []
             staged_toks: list[tuple[str, ...]] = []
             staged_q8: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-            # Reuse index over the previously active rows, captured before any withdrawal.
+            # Reuse keys of the previously active rows, one each in unit-id order; no id array is built here.
             prev_keys = self.__dict__.get("_reuse_keys")
-            prev_active = np.flatnonzero(self._active[: self._n])
+            n_prev, n_prev_active = self._n, self._n_active
             keys_valid = (
                 prev_keys is not None and not self._is_q8
-                and prev_keys.shape == (prev_active.shape[0], _REUSE_KEY_BYTES)
+                and prev_keys.shape == (n_prev_active, _REUSE_KEY_BYTES) and prev_keys.flags.c_contiguous
             )
             staged_keys: np.ndarray | None = None
             staged_lines: dict[str, tuple[bytes, ...]] = {}
@@ -4371,24 +4448,25 @@ class AtlasSnapshot:
                         gen_before = _encoder_batch_gen(encoder)
                     hits: dict[int, int] = {}  # staged index -> previously active unit id
                     if fp is not None:
+                        lookup = _REUSE_LOOKUP and n_prev_active > 0
+                        if lookup:
+                            _admit_dense_host_bytes(
+                                _reuse_lookup_peak_bytes(n_prev, len(staged_new_units)), "reuse lookup")
                         staged_keys = _unit_reuse_keys(
                             staged_new_units, texts, fp, tv, self.include_source_context, max_subspans,
+                            staged_lines,
                         )
-                        if _REUSE_LOOKUP and prev_active.shape[0]:
+                        if lookup:
                             assert prev_keys is not None
-                            nz = np.flatnonzero(prev_keys.any(axis=1))
-                            index = {prev_keys[j].tobytes(): int(prev_active[j]) for j in nz.tolist()}
-                            for i, k in enumerate(staged_keys):
-                                uid = index.get(k.tobytes()) if k.any() else None
-                                if uid is not None:
-                                    hits[i] = uid
+                            hits = _reuse_hits(self._active[:n_prev], prev_keys, staged_keys)
                     misses = [i for i in range(len(staged_new_units)) if i not in hits]
                     n_new, q8 = len(staged_new_units), self._is_q8
                     hit_widths = [int(self._mv_off[uid + 1]) - int(self._mv_off[uid]) for uid in hits.values()]
                     hit_subspans = sum(hit_widths)
                     mv_unit = max([max_subspans, retired_width, *hit_widths])
                     # Staging and commit are admitted before the first encoder call and the first staged row,
-                    # all-hit batches included.
+                    # all-hit batches included. The lookup scratch is already released; the keys and hits it leaves
+                    # behind are in the fresh telemetry this gate reads, so they are not charged again.
                     _admit_dense_host_bytes(_staging_encode_peak_bytes(
                         n_new, len(misses), self.dim, max_subspans=max_subspans, q8=q8, hit_subspans=hit_subspans,
                         commit=_dense_row_bytes(n_new, self.dim, q8) + self._ingest_peak_bytes(
@@ -4467,7 +4545,10 @@ class AtlasSnapshot:
             affected_neighbors: set[int] = set()
 
             # 1. Withdraw retired sources (exact subtraction from moments & postings)
+            prev_active = self._active  # the mask `prev_keys` is ordered by
             if to_withdraw:
+                if "_active" not in self._shared:  # already private: withdrawals would clear it in place
+                    prev_active = self._active[:n_prev].copy()
                 self._own("_active", "source_to_units")
             for src_id in sorted(to_withdraw):
                 old_uids = self.source_to_units.pop(src_id, [])
@@ -4583,10 +4664,11 @@ class AtlasSnapshot:
                 self._reuse_keys = None
             elif retired_uids or added_uids:
                 assert prev_keys is not None
-                parts = [prev_keys[self._active[prev_active]]]
+                table = prev_keys
+                if retired_uids:
+                    table = _surviving_reuse_keys(prev_active[:n_prev], self._active[:n_prev], prev_keys)
                 if staged_keys is not None:
-                    parts.append(staged_keys)
-                table = np.concatenate(parts, axis=0)
+                    table = np.concatenate([table, staged_keys], axis=0)
                 table.setflags(write=False)
                 self._reuse_keys = table
 
@@ -6056,12 +6138,13 @@ class AtlasSnapshot:
         try:  # optional table: any malformed file (empty, truncated, an archive, a pickle) only disables reuse
             keys = np.load(adir / "reuse_keys.npy", allow_pickle=False)
             if (not isinstance(keys, np.ndarray) or keys.dtype != np.uint8
-                    or keys.shape != (self._n_active, _REUSE_KEY_BYTES)
-                    or hashlib.sha256(np.ascontiguousarray(keys).tobytes()).hexdigest() != spec["sha256"]):
+                    or keys.shape != (self._n_active, _REUSE_KEY_BYTES)):
+                return None
+            keys = np.array(keys, dtype=np.uint8, order="C")  # `_reuse_hits` scans C-contiguous blocks
+            if _array_sha256(keys) != spec["sha256"]:
                 return None
         except Exception:
             return None
-        keys = np.array(keys, dtype=np.uint8)
         keys.setflags(write=False)
         return keys
 

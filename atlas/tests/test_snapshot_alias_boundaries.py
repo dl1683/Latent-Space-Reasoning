@@ -1,11 +1,15 @@
 """Focused source-boundary regressions for snapshot row/callback isolation."""
 import contextlib
+import hashlib
+import tempfile
 import time
 import unittest
 import tracemalloc
 import weakref
 import zlib
 from copy import copy
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -13,6 +17,7 @@ import numpy as np
 import atlas.snapshot as snapshot_module
 from atlas.chunk import RawUnit
 from atlas.embed import HashingEncoder
+from atlas.engine import Atlas
 from atlas.snapshot import AtlasSnapshot, default_edge_scorer, effective_df_cap
 
 
@@ -824,9 +829,13 @@ class TestUnitStaging(unittest.TestCase):
         return mock.patch.object(snapshot_module, '_DECODE_CHUNK_ROWS', rows)
 
     @staticmethod
-    def _refuse():
-        return mock.patch.object(snapshot_module, '_admit_dense_host_bytes',
-                                 side_effect=MemoryError('insufficient headroom'))
+    def _refuse(gate=None):
+        """Refuse every admission, or only the one labelled `gate`."""
+        def admit(nbytes, label):
+            if gate in (None, label):
+                raise MemoryError('insufficient headroom')
+
+        return mock.patch.object(snapshot_module, '_admit_dense_host_bytes', side_effect=admit)
 
     @staticmethod
     def _build(enc, n, body=b'.', **kw):
@@ -839,10 +848,9 @@ class TestUnitStaging(unittest.TestCase):
 
     # -- admission before encoding -----------------------------------------------------------------
 
-    def _assert_refused(self, admit, encode):
+    def _assert_refused(self, admit, encode, gates=('unit staging',)):
         encode.assert_not_called()
-        self.assertEqual(admit.call_count, 1)
-        self.assertEqual(admit.call_args.args[1], 'unit staging')
+        self.assertEqual([c.args[1] for c in admit.call_args_list], list(gates))
         self.assertGreater(admit.call_args.args[0], 0)
 
     def test_refused_build_never_encodes(self):
@@ -866,11 +874,11 @@ class TestUnitStaging(unittest.TestCase):
                 live0, frozen0 = _state(snap), _state(frozen)
                 project = mock.patch.object(snapshot_module, '_staging_encode_peak_bytes',
                                             wraps=snapshot_module._staging_encode_peak_bytes)
-                with self._refuse() as admit, self._spy(enc) as encode, project as sized, \
+                with self._refuse('unit staging') as admit, self._spy(enc) as encode, project as sized, \
                         mock.patch.object(np, 'empty', side_effect=AssertionError('staged before admission')), \
                         self.assertRaisesRegex(MemoryError, 'insufficient headroom'):
                     snap.maintain(add_or_edit_sources=_dots(ids), encoder=enc)
-                self._assert_refused(admit, encode)
+                self._assert_refused(admit, encode, ('reuse lookup',) * (storage == 'fp32') + ('unit staging',))
                 self.assertEqual(sized.call_args.args[:2], (10, misses))
                 self._assert_state(snap, live0)
                 self._assert_state(frozen, frozen0)
@@ -906,6 +914,126 @@ class TestUnitStaging(unittest.TestCase):
                     self.assertEqual(admit.call_count, 1)
                     self.assertLess(admit.call_args.args[0], snap._X.nbytes)
                     self.assertIs(snap._X, view._X)
+
+    # -- reuse lookup ------------------------------------------------------------------------------
+
+    def test_reuse_lookup_is_refused_before_any_index_is_built(self):
+        for name, ids in (('mixed-hit', range(15, 25)), ('all-hit', range(5, 15)), ('all-miss', range(20, 30))):
+            with self.subTest(case=name):
+                enc = HashingEncoder(dim=16)
+                snap = self._build(enc, 20)
+                self.assertTrue(snap._reuse_keys.any(axis=1).all())
+                frozen = snap.freeze()
+                live0, frozen0 = _committed_state(snap), _committed_state(frozen)
+                need = snapshot_module._reuse_lookup_peak_bytes(20, 10)
+                built = AssertionError('indexed before admission')
+                with self._headroom(need - 4096), self._spy(enc) as encode, \
+                        mock.patch.object(np, 'flatnonzero', side_effect=built) as ids_built, \
+                        mock.patch.object(snapshot_module, '_reuse_hits', side_effect=built) as lookup, \
+                        mock.patch.object(snapshot_module, '_unit_reuse_keys', side_effect=built) as keyed, \
+                        self.assertRaisesRegex(MemoryError, 'reuse lookup needs'):
+                    snap.maintain(add_or_edit_sources=_dots(ids), encoder=enc)
+                for spy in (encode, ids_built, lookup, keyed):
+                    spy.assert_not_called()
+                self._assert_state(snap, live0, state=_committed_state)
+                self._assert_state(frozen, frozen0, state=_committed_state)
+                # Just enough headroom for the lookup alone reaches the next gate, still before any encoding.
+                with self._headroom(need + 4096), self._spy(enc) as encode, \
+                        self.assertRaisesRegex(MemoryError, 'unit staging needs'):
+                    snap.maintain(add_or_edit_sources=_dots(ids), encoder=enc)
+                encode.assert_not_called()
+                self._assert_state(snap, live0, state=_committed_state)
+
+    def test_calls_without_eligible_reuse_never_index_the_active_rows(self):
+        edits = (('no-op', {}, 0), ('withdraw-only', {'withdraw_sources': ['s0003', 's0011']}, 0),
+                 ('empty-only', {'empty_sources': ['s0003']}, 0), ('add', {'add_or_edit_sources': _dots(range(15, 25))}, 10))
+        for storage in _STORAGES:
+            for name, edit, staged in edits:
+                if storage == 'fp32' and staged:
+                    continue  # eligible
+                with self.subTest(storage=storage, edit=name):
+                    enc = HashingEncoder(dim=16)
+                    snap = self._build(enc, 20, dense_storage=storage, max_degree=0)
+                    self.assertEqual(snap._reuse_keys is not None, storage == 'fp32')
+                    keys = {} if storage == 'int8' else {
+                        uid: k.tobytes() for uid, k in zip(sorted(snap.active_ids), snap._reuse_keys)}
+                    with mock.patch.object(np, 'flatnonzero', wraps=np.flatnonzero) as ids_built, \
+                            mock.patch.object(snapshot_module, '_reuse_hits') as lookup, \
+                            TestDenseRamAdmission._admissions() as admit:
+                        report = snap.maintain(encoder=enc, **edit)
+                    if staged:  # quantizing the admitted staged chunk scans its own row mask, never the table's
+                        self.assertLessEqual({c.args[0].shape for c in ids_built.call_args_list}, {(staged,)})
+                        with mock.patch.object(np, 'flatnonzero', side_effect=AssertionError('indexed')), \
+                                self._refuse('unit staging'), self.assertRaisesRegex(MemoryError, 'headroom'):
+                            snap.maintain(encoder=enc, **edit)
+                    else:
+                        ids_built.assert_not_called()
+                    lookup.assert_not_called()
+                    self.assertNotIn('reuse lookup', [c.args[1] for c in admit.call_args_list])
+                    self.assertEqual(report.added_units, staged)
+                    if storage == 'fp32':  # the surviving rows keep their own keys
+                        self.assertEqual([k.tobytes() for k in snap._reuse_keys],
+                                         [keys[uid] for uid in sorted(snap.active_ids)])
+        for name, enc in (('unkeyed table', _TableEncoder()), ('empty table', HashingEncoder(dim=16))):
+            with self.subTest(case=name):
+                snap = self._build(enc, 20 if name == 'unkeyed table' else 0, max_degree=0)
+                with mock.patch.object(np, 'flatnonzero', wraps=np.flatnonzero) as ids_built:
+                    snap.maintain(add_or_edit_sources=_dots(range(5)), encoder=enc)
+                ids_built.assert_not_called()
+
+    def test_block_scans_match_the_materialized_index(self):
+        rng = np.random.default_rng(3)
+        for step in (1, 7, 64, 4096):
+            with self.subTest(step=step), mock.patch.object(snapshot_module, '_ACTIVE_SCAN_ROWS', step):
+                active = rng.random(300) < 0.6
+                active[64:128] = False  # whole blocks without an active row
+                uids = np.flatnonzero(active)
+                keys = rng.integers(0, 256, (uids.size, 32), dtype=np.uint8)
+                keys[5], keys[40], keys[60] = 0, keys[20], keys[20]  # unkeyed; duplicates
+                staged = np.concatenate([keys[[20, 5, 0, 20, -1]], rng.integers(0, 256, (3, 32), dtype=np.uint8)])
+                staged[5, :8] = keys[7, :8]  # an equal prefix is not an equal key
+                index = {k.tobytes(): int(uid) for k, uid in zip(keys, uids) if k.any()}
+                want = {i: index[k.tobytes()] for i, k in enumerate(staged) if k.tobytes() in index}
+                self.assertEqual(sorted(want), [0, 2, 3, 4])
+                self.assertEqual(snapshot_module._reuse_hits(active, keys, staged), want)
+                self.assertEqual(snapshot_module._reuse_hits(active, keys, np.zeros((2, 32), dtype=np.uint8)), {})
+                retired = rng.permutation(uids)[:50].tolist()
+                after = active.copy()
+                after[retired] = False
+                np.testing.assert_array_equal(
+                    snapshot_module._surviving_reuse_keys(active, after, keys), keys[after[uids]])
+
+    def test_mixed_hit_maintain_matches_a_full_re_encode(self):
+        for degree in (0, 3):
+            with self.subTest(max_degree=degree):
+                snaps, encoded = [], []
+                for lookup in (True, False):
+                    enc = HashingEncoder(dim=16)
+                    snap = self._build(enc, 40, b'w1 x', max_degree=degree)
+                    snap.maintain(withdraw_sources=['s0002', 's0017'])  # table rows no longer equal unit ids
+                    edits = _dots(range(10, 30), b'w1 x') + _dots(range(30, 35), b'w2 y') + _dots(range(40, 45), b'w1 x')
+                    with mock.patch.object(snapshot_module, '_REUSE_LOOKUP', lookup), \
+                            mock.patch.object(snapshot_module, '_ACTIVE_SCAN_ROWS', 7), self._spy(enc) as encode:
+                        snap.maintain(add_or_edit_sources=edits, encoder=enc)
+                    encoded.append(sum(len(c.args[0]) for c in encode.call_args_list))
+                    snaps.append(snap)
+                # 19 of 20 unchanged sources are still active; five are edited, five and the withdrawn one are new.
+                self.assertEqual(encoded, [11, 30])
+                reused, fresh = snaps
+                for state in (_staged_state, _committed_state):
+                    a, b = state(reused), state(fresh)
+                    for out in (a, b):
+                        out.pop('generation_instance_id', None)
+                        out.pop('shared', None)
+                    self._assert_same(a, b)
+                for uid in sorted(fresh.active_ids):
+                    self.assertEqual(reused.get_row(uid), fresh.get_row(uid))
+                    self.assertEqual(reused._pointer_at(uid), fresh._pointer_at(uid))
+                for query in ('w1 x', 'w2 y'):
+                    got, want = (Atlas(snap, enc).orient(query, k=5) for snap in snaps)
+                    self.assertTrue(want.pointers)
+                    self.assertEqual(got.pointers, want.pointers)
+                    self.assertEqual(list(got.pointer_scores), list(want.pointer_scores))
 
     # -- chunked encoding --------------------------------------------------------------------------
 
@@ -1272,6 +1400,195 @@ class TestUnitStaging(unittest.TestCase):
                             lambda: snap.maintain(add_or_edit_sources=_dots(ids), encoder=enc))
                     self.assertEqual(sum(len(c.args[0]) for c in encode.call_args_list), misses)
                     self._assert_covered(peak, admitted)
+
+    @staticmethod
+    def _gated_peaks(call):
+        """[label, admitted bytes, traced bytes at the gate, traced peak until the next gate] per admission."""
+        gates = []
+
+        def admit(nbytes, label):
+            if label == 'dense row append':
+                return  # nested: the staging admission covers it
+            now, peak = tracemalloc.get_traced_memory()
+            if gates:
+                gates[-1].append(peak)
+            gates.append([label, nbytes, now])
+            tracemalloc.reset_peak()
+
+        with mock.patch.object(snapshot_module, '_admit_dense_host_bytes', side_effect=admit):
+            tracemalloc.start()
+            try:
+                call()
+                gates[-1].append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+        return gates
+
+    @staticmethod
+    def _traced_peak(call):
+        """(result, traced peak bytes of `call` beyond its start)."""
+        tracemalloc.start()
+        try:
+            base = tracemalloc.get_traced_memory()[0]
+            result = call()
+            return result, tracemalloc.get_traced_memory()[1] - base
+        finally:
+            tracemalloc.stop()
+
+    @staticmethod
+    def _one_shot_key(*fields):
+        """The key formula over whole-field encodings: `(source_id, sha256, text, fingerprint, tv, ctx, spans)`."""
+        sid, sha, text, fp, tv, ctx, spans = fields
+        h = hashlib.sha256()
+        for field in (str(snapshot_module._REUSE_SCHEMA_VERSION), sid, sha,
+                      hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest(), fp, str(tv),
+                      '1' if ctx else '0', str(spans), str(snapshot_module._SUBSPAN_ALGORITHM_VERSION)):
+            raw = field.encode('utf-8', 'surrogatepass')
+            h.update(len(raw).to_bytes(8, 'big') + raw)
+        return h.digest()
+
+    def test_long_texts_and_source_ids_are_keyed_within_the_lookup_admission(self):
+        self._warm('fp32')
+        kib = 1024
+        cases = (
+            ('256 KiB ASCII chunk', 'long.txt', b'ab c' * (64 * kib)),
+            ('192 KiB UTF-8 chunk', 'long.txt', '\u8a9e'.encode() * (64 * kib)),
+            ('long Unicode source id', '\u8a9e' * (32 * kib), b'.'),
+            ('long astral source id', '\U0001f600' * (32 * kib), b'.'),
+            ('fragmented source id', '\u8a9e\u00fc/' * (32 * kib // 3) + '\u8a9e\u00fc', b'.'),
+        )
+        for name, sid, body in cases:
+            with self.subTest(case=name):
+                enc = HashingEncoder(dim=16)
+                snap = self._build(enc, 1, enable_moments=False, max_degree=0)
+                edit = dict(add_or_edit_sources=[(sid, body)], encoder=enc, min_bytes=256 * kib, max_bytes=256 * kib)
+                with mock.patch.object(snapshot_module, '_unit_reuse_keys',
+                                       wraps=snapshot_module._unit_reuse_keys) as keyed:
+                    gates = self._gated_peaks(lambda: snap.maintain(**edit))
+                self.assertEqual([g[0] for g in gates], ['reuse lookup', 'unit staging'])
+                _, admitted, start, peak = gates[0]
+                self.assertLessEqual(peak - start, admitted)
+                units, texts, fp, tv, ctx, spans, public = keyed.call_args.args
+                self.assertEqual((len(units), len(snap._reuse_keys)), (1, 2))
+                self.assertGreaterEqual(len(texts[0].encode()), len(body))
+                self.assertGreaterEqual(max(len(texts[0]), len(sid)), 32 * kib)
+                self.assertIn(sid, public)
+                self.assertEqual(snap._reuse_keys[1].tobytes(),
+                                 self._one_shot_key(sid, units[0].sha256, texts[0], fp, tv, ctx, spans))
+                with self._spy(enc) as encode:  # and the key is found again
+                    snap.maintain(**edit)
+                encode.assert_not_called()
+
+    def test_withheld_sources_are_never_keyed_or_reused(self):
+        withheld = 'ghp_x/notes.txt'
+        self.assertTrue(snapshot_module.is_withheld_path(withheld))
+        sources = _dots(range(3)) + [(withheld, b'.')]
+        enc = HashingEncoder(dim=16)
+        snap = AtlasSnapshot.build_from_sources(sources, enc, max_degree=0)
+        self.assertEqual(snap._reuse_keys.any(axis=1).tolist(), [True, True, True, False])
+        with self._spy(enc) as encode:
+            snap.maintain(add_or_edit_sources=sources[2:], encoder=enc)
+        self.assertEqual(sum(len(c.args[0]) for c in encode.call_args_list), 1)  # only the withheld one
+        self.assertEqual({snap._pointer_at(uid).source_id: bool(k.any())
+                          for uid, k in zip(sorted(snap.active_ids), snap._reuse_keys)},
+                         {sid: sid != withheld for sid, _ in sources})
+
+    def test_streamed_keys_match_one_shot_keys_at_slice_boundaries(self):
+        step = snapshot_module._KEY_TEXT_CHARS
+        for n in (0, 1, step - 1, step, step + 1, 2 * step, 2 * step + 7):
+            for unit in ('a', '\u00fc', '\u8a9e', '\U0001f600', '\ud83d\ude00', 'a\u8a9e\U0001f600'):
+                text = (unit * n)[:n]
+                for fields in ((text, 'ab' * 32, 'x', 'fp', 3, True, 4), ('s', 'ab' * 32, text, 'fp', 3, False, 4)):
+                    self.assertEqual(snapshot_module._reuse_key(*fields), self._one_shot_key(*fields), (n, unit))
+
+    def test_fortran_order_key_tables_are_scanned_within_the_lookup_admission(self):
+        rng = np.random.default_rng(5)
+        for n, duplicate in ((65536, True), (131073, False)):
+            with self.subTest(rows=n, duplicate=duplicate), tempfile.TemporaryDirectory() as tmp:
+                keys = rng.integers(0, 256, (n, 32), dtype=np.uint8)
+                staged = rng.integers(0, 256, (1, 32), dtype=np.uint8)
+                if duplicate:
+                    keys[:] = staged
+                np.save(Path(tmp) / 'reuse_keys.npy', np.asfortranarray(keys))
+                self.assertTrue(np.load(Path(tmp) / 'reuse_keys.npy').flags.f_contiguous)
+                meta = {'reuse_keys': {'schema': snapshot_module._REUSE_SCHEMA_VERSION, 'rows': n,
+                                       'sha256': hashlib.sha256(keys.tobytes()).hexdigest()}}
+                table = AtlasSnapshot._load_reuse_keys(SimpleNamespace(_n_active=n), Path(tmp), meta)
+                self.assertTrue(table.flags.c_contiguous and not table.flags.writeable)
+                np.testing.assert_array_equal(table, keys)
+                active = np.ones(n, dtype=bool)
+                snapshot_module._reuse_hits(active, table, staged)
+                hits, peak = self._traced_peak(lambda: snapshot_module._reuse_hits(active, table, staged))
+                self.assertEqual(hits, {0: n - 1} if duplicate else {})
+                self._assert_covered(peak, snapshot_module._reuse_lookup_peak_bytes(n, 1))
+
+    def test_withdrawal_rewrites_the_key_table_in_a_bounded_workspace(self):
+        rng = np.random.default_rng(7)
+        block = snapshot_module._ACTIVE_SCAN_ROWS
+        peaks = {}
+        for n in (block, 4 * block + 1):
+            before = np.ones(n + 100, dtype=bool)
+            before[rng.permutation(n)[:100]] = False  # rows retired earlier hold no key
+            keys = rng.integers(0, 256, (n, 32), dtype=np.uint8)
+            for name, survives in (('all', np.zeros(n, dtype=bool)), ('most', rng.random(n) < 0.05),
+                                   ('first block', np.arange(n) >= block), ('none', np.ones(n, dtype=bool))):
+                with self.subTest(rows=n, withdrawn=name):
+                    after = before.copy()
+                    after[np.flatnonzero(before)[~survives]] = False
+                    kept, peak = self._traced_peak(
+                        lambda: snapshot_module._surviving_reuse_keys(before, after, keys))
+                    np.testing.assert_array_equal(kept, keys[survives])
+                    peaks[n, name] = peak - kept.nbytes
+                    self.assertLess(peaks[n, name], block * 48)  # one block of rows, row ids and mask bytes
+        self.assertLess(peaks[4 * block + 1, 'all'], peaks[block, 'all'] + 4096)
+        with self.assertRaisesRegex(RuntimeError, 'line up'):
+            snapshot_module._surviving_reuse_keys(before, after, keys[:-1])
+
+    def test_withdrawal_hands_the_rewrite_masks_and_never_an_id_array(self):
+        for private in (False, True):
+            with self.subTest(private_mask=private):
+                snap = self._build(HashingEncoder(dim=16), 40, max_degree=0)
+                live, before = snap._active, snap._active[:40].copy()
+                want = {uid: k.tobytes() for uid, k in zip(sorted(snap.active_ids), snap._reuse_keys)}
+                gone = [f's{i:04d}' for i in range(0, 40, 3)]
+                target = snap
+                if private:  # a candidate that already owns its mask clears it in place
+                    target = snap._fork_mutable()
+                    target._own('_active')
+                run = target._maintain_in_place if private else target.maintain
+                with mock.patch.object(snapshot_module, '_ACTIVE_SCAN_ROWS', 7), \
+                        mock.patch.object(np, 'fromiter', wraps=np.fromiter) as ids, \
+                        mock.patch.object(snapshot_module, '_surviving_reuse_keys',
+                                          wraps=snapshot_module._surviving_reuse_keys) as rewrite:
+                    run(withdraw_sources=gone)
+                self.assertNotIn(len(gone), [c.kwargs.get('count') for c in ids.call_args_list])
+                np.testing.assert_array_equal(rewrite.call_args.args[0], before)
+                # A shared mask is read through the live snapshot, without another copy.
+                self.assertEqual(np.shares_memory(rewrite.call_args.args[0], live), not private)
+                self.assertEqual(target._n_active, 40 - len(gone))
+                self.assertEqual([k.tobytes() for k in target._reuse_keys],
+                                 [want[uid] for uid in sorted(target.active_ids)])
+
+    def test_reuse_lookup_and_staging_peaks_stay_within_their_own_admissions(self):
+        self._warm('fp32')
+        # Hit indexes just past a dict resize (5,462) are the widest per unit; the last table spans several blocks.
+        for name, n, ids, scan in (('mixed-hit', 600, range(300, 900), 65536), ('all-hit', 5462, range(5462), 65536),
+                                   ('few edits', 6000, range(5990, 6010), 65536),
+                                   ('blocks', 6000, range(5990, 6010), 512)):
+            with self.subTest(case=name), mock.patch.object(snapshot_module, '_ACTIVE_SCAN_ROWS', scan):
+                enc = HashingEncoder(dim=64)
+                snap = self._build(enc, n, enable_moments=False, max_degree=0)
+                with self._spy(enc) as encode:
+                    gates = self._gated_peaks(lambda: snap.maintain(add_or_edit_sources=_dots(ids), encoder=enc))
+                hits = len(set(ids) & set(range(n)))
+                self.assertEqual(sum(len(c.args[0]) for c in encode.call_args_list), len(ids) - hits)
+                self.assertEqual([g[0] for g in gates], ['reuse lookup', 'unit staging'])
+                (_, reuse, start, reuse_peak), (_, staging, resident, staging_peak) = gates
+                self._assert_covered(reuse_peak - start, reuse, tight=len(ids) > 100)
+                self._assert_covered(staging_peak - resident, staging)
+                # Only the staged keys and hits outlive the lookup, never its scan scratch or key index.
+                self.assertLess(resident - start, len(ids) * 224 + 16384)
+                self.assertLessEqual(max(reuse_peak, staging_peak) - start, max(reuse, resident - start + staging))
 
     def test_admitted_peak_covers_retiring_a_unit_wider_than_the_call_limit(self):
         for storage in _STORAGES:
