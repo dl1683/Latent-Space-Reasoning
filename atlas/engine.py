@@ -5104,6 +5104,7 @@ class Atlas:
         rank_score_sink: dict[int, np.ndarray] | None = None,
         precomputed_dense: np.ndarray | None = None,
         eligible_mask: np.ndarray | None = None,
+        dense_transport: bool = False,
     ) -> OrientationResult:
         """`eligible_mask` (optional) is the caller's shared `_ranking_eligibility` mask; it must already
         exclude `exclude_units` and replaces the per-unit dense masking.
@@ -5120,7 +5121,10 @@ class Atlas:
         one flooding source cannot crowd every other source out of the seeds. Uncapped calls skip it.
 
         `center_multivec` applies the pinned epoch transform (`center_rows` / `center_vector`) to both
-        sides of the frontier multivector MaxSim instead of scoring raw multivectors against the raw query."""
+        sides of the frontier multivector MaxSim instead of scoring raw multivectors against the raw query.
+
+        `dense_transport` empties the sparse query signature, so neither seed selection nor frontier direct
+        scores receive a lexical bonus; every dense, graph, diversity and eligibility step is unchanged."""
         if sha_index is not None and (
             not isinstance(sha_index, _BinaryBM25) or sha_index._state_ref() is not state
         ):
@@ -5172,8 +5176,13 @@ class Atlas:
                 dense_scores[pos] = -np.inf
 
         # Sparse posting match (bounded, zero raw source reads)
-        q_toks = tokenize_generic(query, version=int(state.tokenizer_version))
-        q_sig = state.compute_sparse_sig(q_toks)
+        q_sig = (
+            {}
+            if dense_transport
+            else state.compute_sparse_sig(
+                tokenize_generic(query, version=int(state.tokenizer_version))
+            )
+        )
         lex_hits: dict[int, float] = defaultdict(float)
         df_cap = effective_df_cap(len(state.active_ids), state.posting_df_cap)
         for term, wq in q_sig.items():
@@ -8397,6 +8406,7 @@ class Atlas:
         delta_record: Mapping[str, Any] | None = None,
         delta_binding: Mapping[str, Any] | None = None,
         arm4_isolated: bool = False,
+        dense_transport: bool = False,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -8455,6 +8465,11 @@ class Atlas:
         `center_multivec` (opt-in, default off) scores frontier multivector MaxSim in the pinned epoch-
         centered (and, when fitted, whitened) space on both sides instead of raw multivector . raw query.
 
+        `dense_transport` (opt-in, default off; plain route only) removes the sparse query match from seed
+        selection and frontier scoring, so transport is seeded and ranked by dense and graph evidence alone.
+        `hybrid_bm25` still fuses snapshot BM25 AFTER transport. Combining it with `evidence_set`,
+        `subqueries`, `deep`, `sig_2hop` or `fusion_mode="bounded_rrf"` raises ValueError.
+
         `diversify_cad21` (default on) enables the Cad21 single-facet set-cover fill of a hybrid
         tail_lift evidence set (see `_evidence_once`); False restores the pooled fill exactly.
 
@@ -8466,6 +8481,18 @@ class Atlas:
         `result.loaded_manifest_sha256` carries the accepted pin's manifest identity (not in to_dict()).
         """
         started = time.perf_counter()
+        if not isinstance(dense_transport, bool):
+            raise ValueError(f"dense_transport must be a bool (got {dense_transport!r})")
+        if dense_transport:
+            unsupported = [name for name, used in (
+                ("evidence_set", bool(evidence_set)),
+                ("subqueries", subqueries is not None and len(subqueries) > 0),
+                ("deep", bool(deep)),
+                ("sig_2hop", bool(sig_2hop)),
+                ("fusion_mode='bounded_rrf'", fusion_mode == "bounded_rrf"),
+            ) if used]
+            if unsupported:
+                raise ValueError(f"dense_transport=True cannot combine with {', '.join(unsupported)}")
         if fusion_mode not in ("rrf", "tail_lift", "bounded_rrf"):
             raise ValueError(
                 f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'"
@@ -8704,6 +8731,7 @@ class Atlas:
                     exclude_units=excl,
                     rank_score_sink=rank_score_sinks,
                     eligible_mask=elig,
+                    dense_transport=dense_transport,
                 )
 
             base_fn = _plain_base

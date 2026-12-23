@@ -9083,3 +9083,215 @@ class Stage3PinnedMembershipTests(unittest.TestCase):
             Atlas(AtlasSnapshot.build_from_sources(_corpus(12), enc), enc).save(td)
             for mm in (False, True):
                 self._assert_historical_pins_stable(Atlas.load(td, enc, mmap=mm), f"reloaded mmap={mm}")
+
+
+class DenseTransportTests(unittest.TestCase):
+    """`dense_transport=True` equals the posting-suppressed route; the default route is unchanged."""
+
+    # a_seed -> b_mid -> c_far is a lexical chain: c_far shares no term or n-gram with QUERY.
+    FILES = {
+        "a_seed.txt": b"copper lantern harbor beacon mizzen quartz",
+        "a_two.txt": b"harbor lantern pontoon jetty",
+        "b_mid.txt": b"mizzen quartz tundra falcon",
+        "c_far.txt": b"tundra falcon walnut spire",
+        # The shared rare terms are posted; "qubrix" occurs in one source, so only BM25 can match it.
+        "lex.txt": b"qubrix zorvex quillon tamsin " + b" ".join(b"pad%dword" % i for i in range(45)),
+        "lex_twin.txt": b"zorvex quillon tamsin " + b" ".join(b"tail%dword" % i for i in range(65)),
+        "morph.txt": b"harborage harborless harborward",
+        **{f"fill_{i:02d}.txt": f"gardening{i} recipe{i} notebook{i} plain{i}".encode() for i in range(12)},
+    }
+    QUERY = "copper lantern harbor copper lantern harbor qubrix"
+    SEED_FLIP_QUERY = "harborside harborside zorvex quillon tamsin"  # dense prefers morph.txt, sparse prefers lex*.txt
+
+    def _atlas(self, *, suppress: bool = False, **build: Any) -> Atlas:
+        enc = HashingEncoder(dim=512, seed=3)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(self.FILES.items()), enc, **build), enc)
+        if suppress:
+            self._suppress(atlas)
+        return atlas
+
+    @staticmethod
+    def _suppress(atlas: Atlas) -> None:
+        object.__setattr__(atlas.head().payload, "postings", {})  # reference: the current pin has no postings
+
+    @staticmethod
+    def _run(atlas: Atlas, query: str, **kw: Any) -> dict[str, Any]:
+        """Every deterministic retrieval output plus the exact diffusion inputs and trajectory."""
+        import atlas.engine as engine
+
+        real, transports = engine.diffuse, []
+
+        def spy(seed_w, *args, **okw):
+            tr = real(seed_w, *args, **okw)
+            transports.append((dict(seed_w), tr))
+            return tr
+
+        with patch.object(engine, "diffuse", spy):
+            res = atlas.orient(query, **kw)
+        return {
+            "transports": transports,
+            "pointers": res.pointers,
+            "roles": res.pointer_roles,
+            "scores": res.pointer_scores,
+            "sufficiency": res.sufficiency_score,
+            "partial": res.partial,
+            "census": res.path_census,
+            "funnel": replace(res.funnel, route_ms=0.0),
+        }
+
+    @staticmethod
+    def _sources(run: dict[str, Any]) -> list[str]:
+        return [p.source_id for p in run["pointers"]]
+
+    def _seed_sources(self, atlas: Atlas, run: dict[str, Any]) -> list[str]:
+        (seeds, _), = run["transports"]
+        return [atlas.head().payload.pointers[u].source_id for u in seeds]
+
+    def test_exact_parity_with_posting_suppressed_reference(self) -> None:
+        for build in ({}, {"max_degree": 0}):
+            atlas, ref = self._atlas(**build), self._atlas(suppress=True, **build)
+            for query in (self.QUERY, self.SEED_FLIP_QUERY, "mizzen quartz tundra"):
+                for steps in (0, 3):
+                    for opts in ({"n_seeds": 1}, {"n_seeds": 2}, {"n_seeds": 32}, {"max_per_source": 1},
+                                 {"center_multivec": True}, {"hybrid_bm25": True}):
+                        with self.subTest(build=build, query=query, steps=steps, opts=opts):
+                            kw = dict(k=6, steps=steps, **opts)
+                            got = self._run(atlas, query, dense_transport=True, **kw)
+                            self.assertTrue(got["pointers"])
+                            self.assertEqual(len(got["transports"]), 1)
+                            self.assertEqual(got, self._run(ref, query, **kw))
+
+    def test_both_lexical_bonuses_are_removed(self) -> None:
+        atlas = self._atlas()
+        # Seed bonus: the sparse match alone decides the single seed on the default route.
+        for steps in (0, 3):
+            kw = dict(k=6, n_seeds=1, steps=steps)
+            (seed,) = self._seed_sources(atlas, self._run(atlas, self.SEED_FLIP_QUERY, **kw))
+            self.assertIn(seed, ("lex.txt", "lex_twin.txt"))  # near-tied: either sparse match may lead
+            self.assertEqual(
+                self._seed_sources(atlas, self._run(atlas, self.SEED_FLIP_QUERY, dense_transport=True, **kw)),
+                ["morph.txt"])
+        # Frontier bonus: one identical seed and trajectory, yet the direct score loses its sparse term.
+        for steps in (0, 3):
+            kw = dict(k=6, n_seeds=1, steps=steps)
+            default = self._run(atlas, self.QUERY, **kw)
+            dense = self._run(atlas, self.QUERY, dense_transport=True, **kw)
+            self.assertEqual(default["transports"], dense["transports"])
+            scores = [dict(zip(self._sources(r), r["scores"])) for r in (default, dense)]
+            self.assertGreater(scores[0]["a_seed.txt"], scores[1]["a_seed.txt"] + 0.05)
+
+    def test_multi_hop_zero_overlap_bridge_needs_diffusion(self) -> None:
+        from atlas.chunk import tokenize_generic
+
+        atlas = self._atlas()
+        state = atlas.head().payload
+        uid = {p.source_id: u for u, p in state.pointers.items()}
+        self.assertFalse(set(tokenize_generic(self.QUERY)) & set(tokenize_generic(self.FILES["c_far.txt"].decode())))
+        self.assertNotIn(uid["c_far.txt"], state.rows[uid["a_seed.txt"]])  # reachable only through another unit
+        kw = dict(k=6, n_seeds=1, dense_transport=True)
+        diffused = self._run(atlas, self.QUERY, steps=3, **kw)
+        self.assertEqual(self._seed_sources(atlas, diffused), ["a_seed.txt"])
+        self.assertEqual(dict(zip(self._sources(diffused), diffused["roles"])).get("c_far.txt"), "bridge")
+        self.assertNotIn("c_far.txt", self._sources(self._run(atlas, self.QUERY, steps=0, **kw)))
+        flat = self._run(self._atlas(max_degree=0), self.QUERY, steps=3, **kw)  # graph-free control
+        self.assertEqual(self._sources(flat), ["a_seed.txt"])
+        self.assertEqual((flat["funnel"].edges_examined, flat["funnel"].selected_diffused_bridges), (0, 0))
+
+    def test_default_is_unchanged_and_still_uses_the_sparse_query(self) -> None:
+        import inspect
+
+        import atlas.engine as engine
+
+        for fn in (Atlas.orient, Atlas._orient_once):
+            param = inspect.signature(fn).parameters["dense_transport"]
+            self.assertIs(param.default, False)
+            self.assertIs(param.kind, inspect.Parameter.KEYWORD_ONLY)
+        atlas = self._atlas()
+        with patch.object(engine._EnginePinState, "compute_sparse_sig", autospec=True,
+                          side_effect=engine._EnginePinState.compute_sparse_sig) as sig:
+            omitted = self._run(atlas, self.QUERY, k=6)
+            self.assertEqual(sig.call_count, 1)
+            self.assertEqual(omitted, self._run(atlas, self.QUERY, k=6, dense_transport=False))
+            self.assertEqual(sig.call_count, 2)
+            self.assertNotEqual(omitted, self._run(atlas, self.QUERY, k=6, dense_transport=True))
+            self.assertEqual(sig.call_count, 2)
+
+    def test_post_transport_bm25_recovers_an_exact_match_transport_missed(self) -> None:
+        atlas = self._atlas()
+        kw = dict(k=3, n_seeds=2, steps=0, dense_transport=True)
+        self.assertNotIn("lex.txt", self._sources(self._run(atlas, self.QUERY, **kw)))
+        fused = self._run(atlas, self.QUERY, hybrid_bm25=True, **kw)
+        self.assertNotIn("lex.txt", self._seed_sources(atlas, fused))  # not a seed: only the epilogue can add it
+        hit = next(p for p in fused["pointers"] if p.source_id == "lex.txt")
+        raw = self.FILES["lex.txt"][hit.byte_start:hit.byte_end]
+        self.assertIn(b"qubrix", raw)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), hit.sha256)
+
+    def test_unsupported_combinations_fail_before_any_retrieval(self) -> None:
+        enc = _RaisingEncoder(dim=512, seed=3)
+        atlas = Atlas(AtlasSnapshot.build_from_sources(sorted(self.FILES.items()), enc), enc)
+        cases = (
+            ("evidence_set", dict(evidence_set=True)),
+            ("evidence_set", dict(evidence_set=True, hybrid_bm25=True, fusion_mode="tail_lift")),
+            ("subqueries", dict(subqueries=["harbor beacon"])),
+            ("subqueries", dict(subqueries=[self.QUERY])),  # would normalize away into the plain route
+            ("deep", dict(deep=True)),
+            ("sig_2hop", dict(sig_2hop=True)),
+            ("bounded_rrf", dict(fusion_mode="bounded_rrf")),
+            ("bounded_rrf", dict(fusion_mode="bounded_rrf", evidence_set=True, hybrid_bm25=True)),
+        )
+        with patch.object(atlas._publication, "read", side_effect=AssertionError("retrieval ran")):
+            for name, kw in cases:
+                with self.subTest(kw=kw), self.assertRaisesRegex(ValueError, f"dense_transport=True.*{name}"):
+                    atlas.orient(self.QUERY, dense_transport=True, **kw)
+            for bad in (1, 0, None, "true", np.bool_(True)):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "dense_transport must be a bool"):
+                    atlas.orient(self.QUERY, dense_transport=bad)
+
+    def test_receipts_exclude_opened_spans_and_stale_receipts_fail_closed(self) -> None:
+        atlas, ref = self._atlas(), self._atlas(suppress=True)
+        kw = dict(k=6, n_seeds=2, steps=3)
+        first = self._run(atlas, self.QUERY, dense_transport=True, **kw)
+        ptr = next(p for p in first["pointers"] if p.source_id == "a_seed.txt")
+        receipt = {key: getattr(ptr, key)
+                   for key in ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")}
+        for hybrid in (False, True):
+            got = self._run(atlas, self.QUERY, dense_transport=True, opened=[receipt], hybrid_bm25=hybrid, **kw)
+            self.assertTrue(got["pointers"])
+            self.assertNotIn("a_seed.txt", self._sources(got))
+            self.assertEqual(got, self._run(ref, self.QUERY, opened=[receipt], hybrid_bm25=hybrid, **kw))
+        atlas.maintain(add_or_edit_sources=[("a_seed.txt", b"copper lantern harbor revised entry")])
+        for flag in (False, True):
+            with self.subTest(dense_transport=flag), self.assertRaisesRegex(ValueError, "stale snapshot binding"):
+                atlas.orient(self.QUERY, dense_transport=flag, opened=[receipt], **kw)
+
+    def test_maintain_refresh_keeps_parity_on_the_new_pin(self) -> None:
+        atlas, ref = self._atlas(), self._atlas(suppress=True)
+        before = atlas.head().payload.data_version
+        for a in (atlas, ref):
+            a.maintain(add_or_edit_sources=[("a_new.txt", b"copper lantern harbor signal tower")],
+                       withdraw_sources=["a_seed.txt"])
+        self._suppress(ref)
+        self.assertGreater(atlas.head().payload.data_version, before)
+        for steps in (0, 3):
+            got = self._run(atlas, self.QUERY, k=6, steps=steps, dense_transport=True)
+            self.assertIn("a_new.txt", self._sources(got))
+            self.assertNotIn("a_seed.txt", self._sources(got))
+            self.assertEqual(got, self._run(ref, self.QUERY, k=6, steps=steps))
+
+    def test_publication_retry_keeps_dense_transport(self) -> None:
+        atlas = self._atlas()
+        real, flags = atlas._orient_once, []
+
+        def racy(*args, **kw):
+            res = real(*args, **kw)
+            flags.append(kw["dense_transport"])
+            if len(flags) == 1:
+                atlas.maintain(withdraw_sources=["a_seed.txt"])  # commits while the read is in flight
+            return res
+
+        with patch.object(atlas, "_orient_once", racy):
+            out = atlas.orient(self.QUERY, k=6, dense_transport=True)
+        self.assertEqual(flags, [True, True])
+        self.assertTrue(out.pointers)
+        self.assertNotIn("a_seed.txt", [p.source_id for p in out.pointers])
