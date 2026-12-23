@@ -295,6 +295,153 @@ class PreRopeBackendTests(unittest.TestCase):
         self.assertEqual((receipt["status"], receipt["reader_invocations"]), ("fallback", 0))
         self.assertIn("53.00 GiB", receipt["memory_budget"]["reason"])
 
+    @staticmethod
+    def _fake_model():
+        model = mock.MagicMock()
+        model.eval.return_value = model  # the reader keeps `_load_model().eval()`
+        model.generation_config.eos_token_id = 2
+        model.model.layers = [object(), object()]
+        cfg = model.config
+        cfg.num_key_value_heads, cfg.num_attention_heads, cfg.head_dim, cfg.hidden_size = 2, 4, 8, 32
+        tokenizer = mock.MagicMock()
+        tokenizer.eos_token_id = 2
+        return model, tokenizer
+
+    def _cuda_orient(self, factory, *, trip: str | None = None):
+        """One CUDA-path orient() with every GPU touchpoint mocked; `trip` raises in the post-load gate."""
+        import contextlib
+        import types
+
+        loaded: list[bool] = []
+
+        def checkpoint(label, *, force_poll=False):
+            if label == "after_model_load":
+                self.assertTrue(force_poll)
+                loaded.append(True)
+                if trip == "checkpoint":
+                    raise RuntimeError("post-load checkpoint trip")
+            return types.SimpleNamespace(ac_online=True, temp_c=50.0)
+
+        def pace(**_kw):
+            if loaded and trip == "pace":
+                raise RuntimeError("post-load pace trip")
+
+        guard = mock.MagicMock()
+        guard.checkpoint.side_effect, guard.pace.side_effect = checkpoint, pace
+        guard._read_ram.return_value = 8.0
+        guard.pace_ram_gib = 52.0
+        guard.__enter__.return_value = guard
+
+        @contextlib.contextmanager
+        def lock(_path):
+            yield
+
+        backend = self._backend(device="cuda:0", factory=factory)
+        with mock.patch("atlas.gpu_guard._exclusive_gpu_lock", lock), \
+                mock.patch("atlas.gpu_guard.GpuThermalGuard", return_value=guard), \
+                mock.patch("atlas.gpu_guard.resolve_nvidia_smi_index", return_value=0), \
+                mock.patch("torch.cuda.mem_get_info", return_value=(16 * 2**30, 16 * 2**30)), \
+                mock.patch("torch.cuda.empty_cache"):
+            _, receipt = backend.orient("refund within thirty days", k=4, hop2_quota=1, max_per_source=2)
+        self.assertIsNone(backend._reader)
+        calls = [c[1][0] if c[0] == "checkpoint" else "pace" for c in guard.method_calls
+                 if c[0] in ("checkpoint", "pace")]
+        return receipt, calls
+
+    def test_reader_post_load_hook_trip_runs_zero_forwards(self) -> None:
+        from atlas.kv_reader import NativeKvReader
+
+        for exc in (RuntimeError, KeyboardInterrupt):
+            with self.subTest(exc=exc.__name__):
+                model, tokenizer = self._fake_model()
+                reader = NativeKvReader.__new__(NativeKvReader)  # keep the instance to inspect after the abort
+
+                def trip() -> None:
+                    self.assertIs(reader.model, model)  # loaded, but nothing allocated or computed yet
+                    self.assertIsNone(reader.sink_ids)
+                    self.assertIsNone(reader._sink_k)
+                    raise exc("trip")
+
+                with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer), \
+                        mock.patch.object(NativeKvReader, "_load_model", return_value=model) as load, \
+                        mock.patch.object(reader, "close", wraps=reader.close) as close, \
+                        self.assertRaises(exc):
+                    reader.__init__(self.model_dir, device="cpu", after_model_load=trip)
+                load.assert_called_once()
+                close.assert_called_once()
+                model.model.assert_not_called()
+                tokenizer.assert_not_called()
+                for attr in ("_sink_k", "_sink_v", "sink_ids", "model", "tokenizer"):
+                    self.assertIsNone(getattr(reader, attr), attr)
+
+    def test_cuda_default_reader_post_load_trip_aborts_before_sink_prefill(self) -> None:
+        from atlas.kv_reader import NativeKvReader
+
+        for trip in ("checkpoint", "pace"):
+            with self.subTest(trip=trip):
+                model, tokenizer = self._fake_model()
+                closed: list[object] = []
+                real_close = NativeKvReader.close
+
+                def close(reader) -> None:
+                    self.assertIs(reader.model, model)
+                    self.assertIsNone(reader._sink_k)  # never allocated, not merely released
+                    real_close(reader)
+                    closed.append(reader)
+
+                with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer), \
+                        mock.patch.object(NativeKvReader, "_load_model", return_value=model) as load, \
+                        mock.patch.object(NativeKvReader, "close", close):
+                    receipt, calls = self._cuda_orient(None, trip=trip)
+                load.assert_called_once()
+                model.model.assert_not_called()
+                tokenizer.assert_not_called()
+                self.assertEqual(len(closed), 1)
+                self.assertIsNone(closed[0].model)
+                self.assertIsNone(closed[0]._sink_k)
+                self.assertEqual(calls[calls.index("after_model_load"):],
+                                 ["after_model_load"] + (["pace"] if trip == "pace" else []))
+                self.assertEqual((receipt["status"], receipt["reader_invocations"]), ("fallback", 0))
+                self.assertIn(f"post-load {trip} trip", receipt["memory_budget"]["reason"])
+
+    def test_cuda_post_load_gate_runs_exactly_once_on_default_and_custom_paths(self) -> None:
+        for default in (True, False):
+            with self.subTest(default=default):
+                reader = mock.MagicMock()
+                reader.tokenizer.side_effect = RuntimeError("stop after the gate")
+
+                def construct(*_a, after_model_load, **_kw):
+                    after_model_load()
+                    return reader
+
+                with mock.patch("atlas.kv_reader.NativeKvReader", side_effect=construct) as ctor:
+                    receipt, calls = self._cuda_orient(None if default else lambda: reader)
+                self.assertEqual(ctor.call_count, int(default))
+                self.assertEqual(calls[calls.index("after_model_load"):], ["after_model_load", "pace"])
+                reader.close.assert_called_once()
+                self.assertIn("stop after the gate", receipt["memory_budget"]["reason"])
+
+    def test_cuda_falsy_custom_factory_is_used_and_still_gated(self) -> None:
+        reader = mock.MagicMock()
+        reader.tokenizer.side_effect = RuntimeError("stop after the gate")
+        built: list[object] = []
+
+        class FalsyFactory:
+            def __bool__(self) -> bool:
+                return False
+
+            def __call__(self):
+                built.append(reader)
+                return reader
+
+        with mock.patch.object(PreRopeBackend, "_load_reader", side_effect=AssertionError("bypassed factory")) as load:
+            receipt, calls = self._cuda_orient(FalsyFactory())
+        load.assert_not_called()
+        self.assertEqual(built, [reader])
+        self.assertEqual(calls[calls.index("after_model_load"):], ["after_model_load", "pace"])
+        reader.close.assert_called_once()
+        self.assertIn("stop after the gate", receipt["memory_budget"]["reason"])
+
     def test_cpu_default_and_cuda_without_bridge_lease_fails_closed(self) -> None:
         import atlas.gpu_guard as gg
         import atlas.prerope_backend as prb

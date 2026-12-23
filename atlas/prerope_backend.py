@@ -239,7 +239,8 @@ class PreRopeBackend:
             if self._load_block(bid) is None:
                 raise ValueError(f"block {bid} failed startup validation (corrupt or identity/manifest mismatch)")
         self._reader: Any = None
-        self._reader_factory = _reader_factory or self._load_reader
+        self._default_reader = _reader_factory is None
+        self._reader_factory = self._load_reader if _reader_factory is None else _reader_factory
 
     def _load_block(self, bid: str) -> dict[str, Any] | None:
         return _load_and_validate_block(self.stage_dir / f"{bid}.pt", blk=self._blocks[bid],
@@ -264,10 +265,11 @@ class PreRopeBackend:
             if on_disk != self.snapshot_digest:
                 raise SnapshotWithdrawn(WITHDRAWN_MSG)
 
-    def _load_reader(self) -> Any:
+    def _load_reader(self, after_model_load: Callable[[], None] | None = None) -> Any:
         from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader
 
-        return NativeKvReader(str(self.model_dir), device=self.device, sink_prefix=CHAT_SINK_PREFIX)
+        return NativeKvReader(str(self.model_dir), device=self.device, sink_prefix=CHAT_SINK_PREFIX,
+                              after_model_load=after_model_load)
 
     @contextlib.contextmanager
     def _burst(self):
@@ -361,9 +363,20 @@ class PreRopeBackend:
             try:
                 if cuda:  # never retain a live CUDA reader past the GPU lock
                     self._preload_gate(guard)
-                    reader = self._reader_factory()
-                    guard.checkpoint("after_model_load", force_poll=True)
-                    guard.pace()  # a post-load latch (e.g. host RAM >= pace) pauses BEFORE any compute
+                    post_load_checked = False
+
+                    def _post_load() -> None:
+                        nonlocal post_load_checked
+                        guard.checkpoint("after_model_load", force_poll=True)
+                        guard.pace()  # a post-load latch (e.g. host RAM >= pace) pauses BEFORE any compute
+                        post_load_checked = True
+
+                    if self._default_reader:  # gate runs inside the constructor, before the sink prefill
+                        reader = self._load_reader(after_model_load=_post_load)
+                    else:
+                        reader = self._reader_factory()
+                    if not post_load_checked:
+                        _post_load()
                 else:
                     if self._reader is None:
                         self._reader = self._reader_factory()

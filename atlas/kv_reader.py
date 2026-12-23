@@ -757,6 +757,7 @@ class NativeKvReader:
         *,
         device: str = "cpu",
         sink_prefix: str = SINK_PREFIX,
+        after_model_load: Callable[[], None] | None = None,
     ) -> None:
         import torch
         from transformers import AutoTokenizer
@@ -800,6 +801,9 @@ class NativeKvReader:
                 self.n_layers * self.n_kv_heads * (self.head_dim * 1 + 2) * 2
             )
 
+            if after_model_load is not None:  # safety gate: may raise before any sink allocation or forward
+                after_model_load()
+
             self.sink_ids = self.tokenizer(
                 self.sink_prefix, add_special_tokens=True, return_tensors="pt"
             )["input_ids"].to(device)
@@ -813,7 +817,7 @@ class NativeKvReader:
             self._sink_v = torch.stack(
                 [_extract_cache_layer_kv(pkv, i)[1][0] for i in range(self.n_layers)], dim=0
             ).clone()
-        except Exception:
+        except BaseException:  # interrupts must release the model too
             # Release references only; outer runner owns gc.collect() + empty_cache()
             self.close()
             raise
