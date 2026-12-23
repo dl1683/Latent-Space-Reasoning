@@ -6,6 +6,7 @@ import gc
 import hashlib
 import json
 import math
+import os
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -28,7 +29,7 @@ from atlas import (
 from atlas.__main__ import main as cli_main
 from atlas.chunk import DirectoryScan
 from atlas.moments import MomentForest
-from atlas.snapshot import dequantize_multivec, effective_df_cap
+from atlas.snapshot import SnapshotConflict, dequantize_multivec, effective_df_cap
 from atlas.wsp import fit_shrinkage_whitener
 
 
@@ -406,6 +407,239 @@ class TestChunkingAndCustody(unittest.TestCase):
         r2 = atlas.orient("banana oats honey", session_id="s1", empty_seed_floor=0.0)
         self.assertIn("1/1 new spans", r1.orientation_text)
         self.assertIn("0/1 new spans", r2.orientation_text)
+
+    def test_cli_add_directory_ids_are_relative_to_the_explicit_root(self) -> None:
+        sha = lambda raw: hashlib.sha256(raw).hexdigest()  # noqa: E731
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out = Path(td) / "corpus", Path(td) / "idx"
+            sub = corpus / "sub"
+            sub.mkdir(parents=True)
+            top, nested, empty_top = b"Top level alpha notes.\n", b"Nested beta notes.\n", b"Top level gamma notes.\n"
+            (corpus / "a.md").write_bytes(top)
+            (corpus / "e.md").write_bytes(empty_top)
+            self.assertEqual(cli_main(["build", str(corpus), "--out", str(out), "--encoder", "hash"]), 0)
+
+            def census() -> dict[str, str]:
+                snap = AtlasSnapshot.load(out)
+                return {sid: snap.source_census[sid]["content_sha256"] for sid in snap.active_source_ids()}
+
+            (sub / "a.md").write_bytes(nested)
+            (sub / "e.md").write_bytes(b"")
+            add_sub = ["maintain", str(out), "--root", str(corpus), "--add", str(sub)]
+            self.assertEqual(cli_main(add_sub), 0)
+            want = {"a.md": sha(top), "e.md": sha(empty_top), "sub/a.md": sha(nested), "sub/e.md": sha(b"")}
+            self.assertEqual(census(), want)
+            edited = b"Nested beta notes, revised.\n"
+            (sub / "a.md").write_bytes(edited)
+            self.assertEqual(cli_main(add_sub), 0)  # an edit replaces the nested record only
+            want["sub/a.md"] = sha(edited)
+            self.assertEqual(census(), want)
+            # The base itself adds no prefix.
+            self.assertEqual(cli_main(["maintain", str(out), "--root", str(corpus), "--add", str(corpus)]), 0)
+            self.assertEqual(census(), want)
+
+    def test_add_directory_reports_skipped_containers_under_their_rooted_ids(self) -> None:
+        from atlas.__main__ import _classify_add_targets, _read_add_targets
+
+        with tempfile.TemporaryDirectory() as td:
+            corpus = Path(td).resolve() / "corpus"
+            sub = corpus / "sub"
+            sub.mkdir(parents=True)
+            (sub / "x.pdf").write_bytes(b"%PDF-1.4\n\x00\x01\x02")
+            stats: dict = {}
+            targets = _classify_add_targets([sub], corpus, ())
+            self.assertEqual(_read_add_targets(targets, corpus, (), (), scan_stats=stats), ([], []))
+            self.assertEqual(list(stats["excluded_containers"].values()), ["sub/x.pdf"])
+
+    def test_cli_add_directory_scan_error_refuses_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out = Path(td) / "corpus", Path(td) / "idx"
+            sub = corpus / "sub"
+            sub.mkdir(parents=True)
+            (corpus / "a.md").write_bytes(b"Top level alpha notes.\n")
+            self.assertEqual(cli_main(["build", str(corpus), "--out", str(out), "--encoder", "hash"]), 0)
+            before = (out / "manifest.json").read_bytes()
+            failed = DirectoryScan([("kept.md", b"must not publish")], [], [], [("broken.md", "Permission denied")])
+            with patch("atlas.__main__.scan_directory_sources", return_value=failed):
+                with self.assertRaisesRegex(SystemExit, "directory scan failed: sub/broken.md: Permission denied"):
+                    cli_main(["maintain", str(out), "--root", str(corpus), "--add", str(sub)])
+            self.assertEqual((out / "manifest.json").read_bytes(), before)
+
+    def _add_fixture(self, td: str) -> tuple[Path, Path, bytes]:
+        """An index over `corpus/a.md` and `corpus/e.md`: (corpus, index, manifest bytes)."""
+        corpus, out = Path(td).resolve() / "corpus", Path(td).resolve() / "idx"
+        (corpus / "sub").mkdir(parents=True)
+        (corpus / "a.md").write_bytes(b"Top level alpha notes.\n")
+        (corpus / "e.md").write_bytes(b"Top level gamma notes.\n")
+        self.assertEqual(cli_main(["build", str(corpus), "--out", str(out), "--encoder", "hash"]), 0)
+        (corpus / "sub" / "a.md").write_bytes(b"Nested beta notes.\n")
+        return corpus, out, (out / "manifest.json").read_bytes()
+
+    def _assert_add_refused(self, out: Path, before: bytes, pattern: str, *argv: str | Path) -> None:
+        with self.assertRaisesRegex(SystemExit, pattern) as caught:
+            cli_main(["maintain", str(out), *map(str, argv)])
+        self.assertIsInstance(caught.exception.code, str)  # a printed message and exit status 1
+        self.assertEqual((out / "manifest.json").read_bytes(), before)
+
+    def test_cli_add_outside_the_explicit_root_is_refused_before_scanning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out, before = self._add_fixture(td)
+            outside = Path(td).resolve() / "other" / "sub"
+            sibling = Path(td).resolve() / "corpus2"  # shares a name prefix, not a parent
+            for d in (outside, sibling):
+                d.mkdir(parents=True)
+                (d / "a.md").write_bytes(b"Foreign notes.\n")
+                (d / "e.md").write_bytes(b"")
+            with patch("atlas.__main__.scan_directory_sources") as scan, \
+                    patch("atlas.__main__._read_direct_add") as read:
+                for target in (outside, sibling, outside / "a.md", outside / "e.md", corpus.parent / "other"):
+                    with self.subTest(target=target):
+                        self._assert_add_refused(out, before, "outside --root", "--root", corpus, "--add", target)
+                with self.subTest("valid target first"):
+                    self._assert_add_refused(out, before, "outside --root", "--root", corpus,
+                                             "--add", corpus / "sub", "--add", outside)
+                scan.assert_not_called()
+                read.assert_not_called()
+            # Without --root, a directory remains its own root.
+            (outside / "a.md").rename(outside / "b.md")
+            (outside / "e.md").unlink()
+            self.assertEqual(cli_main(["maintain", str(out), "--add", str(outside)]), 0)
+            self.assertEqual(AtlasSnapshot.load(out).active_source_ids(), {"a.md", "e.md", "b.md"})
+
+    def test_cli_sync_with_an_invalid_add_is_refused_before_scanning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out, before = self._add_fixture(td)
+            outside = Path(td).resolve() / "other"
+            outside.mkdir()
+            (outside / "a.md").write_bytes(b"Foreign notes.\n")
+            with patch("atlas.__main__.scan_directory_sources") as scan, \
+                    patch("atlas.__main__._read_direct_add") as read:
+                self._assert_add_refused(out, before, "outside --root", "--sync", corpus, "--root", corpus,
+                                         "--add", corpus / "a.md", "--add", outside)
+                scan.assert_not_called()
+                read.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows path spellings")
+    def test_cli_add_root_containment_across_windows_path_spellings(self) -> None:
+        import atlas.__main__ as main_mod
+
+        ext = "\\\\?\\"
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out, before = self._add_fixture(td)
+            outside = Path(td).resolve() / "other" / "sub"
+            outside.mkdir(parents=True)
+            (outside / "a.md").write_bytes(b"Foreign notes.\n")
+            for root, target in ((f"{ext}{corpus}", outside), (corpus, f"{ext}{outside}"),
+                                 (str(corpus).upper(), str(outside).upper()), (f"{ext}{corpus}", f"{ext}{outside}")):
+                with self.subTest(root=root, target=target):
+                    self._assert_add_refused(out, before, "outside --root", "--root", root, "--add", target)
+            # A canonical path differing from the root only by case is another directory (NTFS directories
+            # can be case-sensitive), although `Path` comparisons would fold the two together.
+            case_only = corpus.with_name("CORPUS") / "sub"
+            with patch.object(main_mod, "_validated_target", return_value=case_only):
+                self._assert_add_refused(out, before, "outside --root", "--root", corpus, "--add", corpus / "sub")
+            # Equivalent spellings of a contained target keep its root-relative id.
+            top = AtlasSnapshot.load(out).source_census["a.md"]["content_sha256"]
+            for i, (root, target) in enumerate(((f"{ext}{corpus}", corpus / "sub"), (corpus, f"{ext}{corpus / 'sub'}"),
+                                                (str(corpus).upper(), corpus / "sub"))):
+                with self.subTest(root=root, target=target):
+                    raw = f"Nested beta notes, revision {i}.\n".encode()
+                    (corpus / "sub" / "a.md").write_bytes(raw)
+                    self.assertEqual(cli_main(["maintain", str(out), "--root", str(root), "--add", str(target)]), 0)
+                    snap = AtlasSnapshot.load(out)
+                    self.assertEqual(snap.active_source_ids(), {"a.md", "e.md", "sub/a.md"})
+                    self.assertEqual(snap.source_census["a.md"]["content_sha256"], top)
+                    self.assertEqual(snap.source_census["sub/a.md"]["content_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(cli_main(["maintain", str(out), "--root", f"{ext}{corpus}", "--add", str(corpus)]), 0)
+            self.assertEqual(AtlasSnapshot.load(out).active_source_ids(), {"a.md", "e.md", "sub/a.md"})
+
+    def test_cli_add_missing_target_never_publishes_the_valid_ones(self) -> None:
+        import atlas.__main__ as main_mod
+
+        real = main_mod._validated_target
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out, before = self._add_fixture(td)
+            valid, missing = corpus / "sub", corpus / "gone"
+
+            def vanish(p, protected, what):  # the directory is removed right after its path was validated
+                rp = real(p, protected, what)
+                if rp.name == "gone":
+                    rp.rmdir()
+                return rp
+
+            for rooted in ([], ["--root", corpus]):
+                for order in ((valid, missing), (missing, valid)):
+                    adds = [arg for target in order for arg in ("--add", target)]
+                    with self.subTest(rooted=bool(rooted), first=order[0].name):
+                        self._assert_add_refused(out, before, "cannot read .*gone", *rooted, *adds)
+                        missing.mkdir()
+                        with patch.object(main_mod, "_validated_target", vanish):
+                            self._assert_add_refused(out, before, "cannot read .*gone", *rooted, *adds)
+                with self.subTest("unclassifiable", rooted=bool(rooted)), \
+                        patch.object(main_mod.stat, "S_ISREG", return_value=False):
+                    self._assert_add_refused(out, before, "neither a directory nor a regular file",
+                                             *rooted, "--add", valid, "--add", corpus / "a.md")
+
+    def test_cli_add_overlapping_targets_exit_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out, before = self._add_fixture(td)
+            self._assert_add_refused(out, before, r"repeated source_id\(s\) \['sub/a.md'\]",
+                                     "--root", corpus, "--add", corpus, "--add", corpus / "sub")
+
+    def test_from_directory_refuses_a_destination_redirected_to_another_index(self) -> None:
+        enc, real_save = HashingEncoder(dim=64), AtlasSnapshot.save
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out, victim = (Path(td).resolve() / name for name in ("corpus", "idx", "victim"))
+            corpus.mkdir()
+            (corpus / "mine.md").write_bytes(b"Redirected writer notes.\n")
+            AtlasSnapshot.build_from_sources([("victim.md", b"Unrelated index notes.\n")], enc).save(victim)
+            before = {p.name for p in victim.iterdir()}, (victim / "manifest.json").read_bytes()
+
+            def redirected_save(snap, directory, **kwargs):  # after the scan and maintain(), before publication
+                if os.name == "nt":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(victim), str(out))
+                else:
+                    os.symlink(victim, out, target_is_directory=True)
+                return real_save(snap, directory, **kwargs)
+
+            with patch.object(AtlasSnapshot, "save", redirected_save):
+                with self.assertRaisesRegex(SnapshotConflict, "no longer resolves to the pinned destination"):
+                    Atlas.from_directory(corpus, encoder=enc, atlas_dir=out)
+            self.assertEqual(({p.name for p in victim.iterdir()}, (victim / "manifest.json").read_bytes()), before)
+            self.assertEqual(AtlasSnapshot.load(victim).active_source_ids(), {"victim.md"})
+            os.rmdir(out) if os.name == "nt" else os.unlink(out)
+            # An undisturbed first publication serves the digest of the manifest it committed.
+            atlas = Atlas.from_directory(corpus, encoder=enc, atlas_dir=out)
+            digest = hashlib.sha256((out / "manifest.json").read_bytes()).hexdigest()
+            self.assertEqual(atlas.head().payload.loaded_manifest_sha256, digest)
+
+    def test_from_directory_never_overwrites_a_concurrent_first_publication(self) -> None:
+        import atlas.engine as engine_mod
+
+        real_scan, enc = engine_mod.scan_directory_sources, HashingEncoder(dim=64)
+        with tempfile.TemporaryDirectory() as td:
+            corpus, out = Path(td) / "corpus", Path(td) / "idx"
+            corpus.mkdir()
+            (corpus / "mine.md").write_bytes(b"Losing writer notes.\n")
+            published: list[bytes] = []
+
+            def racing_scan(*args, **kwargs):  # a peer publishes after the absence check, before our save
+                rival = AtlasSnapshot.build_from_sources([("rival.md", b"Winning writer notes.\n")], enc)
+                rival.save(out)
+                published.append((out / "manifest.json").read_bytes())
+                return real_scan(*args, **kwargs)
+
+            with patch.object(engine_mod, "scan_directory_sources", racing_scan):
+                with self.assertRaisesRegex(SnapshotConflict, "created concurrently by another writer"):
+                    Atlas.from_directory(corpus, encoder=enc, atlas_dir=out)
+            self.assertEqual([(out / "manifest.json").read_bytes()], published)
+            self.assertEqual(AtlasSnapshot.load(out).active_source_ids(), {"rival.md"})
+            alone = Path(td) / "alone"  # uncontended first publication, then ordinary re-saves, still work
+            atlas = Atlas.from_directory(corpus, encoder=enc, atlas_dir=alone)
+            atlas.save(alone)
+            self.assertEqual(AtlasSnapshot.load(alone).active_source_ids(), {"mine.md"})
 
     def test_cli_build_orient_maintain_info(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3000,7 +3234,8 @@ class EdgeEconomicsPinTests(unittest.TestCase):
         state = atlas.head().payload
         huge = replace(state, tok_off=state.tok_off * 10**10)  # projected size only; nothing is allocated
         expected = engine._BinaryBM25(state)
-        with patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0):
+        with patch("atlas.gpu_guard._host_ram_used_gib", return_value=1.0), \
+                patch("atlas.gpu_guard._host_ram_available_gib", return_value=8.0):
             with patch.object(engine.np, "repeat") as repeat:
                 with self.assertRaisesRegex(RuntimeError, "lexical postings build"):
                     atlas._bm25_for(huge)
@@ -3034,7 +3269,8 @@ class EdgeEconomicsPinTests(unittest.TestCase):
         near_ceiling = gpu_guard.WORKSTATION_RAM_GIB["pace"] - 0.05
         # Token-free rows still pay for digest grouping, so they are admitted too.
         for state in (wide, one_token_rows(262_144, 1, tokens_per_row=0)):
-            with patch("atlas.gpu_guard._host_ram_used_gib", return_value=near_ceiling):
+            with patch("atlas.gpu_guard._host_ram_used_gib", return_value=near_ceiling), \
+                    patch("atlas.gpu_guard._host_ram_available_gib", return_value=8.0):
                 with self.assertRaisesRegex(RuntimeError, "lexical postings build"):
                     engine._BinaryBM25(state)
 

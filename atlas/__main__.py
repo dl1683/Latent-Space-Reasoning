@@ -35,11 +35,12 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 from typing import Any
 
 from .chunk import (
-    _canonical_compare_str, _is_link_or_junction, _within, compile_exclude_globs, container_kind,
+    _canonical_compare_str, _is_link_or_junction, _norm_compare_path, _within, compile_exclude_globs, container_kind,
     reject_protected_eval_path, scan_directory_sources, standalone_file_excluded, target_excluded, unique_sources,
 )
 from .embed import (
@@ -631,15 +632,54 @@ def _read_direct_add(rp: Path, protected: tuple[Path, ...], *, container: bool =
         return raw
 
 
+class _RepeatedAddSource(SystemExit, ValueError):
+    """Two --add targets map to one source_id: a clean command-line exit that is still a ValueError."""
+
+
+def _rooted_add_target(p: Path, base: Path | None, protected: tuple[Path, ...]) -> tuple[Path, str, bool]:
+    """(resolved path, source id, is_dir) of one --add target, classified once and before anything is read.
+
+    With an explicit `base` the target must be at or inside it (exact case; an extended-length spelling
+    on either side is equivalent), since an outside target has no root-relative id. A target that is
+    missing, unreadable, or neither a directory nor a regular file is refused, never skipped."""
+    rp = _validated_target(p, protected, "--add")
+    if base is None:
+        sid = rp.name
+    elif _within(rp, base):
+        sid = _norm_compare_path(rp).relative_to(_norm_compare_path(base)).as_posix()
+    else:
+        raise SystemExit(f"maintain --add: {rp} is outside --root {base} (fail-closed)")
+    try:
+        mode = os.stat(rp).st_mode
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"maintain --add: cannot read {rp}: {exc} (fail-closed)") from exc
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise SystemExit(f"maintain --add: {rp} is neither a directory nor a regular file (fail-closed)")
+    return rp, sid, stat.S_ISDIR(mode)
+
+
+def _classify_add_targets(
+    paths: list[Path], base: Path | None, protected: tuple[Path, ...],
+) -> list[tuple[Path, Path, str, bool]]:
+    """(given path, resolved path, source id, is_dir) of every --add target, in order; reads no source."""
+    return [(p, *_rooted_add_target(p, base, protected)) for p in paths]
+
+
 def _read_add_targets(
-    paths: list[Path], base: Path | None, protected: tuple[Path, ...], excl: tuple[str, ...],
+    targets: list[tuple[Path, Path, str, bool]], base: Path | None, protected: tuple[Path, ...], excl: tuple[str, ...],
     *, include_containers: bool = False, scan_stats: dict[str, Any] | None = None,
     sync_root: Path | None = None, scan_opts: Mapping[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bytes]], list[str]]:
-    """Validate and read every --add target against ONE attempt's protected dirs: (sources, empty ids).
+    """Read every --add target classified by `_classify_add_targets` under this attempt's `base` and
+    `protected`: (sources, empty ids).
     Two --add paths mapping to one source_id (even byte-identical or empty) are ambiguous.
     `include_containers` (the resolved policy) admits `.pdf` / `.docx` as container sources;
     `scan_stats` (optional) accumulates every directory target's scan diagnostics.
+
+    With `base` (`--root`), source ids are relative to it, for files and for everything a directory scan
+    returns, so `sub/a.md` never replaces an unrelated `a.md`. Targets are never reclassified here: the
+    caller validates them all before its first read. A directory scan that reports any read error is
+    refused whole: a partial addition is never published.
 
     `scan_opts` (`scan_options`) applies to every target. A target at or inside `sync_root` is judged
     as part of that corpus (its `.gitignore` files, directory defaults and root-relative patterns), so
@@ -650,15 +690,13 @@ def _read_add_targets(
     opts = dict(scan_opts or {})
     added: list[tuple[str, bytes]] = []
     added_empty: list[str] = []
-    for p in paths:
-        rp = _validated_target(p, protected, "--add")
-        sid = rp.relative_to(base).as_posix() if base and rp.is_relative_to(base) else rp.name
+    for p, rp, sid, is_dir in targets:
         policy_root = sync_root if sync_root is not None and _within(rp, sync_root) else None
         try:
             if policy_root is not None:
-                skipped = target_excluded(rp, policy_root, is_dir=rp.is_dir(), exclude_paths=excl, **opts)
+                skipped = target_excluded(rp, policy_root, is_dir=is_dir, exclude_paths=excl, **opts)
             else:
-                skipped = rp.is_file() and standalone_file_excluded(
+                skipped = not is_dir and standalone_file_excluded(
                     sid, exclude_globs=opts.get("exclude_globs", ()), ignore_secrets=opts.get("ignore_secrets", True))
         except (OSError, ValueError) as exc:
             raise SystemExit(f"maintain --add: {exc}") from exc
@@ -666,7 +704,7 @@ def _read_add_targets(
             print(f"atlas: NOTE: --add {p} skipped: excluded by the scan policy (.gitignore, --exclude, "
                   "generated-directory or credential-file defaults)", file=sys.stderr)
             continue
-        if rp.is_dir():
+        if is_dir:
             dstats: dict[str, Any] = {}
             contains_sync = policy_root is None and sync_root is not None and _within(sync_root, rp)
             try:
@@ -676,11 +714,18 @@ def _read_add_targets(
                 )
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"maintain --add: {exc}") from exc
+            prefix = f"{sid}/" if base is not None and sid != "." else ""  # the scan's ids are relative to `rp`
+            if dscan.errors:
+                details = "; ".join(f"{prefix}{esid}: {msg}" for esid, msg in dscan.errors)
+                raise SystemExit(f"maintain --add: directory scan failed: {details} (fail-closed)")
+            if prefix and dstats.get("excluded_containers"):
+                dstats["excluded_containers"] = {
+                    key: prefix + csid for key, csid in dstats["excluded_containers"].items()}
             if scan_stats is not None:
                 merge_scan_stats(scan_stats, dstats, dscan.excluded_records)
-            added.extend(dscan.sources)
-            added_empty.extend(dscan.empty)
-        elif rp.is_file():
+            added.extend((prefix + ssid, raw) for ssid, raw in dscan.sources)
+            added_empty.extend(prefix + ssid for ssid in dscan.empty)
+        else:
             # `container` is passed only when set, so text reads keep the 2-argument form.
             is_container = include_containers and container_kind(sid) is not None
             raw = _read_direct_add(rp, protected, container=True) if is_container else _read_direct_add(rp, protected)
@@ -691,7 +736,7 @@ def _read_add_targets(
     seen: set[str] = set()
     repeated = sorted({sid for sid in [s for s, _ in added] + added_empty if sid in seen or seen.add(sid)})
     if repeated:
-        raise ValueError(f"maintain --add: repeated source_id(s) {repeated[:3]}")
+        raise _RepeatedAddSource(f"maintain --add: repeated source_id(s) {repeated[:3]}")
     return added, added_empty
 
 
@@ -847,8 +892,6 @@ def _protected_ids(active: set[str], scan_root: Path, protected: tuple[Path, ...
     """Active source_ids that lie under a protected dir nested inside the scan root (e.g. an
     Atlas or KV dir previously self-ingested under a non-ignored name). Exact case: these are
     retired FIRST, so a distinct file in a case-sensitive directory must never alias in."""
-    from .chunk import _norm_compare_path
-
     root = _norm_compare_path(scan_root)  # a `\\?\` spelling on either side never breaks containment
     prefixes = [
         npp.relative_to(root).as_posix().rstrip("/")
@@ -1020,7 +1063,8 @@ def main(argv: list[str] | None = None) -> int:
     p_maint = sub.add_parser("maintain", help="Incrementally add, edit, withdraw, sync, enrich, or rotate an Atlas")
     p_maint.add_argument("atlas_dir", type=Path)
     p_maint.add_argument("--add", type=Path, action="append", default=[])
-    p_maint.add_argument("--root", type=Path, default=None, help="Base dir for relative source_ids")
+    p_maint.add_argument("--root", type=Path, default=None,
+                         help="Base dir for relative source_ids; every --add target must be inside it")
     p_maint.add_argument("--sync", type=Path, default=None, help="Sync Atlas incrementally against a live directory")
     p_maint.add_argument("--withdraw", type=str, action="append", default=[])
     p_maint.add_argument("--enrich", action="store_true")
@@ -1334,6 +1378,8 @@ def main(argv: list[str] | None = None) -> int:
                 pinned_bank = None if store is None else _bank_identity(store)
             except _Tier1AttachmentChanged as exc:
                 raise SystemExit(f"maintain: {exc}") from exc
+            # Every --add target is validated before the --sync scan, which may read the same files.
+            add_targets = _classify_add_targets(args.add, base, protected)
             if sync_p is not None:
                 skip_sha = (None if (args.deep or args.kv_model is not None)
                             else _census_skip_sha256(pre_meta, include_containers=policy))
@@ -1348,7 +1394,7 @@ def main(argv: list[str] | None = None) -> int:
                 merge_scan_stats(scan_stats, sync_stats, scan.excluded_records)  # one dedup path with --add
             # Read inside the attempt (after the scan, before the pin check): a retry never
             # submits bytes read under a superseded generation.
-            added, added_empty = _read_add_targets(args.add, base, protected, excl, include_containers=policy,
+            added, added_empty = _read_add_targets(add_targets, base, protected, excl, include_containers=policy,
                                                    scan_stats=scan_stats, sync_root=sync_p, scan_opts=scan_opts)
             snap = AtlasSnapshot.load(args.atlas_dir)  # no encoder yet: a newer generation never validates
             if snap._loaded_manifest_sha256 != pre_token:

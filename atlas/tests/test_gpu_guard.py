@@ -231,6 +231,23 @@ class GpuGuardContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "telemetry stale at 'old'"):
                     g.checkpoint("old")
 
+    def test_stale_telemetry_is_a_sticky_trip(self) -> None:
+        g, q, _ = self._guard()
+        g._append_sample_locked(self._tel())
+        stamp = g.samples[-1].timestamp
+        gg.time.perf_counter = lambda: stamp + 60.0
+        with self.assertRaisesRegex(RuntimeError, "telemetry stale at 'gap'"):
+            g.checkpoint("gap")
+        gg.time.perf_counter = lambda: stamp + 0.1  # the cached sample reads as fresh again
+        for kw in ({}, {"force_poll": True}):
+            with self.subTest(kw=kw), self.assertRaisesRegex(RuntimeError, "tripped before 'later'.*stale at 'gap'"):
+                g.checkpoint("later", **kw)
+        with self.assertRaisesRegex(RuntimeError, "stale at 'gap'"):
+            g.pace()
+        q.assert_not_called()  # a tripped guard never polls again
+        with self.assertRaisesRegex(RuntimeError, "stale at 'gap'"):
+            g.stop(raise_on_trip=True)
+
     def _assert_burst_closed(self, g: "gg.GpuThermalGuard") -> None:
         self.assertFalse(g._burst_active)
         self.assertEqual(g._burst_cooldown_final, 0)
@@ -423,6 +440,27 @@ class GpuGuardContractTests(unittest.TestCase):
             kw[f"{name}_ram_gib"] = ceiling + 0.1
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "workstation limit"):
                 gg.GpuThermalGuard(**kw)
+
+    def test_host_allocation_admission_keeps_the_physical_reserve(self) -> None:
+        from atlas.snapshot import _DENSE_RAM_RESERVE_BYTES
+
+        self.assertEqual(gg.HOST_RAM_RESERVE_BYTES, _DENSE_RAM_RESERVE_BYTES)  # one policy, two admission paths
+        gib = 2**30
+        with patch.object(gg, "_host_ram_used_gib", return_value=8.0), \
+                patch.object(gg, "_host_ram_available_gib", return_value=3.0) as available:
+            gg.admit_host_ram_allocation(gib, "exact fit")  # leaves exactly the reserve
+            with self.assertRaisesRegex(RuntimeError, "reserve before one byte over.*fail-closed"):
+                gg.admit_host_ram_allocation(gib + 1, "one byte over")
+            with self.assertRaisesRegex(RuntimeError, "reserve"):  # a caller's ceiling never waives it
+                gg.admit_host_ram_allocation(2 * gib, "custom ceiling", ceiling_gib=100.0)
+            available.return_value = 1.0
+            gg.admit_host_ram_allocation(0, "nothing to allocate")
+            available.return_value = float("nan")
+            with self.assertRaisesRegex(RuntimeError, "fail-closed"):
+                gg.admit_host_ram_allocation(1, "invalid reading")
+            available.side_effect = RuntimeError("no telemetry")
+            with self.assertRaisesRegex(RuntimeError, "no telemetry"):
+                gg.admit_host_ram_allocation(1, "unreadable")
 
     def test_ram_platform_readers_and_invalid_samples(self) -> None:
         def fake_status(ok: bool, total: int, avail: int):
@@ -879,6 +917,47 @@ class GpuGuardContractTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "z_foreign.json belongs to 'other_project'"):  # (b) older foreign
             with gg._exclusive_gpu_lock(lock):
                 self.fail("body must not run")
+        self._assert_idle(own)
+
+    def test_bridge_malformed_queue_is_never_an_empty_queue(self) -> None:
+        leases, own, _ = self._bridge()
+        lock, queue = self.tmp / ".gpu_job.lock", leases / "queue"
+
+        def refused(pattern: str) -> None:
+            with self.assertRaisesRegex(RuntimeError, pattern):
+                with gg._exclusive_gpu_lock(lock):
+                    self.fail("body must not run")
+            self._assert_idle(own)
+
+        with gg._exclusive_gpu_lock(lock):  # no queue at all: nothing is waiting
+            pass
+        for body in ("{not json", "[]", ""):  # a regular file where the ticket directory belongs
+            with self.subTest(queue_file=body):
+                queue.write_text(body, encoding="utf-8")
+                refused("queue is unreadable.*fail-closed")
+        queue.unlink()
+        queue.mkdir()
+        with gg._exclusive_gpu_lock(lock):  # an empty, listable queue admits
+            pass
+        real_listdir, real_scandir = os.listdir, os.scandir
+
+        def deny(real):
+            def call(path="."):
+                if Path(path) == queue:
+                    raise PermissionError("denied")
+                return real(path)
+            return call
+
+        with patch("os.listdir", deny(real_listdir)), patch("os.scandir", deny(real_scandir)):
+            refused("queue is unreadable.*denied")
+        ticket = queue / "t.json"
+        for body in ("", "{not json", "[]", "null", '"done"'):
+            with self.subTest(ticket=body):
+                ticket.write_text(body, encoding="utf-8")
+                refused("t.json .*fail-closed")
+        ticket.unlink()
+        with gg._exclusive_gpu_lock(lock):
+            pass
         self._assert_idle(own)
 
     def test_bridge_atomic_claim_rollback_and_token_safe_release(self) -> None:

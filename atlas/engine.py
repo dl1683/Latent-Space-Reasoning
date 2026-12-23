@@ -4572,7 +4572,9 @@ class Atlas:
 
         `extensions` (e.g. `[".py", ".md"]`, case-insensitive) restricts which files are ingested.
         Fails closed if `atlas_dir` already holds a snapshot (use `Atlas.load` + `maintain` to
-        update an existing index with custody/KV revocation intact) or contains `root`.
+        update an existing index with custody/KV revocation intact) or contains `root`. A snapshot
+        another writer publishes there meanwhile, or one `atlas_dir` is redirected to, is never
+        overwritten (`SnapshotConflict`).
         """
         root_p = Path(root).resolve()
         if not root_p.is_dir():
@@ -4580,6 +4582,7 @@ class Atlas:
         exclude_prefix: str | None = None
         if atlas_dir is not None:
             adir_p = Path(atlas_dir).resolve()
+            dest_key = _disk_key(adir_p)  # destination identity, pinned before the absence check and the scan
             if adir_p == root_p or root_p.is_relative_to(adir_p):
                 raise ValueError(f"atlas_dir {adir_p} must not equal or contain corpus root {root_p}")
             if (adir_p / "manifest.json").exists():
@@ -4604,7 +4607,9 @@ class Atlas:
             # (an empty snapshot has none to inherit).
             atlas.maintain(add_or_edit_sources=sources, empty_sources=empties, rotate_epoch=bool(sources))
         if atlas_dir is not None:
-            atlas.save(atlas_dir)
+            # First publication CAS: save() refuses if a peer created the manifest after the absence
+            # observed above, or if the path no longer resolves to the pinned destination.
+            atlas.save(adir_p, expected_manifest_token=_ABSENT_MANIFEST_TOKEN, expected_disk_key=dest_key)
         return atlas
 
     @classmethod
@@ -4641,13 +4646,22 @@ class Atlas:
 
     def save(
         self, atlas_dir: str | Path, *, before_replace: Callable[[str], None] | None = None,
+        expected_manifest_token: str | None = None, expected_disk_key: str | None = None,
     ) -> Path:
         """Persist the live snapshot; `before_replace(new_token)` runs under the Tier-0 writer
-        lock after the CAS passes and before the manifest swap (e.g. Tier-1 revocation)."""
+        lock after the CAS passes and before the manifest swap (e.g. Tier-1 revocation).
+        `expected_manifest_token` / `expected_disk_key` pin the CAS base and the destination identity
+        (see `AtlasSnapshot.save`)."""
         with self._maintenance_lock:
             self._require_writable("save")
             owns_digest = _owns_serving_digest(self.snapshot, atlas_dir)
-            out = self.snapshot.save(atlas_dir, before_replace=before_replace)
+            out = self.snapshot.save(
+                atlas_dir, before_replace=before_replace, expected_manifest_token=expected_manifest_token,
+                expected_disk_key=expected_disk_key,
+                # An owning save to a pinned destination binds the serving digest to that exact pin
+                # instead of re-resolving the path after the swap; an export never rebinds.
+                rebind_serving_dir=owns_digest and expected_disk_key is not None,
+            )
             # The serving pin now mirrors the manifest bytes just committed: stamp their digest on the
             # head (same epoch/data_version only; the pinned content is unchanged, so no successor pin,
             # cache or session churn). Results copy the digest at construction, so each answer carries

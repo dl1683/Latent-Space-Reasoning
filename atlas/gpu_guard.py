@@ -36,6 +36,7 @@ _IS_DARWIN = sys.platform == "darwin"
 _RAM_ENV = {"max": "ATLAS_GPU_MAX_RAM_GIB", "pace": "ATLAS_GPU_PACE_RAM_GIB", "resume": "ATLAS_GPU_RESUME_RAM_GIB"}
 # Workstation host-RAM thresholds (GiB) used when no ctor arg or env var sets any of them.
 WORKSTATION_RAM_GIB = {"max": 56.0, "pace": 52.0, "resume": 50.0}
+HOST_RAM_RESERVE_BYTES = 2 * 2**30  # physical RAM every admitted host allocation must leave free
 _BRIDGE_DIR_ENV = "ATLAS_GPU_BRIDGE_LEASES_DIR"
 _LEASE_NAME_ENV = "ATLAS_GPU_LEASE_NAME"
 _YIELD_FILE = "yield_request.json"
@@ -149,7 +150,8 @@ def _host_ram_available_gib() -> float:
 
 
 def admit_host_ram_allocation(nbytes: int, label: str, *, ceiling_gib: float | None = None) -> None:
-    """Fail closed before a host allocation that would cross the workstation RAM ceiling.
+    """Fail closed before a host allocation that would cross the workstation RAM ceiling, or leave less than
+    `HOST_RAM_RESERVE_BYTES` of physical RAM available (on any host size, whatever `ceiling_gib`).
 
     `used` is sampled at the call site, so already-resident generations and caches are included. This
     is deliberately an allocation admission check, not a guarantee against unrelated concurrent growth.
@@ -162,6 +164,12 @@ def admit_host_ram_allocation(nbytes: int, label: str, *, ceiling_gib: float | N
     projected = _host_ram_used_gib() + nbytes / 2**30
     if not projected < ceiling:
         raise RuntimeError(f"projected host RAM {projected:.2f} GiB >= {ceiling:.2f} GiB before {label}; refusing")
+    if nbytes == 0:
+        return
+    free_after = _host_ram_available_gib() * 2**30 - nbytes
+    if not free_after >= HOST_RAM_RESERVE_BYTES:  # NaN refuses too
+        raise RuntimeError(f"projected free host RAM {free_after / 2**30:.2f} GiB < "
+                           f"{HOST_RAM_RESERVE_BYTES / 2**30:.2f} GiB reserve before {label}; refusing (fail-closed)")
 
 
 def resolve_nvidia_smi_index(cuda_device: int = 0) -> int:
@@ -541,7 +549,9 @@ class GpuThermalGuard:
             raise RuntimeError(f"GPU telemetry missing at {label!r} (fail-closed).")
         age = time.perf_counter() - last.timestamp
         if age > min(max(self.poll_interval_s * 4.0, 5.0), self.MAX_SAMPLE_AGE_S):
-            raise RuntimeError(f"GPU telemetry stale at {label!r}: age={age:.1f}s (fail-closed).")
+            msg = f"GPU telemetry stale at {label!r}: age={age:.1f}s (fail-closed)."
+            self._latch(msg)  # sticky: a later sample never hides an unsupervised gap
+            raise RuntimeError(msg)
         return last
 
     def _cooled_check(self, label: str, soft: float, deadline: float | None = None,
@@ -748,6 +758,18 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     return rec
 
 
+def _read_queue_tickets(queue: Path) -> list[tuple[dict[str, Any], str]]:
+    """Every (ticket, filename) in `queue`. Only an absent directory means "no queue": a non-directory, an
+    unlistable directory or a malformed ticket raises. Lists explicitly because `Path.glob` hides OS errors."""
+    try:
+        names = sorted(n for n in os.listdir(queue) if n.lower().endswith(".json"))
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and not os.path.lexists(queue):
+            return []
+        raise RuntimeError(f"GPU bridge queue is unreadable (fail-closed): {exc}") from exc
+    return [(_read_json_object(queue / n), n) for n in names]
+
+
 def _is_active(rec: dict[str, Any]) -> bool:
     """Yield requests / queue tickets are active unless every present state/status is an inactive word."""
     vals = [str(rec[k]).strip().lower() for k in ("state", "status") if k in rec]
@@ -855,9 +877,7 @@ def _bridge_verify(leases: Path, name: str, token: str | None) -> dict[str, Any]
         rec = _read_json_object(yreq)
         if _is_active(rec) and _norm_project(rec.get("project")) not in own_slugs:
             raise RuntimeError(f"GPU bridge yield request active for {rec.get('project')!r} (fail-closed).")
-    queue = leases / "queue"
-    tickets = [(_read_json_object(p), p.name) for p in sorted(queue.glob("*.json"))] if queue.is_dir() else []
-    tickets = [(r, n) for r, n in tickets if _is_active(r)]
+    tickets = [(r, n) for r, n in _read_queue_tickets(leases / "queue") if _is_active(r)]
     if tickets:
         head, head_name = min(tickets, key=_ticket_order)
         if _norm_project(head.get("project")) not in own_slugs and head.get("lease") != name:

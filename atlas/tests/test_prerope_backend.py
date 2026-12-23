@@ -35,6 +35,7 @@ def _call(server: OrientServer, rid: int, query: str, k: int) -> dict:
 class PreRopeBackendTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(mock.patch("atlas.gpu_guard._host_ram_used_gib", return_value=8.0))  # host-independent
+        self.enterContext(mock.patch("atlas.gpu_guard._host_ram_available_gib", return_value=32.0))
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         corpus = self.tmp / "corpus"
