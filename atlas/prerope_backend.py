@@ -391,6 +391,8 @@ class PreRopeBackend:
                 prog["admitted"] = bids[: len(fitted)]
                 bank = vis = bias = uid_pad = None
                 try:
+                    if guard is not None:
+                        guard.pace()  # a trip or latch since the post-load gate (sink prefill, fitting) refuses compose
                     bank, vis, bias, uid_pad = reader.compose_prerope_blocks(fitted, preserve_positions=True)
                     if guard is not None:
                         guard.checkpoint("after_compose", force_poll=True)

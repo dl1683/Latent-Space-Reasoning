@@ -16,7 +16,7 @@ import torch
 from atlas import Atlas, HashingEncoder
 from atlas.gpu_guard import WORKSTATION_RAM_GIB
 from atlas.mcp_orient import OrientServer
-from atlas.prerope_backend import PreRopeBackend, _build_identity, make_backend
+from atlas.prerope_backend import PreRopeBackend, _build_identity, _fit_blocks_to_budget, make_backend
 from atlas.tests.test_block_compose import block_reader
 
 FILES = {
@@ -308,14 +308,17 @@ class PreRopeBackendTests(unittest.TestCase):
         tokenizer.eos_token_id = 2
         return model, tokenizer
 
-    def _cuda_orient(self, factory, *, trip: str | None = None):
-        """One CUDA-path orient() with every GPU touchpoint mocked; `trip` raises in the post-load gate."""
+    def _cuda_orient(self, factory, *, trip: str | None = None, watchdog: list[str] | None = None):
+        """One CUDA-path orient() with every GPU touchpoint mocked; `trip` raises in the post-load gate, and a
+        reason appended to `watchdog` is a sticky trip: every later checkpoint() or pace() raises it."""
         import contextlib
         import types
 
         loaded: list[bool] = []
 
         def checkpoint(label, *, force_poll=False):
+            if watchdog:
+                raise RuntimeError(f"Watchdog tripped before {label!r}: {watchdog[0]}")
             if label == "after_model_load":
                 self.assertTrue(force_poll)
                 loaded.append(True)
@@ -324,6 +327,8 @@ class PreRopeBackendTests(unittest.TestCase):
             return types.SimpleNamespace(ac_online=True, temp_c=50.0)
 
         def pace(**_kw):
+            if watchdog:
+                raise RuntimeError(f"Watchdog tripped before 'pace_check': {watchdog[0]}")
             if loaded and trip == "pace":
                 raise RuntimeError("post-load pace trip")
 
@@ -421,6 +426,42 @@ class PreRopeBackendTests(unittest.TestCase):
                 self.assertEqual(calls[calls.index("after_model_load"):], ["after_model_load", "pace"])
                 reader.close.assert_called_once()
                 self.assertIn("stop after the gate", receipt["memory_budget"]["reason"])
+
+    def test_cuda_trip_after_post_load_gate_refuses_composition(self) -> None:
+        for stage in ("prefill", "fitting", None):  # None: untripped control that must reach composition
+            with self.subTest(stage=stage):
+                watchdog: list[str] = []
+                reader = mock.MagicMock()
+                reader.compose_prerope_blocks.side_effect = RuntimeError("composition reached")
+
+                def construct(*_a, after_model_load, **_kw):
+                    after_model_load()  # the post-load gate passes; the sink prefill follows it
+                    if stage == "prefill":
+                        watchdog.append("trip during prefill")
+                    return reader
+
+                def fit(*args, **kwargs):
+                    fitted = _fit_blocks_to_budget(*args, **kwargs)
+                    self.assertTrue(fitted[0])
+                    if stage == "fitting":
+                        watchdog.append("trip during fitting")
+                    return fitted
+
+                reader.tokenizer.return_value = {"input_ids": [1, 2, 3]}
+                with mock.patch("atlas.kv_reader.NativeKvReader", side_effect=construct), \
+                        mock.patch("atlas.prerope_backend._fit_blocks_to_budget", side_effect=fit) as fitting, \
+                        mock.patch.object(PreRopeBackend, "_generate") as generate:
+                    receipt, calls = self._cuda_orient(None, watchdog=watchdog)
+                reader.tokenizer.assert_called_once()  # got past the post-load gate
+                fitting.assert_called_once()
+                self.assertEqual(calls[calls.index("after_model_load"):], ["after_model_load", "pace", "pace"])
+                self.assertEqual(reader.compose_prerope_blocks.call_count, int(stage is None))
+                generate.assert_not_called()
+                reader.close.assert_called_once()
+                self.assertEqual((receipt["status"], receipt["reader_invocations"], receipt["used_items"]),
+                                 ("fallback", 0, []))
+                self.assertIn(f"trip during {stage}" if stage else "composition reached",
+                              receipt["memory_budget"]["reason"])
 
     def test_cuda_falsy_custom_factory_is_used_and_still_gated(self) -> None:
         reader = mock.MagicMock()
