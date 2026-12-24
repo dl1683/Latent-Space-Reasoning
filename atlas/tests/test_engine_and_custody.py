@@ -1,7 +1,9 @@
 """Unit + Gate 2 Custody, Deletion Parity, Linearization, and CLI tests for Atlas M1."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import gc
 import hashlib
 import json
@@ -14,8 +16,9 @@ import sys
 import tempfile
 import threading
 from time import perf_counter
+from typing import Any
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -3711,6 +3714,7 @@ class V3eManifestFormatTests(unittest.TestCase):
             # landed before the load: the LOADED generation decides, and it is adopted as a reset.
             self._saved(Path(d) / "other", 2)
             fresh = AtlasSnapshot.load(Path(d) / "other")
+            fresh._disk_bases = {engine_mod._disk_key(root): f"sha256:{fresh._loaded_manifest_sha256}"}  # as from root
             successor = (int(cur.epoch_id), int(cur.data_version) + 1, *ident[2:5], 1)
             real_adopt = Atlas._adopt_and_publish
             with patch.object(engine_mod, "_manifest_identity", return_value=successor), \
@@ -9303,3 +9307,1649 @@ class DenseTransportTests(unittest.TestCase):
         self.assertEqual(flags, [True, True])
         self.assertTrue(out.pointers)
         self.assertNotIn("a_seed.txt", [p.source_id for p in out.pointers])
+
+    def test_dense_transport_default_resolves_one_hop(self) -> None:
+        import inspect
+
+        param = inspect.signature(Atlas.orient).parameters["steps"]
+        self.assertIsNone(param.default)
+        self.assertIs(param.kind, inspect.Parameter.KEYWORD_ONLY)
+        atlas = self._atlas()
+        kw = dict(k=6, n_seeds=1)
+        for opts in ({}, {"hybrid_bm25": True}, {"max_per_source": 1}):
+            with self.subTest(opts=opts):
+                run = lambda **extra: self._run(atlas, self.QUERY, **kw, **opts, **extra)  # noqa: E731
+                omitted = run(dense_transport=True)
+                self.assertEqual(omitted, run(dense_transport=True, steps=1))
+                self.assertEqual(omitted, run(dense_transport=True, steps=None))
+                self.assertEqual(omitted, run(dense_transport=True, transport_quota=6))
+                self.assertEqual(len(omitted["transports"][0][1].dropped_mass), 1)
+                three, zero = run(dense_transport=True, steps=3), run(dense_transport=True, steps=0)
+                self.assertEqual(len(three["transports"][0][1].dropped_mass), 3)
+                self.assertEqual(len(zero["transports"][0][1].dropped_mass), 0)
+                self.assertEqual(zero["funnel"].edges_examined, 0)
+                self.assertNotEqual(omitted["transports"], three["transports"])
+                self.assertEqual(run(), run(steps=3))
+                self.assertEqual(run(dense_transport=False), run(steps=3))
+                self.assertNotEqual(run()["transports"], run(steps=1)["transports"])
+
+        real, seen = atlas._orient_once, []
+
+        def racy(*args, **call):
+            res = real(*args, **call)
+            seen.append((call["steps"], call["transport_quota"]))
+            if len(seen) == 1:
+                atlas.maintain(withdraw_sources=["fill_00.txt"])  # commits while the read is in flight
+            return res
+
+        with patch.object(atlas, "_orient_once", racy):
+            self.assertTrue(atlas.orient(self.QUERY, dense_transport=True, **kw).pointers)
+            self.assertEqual(seen, [(1, 6), (1, 6)])  # one resolution spans the publication retry
+            atlas.orient(self.QUERY, dense_transport=True, transport_quota=0, **kw)
+            atlas.orient(self.QUERY, **kw)
+        self.assertEqual(seen[2:], [(1, 0), (3, 6)])
+        for bad in (None, 1):  # boolean validation still precedes the default resolution
+            with self.assertRaisesRegex(ValueError, "dense_transport must be a bool"):
+                atlas.orient(self.QUERY, dense_transport=bad)
+
+
+class CliReceiptBindingTests(unittest.TestCase):
+    """The JSON answer of `atlas.cli orient` names the exact accepted generation its pointers belong to."""
+
+    SHARED = b"qent ledger harbor lantern rota\n"
+
+    def _build(self, root: Path, name: str, files: dict[str, bytes], *flags: str) -> Path:
+        corpus, index = root / f"{name}_corpus", root / f"{name}_index"
+        corpus.mkdir()
+        for sid, data in files.items():
+            (corpus / sid).write_bytes(data)
+        self._cli("maintain", str(corpus), "--index", str(index), "--encoder", "hashing", *flags)
+        return index
+
+    @staticmethod
+    def _cli(*argv: str) -> dict[str, Any]:
+        import contextlib
+        import io
+
+        from atlas import cli
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert cli.main(list(argv)) == 0
+        return json.loads(buf.getvalue())
+
+    def test_cli_receipt_binding_matches_mcp(self) -> None:
+        from atlas import cli, mcp_orient
+        from atlas.core_read_session import DERIVED_RECEIPT_KEYS, RAW_RECEIPT_KEYS, is_derived_receipt_mapping
+        from atlas.tests.test_container_custody import _docx
+        from atlas.tests.test_salient import FakeTokenEncoder, corpus as salient_corpus
+
+        container = _docx("escalation walnut spindle orchard")  # archive bytes carry a timestamp: build once
+
+        def files(text: str) -> dict[str, bytes]:
+            return {"shared.txt": self.SHARED, "shared.docx": container,
+                    **{f"s{i:02d}.txt": (t + "\n").encode() for i, t in enumerate(salient_corpus(24))},
+                    "own.txt": text.encode()}
+
+        def projection(pointer: dict[str, Any], binding: dict[str, str]) -> dict[str, Any]:
+            keys = DERIVED_RECEIPT_KEYS if is_derived_receipt_mapping(pointer) else RAW_RECEIPT_KEYS
+            return {**{key: pointer[key] for key in keys}, **binding}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                cli, "_token_encoder_for", lambda enc: FakeTokenEncoder()):
+            root = Path(tmp)
+            opened = root / "opened.json"
+            ask = lambda index, query, *flags: self._cli(  # noqa: E731
+                "orient", query, "--index", str(index), "--k", "6", "--json", *flags)
+
+            def replay(index: Path, query: str, receipt: dict[str, Any]) -> dict[str, Any]:
+                opened.write_text(json.dumps([receipt]), encoding="utf-8")
+                return ask(index, query, "--opened-json", str(opened))
+
+            plain_a, plain_b = (self._build(root, n, files(f"unrelated {n} words\n"), "--containers") for n in "ab")
+            # The salient bank covers raw text only, so its pair of indexes leaves the container out.
+            raw_only = lambda n: {k: v for k, v in files(f"unrelated {n} words\n").items() if k != "shared.docx"}  # noqa: E731
+            sal_a, sal_b = (self._build(root, f"sal_{n}", raw_only(n), "--salient") for n in "ab")
+            raw_q, derived_q = "qent ledger harbor lantern", "escalation walnut spindle orchard"
+            cases = (("raw", plain_a, plain_b, "shared.txt", raw_q, ()),
+                     ("derived", plain_a, plain_b, "shared.docx", derived_q, ()),
+                     ("salient", sal_a, sal_b, "shared.txt", raw_q, ("--salient",)))
+            for name, a, b, source, query, flags in cases:
+                with self.subTest(case=name):
+                    out = ask(a, query, *flags)
+                    atlas, other = (Atlas.load(index, HashingEncoder(dim=256)) for index in (a, b))
+                    self.assertEqual(*((s.epoch_id, s.data_version)
+                                       for s in (atlas.snapshot, other.snapshot)))  # premise: equal counters
+                    wire = mcp_orient.OrientServer(atlas).call_orient({"query": query, "k": 6})
+                    self.assertEqual(out["receipt_binding"], {
+                        key: wire["structuredContent"][key]
+                        for key in ("snapshot_lineage_id", "loaded_manifest_sha256")})
+                    self.assertTrue(all(out["receipt_binding"].values()))
+                    pointer = next(p for p in out["pointers"] if p["source_id"] == source)
+                    self.assertEqual((pointer["epoch_id"], pointer["data_version"]),
+                                     (out["epoch_id"], out["data_version"]))
+                    self.assertFalse(set(out["receipt_binding"]) & set(pointer))  # pointers keep their fields
+                    receipt = projection(pointer, out["receipt_binding"])
+                    self.assertTrue(replay(a, query, receipt)["pointers"])
+                    with self.assertRaisesRegex(SystemExit, "Invalid --opened-json"):
+                        replay(b, query, receipt)
+                    replay(b, query, projection(pointer, {}))  # premise: only the binding tells the two indexes apart
+
+            real_orient = Atlas.orient
+
+            def racing(atlas: Atlas, *args: Any, **kw: Any) -> Any:
+                """Publish on both sides of the read, so neither captured head is the accepted pin."""
+                atlas.maintain(add_or_edit_sources=[("race_0.txt", b"first racing publication")])
+                res = real_orient(atlas, *args, **kw)
+                atlas.maintain(add_or_edit_sources=[("race_1.txt", b"second racing publication")])
+                return res
+
+            def fenced(atlas: Atlas, *args: Any, **kw: Any) -> Any:
+                atlas._publication.begin_commit()
+                return real_orient(atlas, *args, **kw)
+
+            for index, flags in ((plain_a, ()), (sal_a, ("--salient",))):
+                with self.subTest(unmatched=flags), patch.object(Atlas, "orient", racing):
+                    with self.assertRaisesRegex(SystemExit, "fail-closed"):
+                        ask(index, raw_q, *flags)
+            with patch.object(Atlas, "orient", fenced):
+                out = ask(plain_a, raw_q)
+            self.assertEqual((out["pointers"], out["receipt_binding"]), ([], {}))
+
+
+class DestinationBoundFenceTests(unittest.TestCase):
+    """An unresolved durable commit is reconciled only against its own destination."""
+
+    VICTIM = "gamma.txt"
+    QUERY = "gamma walrus manifest"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.a, self.b = self.root / "a", self.root / "b"
+        self.enc = HashingEncoder(dim=64, seed=9)
+        sources = [("alpha.txt", b"alpha ledger marker"), ("beta.txt", b"beta quota marker"),
+                   (self.VICTIM, b"gamma walrus manifest")]
+        Atlas(AtlasSnapshot.build_from_sources(sources, self.enc), self.enc).save(self.a)
+        self.atlas = Atlas.load(self.a, self.enc)
+
+    def _fence_on_a(self) -> None:
+        """The withdrawal lands in A, but its in-memory adoption is refused."""
+        from atlas.custody import Publication
+
+        with patch.object(Publication, "finish_commit", return_value=False), self.assertRaises(RuntimeError):
+            self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.a)
+        self.assertTrue(self.atlas._publication.is_fenced)
+
+    def _assert_still_fenced(self, head: Any) -> None:
+        self.assertIs(self.atlas.head(), head)
+        self.assertTrue(self.atlas._publication.is_fenced)
+        res = self.atlas.orient(self.QUERY, k=3)
+        self.assertEqual(res.pointers, ())
+        self.assertIn("ORIENTATION_FENCED", res.orientation_text)
+
+    def _assert_recovers_on_a(self) -> None:
+        self.assertTrue(self.atlas.refresh(self.a))
+        self.assertFalse(self.atlas._publication.is_fenced)
+        res = self.atlas.orient(self.QUERY, k=3, empty_seed_floor=0.0)
+        self.assertTrue(res.pointers)
+        self.assertNotIn(self.VICTIM, {p.source_id for p in res.pointers})
+
+    def test_foreign_backup_cannot_clear_withdrawal_fence(self) -> None:
+        self.atlas.save(self.b)  # an unchanged export of the same live generation
+        head = self.atlas.head()
+        self._fence_on_a()
+        self.assertNotIn(self.VICTIM, AtlasSnapshot.load(self.a).active_source_ids())
+        self.assertIn(self.VICTIM, AtlasSnapshot.load(self.b).active_source_ids())
+        with patch.object(AtlasSnapshot, "load", side_effect=AssertionError("loaded a foreign index")):
+            with self.assertRaises(SnapshotConflict):
+                self.atlas.refresh(self.b)
+        self._assert_still_fenced(head)
+        self._assert_recovers_on_a()
+
+    def test_fence_rejects_foreign_adoption_and_retry(self) -> None:
+        self.atlas.save(self.b)
+        peer = Atlas.load(self.b, self.enc)
+        peer.maintain(add_or_edit_sources=[("newer.txt", b"newer backup generation")], persist_dir=self.b)
+        head, token = self.atlas.head(), (self.b / "manifest.json").read_bytes()
+        self._fence_on_a()
+        publication = self.atlas._publication
+        pending, committed = publication.pending_destination, (self.a / "manifest.json").read_bytes()
+        pending_token = f"sha256:{hashlib.sha256(committed).hexdigest()}"
+        rejected = {
+            "newer foreign generation": lambda: self.atlas.refresh(self.b),
+            "foreign durable retry": lambda: self.atlas.maintain(
+                withdraw_sources=["beta.txt"], persist_dir=self.b),
+            "first publication elsewhere": lambda: self.atlas.maintain(
+                withdraw_sources=["beta.txt"], persist_dir=self.root / "c"),
+            "in-memory maintenance": lambda: self.atlas.maintain(withdraw_sources=["beta.txt"]),
+            "whitening": lambda: self.atlas.apply_whitening(),
+            "export": lambda: self.atlas.save(self.root / "c"),
+            "export over a backup": lambda: self.atlas.save(self.b),
+            "same-destination save": lambda: self.atlas.save(self.a),
+            "explicitly pinned save": lambda: self.atlas.save(
+                self.a, expected_manifest_token=pending_token, expected_disk_key=pending[0]),
+            "compaction": lambda: self.atlas.compact_retired_dense_rows(self.a),
+        }
+        for name, call in rejected.items():
+            with self.subTest(name), self.assertRaises(SnapshotConflict):
+                call()
+            self._assert_still_fenced(head)
+            self.assertEqual(publication.pending_destination, pending)
+        self.assertEqual((self.b / "manifest.json").read_bytes(), token)
+        self.assertEqual((self.a / "manifest.json").read_bytes(), committed)
+        self.assertFalse((self.root / "c").exists())
+
+        # The publication itself never lets an omitted or foreign identity clear or supersede the fence.
+        foreign = (pending[0] + "-other", pending[1])
+        for destination in (None, foreign, (pending[0], None), (pending[0], (0, 0))):
+            with self.subTest(destination=destination):
+                self.assertFalse(publication.lift_fence(head, destination=destination))
+                publication.abort_commit(publication._pending_commit_seq, disk_unchanged=True, destination=destination)
+                self.assertFalse(publication.publish(
+                    head, replace(head, version=head.version + 1), clear_fence=True, destination=destination))
+                with self.assertRaises(RuntimeError):
+                    publication.begin_commit(destination=destination)
+                self._assert_still_fenced(head)
+                self.assertEqual(publication.pending_destination, pending)
+
+        # The same path redirected to another physical directory is not the fenced destination either.
+        self.a.rename(self.root / "a_real")
+        self.b.rename(self.a)
+        for call in (lambda: self.atlas.refresh(self.a),
+                     lambda: self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.a)):
+            with self.assertRaises(SnapshotConflict):
+                call()
+            self._assert_still_fenced(head)
+        self.a.rename(self.b)
+        self.assertRaises(SnapshotConflict, self.atlas.refresh, self.a)  # absent
+        self._assert_still_fenced(head)
+        (self.root / "a_real").rename(self.a)
+
+        # A failed same-destination retry keeps the obligation; reconciliation then succeeds.
+        with self.assertRaises(SnapshotConflict):
+            self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.a)
+        self._assert_still_fenced(head)
+        self.assertEqual(publication.pending_destination, pending)
+        # A redirect landing between the checks and the adoption is caught on every recovery exit.
+        real_load = AtlasSnapshot.load
+
+        def load_then_redirect(*args: Any, **kw: Any) -> AtlasSnapshot:
+            snap = real_load(*args, **{**kw, "mmap": False})
+            self.a.rename(self.root / "a_real")
+            self.b.rename(self.a)
+            return snap
+
+        with patch.object(AtlasSnapshot, "load", side_effect=load_then_redirect):
+            with self.assertRaises(SnapshotConflict):
+                self.atlas.refresh(self.a)
+        self._assert_still_fenced(head)
+        self.a.rename(self.b)
+        (self.root / "a_real").rename(self.a)
+        self._assert_recovers_on_a()
+        self.atlas.save(self.root / "export")  # unfenced: an ordinary export and commit are allowed again
+        self.assertNotIn(self.VICTIM, AtlasSnapshot.load(self.root / "export").active_source_ids())
+        self.atlas.compact_retired_dense_rows(self.a)
+        self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.root / "c")
+        self.assertFalse(publication.is_fenced)
+
+    def _rival_commit(self, withdraw: str = "beta.txt") -> None:
+        """A compliant writer advances A's manifest; its physical directory never changes."""
+        Atlas.load(self.a, self.enc).maintain(withdraw_sources=[withdraw], persist_dir=self.a)
+
+    ATTEMPTED = "sha256:" + "0" * 64
+
+    def _unlanded_fence(self) -> None:
+        """A durable commit to A failed at its swap with an unknown outcome, yet A still holds the live generation."""
+        import atlas.engine as engine
+
+        publication, destination = self.atlas._publication, engine._publication_destination(self.a)
+        seq = publication.begin_commit(destination=destination)
+        self.assertTrue(publication.bind_destination(seq, destination, token=self.ATTEMPTED))
+        publication.abort_commit(seq, disk_unchanged=False)
+
+    def _compete(self, peer: Atlas) -> None:
+        """`peer`, loaded from A earlier, publishes its own in-memory branch over whatever A holds now."""
+        import atlas.engine as engine
+
+        peer.save(self.a, expected_manifest_token=engine._disk_manifest_token(self.a))
+
+    def _assert_only_a_fresh_load_resolves(self) -> None:
+        """A holds another writer's generation: neither recovery path of the fenced Atlas takes it, whatever the
+        flags; loading it afresh and replaying the withdrawal does."""
+        head, disk = self.atlas.head(), (self.a / "manifest.json").read_bytes()
+        rivals = AtlasSnapshot.load(self.a).active_source_ids()
+        pending = self.atlas._publication.pending_tokens
+        for kw in ({}, dict(allow_epoch_jump=True), dict(allow_epoch_jump=True, allow_lineage_reset=True)):
+            with self.subTest(refresh=kw), self.assertRaisesRegex(SnapshotConflict, "fresh Atlas.load"):
+                self.atlas.refresh(self.a, **kw)
+            self._assert_still_fenced(head)
+        for change in (dict(withdraw_sources=[self.VICTIM]), dict(enrich=True),
+                       dict(add_or_edit_sources=[("extra.txt", b"extra marker")])):
+            with self.subTest(retry=sorted(change)), self.assertRaises(SnapshotConflict):
+                self.atlas.maintain(persist_dir=self.a, **change)
+            self._assert_still_fenced(head)
+        self.assertEqual(self.atlas._publication.pending_tokens, pending)
+        self.assertEqual((self.a / "manifest.json").read_bytes(), disk)
+
+        fresh = Atlas.load(self.a, self.enc)
+        fresh.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.a)
+        self.assertFalse(fresh._publication.is_fenced)
+        for snap in (fresh.snapshot, AtlasSnapshot.load(self.a)):
+            self.assertEqual(snap.active_source_ids(), rivals - {self.VICTIM})
+        self.assertNotIn(self.VICTIM, {
+            p.source_id for p in fresh.orient(self.QUERY, k=3, empty_seed_floor=0.0).pointers})
+
+    def test_recovery_verifies_the_manifest_it_reconciles(self) -> None:
+        import atlas.engine as engine
+
+        real_identity, real_load, real_pin = engine._manifest_identity, AtlasSnapshot.load, engine._capture_engine_pin
+        raced: list[int] = []
+
+        def then_rival(real: Any) -> Any:
+            """Run `real`, then let a rival commit land once: after the observation, before the decision."""
+            def call(*args: Any, **kw: Any) -> Any:
+                out = real(*args, **kw)
+                if not raced:
+                    raced.append(1)
+                    self._rival_commit()
+                return out
+            return call
+
+        def other_token(directory: Any) -> Any:
+            """The pre-load read observes the attempted generation, so refresh() goes on to load the unchanged one."""
+            identity = real_identity(directory)
+            return (*identity[:3], self.ATTEMPTED, *identity[4:])
+
+        exits = {
+            "unchanged before load": (self._unlanded_fence, (
+                patch.object(engine, "_manifest_identity", then_rival(real_identity)),)),
+            "unchanged after load": (self._unlanded_fence, (
+                patch.object(engine, "_manifest_identity", other_token),
+                patch.object(AtlasSnapshot, "load", then_rival(real_load)))),
+            "replacement adoption": (self._fence_on_a, (
+                patch.object(engine, "_capture_engine_pin", then_rival(real_pin)),)),
+        }
+        for name, (fence, patches) in exits.items():
+            with self.subTest(exit=name):
+                self.setUp()
+                fence()
+                head, pending = self.atlas.head(), self.atlas._publication.pending_destination
+                raced.clear()
+                with contextlib.ExitStack() as stack:
+                    for patcher in patches:
+                        stack.enter_context(patcher)
+                    with self.assertRaisesRegex(SnapshotConflict, "not the reconciled generation"):
+                        self.atlas.refresh(self.a)
+                self.assertEqual(raced, [1])
+                self._assert_still_fenced(head)
+                self.assertEqual(self.atlas._publication.pending_destination, pending)
+                self._assert_only_a_fresh_load_resolves()  # the rival's generation is what the disk holds now
+
+        # A missing or empty token never establishes equality, whichever side it is on.
+        self.setUp()
+        self._unlanded_fence()
+        head, destination = self.atlas.head(), engine._publication_destination(self.a)
+        for token in (None, ""):
+            with self.subTest(token=token), self.assertRaises(SnapshotConflict):
+                with engine._authoritative_generation(self.a, destination, token):
+                    self.fail("an empty token was reconciled")
+
+        def load_without_base(*args: Any, **kw: Any) -> AtlasSnapshot:
+            snap = real_load(*args, **kw)
+            snap._disk_bases.clear()
+            return snap
+
+        with patch.object(engine, "_manifest_identity", other_token), \
+                patch.object(AtlasSnapshot, "load", load_without_base), self.assertRaises(SnapshotConflict):
+            self.atlas.refresh(self.a)
+        self._assert_still_fenced(head)
+        self.assertFalse(self.atlas.refresh(self.a))  # undisturbed: the disk holds the live generation
+        self.assertFalse(self.atlas._publication.is_fenced)
+
+    def test_every_fence_decision_holds_the_writer_lock(self) -> None:
+        from atlas.custody import Publication
+        from atlas.snapshot import _save_lock
+
+        decisions: list[tuple[str, bool]] = []
+
+        def locked(name: str) -> Any:
+            real = getattr(Publication, name)
+
+            def call(publication: Any, *args: Any, **kw: Any) -> Any:
+                if name != "publish" or kw.get("clear_fence"):
+                    try:
+                        with _save_lock(self.a, timeout_s=0.0):
+                            decisions.append((name, False))
+                    except TimeoutError:
+                        decisions.append((name, True))
+                return real(publication, *args, **kw)
+            return patch.object(Publication, name, call)
+
+        with locked("lift_fence"), locked("publish"), locked("finish_commit"), locked("abort_commit"):
+            with patch.object(np, "save", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "full"):
+                self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.a)
+            self.assertFalse(self.atlas._publication.is_fenced)  # the disk provably kept the live generation
+            self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.a)
+        self._unlanded_fence()
+        with locked("lift_fence"), locked("publish"):
+            self.assertFalse(self.atlas.refresh(self.a))
+            self._fence_on_a()
+            self.assertTrue(self.atlas.refresh(self.a))
+        self.assertEqual(decisions, [(name, True) for name in (
+            "abort_commit", "finish_commit", "lift_fence", "publish")])
+
+        # An unfenced reader adopts a newer generation without touching the writer lock.
+        self._rival_commit("alpha.txt")
+        with patch("atlas.engine._save_lock", side_effect=AssertionError("a plain reader took the writer lock")):
+            self.assertTrue(self.atlas.refresh(self.a))
+
+    def test_commit_paths_verify_the_live_manifest(self) -> None:
+        import atlas.engine as engine
+        from atlas.snapshot import _save_lock
+
+        real_save = AtlasSnapshot._save_impl
+
+        def save_then_rival(snap: AtlasSnapshot, *args: Any, **kw: Any) -> Any:
+            try:
+                return real_save(snap, *args, **kw)
+            finally:  # the writer lock is free again, the outcome is not adopted yet
+                with patch.object(AtlasSnapshot, "_save_impl", real_save), patch.object(np, "save", real_np_save):
+                    self._rival_commit()
+
+        real_np_save = np.save
+        for name, staging, error in (("committed", real_np_save, SnapshotConflict),
+                                     ("aborted", OSError("disk full"), OSError)):
+            with self.subTest(outcome=name):
+                self.setUp()
+                head = self.atlas.head()
+                with patch.object(AtlasSnapshot, "_save_impl", save_then_rival), \
+                        patch.object(np, "save", side_effect=staging), self.assertRaises(error):
+                    self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.a)
+                self._assert_still_fenced(head)
+                self.assertIn(self.VICTIM, self.atlas.snapshot.active_source_ids())  # the live state is untouched
+                self.assertEqual(len(self.atlas._publication.pending_tokens), name == "committed")
+                self._assert_only_a_fresh_load_resolves()
+
+        # A rival still holding the lock makes the outcome of a failed commit unknown: the fence stays.
+        self.setUp()
+        head = self.atlas.head()
+        with patch.object(AtlasSnapshot, "_save_impl", side_effect=RuntimeError("pre-swap")), \
+                patch.object(engine, "_ABORT_LOCK_TIMEOUT_S", 0.05), _save_lock(self.a), \
+                self.assertRaisesRegex(RuntimeError, "pre-swap"):
+            self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.a)
+        self._assert_still_fenced(head)
+        self.assertFalse(self.atlas.refresh(self.a))
+        self.assertFalse(self.atlas._publication.is_fenced)
+
+    def test_unsaved_head_never_lifts_a_fence_on_its_cas_ancestor(self) -> None:
+        import atlas.engine as engine
+
+        def fail_commit(directory: Path) -> None:
+            with patch.object(np, "save", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "full"):
+                self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=directory)
+
+        mutations = {
+            "saved": lambda: None,
+            "maintained": lambda: self.atlas.maintain(add_or_edit_sources=[("delta.txt", b"delta orchard marker")]),
+            "whitened": lambda: self.atlas.apply_whitening(),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(head=name):
+                self.setUp()
+                saved, mutated = self.atlas.head().payload, name != "saved"
+                mutate()
+                head = self.atlas.head()
+                # Premise: the CAS base still names the disk generation; only the head tells the two cases apart.
+                token = engine._disk_manifest_token(self.a)
+                self.assertEqual(self.atlas.snapshot._disk_bases[engine._disk_key(self.a)], token)
+                self.assertEqual(head.payload.loaded_manifest_sha256,
+                                 "" if mutated else token.removeprefix("sha256:"))
+                self.assertEqual(head.payload.data_version, saved.data_version + mutated)
+
+                fail_commit(self.a)
+                self.assertEqual(engine._disk_manifest_token(self.a), token)
+                if not mutated:
+                    self.assertFalse(self.atlas._publication.is_fenced)
+                    continue
+                self._assert_still_fenced(head)
+                with self.assertRaisesRegex(SnapshotConflict, "reads stay fenced"):  # the disk never held this head
+                    self.atlas.refresh(self.a)
+                self._assert_still_fenced(head)
+
+                self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.a)  # the retry resolves it
+                self.assertFalse(self.atlas._publication.is_fenced)
+                self.assertEqual(f"sha256:{self.atlas.head().payload.loaded_manifest_sha256}",
+                                 engine._disk_manifest_token(self.a))
+                self.assertNotIn(self.VICTIM, AtlasSnapshot.load(self.a).active_source_ids())
+
+        # The head mirrors A, not its export B: only a retry at B, which nobody else advanced, resolves the fence.
+        self.setUp()
+        self.atlas.save(self.b)
+        head = self.atlas.head()
+        fail_commit(self.b)
+        self._assert_still_fenced(head)
+        self.assertRaises(SnapshotConflict, self.atlas.refresh, self.b)
+        self._assert_still_fenced(head)
+        self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.b)
+        self.assertFalse(self.atlas._publication.is_fenced)
+        self.assertEqual(f"sha256:{self.atlas.head().payload.loaded_manifest_sha256}",
+                         engine._disk_manifest_token(self.b))
+
+    def _fail_commit(self, **kw: Any) -> None:
+        with patch.object(np, "save", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "full"):
+            self.atlas.maintain(persist_dir=self.a, **kw)
+        self.assertTrue(self.atlas._publication.is_fenced)
+
+    def _sources(self, directory: Path | None = None) -> set[str]:
+        return (self.atlas.snapshot if directory is None else AtlasSnapshot.load(directory)).active_source_ids()
+
+    def test_fenced_refresh_never_restores_an_unsaved_withdrawal(self) -> None:
+        def versions() -> tuple[int, int]:
+            return self.atlas.snapshot.data_version, AtlasSnapshot.load(self.a).data_version
+
+        self.atlas.maintain(withdraw_sources=[self.VICTIM])
+        self._fail_commit(withdraw_sources=["alpha.txt"])
+        self._rival_commit()
+        self.assertEqual(versions(), (2, 2))  # premise: equal counters, one lineage, another branch
+        self.assertEqual(self.atlas.snapshot.lineage_id, AtlasSnapshot.load(self.a).lineage_id)
+        self.assertIn(self.VICTIM, self._sources(self.a))
+        head = self.atlas.head()
+        self.assertRaises(SnapshotConflict, self.atlas.refresh, self.a)
+        self._rival_commit("alpha.txt")  # a strictly newer rival proves no more than an equal one
+        self._assert_only_a_fresh_load_resolves()
+        self._assert_still_fenced(head)
+        self.assertNotIn(self.VICTIM, self._sources())
+
+        # The unresolved commit's own generation holds the withdrawal, so it is adopted.
+        self.setUp()
+        self.atlas.maintain(withdraw_sources=[self.VICTIM])
+        from atlas.custody import Publication
+
+        with patch.object(Publication, "finish_commit", return_value=False), self.assertRaises(RuntimeError):
+            self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.a)
+        self._assert_recovers_on_a()
+        self.assertEqual(self._sources(), {"alpha.txt"})
+
+        # Neither is a head that was never saved anywhere given up for another index at its first destination.
+        fresh = self.root / "fresh"
+        atlas = Atlas(encoder=self.enc)
+        atlas.maintain(add_or_edit_sources=[("own.txt", b"own unsaved text")], rotate_epoch=True)
+        with patch.object(np, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            atlas.maintain(add_or_edit_sources=[("two.txt", b"second text")], persist_dir=fresh)
+        Atlas.load(self.a, self.enc).save(fresh)
+        for call in (lambda: atlas.refresh(fresh), lambda: atlas.refresh(fresh, allow_lineage_reset=True),
+                     lambda: atlas.maintain(add_or_edit_sources=[("two.txt", b"second text")], persist_dir=fresh)):
+            self.assertRaises(SnapshotConflict, call)
+            self.assertTrue(atlas._publication.is_fenced)
+
+    def test_fenced_refresh_rejects_competing_manifests_over_a_saved_head(self) -> None:
+        import atlas.engine as engine
+
+        # A landed withdrawal is replaced by a competing generation of the same lineage and version.
+        peer = Atlas.load(self.a, self.enc)
+        peer.maintain(withdraw_sources=["beta.txt"])
+        self._fence_on_a()
+        landed = engine._disk_manifest_token(self.a)
+        self.assertEqual(self.atlas._publication.pending_tokens, {landed})
+        landed_version = AtlasSnapshot.load(self.a).data_version
+        self._compete(peer)
+        self.assertNotEqual(engine._disk_manifest_token(self.a), landed)
+        rival = AtlasSnapshot.load(self.a)
+        self.assertEqual((rival.data_version, rival.lineage_id), (landed_version, self.atlas.snapshot.lineage_id))
+        self.assertIn(self.VICTIM, rival.active_source_ids())  # premise: adopting it would restore the withdrawal
+        self._assert_only_a_fresh_load_resolves()
+
+        # A persisted withdrawal, a competing branch of the same version, then a commit its CAS refuses.
+        self.setUp()
+        peer = Atlas.load(self.a, self.enc)
+        peer.maintain(withdraw_sources=["beta.txt"])
+        self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.a)
+        self.assertTrue(self.atlas.head().payload.loaded_manifest_sha256)  # premise: the head IS saved
+        self._compete(peer)
+        self.assertEqual(AtlasSnapshot.load(self.a).data_version, self.atlas.snapshot.data_version)
+        with self.assertRaises(SnapshotConflict):
+            self.atlas.maintain(withdraw_sources=["alpha.txt"], persist_dir=self.a)
+        self.assertEqual(self.atlas._publication.pending_tokens, frozenset())  # it never got as far as its swap
+        self._assert_only_a_fresh_load_resolves()
+
+    def test_refresh_keeps_the_cas_bases_of_other_destinations(self) -> None:
+        import atlas.engine as engine
+
+        for fenced in (False, True):
+            with self.subTest(fenced_adoption=fenced):
+                self.setUp()
+                self.atlas.save(self.b)
+                exported = self.atlas.snapshot._disk_bases[engine._disk_key(self.b)]
+                Atlas.load(self.b, self.enc).maintain(withdraw_sources=[self.VICTIM], persist_dir=self.b)
+                disk = (self.b / "manifest.json").read_bytes()
+                self.assertRaises(SnapshotConflict, self.atlas.save, self.b)
+                if fenced:
+                    with patch.object(type(self.atlas._publication), "finish_commit", return_value=False), \
+                            self.assertRaises(RuntimeError):
+                        self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.a)
+                else:
+                    self._rival_commit()
+                self.assertTrue(self.atlas.refresh(self.a))
+                self.assertEqual(self._sources(), {"alpha.txt", self.VICTIM})
+                self.assertEqual(self.atlas.snapshot._disk_bases, {
+                    engine._disk_key(self.a): engine._disk_manifest_token(self.a),
+                    engine._disk_key(self.b): exported})
+                self.assertRaises(SnapshotConflict, self.atlas.save, self.b)
+                with self.assertRaises(SnapshotConflict):
+                    self.atlas.maintain(withdraw_sources=["alpha.txt"], persist_dir=self.b)
+                self.assertEqual((self.b / "manifest.json").read_bytes(), disk)
+                self.assertNotIn(self.VICTIM, self._sources(self.b))
+
+    def test_refresh_alternating_destinations_never_restores_a_withdrawal(self) -> None:
+        import atlas.engine as engine
+
+        def served() -> set[str]:
+            return {p.source_id for p in self.atlas.orient(self.QUERY, k=3, empty_seed_floor=0.0).pointers}
+
+        self.atlas.save(self.b)
+        self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.b)
+        self._rival_commit()  # beta leaves A only
+        self.assertEqual([AtlasSnapshot.load(d).data_version for d in (self.a, self.b)], [2, 2])
+        self.assertTrue(self.atlas.refresh(self.a))
+        self.assertEqual(self._sources(), {"alpha.txt", self.VICTIM})
+
+        # Premise: the retained CAS base names B's generation exactly, yet the published head mirrors A.
+        token = engine._disk_manifest_token(self.b)
+        self.assertEqual(self.atlas.snapshot._disk_bases[engine._disk_key(self.b)], token)
+        self.assertNotEqual(f"sha256:{self.atlas.head().payload.loaded_manifest_sha256}", token)
+        self.assertTrue(self.atlas.refresh(self.b))
+        self.assertEqual(served(), {"alpha.txt", "beta.txt"})
+        self.assertEqual(self.atlas.orient("beta quota marker", k=1).pointers[0].source_id, "beta.txt")
+        self.assertFalse(self.atlas.refresh(self.b))  # the head mirrors B now: nothing to reload
+        self.atlas.maintain(enrich=True, persist_dir=self.b)
+        for directory in (None, self.b):
+            self.assertEqual(self._sources(directory), {"alpha.txt", "beta.txt"})
+        self.assertEqual(self._sources(self.a), {"alpha.txt", self.VICTIM})
+
+    def test_adopting_one_destination_never_overwrites_a_withdrawal_at_another(self) -> None:
+        import atlas.engine as engine
+
+        def diverge() -> None:
+            """B withdrew gamma and A withdrew beta, independently; the Atlas then follows A."""
+            self.setUp()
+            self.atlas.save(self.b)
+            self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.b)
+            self._rival_commit()
+            self.assertTrue(self.atlas.refresh(self.a))
+
+        def files() -> dict[str, bytes]:
+            return {str(p.relative_to(self.b)): p.read_bytes() for p in self.b.rglob("*") if p.is_file()}
+
+        def unlocked(name: str) -> Any:
+            return patch.object(engine, name, side_effect=AssertionError(f"{name} ran for a refused destination"))
+
+        key = engine._disk_key
+        diverge()
+        head, disk, token = self.atlas.head(), files(), engine._disk_manifest_token(self.b)
+        # Premise: the retained CAS base still names B's generation, so it alone would let every write through.
+        self.assertEqual(self.atlas.snapshot._disk_bases[key(self.b)], token)
+        self.assertEqual(self.atlas.snapshot._diverged_disk_keys, {key(self.b)})
+        self.assertIs(type(self.atlas.snapshot._diverged_disk_keys), frozenset)  # shared by forks and frozen views
+        refused = {
+            "save": lambda: self.atlas.save(self.b),
+            "pinned save": lambda: self.atlas.save(
+                self.b, expected_manifest_token=token, expected_disk_key=key(self.b)),
+            "snapshot save": lambda: self.atlas.snapshot.save(self.b),
+            "frozen view save": lambda: self.atlas.snapshot.freeze().save(self.b),
+            "enrich": lambda: self.atlas.maintain(enrich=True, persist_dir=self.b),
+            "withdraw": lambda: self.atlas.maintain(withdraw_sources=["alpha.txt"], persist_dir=self.b),
+            "no-op": lambda: self.atlas.maintain(persist_dir=self.b),
+        }
+        for name, call in refused.items():
+            with self.subTest(refused=name), unlocked("_capture_engine_pin"), \
+                    self.assertRaisesRegex(SnapshotConflict, "does not descend"):
+                call()
+            self.assertIs(self.atlas.head(), head)
+            self.assertFalse(self.atlas._publication.is_fenced)
+            self.assertEqual(files(), disk)
+        self.assertEqual(self._sources(self.b), {"alpha.txt", "beta.txt"})
+
+        # In-memory changes descend from A alone; new exports, commits to A and refresh(B) all stay open.
+        self.atlas.maintain(enrich=True)
+        self.assertRaises(SnapshotConflict, self.atlas.save, self.b)
+        self.atlas.save(self.root / "c")
+        self.atlas.maintain(withdraw_sources=["alpha.txt"], persist_dir=self.a)
+        self.atlas.maintain(enrich=True, persist_dir=self.root / "c")  # still its descendant
+        self.assertEqual([self._sources(self.root / "c"), self._sources(self.a)], [{self.VICTIM}] * 2)
+        self.assertRaises(SnapshotConflict, self.atlas.maintain, enrich=True, persist_dir=self.b)
+        self.assertEqual(files(), disk)
+
+        diverge()
+        self.assertTrue(self.atlas.refresh(self.b))
+        self.assertEqual(self.atlas.snapshot._diverged_disk_keys, {key(self.a)})
+        self.atlas.maintain(enrich=True, persist_dir=self.b)
+        for directory in (None, self.b):
+            self.assertEqual(self._sources(directory), {"alpha.txt", "beta.txt"})
+        self.assertRaises(SnapshotConflict, self.atlas.save, self.a)  # and now A is the one left behind
+        self.assertEqual(self._sources(self.a), {"alpha.txt", self.VICTIM})
+
+        # A failed commit to a destination the head still descends from is retried there as before.
+        with patch.object(np, "save", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "full"):
+            self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.b)
+        self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.b)
+        self.assertEqual(self._sources(self.b), {"alpha.txt"})
+
+    def test_redirected_unfenced_refresh_keeps_the_divergence_protection(self) -> None:
+        import atlas.engine as engine
+
+        real_load, parked = AtlasSnapshot.load, self.root / "parked"
+
+        def load_a(_directory: Any, **kw: Any) -> AtlasSnapshot:
+            return real_load(self.a, **{**kw, "mmap": False})  # the alias now resolves to A: B has no CAS base
+
+        def load_replaced(directory: Any, **kw: Any) -> AtlasSnapshot:
+            self.b.rename(parked)  # the same path is now another physical directory, holding A's generation
+            self.a.rename(self.b)
+            return real_load(directory, **{**kw, "mmap": False})
+
+        for redirected in (load_a, load_replaced):
+            with self.subTest(redirected.__name__):
+                self.setUp()
+                parked = self.root / "parked"
+                self.atlas.save(self.b)
+                self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=self.b)
+                self._rival_commit()  # A withdraws beta, independently
+                self.assertTrue(self.atlas.refresh(self.a))
+                head, bases = self.atlas.head(), dict(self.atlas.snapshot._disk_bases)
+                self.assertFalse(self.atlas._publication.is_fenced)
+                with patch.object(AtlasSnapshot, "load", side_effect=redirected), \
+                        self.assertRaises(SnapshotConflict):
+                    self.atlas.refresh(self.b)
+                if parked.exists():
+                    self.b.rename(self.a)
+                    parked.rename(self.b)
+                self.assertIs(self.atlas.head(), head)
+                self.assertEqual(self.atlas.snapshot._disk_bases, bases)
+                self.assertEqual(self.atlas.snapshot._diverged_disk_keys, {engine._disk_key(self.b)})
+                for call in (lambda: self.atlas.save(self.b),
+                             lambda: self.atlas.maintain(enrich=True, persist_dir=self.b)):
+                    self.assertRaisesRegex(SnapshotConflict, "does not descend", call)
+                self.assertEqual(self._sources(self.b), {"alpha.txt", "beta.txt"})
+                self.assertTrue(self.atlas.refresh(self.b))  # the stable directory is still adopted
+
+    def test_recovering_the_pending_generation_keeps_its_descendant_destinations(self) -> None:
+        import atlas.engine as engine
+
+        for commit in (lambda: self.atlas.save(self.b),
+                       lambda: self.atlas.maintain(enrich=True, persist_dir=self.b)):
+            self.setUp()
+            self.atlas.save(self.b)
+            self._fence_on_a()
+            self.assertEqual(self.atlas._publication.pending_tokens, {engine._disk_manifest_token(self.a)})
+            self._assert_recovers_on_a()
+            self.assertEqual(self.atlas.snapshot._diverged_disk_keys, frozenset())
+            commit()  # as after an uninterrupted commit: B's generation is an ancestor of the recovered one
+            self.assertFalse(self.atlas._publication.is_fenced)
+            self.assertEqual(self._sources(self.b), {"alpha.txt", "beta.txt"})
+
+        # A destination left behind before the interrupted commit stays refused after its recovery.
+        self.setUp()
+        self.atlas.save(self.b)
+        self._rival_commit()
+        self.assertTrue(self.atlas.refresh(self.a))
+        self._fence_on_a()
+        self._assert_recovers_on_a()
+        self.assertEqual(self.atlas.snapshot._diverged_disk_keys, {engine._disk_key(self.b)})
+        self.assertRaisesRegex(SnapshotConflict, "does not descend", self.atlas.save, self.b)
+
+    def test_refresh_from_a_replica_the_head_already_mirrors_reopens_it(self) -> None:
+        import shutil
+
+        self.atlas.save(self.b)
+        self._rival_commit()
+        shutil.rmtree(self.b)
+        shutil.copytree(self.a, self.b)  # B is now a byte-identical replica of A's newer generation
+        self.assertTrue(self.atlas.refresh(self.a))
+        self.assertTrue(self.atlas.refresh(self.b))
+        self.assertRaises(SnapshotConflict, self.atlas.save, self.a)
+        view = self.atlas.snapshot.freeze()
+        self.assertFalse(self.atlas.refresh(self.a))  # nothing to load: the head is that very generation
+        self.assertEqual(self.atlas.snapshot._diverged_disk_keys, frozenset())
+        self.assertRaises(SnapshotConflict, view.save, self.a)  # an earlier view keeps its own state
+        self.atlas.maintain(withdraw_sources=["alpha.txt"], persist_dir=self.a)
+        self.assertEqual(self._sources(self.a), {self.VICTIM})
+
+    def test_no_caller_code_runs_after_the_final_cas(self) -> None:
+        import inspect
+        import atlas.engine as engine
+        from atlas.custody import Publication
+
+        manifest = self.a / "manifest.json"
+        for save in (Atlas.save, AtlasSnapshot.save):
+            parameters = inspect.signature(save).parameters
+            self.assertFalse({"before_swap", "_swap_intent"} & parameters.keys())
+            self.assertNotIn(inspect.Parameter.VAR_KEYWORD, {p.kind for p in parameters.values()})
+        hook, disk = Mock(), manifest.read_bytes()
+        pinned = dict(expected_disk_key=engine._disk_key(self.a))
+        for save in (self.atlas.save, self.atlas.snapshot.save):
+            for kw in (dict(before_swap=hook), dict(_swap_intent=hook),
+                       dict(_swap_intent=(Publication(self.atlas.head()), 1), **pinned)):
+                with self.subTest(argument=sorted(kw)), self.assertRaisesRegex(TypeError, "unexpected keyword"):
+                    save(self.a, **kw)
+        for intent, error in ((hook, TypeError), ((SimpleNamespace(bind_destination=hook), 1), TypeError),
+                              ((Publication(self.atlas.head()), 1), ValueError)):  # no pinned destination
+            with self.subTest(internal_intent=type(intent).__name__), self.assertRaises(error):
+                self.atlas.snapshot._save_impl(self.a, _swap_intent=intent)
+        hook.assert_not_called()
+        self.assertEqual(manifest.read_bytes(), disk)
+
+        # No comparison of a caller's value can run its code either: only exact built-in types are ever compared.
+        ran: list[str] = []
+
+        def spy(name: str) -> Any:
+            def compare(value: Any, other: Any) -> bool:
+                ran.append(name)
+                return name == "__eq__"
+            return compare
+
+        body = {"__eq__": spy("__eq__"), "__ne__": spy("__ne__"), "__hash__": lambda value: 1}
+        Text, Pair, Number = (type(f"Hostile{base.__name__}", (base,), body) for base in (str, tuple, int))
+        key, identity = engine._publication_destination(self.a)
+        token = engine._disk_manifest_token(self.a)
+        for kw in (dict(expected_manifest_token=Text(token)), dict(expected_disk_key=Text(key)),
+                   dict(expected_disk_key=key, expected_dir_identity=Pair(identity)),
+                   dict(expected_disk_key=key, expected_dir_identity=(Number(identity[0]), identity[1]))):
+            with self.subTest(argument=sorted(kw)), self.assertRaisesRegex(TypeError, "plain"):
+                self.atlas.snapshot.save(self.a, **kw)
+        plain = (key, identity)
+        hostile = (Pair(plain), (Text(key), identity), (key, Pair(identity)), (key, (Number(identity[0]), identity[1])))
+        for destination in hostile:
+            with self.subTest(destination=[type(v).__name__ for v in (destination, *destination)]):
+                publication = Publication(self.atlas.head())
+                self.assertRaises(TypeError, publication.begin_commit, destination=destination)
+                self.assertFalse(publication.is_fenced)
+                seq = publication.begin_commit(destination=plain)
+                self.assertRaises(TypeError, publication.bind_destination, seq, destination)
+                self.assertFalse(publication.lift_fence(publication.head(), destination=destination))
+                publication._pending_destination = destination  # planted past begin_commit(): it never matches
+                self.assertFalse(publication.bind_destination(seq, plain))
+        publication = Publication(self.atlas.head())
+        seq = publication.begin_commit(destination=plain)
+        for args, kw in (((Number(seq), plain), {}), ((seq, plain), dict(token=Text(token)))):
+            self.assertRaises(TypeError, publication.bind_destination, *args, **kw)
+        self.assertEqual(publication.pending_tokens, frozenset())
+        self.assertEqual((ran, manifest.read_bytes()), ([], disk))
+
+        # The one caller hook, `before_replace`, still runs before the final CAS: what lands during it survives.
+        rival = disk + b"\n"
+        with self.assertRaisesRegex(SnapshotConflict, "before manifest replace"):
+            self.atlas.save(self.a, before_replace=lambda _token: manifest.write_bytes(rival))
+        self.assertEqual(manifest.read_bytes(), rival)
+
+    def test_fenced_refresh_reports_an_incompatible_rival_as_a_conflict(self) -> None:
+        import atlas.engine as engine
+
+        real_identity, real_load = engine._manifest_identity, AtlasSnapshot.load
+        manifest = self.a / "manifest.json"
+
+        def rival_commit() -> None:
+            meta = json.loads(manifest.read_bytes())
+            manifest.write_text(json.dumps({**meta, "encoder_id": "another-encoder"}), encoding="utf-8")
+
+        def attempted(directory: Any) -> Any:
+            identity = real_identity(directory)
+            return (*identity[:3], self.ATTEMPTED, *identity[4:])
+
+        def rival_then_load(*args: Any, **kw: Any) -> AtlasSnapshot:
+            rival_commit()
+            return real_load(*args, **{**kw, "mmap": False})
+
+        for name in ("before the first read", "between the read and the load"):
+            with self.subTest(rival=name):
+                self.setUp()
+                manifest, reader = self.a / "manifest.json", Atlas.load(self.a, self.enc)
+                self._unlanded_fence()
+                head, pending = self.atlas.head(), self.atlas._publication.pending_tokens
+                with contextlib.ExitStack() as stack:
+                    if name == "before the first read":
+                        rival_commit()
+                    else:
+                        stack.enter_context(patch.object(engine, "_manifest_identity", attempted))
+                        stack.enter_context(patch.object(AtlasSnapshot, "load", rival_then_load))
+                    with self.assertRaisesRegex(SnapshotConflict, "neither the unresolved commit"):
+                        self.atlas.refresh(self.a)
+                self._assert_still_fenced(head)
+                self.assertEqual(self.atlas._publication.pending_tokens, pending)
+                with self.assertRaises(ValueError) as caught:  # an unfenced reader still names the real cause
+                    reader.refresh(self.a)
+                self.assertNotIsInstance(caught.exception, SnapshotConflict)
+
+    def test_failed_retry_keeps_every_attempted_generation_recoverable(self) -> None:
+        import atlas.engine as engine
+        import atlas.snapshot as snap_mod
+        from atlas.custody import Pin, Publication
+
+        publication, hook = self.atlas._publication, Mock(side_effect=RuntimeError("refused before the swap"))
+        self.atlas.maintain(withdraw_sources=[self.VICTIM])
+        with patch.object(Publication, "finish_commit", return_value=False), self.assertRaises(RuntimeError):
+            self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.a)
+        landed = {engine._disk_manifest_token(self.a)}
+        self.assertEqual(publication.pending_tokens, landed)
+        with self.assertRaises(SnapshotConflict):  # the CAS refuses it: the first attempt did land
+            self.atlas.maintain(withdraw_sources=["alpha.txt"], persist_dir=self.a, before_commit=hook)
+        hook.assert_not_called()
+        self.assertEqual(publication.pending_tokens, landed)
+        self._assert_recovers_on_a()
+        self.assertEqual((self._sources(), publication.pending_tokens), ({"alpha.txt"}, frozenset()))
+
+        # Attempts that do reach their own hooks: only a swap adds a token, and none ever replaces another.
+        self.setUp()
+        publication, real_replace = self.atlas._publication, snap_mod._replace_with_retry
+        self.atlas.maintain(withdraw_sources=[self.VICTIM])
+        base = engine._disk_manifest_token(self.a)
+
+        def attempt(swap: Any, **kw: Any) -> frozenset[str]:
+            with patch.object(snap_mod, "_replace_with_retry", side_effect=swap), \
+                    self.assertRaisesRegex(RuntimeError, "swap"):
+                self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=self.a, **kw)
+            self.assertTrue(publication.is_fenced)
+            return publication.pending_tokens
+
+        def land_then_crash(src: Path, dst: Path) -> None:
+            real_replace(src, dst)
+            raise RuntimeError("interrupted right after the swap")
+
+        first = attempt(RuntimeError("swap refused"))
+        self.assertEqual((len(first), engine._disk_manifest_token(self.a)), (1, base))
+        self.assertEqual(attempt(real_replace, before_commit=hook), first)
+        hook.assert_called_once()
+        both = attempt(land_then_crash)
+        self.assertEqual(both, first | {engine._disk_manifest_token(self.a)})
+        self.assertEqual(len(both), 2)
+        self._assert_recovers_on_a()
+        self.assertEqual(publication.pending_tokens, frozenset())
+
+        # The publication keeps them through any number of retries, and drops them only with the fence.
+        head, destination = Pin(0, 0, "live"), ("k", (1, 2))
+        publication = Publication(head)
+        for n, token in enumerate(("t1", None, "t2"), 1):
+            seq = publication.begin_commit(destination=destination)
+            if token:
+                self.assertTrue(publication.bind_destination(seq, destination, token=token))
+            publication.abort_commit(seq, disk_unchanged=False, destination=destination)
+            self.assertEqual(publication.pending_tokens, {"t1"} if n < 3 else {"t1", "t2"})
+        self.assertFalse(publication.bind_destination(seq - 1, destination, token="stale"))
+        self.assertEqual(publication.pending_tokens, {"t1", "t2"})
+        self.assertTrue(publication.lift_fence(head, destination=destination))
+        self.assertEqual(publication.pending_tokens, frozenset())
+
+    def test_fenced_noop_maintenance_is_a_conflict(self) -> None:
+        self.assertEqual(self.atlas.maintain(persist_dir=self.a).data_version, 1)  # unfenced: a plain no-op
+        self.atlas.maintain(withdraw_sources=[self.VICTIM])
+        self._fail_commit(withdraw_sources=["alpha.txt"])
+        head, disk = self.atlas.head(), (self.a / "manifest.json").read_bytes()
+        for kw in ({}, dict(withdraw_sources=[self.VICTIM])):  # the victim already left the live head
+            with self.subTest(change=sorted(kw)), self.assertRaisesRegex(SnapshotConflict, "nothing changed"):
+                self.atlas.maintain(persist_dir=self.a, **kw)
+            self._assert_still_fenced(head)
+        self.assertEqual((self.a / "manifest.json").read_bytes(), disk)
+        self.atlas.maintain(persist_dir=self.a, enrich=True)  # a real commit carries the unsaved withdrawal
+        self.assertFalse(self.atlas._publication.is_fenced)
+        self.assertEqual((self._sources(), self._sources(self.a)), ({"alpha.txt", "beta.txt"},) * 2)
+
+    def test_unfenced_same_version_rebuild_is_still_adopted(self) -> None:
+        sources = [("alpha.txt", b"alpha ledger marker"), ("omega.txt", b"omega rebuilt marker")]
+        rebuilt = Atlas(AtlasSnapshot.build_from_sources(sources, self.enc), self.enc)
+        self.assertEqual((rebuilt.snapshot.epoch_id, rebuilt.snapshot.data_version),
+                         (self.atlas.snapshot.epoch_id, self.atlas.snapshot.data_version))
+        rebuilt.save(self.a)
+        self.assertFalse(self.atlas._publication.is_fenced)
+        self.assertTrue(self.atlas.refresh(self.a, allow_lineage_reset=True))
+        self.assertEqual(self._sources(), {"alpha.txt", "omega.txt"})
+
+        # Within one lineage too, with in-memory changes: without a fence, refresh() is a plain reader's choice.
+        self.setUp()
+        self.atlas.maintain(withdraw_sources=[self.VICTIM])
+        self._rival_commit()
+        self.assertEqual(self.atlas.snapshot.data_version, AtlasSnapshot.load(self.a).data_version)
+        self.assertTrue(self.atlas.refresh(self.a))
+        self.assertEqual(self._sources(), {"alpha.txt", self.VICTIM})
+
+    def test_first_publication_is_bound_before_staging_can_fail(self) -> None:
+        import atlas.engine as engine
+        import atlas.snapshot as snap_mod
+
+        # The directory exists, but nothing was staged and no manifest hook ever ran.
+        self.atlas.save(self.b)
+        fresh, head = self.root / "nested" / "fresh", self.atlas.head()
+        publication = self.atlas._publication
+        with patch.object(snap_mod, "_save_lock", side_effect=OSError("cannot lock")), \
+                self.assertRaisesRegex(OSError, "cannot lock"):
+            self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=fresh)
+        bound = (snap_mod._disk_key(fresh), snap_mod._dir_identity(fresh))
+        self.assertEqual(publication.pending_destination, bound)
+
+        # Another directory under that same path, holding the live generation, never resolves it.
+        fresh.rename(self.root / "fresh_real")
+        self.b.rename(fresh)
+        token = (fresh / "manifest.json").read_bytes()
+        for call in (lambda: self.atlas.refresh(fresh),
+                     lambda: self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=fresh)):
+            with self.assertRaises(SnapshotConflict):
+                call()
+            self._assert_still_fenced(head)
+        self.assertEqual((fresh / "manifest.json").read_bytes(), token)
+        fresh.rename(self.b)
+        (self.root / "fresh_real").rename(fresh)
+
+        # An existing directory whose identity cannot be read is not an absent one.
+        real_identity = engine._dir_identity
+        with patch.object(engine, "_dir_identity", side_effect=PermissionError("denied")):
+            for call in (lambda: self.atlas.refresh(fresh),
+                         lambda: self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=fresh)):
+                with self.assertRaisesRegex(PermissionError, "denied"):
+                    call()
+        self._assert_still_fenced(head)
+        self.assertEqual(publication.pending_destination, bound)
+        self.assertEqual(engine._publication_destination(self.root / "absent")[1], None)
+        self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=fresh)  # the bound directory: resolved
+        self.assertFalse(publication.is_fenced)
+        self.assertNotIn(self.VICTIM, AtlasSnapshot.load(fresh).active_source_ids())
+
+        # A directory that is never established fences nothing; one swapped while staging receives nothing.
+        head, blocked = self.atlas.head(), self.root / "blocked"
+        with patch.object(Path, "mkdir", side_effect=PermissionError("read-only parent")), \
+                self.assertRaises(PermissionError):
+            self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=blocked)
+        self.assertFalse(publication.is_fenced)
+        self.assertIs(self.atlas.head(), head)
+        real_save = AtlasSnapshot._save_impl
+
+        def swapped_save(snap: AtlasSnapshot, directory: Path, **kw: Any) -> Any:
+            directory.rename(self.root / "blocked_real")
+            directory.mkdir()
+            return real_save(snap, directory, **kw)
+
+        with patch.object(AtlasSnapshot, "_save_impl", swapped_save), self.assertRaisesRegex(SnapshotConflict, "replaced"):
+            self.atlas.maintain(withdraw_sources=["beta.txt"], persist_dir=blocked)
+        self.assertEqual(list(blocked.iterdir()), [])
+        self._assert_still_fenced(head)
+        self.assertEqual(engine._dir_identity, real_identity)
+
+    def test_unresolved_physical_identity_never_clears_a_fence(self) -> None:
+        from atlas.custody import Pin, Publication
+
+        head = Pin(0, 0, "live")
+        publication = Publication(head)
+        seq = publication.begin_commit(destination=("k", None))
+        for destination in (None, ("k", None), ("k", (1, 2)), ("other", None)):
+            with self.subTest(destination=destination):
+                self.assertFalse(publication.lift_fence(head, destination=destination))
+                self.assertFalse(publication.publish(head, Pin(0, 1, "x"), clear_fence=True, destination=destination))
+                self.assertFalse(publication.finish_commit(head, Pin(0, 1, "x"), seq, destination=destination))
+                publication.abort_commit(seq, disk_unchanged=True, destination=destination)
+                with self.assertRaises(RuntimeError):
+                    publication.begin_commit(destination=destination)
+                self.assertTrue(publication.is_fenced)
+        for destination in (("k", None), ("other", (1, 2))):
+            self.assertFalse(publication.bind_destination(seq, destination))
+        self.assertTrue(publication.bind_destination(seq, ("k", (1, 2))))
+        self.assertTrue(publication.bind_destination(seq, ("k", (1, 2))))
+        self.assertFalse(publication.bind_destination(seq, ("k", (3, 4))))
+        self.assertFalse(publication.lift_fence(head, destination=("k", (3, 4))))
+        self.assertTrue(publication.lift_fence(head, destination=("k", (1, 2))))
+
+    def test_failed_first_publication_binds_its_created_directory(self) -> None:
+        import atlas.snapshot as snap_mod
+
+        fresh, head = self.root / "fresh", self.atlas.head()
+        with patch.object(snap_mod, "_replace_with_retry", side_effect=RuntimeError("pre-swap")):
+            with self.assertRaisesRegex(RuntimeError, "pre-swap"):
+                self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=fresh)
+        self.assertEqual(self.atlas._publication.pending_destination,
+                         (snap_mod._disk_key(fresh), snap_mod._dir_identity(fresh)))
+        with self.assertRaises(SnapshotConflict):
+            self.atlas.refresh(self.a)  # the live generation elsewhere proves nothing about `fresh`
+        self._assert_still_fenced(head)
+        self.atlas.maintain(withdraw_sources=[self.VICTIM], persist_dir=fresh)  # same destination: resolved
+        self.assertFalse(self.atlas._publication.is_fenced)
+        self.assertNotIn(self.VICTIM, AtlasSnapshot.load(fresh).active_source_ids())
+
+
+class _CountedRow(Mapping):
+    """One pinned row whose entries are charged to `log` when (and only when) they are consumed."""
+
+    def __init__(self, row: Any, log: list[int]) -> None:
+        self._inner, self._log, self._read = row, log, False
+
+    def _content(self) -> Any:
+        if not self._read:
+            self._read = True
+            self._log.append(len(self._inner))
+        return self._inner
+
+    def __len__(self) -> int:
+        return len(self._inner)
+
+    def __getitem__(self, key: int) -> float:
+        return self._content()[key]
+
+    def __iter__(self):
+        return iter(self._content())
+
+
+class SharedEdgeBudgetTests(unittest.TestCase):
+    """One call-local edge allowance covers every graph consumer; telemetry equals actual inspections."""
+
+    QUERY = "copper lantern harbor beacon"
+    N_UNITS = 14
+
+    def setUp(self) -> None:
+        enc = HashingEncoder(dim=128, seed=3)
+        words = "copper lantern harbor beacon mizzen quartz tundra falcon".split()
+        sources = [
+            (f"doc_{i:02d}.txt", " ".join([*(words[(i + j) % 8] for j in range(4)), f"only{i}"]).encode())
+            for i in range(self.N_UNITS)
+        ]
+        self.atlas = Atlas(AtlasSnapshot.build_from_sources(sources, enc, max_degree=2, max_subspans=1), enc)
+        rows = self.atlas.head().payload.rows
+        self.assertEqual({len(rows[u]) for u in range(self.N_UNITS)}, {2})  # premise: every row has two edges
+
+    def _run(self, atlas: Atlas | None = None, query: str = QUERY, **kw: Any) -> tuple[Any, int, list[Any]]:
+        """(result, entries actually consumed, transports) with every pinned row instrumented."""
+        import atlas.engine as engine
+
+        log: list[int] = []
+        transports: list[Any] = []
+        real_get, real_diffuse = engine._PinnedRows.__getitem__, engine.diffuse
+
+        def diffuse(*args: Any, **okw: Any) -> Any:
+            transports.append(real_diffuse(*args, **okw))
+            return transports[-1]
+
+        with patch.object(engine._PinnedRows, "__getitem__", lambda rows, u: _CountedRow(real_get(rows, u), log)), \
+                patch.object(engine, "diffuse", diffuse):
+            res = (atlas or self.atlas).orient(query, **{"k": 4, "empty_seed_floor": 0.0, **kw})
+        return res, sum(log), transports
+
+    def _receipt(self, source_id: str = "doc_00.txt", atlas: Atlas | None = None) -> dict[str, Any]:
+        state = (atlas or self.atlas).head().payload
+        ptr = next(p for p in state.pointers.values() if p.source_id == source_id)
+        return {**{key: getattr(ptr, key) for key in ("source_id", "byte_start", "byte_end", "sha256")},
+                "epoch_id": state.epoch_id, "data_version": state.data_version}
+
+    def test_shared_edge_budget_actual_inspections(self) -> None:
+        import atlas.engine as engine
+
+        for dense in (False, True):
+            with self.subTest(dense_transport=dense):
+                kw = dict(dense_transport=dense, steps=2)
+                free, consumed, (tr,) = self._run(edge_budget=None, **kw)
+                cost = tr.edges_examined
+                self.assertGreater(cost, 4)
+                self.assertEqual(consumed, cost + 3 * 2)  # diffusion plus the three anchor rows
+                self.assertEqual(free.funnel.edges_examined, consumed)
+                self.assertFalse(free.partial)
+                expected = {0: 0, 1: 0, 2: 2, cost: cost, cost + 1: cost, cost + 2: cost + 2, cost + 6: cost + 6}
+                for budget, want in expected.items():
+                    with self.subTest(budget=budget):
+                        res, consumed, (tr,) = self._run(edge_budget=budget, **kw)
+                        self.assertEqual((consumed, res.funnel.edges_examined), (want, want))
+                        self.assertLessEqual(consumed, budget)
+                        self.assertEqual(tr.partial, budget < cost)
+                        self.assertEqual(res.partial, budget < cost + 6)
+                        self.assertTrue(res.pointers)  # an exhausted budget falls back to the seeds
+                        self.assertEqual("PARTIAL_FRONTIER" in res.warnings, res.partial)
+                res, consumed, _ = self._run(edge_budget=0, dense_transport=dense, steps=0)
+                self.assertEqual((consumed, res.funnel.edges_examined, res.partial), (0, 0, False))
+
+        # A pinned base row is not materialized before its entries are needed.
+        state = self.atlas.head().payload
+        self.assertFalse(state.rows._delta)
+        with patch.object(engine._LazyRow, "_content",
+                          side_effect=AssertionError("materialized an unaffordable row")):
+            self.assertEqual(len(state.rows[0]), 2)
+            ledger = engine._EdgeLedger(1)
+            self.assertIsNone(ledger.row(state.rows, 0))
+        self.assertEqual((ledger.spent, ledger.denials), (0, 1))
+
+        # One allowance spans a publication retry, and every outcome reports everything the call inspected.
+        _, once, _ = self._run(edge_budget=None, steps=2)
+        for budget, races, aborted in ((None, 1, False), (once, 1, False), (None, 2, True), (once + 3, 2, True)):
+            with self.subTest(budget=budget, races=races):
+                atlas = Atlas(self.atlas.snapshot, self.atlas.encoder)
+                real, calls = atlas._orient_once, []
+
+                def racy(*args: Any, **kw: Any) -> Any:
+                    res = real(*args, **kw)
+                    calls.append(res.funnel.edges_examined)
+                    if len(calls) <= races:
+                        atlas.maintain(enrich=True)
+                    return res
+
+                with patch.object(atlas, "_orient_once", racy):
+                    res, consumed, _ = self._run(atlas, edge_budget=budget, steps=2)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(not res.pointers, aborted)
+                self.assertEqual((calls[0], sum(calls)), (once, consumed))
+                self.assertEqual(res.funnel.edges_examined, consumed)
+                if budget is not None:
+                    self.assertLessEqual(consumed, budget)  # the retry never gets a second allowance
+                    self.assertTrue(res.partial)
+
+    def test_superseded_attempt_reads_no_further_edge(self) -> None:
+        import atlas.engine as engine
+
+        evidence = dict(steps=2, evidence_set=True, hybrid_bm25=True, subqueries=["mizzen quartz"])
+        routes = (("plain", dict(steps=2)), ("dense", dict(steps=2, dense_transport=True)), ("evidence", evidence),
+                  ("follow", dict(steps=2)), ("tail_lift follow", dict(evidence, fusion_mode="tail_lift")),
+                  ("bounded_rrf follow", dict(evidence, fusion_mode="bounded_rrf")))
+        real_diffuse, real_get = engine.diffuse, engine._PinnedRows.__getitem__
+        for name, kw in routes:
+            bounded, follow = "bounded" in name, "follow" in name
+            entry = "_bounded_rrf_once" if bounded else "_orient_once"
+            for when in ("before graph work", "after diffusion")[:1 if bounded else 2]:
+                with self.subTest(route=name, published=when):
+                    atlas = Atlas(self.atlas.snapshot, self.atlas.encoder)
+                    if follow:
+                        kw = dict(kw, opened=[self._receipt(atlas=atlas)], follow_id=0)
+                    real, published, examined = getattr(atlas, entry), [], []
+                    stale, late = atlas.head().payload.rows, []
+
+                    def get(rows: Any, uid: int) -> Any:
+                        if published and rows is stale:
+                            late.append(uid)
+                        return real_get(rows, uid)
+
+                    def publish() -> None:
+                        if not published:
+                            published.append(1)
+                            atlas.maintain(enrich=True)
+
+                    def racy(*args: Any, **okw: Any) -> Any:
+                        if when == "before graph work":
+                            publish()
+                        return real(*args, **okw)
+
+                    def diffuse(seeds: Any, rows: Any, *args: Any, **okw: Any) -> Any:
+                        self.assertFalse(published and rows.rows is stale, "diffused a superseded attempt")
+                        tr = real_diffuse(seeds, rows, *args, **okw)
+                        if rows.rows is stale:
+                            examined.append(tr.edges_examined)
+                        if when == "after diffusion":
+                            publish()
+                        return tr
+
+                    with patch.object(atlas, entry, racy), patch.object(engine, "diffuse", diffuse), \
+                            patch.object(engine._PinnedRows, "__getitem__", get):
+                        if follow:  # the retry refuses a receipt of the replaced generation: only the first one ran
+                            with self.assertRaisesRegex(ValueError, "stale snapshot binding"):
+                                self._run(atlas, edge_budget=None, **kw)
+                            self.assertEqual((published, late), ([1], []))
+                            continue
+                        res, consumed, _ = self._run(atlas, edge_budget=None, **kw)
+                    fresh, fresh_cost, _ = self._run(atlas, edge_budget=None, **kw)
+                    self.assertEqual((published, late), ([1], []))  # not one row lookup once superseded
+                    self.assertTrue(res.pointers)
+                    self.assertFalse(res.partial)
+                    self.assertGreater(fresh_cost, 0)
+                    # Only what the discarded attempt read before the publication is added, and all of it.
+                    self.assertEqual(len(examined), int(when == "after diffusion"))
+                    self.assertTrue(all(examined))
+                    self.assertEqual(consumed, sum(examined) + fresh_cost)
+                    self.assertEqual(res.funnel.edges_examined, consumed)
+                    self.assertEqual(fresh.funnel.edges_examined, fresh_cost)
+                    self.assertEqual(res.pointers, fresh.pointers)
+
+    def test_publication_during_diffusion_stops_at_the_next_row(self) -> None:
+        import atlas.engine as engine
+
+        real_get = engine._PinnedRows.__getitem__
+        evidence = dict(evidence_set=True, hybrid_bm25=True)
+        for name, kw in (("plain", {}), ("dense", dict(dense_transport=True)), ("evidence", evidence)):
+            for nth in (1, 4):
+                budget = None
+                for _ in range(2):
+                    with self.subTest(route=name, published_during_lookup=nth, budget=budget):
+                        atlas = Atlas(self.atlas.snapshot, self.atlas.encoder)
+                        stale, seen = atlas.head().payload.rows, []
+
+                        def get(rows: Any, uid: int) -> Any:
+                            row = real_get(rows, uid)
+                            if rows is stale:
+                                seen.append(uid)
+                                if len(seen) == nth:
+                                    atlas.maintain(enrich=True)
+                            return row
+
+                        with patch.object(engine._PinnedRows, "__getitem__", get):
+                            res, consumed, _ = self._run(atlas, edge_budget=budget, steps=3, **kw)
+                        fresh, fresh_cost, _ = self._run(atlas, edge_budget=None, steps=3, **kw)
+                        self.assertEqual(len(seen), nth)  # the lookup that raced is the last one of the lost attempt
+                        self.assertGreater(fresh_cost, 2 * nth)
+                        # Rows received before the publication stay charged (two edges each), and nothing else is.
+                        self.assertEqual(res.funnel.edges_examined, consumed)
+                        self.assertEqual(consumed, 2 * nth + fresh_cost)
+                        self.assertEqual((res.pointers, res.partial), (fresh.pointers, False))
+                        budget = consumed  # exactly enough: the lost attempt cannot eat the retry's allowance
+
+    def test_superseded_two_hop_dispatches_no_diffusion(self) -> None:
+        import atlas.engine as engine
+
+        real_diffuse = engine.diffuse
+        clue = {"status": "ok", "clue": "mizzen quartz tundra", "unit_keys_used": [], "missing_units": [],
+                "binding_mismatch_units": [], "revoked_units": [], "units_used": 1, "composed_tokens": 1}
+        store = SimpleNamespace(fingerprint="fp", revoked=lambda: set())
+        for name in ("sig_2hop", "deep"):
+            for raced in (1, 2):  # superseded before hop 1, or between the hops
+                with self.subTest(route=name, published_before_lookup=raced):
+                    atlas = Atlas(self.atlas.snapshot, self.atlas.encoder)
+                    if name == "deep":
+                        atlas.kv_store, atlas.kv_reader = store, SimpleNamespace(fingerprint="fp")
+                    real, lookups, stale, dispatched = atlas._orient_once, [], atlas.head().payload.rows, []
+
+                    def racy(*args: Any, **kw: Any) -> Any:
+                        lookups.append(kw["steps"])
+                        if len(lookups) == raced:
+                            atlas.maintain(enrich=True)
+                        return real(*args, **kw)
+
+                    def diffuse(seeds: Any, rows: Any, *args: Any, **kw: Any) -> Any:
+                        dispatched.append(getattr(rows, "rows", rows) is stale)
+                        return real_diffuse(seeds, rows, *args, **kw)
+
+                    with patch.object(atlas, "_orient_once", racy), patch.object(engine, "diffuse", diffuse), \
+                            patch.object(engine, "latent_hop_clue", lambda *a, **kw: dict(clue)):
+                        res = atlas.orient(self.QUERY, k=4, empty_seed_floor=0.0, **{name: True})
+                    self.assertEqual(lookups, [0] * 4)  # two graph-free hops per attempt
+                    self.assertEqual(dispatched, [True] * (raced - 1) + [False] * 2)
+                    self.assertEqual((res.funnel.edges_examined, res.partial), (0, False))
+                    self.assertTrue(res.pointers)
+
+    def test_seed_transport_equals_a_diffusion_refused_at_its_first_row(self) -> None:
+        import atlas.engine as engine
+
+        rows, active = self.atlas.head().payload.rows, frozenset(range(self.N_UNITS - 1))
+        for seeds in ({3: 0.25, 1: 1.0, 7: 0.25}, {0: 1.0}, {2: 0.5, 4: 0.0, self.N_UNITS - 1: 1.0}):
+            with self.subTest(seeds=seeds):
+                refused = engine.diffuse(seeds, rows, active, steps=2, edge_budget=0)
+                self.assertEqual(refused.expanded_rows, 1)
+                self.assertEqual(engine._seed_transport(seeds, active), replace(refused, expanded_rows=0))
+
+    def test_evidence_bridge_checks_obey_shared_budget(self) -> None:
+        import atlas.engine as engine
+
+        real, reads = engine._EdgeLedger.row, []
+
+        def row(ledger: Any, rows: Any, uid: int) -> Any:
+            before = ledger.spent
+            out = real(ledger, rows, uid)
+            if sys._getframe(1).f_code.co_name == "linked_units":
+                reads.append((ledger.spent - before, out is None))
+            return out
+
+        kw = dict(query="unseenword0", subqueries=["tundra falcon"], k=8, steps=1, evidence_set=True, hybrid_bm25=True)
+        base = 44  # both facets' diffusion and anchors; the bridge checks add eleven two-edge rows
+        for budget, want, bridge in ((44, 44, [(0, True)]), (45, 44, [(0, True)]), (46, 46, [(2, False), (0, True)]),
+                                     (66, 66, [(2, False)] * 11), (None, 66, [(2, False)] * 11)):
+            with self.subTest(budget=budget), patch.object(engine._EdgeLedger, "row", row):
+                reads.clear()
+                res, consumed, _ = self._run(edge_budget=budget, **kw)
+                self.assertEqual(reads, bridge)  # the secondary bridge check ran, whole rows only
+                self.assertEqual((consumed, res.funnel.edges_examined), (want, want))
+                self.assertEqual(consumed, base + sum(cost for cost, _ in reads))
+                self.assertEqual(res.partial, want < 66)
+                self.assertTrue(res.pointers)
+
+    def test_follow_and_evidence_obey_graph_budget(self) -> None:
+        follow = dict(opened=[self._receipt()], follow_id=0)
+        plain = dict(steps=2, **follow)
+        evidence = dict(evidence_set=True, hybrid_bm25=True, subqueries=["mizzen quartz", "tundra falcon"], **plain)
+        tail_lift = dict(evidence, fusion_mode="tail_lift")
+        bounded = dict(evidence, fusion_mode="bounded_rrf")
+        for name, kw in (("plain", plain), ("fused", dict(plain, hybrid_bm25=True)), ("evidence", evidence),
+                         ("tail_lift", tail_lift), ("bounded_rrf", bounded)):
+            with self.subTest(route=name):
+                free, total, transports = self._run(edge_budget=None, **kw)
+                self.assertGreater(total, 0)
+                self.assertEqual(free.funnel.edges_examined, total)
+                self.assertFalse(free.partial)
+                diffused = sum(t.edges_examined for t in transports)
+                self.assertGreater(total, diffused)  # rows are also read outside diffusion on every route
+                for budget in (0, 1, 2, max(diffused, 1), total - 2, total):
+                    res, consumed, _ = self._run(edge_budget=budget, **kw)
+                    self.assertEqual(res.funnel.edges_examined, consumed)
+                    self.assertLessEqual(consumed, budget)
+                    self.assertEqual(res.partial, budget < total, budget)
+                    self.assertTrue(res.pointers)
+                    if name != "bounded_rrf":  # which fuses the follow lane into its own scores and roles
+                        self.assertIn("follow", res.pointer_roles)  # dense and lexical channels stay available
+                res, consumed, _ = self._run(edge_budget=None, **{**kw, "steps": 0})  # graph-free by request
+                self.assertEqual((consumed, res.funnel.edges_examined, res.partial), (0, 0, False))
+                self.assertEqual("follow" in res.pointer_roles, name != "bounded_rrf")
+
+        # An exhausted diffusion allowance is not reset for the follow expansion.
+        _, base, _ = self._run(edge_budget=None, opened=follow["opened"], steps=2)
+        res, consumed, _ = self._run(edge_budget=base, **plain)
+        self.assertEqual((consumed, res.partial), (base, True))
+        res, consumed, _ = self._run(edge_budget=base + 2, **plain)
+        self.assertEqual((consumed, res.partial), (base + 2, False))
+
+        # Structurally graph-free routes never touch an edge, whatever the budget.
+        for name, kw in (("dense_blind", dict(tail_lift, dense_weight=0.0)), ("lexical", dict(tail_lift, lexical_only=True)),
+                         ("legacy_lexical", dict(evidence, lexical_only=True)), ("sig_2hop", dict(plain, sig_2hop=True))):
+            for budget in (0, None):
+                with self.subTest(route=name, budget=budget):
+                    res, consumed, _ = self._run(edge_budget=budget, **kw)
+                    self.assertEqual((consumed, res.funnel.edges_examined, res.partial), (0, 0, False))
+
+
+class ServingAdmissionTests(unittest.TestCase):
+    """Pin columns and the lazy path index are admitted before they are allocated."""
+
+    @staticmethod
+    def _heavy() -> tuple[AtlasSnapshot, HashingEncoder]:
+        enc = HashingEncoder(dim=16, seed=5)
+        sources = [(f"src_{i}.txt", " ".join(f"w{i // 2}x{j}" for j in range(6000)).encode()) for i in range(4)]
+        snap = AtlasSnapshot.build_from_sources(
+            sources, enc, max_bytes=1 << 20, max_subspans=1, max_degree=2, enable_moments=False)
+        snap.apply_whitening()
+        return snap, enc
+
+    def test_pin_admission_includes_mandatory_copies(self) -> None:
+        import tracemalloc
+
+        from atlas.engine import _capture_engine_pin
+
+        snap, enc = self._heavy()
+        label, tokens = "immutable serving pin copy", int(snap._tok_off[snap._n])
+        gather = "active-row serving view gather"
+        self.assertGreater(tokens, 20_000)
+        self.assertIsNotNone(snap.whiten_w0)
+        self.assertTrue(snap.idf_epoch)
+        for warm in (True, False):
+            with self.subTest(warm=warm):
+                seen: list[tuple[int, str]] = []
+                if warm:
+                    snap._z_views()
+                else:
+                    snap._zcache = None
+                with patch("atlas.gpu_guard.admit_host_ram_allocation",
+                           side_effect=lambda nbytes, name, **_: seen.append((nbytes, name))):
+                    pin = _capture_engine_pin(snap)
+                # The frozen view's own copies come first, under the name of the phase they open.
+                self.assertEqual([name for _, name in seen], [f"{label} (frozen view)", label] if warm else [
+                    f"{gather} (frozen view)", gather, label])
+                (admitted,) = [nbytes for nbytes, name in seen if name == label]
+                view = pin._generation
+                self.assertEqual(view._live_x_sum.dtype, np.float64)
+                self.assertGreaterEqual(seen[0][0], view._live_x_sum.nbytes + sys.getsizeof(view._disk_bases)
+                                        + sys.getsizeof(view.build_timings) + sys.getsizeof(view.__dict__))
+                fixed = (pin.tok_off.nbytes + pin.tok_tid.nbytes + pin.center.nbytes + pin.whiten_w0.nbytes
+                         + sys.getsizeof(dict(pin.idf_epoch)))
+                self.assertEqual(pin.tok_tid.nbytes, 4 * tokens)
+                # Actual ownership: a column the pin adopts from the frozen view's private cache was paid for by the
+                # gather; every other one is a copy of its own (warm: all three; cold: the matrix, whose view
+                # aliased the live rows).
+                columns = {"active_ids": pin.active_ids, "id_to_pos": pin.id_to_pos, "z_matrix": pin.z_matrix}
+                adopted = {name for name, column in columns.items()
+                           if any(column is cached for cached in view._zcache[2:5])}
+                self.assertEqual(adopted, set() if warm else {"active_ids", "id_to_pos"})
+                self.assertFalse(np.shares_memory(pin.z_matrix, snap._Zb))
+                dense = sum(column.nbytes for name, column in columns.items() if name not in adopted)
+                self.assertGreaterEqual(admitted, fixed + dense)
+                if not warm:
+                    self.assertGreaterEqual(seen[1][0], sum(columns[name].nbytes for name in adopted))
+                self.assertLess(admitted, 2 * (fixed + dense) + 200 * len(pin.idf_epoch) + 65_536)  # not a blanket figure
+
+                # Refused just below the projection: nothing token-sized is allocated first.
+                if not warm:
+                    snap._zcache = None
+                ceiling = 52.0
+                with patch("atlas.gpu_guard._host_ram_used_gib", return_value=ceiling - (admitted - 1) / 2**30), \
+                        patch("atlas.gpu_guard._host_ram_available_gib", return_value=64.0):
+                    tracemalloc.start()
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, label):
+                            _capture_engine_pin(snap)
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                self.assertLess(peak, 4 * tokens)
+
+                # Refused at the first gate: not even the view's own copies are made.
+                shared = set(snap._shared)
+                with patch("atlas.gpu_guard._host_ram_used_gib", return_value=ceiling - (seen[0][0] - 1) / 2**30), \
+                        patch("atlas.gpu_guard._host_ram_available_gib", return_value=64.0), \
+                        patch.object(AtlasSnapshot, "freeze", side_effect=AssertionError("froze before admission")):
+                    with self.assertRaisesRegex(RuntimeError, "frozen view"):
+                        _capture_engine_pin(snap)
+                self.assertEqual(snap._shared, shared)
+        self.assertEqual(snap.freeze()._freeze_copy_bytes(), 0)  # an already frozen view copies nothing
+
+        atlas = Atlas(snap, enc)
+        head, version = atlas.head(), atlas.snapshot.data_version
+        before = [p.unit_id for p in atlas.orient("w1x5 w1x6", k=2).pointers]
+        with patch("atlas.gpu_guard.admit_host_ram_allocation", side_effect=lambda nbytes, name, **_: (
+                (_ for _ in ()).throw(RuntimeError(name)) if name == label else None)):
+            with self.assertRaisesRegex(RuntimeError, label):
+                atlas.maintain(withdraw_sources=["src_0.txt"])
+        self.assertIs(atlas.head(), head)
+        self.assertEqual(atlas.snapshot.data_version, version)
+        self.assertEqual([p.unit_id for p in atlas.orient("w1x5 w1x6", k=2).pointers], before)
+
+    def test_public_orientation_admits_cold_cartography(self) -> None:
+        import atlas.engine as engine
+
+        enc = HashingEncoder(dim=32, seed=5)
+        snap = AtlasSnapshot.build_from_sources(
+            [(f"auth/doc_{i}.md", f"login token refresh number{i}".encode()) for i in range(6)], enc, max_subspans=1)
+        ptr = next(iter(Atlas(snap, enc).head().payload.pointers.values()))
+        opened = [{key: getattr(ptr, key)
+                   for key in ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")}]
+        evidence = dict(evidence_set=True, hybrid_bm25=True)
+        routes = {"plain": {}, "rrf": evidence, "tail_lift": dict(evidence, fusion_mode="tail_lift"),
+                  "bounded_rrf": dict(evidence, fusion_mode="bounded_rrf")}
+        label = "source cartography build"
+        for name, kw in routes.items():
+            for receipts in ({}, dict(opened=opened)):
+                with self.subTest(route=name, receipts=bool(receipts)):
+                    atlas = Atlas(snap, enc)
+                    state, seen, refusing = atlas.head().payload, [], [True]
+                    self.assertIsNone(state._pos_src_idx)  # premise: a genuinely cold pin
+
+                    def admit(nbytes: int, name_: str, **_: Any) -> None:
+                        seen.append((name_, nbytes, state._pos_src_idx is None))
+                        if refusing[0] and name_ == label:
+                            raise RuntimeError(f"refused {label}")
+
+                    with patch.object(engine, "_BM25_ADMIT_MIN_BYTES", 1), \
+                            patch("atlas.gpu_guard.admit_host_ram_allocation", side_effect=admit):
+                        for _ in range(2):  # a refusal leaves the pin cold and is repeatable
+                            with patch.object(engine, "_is_public_secret_path",
+                                              side_effect=AssertionError("built before admission")), \
+                                    self.assertRaisesRegex(RuntimeError, f"refused {label}"):
+                                atlas.orient("login token", k=3, **kw, **receipts)
+                            self.assertIsNone(state._pos_src_idx)
+                            self.assertEqual(state._src_names, ())
+                        seen.clear()
+                        refusing[0] = False
+                        res = atlas.orient("login token", k=3, **kw, **receipts)
+                    self.assertTrue(res.pointers)
+                    self.assertIs(atlas.head().payload, state)
+                    # Admitted once, while still cold, for the same bytes the projection names.
+                    self.assertEqual([entry[1:] for entry in seen if entry[0] == label],
+                                     [(engine._cartography_peak_bytes(state), True)])
+                    self.assertEqual(res.pointers, Atlas(snap, enc).orient("login token", k=3, **kw, **receipts).pointers)
+
+    def test_path_index_admission_and_retry(self) -> None:
+        import atlas.engine as engine
+        from atlas.chunk import tokenize_path
+
+        enc = HashingEncoder(dim=32, seed=5)
+        body = b"\n".join(b"shared body line %d with several words" % i for i in range(60))
+        sources = [("auth/auth/login_auth.py", body), ("auth/token/login.py", b"token refresh"),
+                   ("docs/auth_guide.md", body[:900]), ("misc/readme.txt", b"unrelated words")]
+        snap = AtlasSnapshot.build_from_sources(sources, enc, min_bytes=64, max_bytes=256, max_subspans=1)
+        atlas = Atlas(snap, enc)
+        atlas.maintain(add_or_edit_sources=[("auth/token/login.py", b"token refresh revised")])  # interleave ids
+        state = atlas.head().payload
+        names = [state.pointers[int(u)].source_id for u in state.active_ids]
+        self.assertGreater(len(names), len(set(names)))  # premise: repeated source ids
+
+        bm25 = engine._BinaryBM25(state)
+        tokens = {sid: tuple(dict.fromkeys(tokenize_path(sid, version=bm25.tokenizer_version))) for sid in names}
+        want: dict[str, list[int]] = {}
+        for pos, sid in enumerate(names):
+            for tok in tokens[sid]:
+                want.setdefault(tok, []).append(pos)
+        postings = sum(map(len, want.values()))
+
+        # Each gate is refused on its own, in build order, before the allocation it covers.
+        self.assertIsNone(state._pos_src_idx)  # premise: cold cartography
+        gates = ("source cartography build", "lexical path term count", "lexical path index build")
+        real_cartography, real_tokenize = engine._ensure_cartography, engine.tokenize_path
+        for i, refused in enumerate(gates):
+            for _ in range(2):  # a refusal is repeatable: it never half-builds the index
+                seen: list[str] = []
+                counted: list[str] = []
+                empty_before = state._pos_src_idx is None
+
+                def admit(nbytes: int, label: str, **_: Any) -> None:
+                    seen.append(label)
+                    if label == refused:
+                        raise RuntimeError(f"refused before {label}")
+
+                with self.subTest(refused=refused), patch.object(engine, "_BM25_ADMIT_MIN_BYTES", 1), \
+                        patch("atlas.gpu_guard.admit_host_ram_allocation", side_effect=admit), \
+                        patch.object(engine, "_ensure_cartography", side_effect=real_cartography) as cartography, \
+                        patch.object(engine, "tokenize_path", side_effect=lambda sid, **kw: (
+                            counted.append(sid), real_tokenize(sid, **kw))[1]), \
+                        patch.object(engine.np, "empty", side_effect=AssertionError("allocated postings")):
+                    with self.assertRaisesRegex(RuntimeError, f"refused before {refused}"):
+                        bm25._ensure_path_index(state)
+                    self.assertEqual(list(dict.fromkeys(seen)), list(gates[0 if empty_before else 1:i + 1]))
+                    self.assertEqual(seen.count(refused), 1)
+                    self.assertEqual(cartography.call_count, 1)  # which admits its own cold build
+                    self.assertEqual(state._pos_src_idx is None, i == 0)  # a refused cache is never built
+                    # The count gate refuses before the first source's terms; the final one after every source.
+                    self.assertEqual(len(counted), (0, 1, len(set(names)))[i])
+                self.assertFalse(bm25._path_ready)
+                self.assertEqual((bm25.path_postings, bm25.path_src_df, bm25.path_dl.size), ({}, {}, 0))
+        admitted: list[int] = []
+        with patch.object(engine, "_BM25_ADMIT_MIN_BYTES", 1), \
+                patch("atlas.gpu_guard.admit_host_ram_allocation", side_effect=lambda n, label, **_: admitted.append(n)):
+            bm25._ensure_path_index(state)
+        self.assertGreaterEqual(max(admitted), 8 * (postings + len(names)))
+        self.assertTrue(bm25._path_ready)
+        self.assertEqual({t: p.tolist() for t, p in bm25.path_postings.items()}, want)
+        self.assertEqual({p.dtype for p in bm25.path_postings.values()}, {np.dtype(np.int64)})
+        self.assertEqual(bm25.path_src_df, {t: sum(t in toks for toks in tokens.values()) for t in want})
+        self.assertEqual(bm25.path_dl.tolist(), [float(len(tokens[sid])) for sid in names])
+        self.assertEqual(bm25.path_avgdl, float(np.mean([len(tokens[sid]) for sid in names])))
+        self.assertEqual(bm25.n_distinct_sources, len(set(names)))
+
+        # Small builds never sample RAM, and the retried index ranks exactly like a clean one.
+        clean = engine._BinaryBM25(state)
+        with patch("atlas.gpu_guard._host_ram_used_gib", side_effect=AssertionError("small build sampled RAM")):
+            clean._ensure_path_index(state)
+        for query in ("auth login token", "shared body readme", "guide"):
+            np.testing.assert_array_equal(bm25.scores_bm25f(query), clean.scores_bm25f(query))
+        self.assertTrue(np.any(clean.scores_bm25f("guide") > 0.0))  # a path-only term still ranks

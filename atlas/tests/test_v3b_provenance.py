@@ -379,10 +379,12 @@ class DurableCommitTests(unittest.TestCase):
             self.atlas.maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
         self.assertEqual(self._disk_state(), before)
         self.assertIs(self.atlas.head(), head)
-        # A rival's publication is never proof our swap did not land: reads stay fenced.
+        # A rival's publication is never proof our swap did not land: reads stay fenced,
+        # and fenced refresh rejects competing manifests (requiring a fresh load to reconcile).
         self.assertTrue(self.atlas._publication._commit_fenced)
-        self.assertTrue(self.atlas.refresh(self.dir))
-        self.assertFalse(self.atlas._publication._commit_fenced)
+        with self.assertRaises(SnapshotConflict):
+            self.atlas.refresh(self.dir)
+        self.assertTrue(self.atlas._publication._commit_fenced)
 
         fresh = Atlas.load(self.dir, ENC)
         snapshot_before = self._disk_state()
@@ -1184,9 +1186,11 @@ class V3bFixPassTests(unittest.TestCase):
                 atlas.maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
         self.assertTrue(atlas._publication.is_fenced)  # disk != live token: outcome not provable
         self.assertIs(atlas.head(), head)
-        self.assertTrue(atlas.refresh(self.dir))  # the rival's generation is adoptable
-        self.assertFalse(atlas._publication.is_fenced)
-        self.assertNotIn("a/alpha.md", atlas.snapshot.active_source_ids())
+        with self.assertRaises(SnapshotConflict):
+            atlas.refresh(self.dir)  # competing rival manifest is rejected while fenced
+        self.assertTrue(atlas._publication.is_fenced)
+        reconciled = Atlas.load(self.dir, ENC)
+        self.assertNotIn("a/alpha.md", reconciled.snapshot.active_source_ids())
 
     def test_refresh_lifts_fence_when_disk_matches_live_token(self) -> None:
         atlas = Atlas.load(self.dir, ENC)
@@ -1756,8 +1760,10 @@ class Rev2MicroFixTests(unittest.TestCase):
         with self.assertRaises(SnapshotConflict):
             atlas.maintain(withdraw_sources=["c/gamma.md"], persist_dir=self.dir)
         self.assertTrue(atlas._publication.is_fenced)
-        self.assertTrue(atlas.refresh(self.dir))
-        self.assertFalse(atlas._publication.is_fenced)
+        with self.assertRaises(SnapshotConflict):
+            atlas.refresh(self.dir)
+        self.assertTrue(atlas._publication.is_fenced)
+        self.assertNotIn("a/alpha.md", Atlas.load(self.dir, ENC).snapshot.active_source_ids())
 
     def test_fix1_pre_swap_failure_on_live_token_lifts_fence(self) -> None:
         atlas = Atlas.load(self.dir, ENC)

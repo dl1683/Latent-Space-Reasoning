@@ -30,7 +30,7 @@ import sys
 from threading import Event, Lock
 import time
 from types import MappingProxyType
-from typing import AbstractSet, Any, Callable, Iterable, Sequence
+from typing import AbstractSet, Any, Callable, Iterable, Iterator, Sequence
 import weakref
 
 import numpy as np
@@ -62,7 +62,7 @@ from .core_read_session import (
     is_hex64,
     receipt_generation,
 )
-from .custody import Pin, Publication
+from .custody import Destination, Pin, Publication, same_destination
 from .quant import Int8UnitRows, dequantize_unit_int8, int8_cosine_scores, validate_unit_int8_chunk
 from .embed import Encoder, HashingEncoder, validate_encoder_for_snapshot
 from .kv_reader import (
@@ -84,6 +84,7 @@ from .snapshot import (
     SnapshotConflict,
     pointer_content_sha256,
     _ABSENT_MANIFEST_TOKEN,
+    _dir_identity,
     _disk_key,
     _disk_manifest_token,
     _manifest_token_from_bytes,
@@ -1060,6 +1061,101 @@ def _normalize_exclusions(exclude_units: Iterable[object] | None, n_ids: int) ->
     return frozenset(out)
 
 
+class _LazyRow(Mapping[int, float]):
+    """One pinned base row: its stored degree is free, its entries are decoded once, on first use."""
+
+    __slots__ = ("_dst", "_weights", "_cached")
+
+    def __init__(self, dst: np.ndarray, weights: np.ndarray) -> None:
+        self._dst, self._weights = dst, weights
+        self._cached: dict[int, float] | None = None
+
+    def _content(self) -> dict[int, float]:
+        if self._cached is None:
+            self._cached = dict(zip(self._dst.tolist(), self._weights.tolist()))
+        return self._cached
+
+    def __len__(self) -> int:
+        return len(self._dst)
+
+    def __getitem__(self, dst: int) -> float:
+        return self._content()[dst]
+
+    def __iter__(self):
+        return iter(self._content())
+
+    def __contains__(self, dst: object) -> bool:
+        return dst in self._content()
+
+    def items(self):
+        return self._content().items()
+
+    def values(self):
+        return self._content().values()
+
+
+def _seed_transport(seeds: Mapping[int, float], active: AbstractSet[int]) -> Transport:
+    """The partial transport `diffuse` returns when its first row is refused (the normalized active seeds),
+    without looking any row up."""
+    live = {uid: w for uid, w in seeds.items() if uid in active and w > 0.0}
+    total = math.fsum(live.values())
+    frontier = sorted(((uid, w / total) for uid, w in live.items()), key=lambda item: (-item[1], item[0]))
+    return Transport(tuple(frontier), (), 0, frozenset(live), 0, True)
+
+
+def _resolve_steps(steps: int | None, dense_transport: bool = False) -> int:
+    """Diffusion hops of one lookup: an explicit value, else one hop for dense transport and three otherwise."""
+    return (1 if dense_transport else 3) if steps is None else steps
+
+
+class _EdgeLedger:
+    """One orientation call's edge allowance, shared by every graph consumer (None = unrestricted).
+
+    A row is charged whole, by its stored degree, before any entry is decoded; a row that does not fit is
+    denied, never truncated. Call-local: it is never attached to a pin, and it spans publication retries.
+    `superseded()` (optional) tells that the attempt being served can no longer be accepted, because its
+    publication head was replaced: nothing more is affordable then, and what was already read stays charged."""
+
+    __slots__ = ("limit", "spent", "denials", "superseded")
+
+    def __init__(self, limit: int | None) -> None:
+        self.limit, self.spent, self.denials = limit, 0, 0
+        self.superseded: Callable[[], bool] | None = None
+
+    @property
+    def lost(self) -> bool:
+        """The attempt being served was already superseded: no graph work may start for it."""
+        return self.superseded is not None and self.superseded()
+
+    @property
+    def remaining(self) -> int | None:
+        if self.lost:
+            return 0
+        return None if self.limit is None else self.limit - self.spent
+
+    def charge_transport(self, tr: Transport) -> None:
+        """Account for one `diffuse(edge_budget=self.remaining)` run."""
+        self.spent += int(tr.edges_examined)
+        self.denials += bool(tr.partial)
+
+    def row(self, rows: Mapping[int, Mapping[int, float]], uid: int) -> Mapping[int, float] | None:
+        """`rows[uid]` once charged (empty for an unknown unit), or None when it does not fit. A superseded
+        attempt is denied before the row is even looked up."""
+        if self.lost:
+            self.denials += 1
+            return None
+        try:
+            row = rows[uid]
+        except KeyError:
+            row = {}
+        degree, remaining = len(row), self.remaining
+        if remaining is not None and degree > remaining:
+            self.denials += 1
+            return None
+        self.spent += degree
+        return row
+
+
 @dataclass(frozen=True, slots=True)
 class _PinnedRows(Mapping[int, Mapping[int, float]]):
     """Read-only bounded graph rows detached from the mutable snapshot."""
@@ -1078,10 +1174,7 @@ class _PinnedRows(Mapping[int, Mapping[int, float]]):
         if row is not None:
             return row
         n = int(self._lengths[uid])
-        return MappingProxyType({
-            int(dst): float(weight)
-            for dst, weight in zip(self._dst[uid, :n], self._weights[uid, :n])
-        })
+        return MappingProxyType(_LazyRow(self._dst[uid, :n], self._weights[uid, :n]))
 
     def __contains__(self, key: object) -> bool:
         # Pinned membership, never `Mapping`'s `self[int(key)]` probe (which admits 2.0, "2", timedelta64).
@@ -1092,6 +1185,53 @@ class _PinnedRows(Mapping[int, Mapping[int, float]]):
 
     def __len__(self) -> int:
         return len(self._active_ids)
+
+
+class _AttemptSuperseded(Exception):
+    """The attempt being served lost its publication head while it was diffusing."""
+
+
+@dataclass(slots=True, eq=False)
+class _AttemptRows(Mapping[int, Mapping[int, float]]):
+    """`rows` as one attempt may still read them: every lookup first checks that its head is still published, and
+    the stored degree of each row handed out is counted."""
+
+    rows: Mapping[int, Mapping[int, float]]
+    ledger: _EdgeLedger
+    examined: int = 0
+
+    def __getitem__(self, uid: int) -> Mapping[int, float]:
+        if self.ledger.lost:
+            raise _AttemptSuperseded
+        row = self.rows[uid]
+        self.examined += len(row)
+        return row
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.rows
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+
+def _diffuse_charged(
+    seeds: Mapping[int, float], rows: Mapping[int, Mapping[int, float]], active: AbstractSet[int],
+    ledger: _EdgeLedger, **kw: Any,
+) -> Transport:
+    """`diffuse` within what `ledger` has left, charged to it. A superseded attempt falls back to its seeds: it is
+    not dispatched at all, or stops at its next row lookup with the rows it already received charged."""
+    view = _AttemptRows(rows, ledger)
+    try:
+        if ledger.lost:
+            raise _AttemptSuperseded
+        tr = diffuse(seeds, view, active, edge_budget=ledger.remaining, **kw)
+    except _AttemptSuperseded:  # every row received so far fitted, or `diffuse` would have returned
+        tr = replace(_seed_transport(seeds, active), edges_examined=view.examined)
+    ledger.charge_transport(tr)
+    return tr
 
 
 def _is_readonly_f32_memmap(array: np.ndarray) -> bool:
@@ -1516,6 +1656,29 @@ _BM25_BUILD_BYTES_PER_ROW = 384
 _BM25_BUILD_BYTES_PER_VOCAB = 128
 # Smaller builds skip admission: no telemetry call, and lexical fallback survives on a host near its ceiling.
 _BM25_ADMIT_MIN_BYTES = 64 * 2**20
+# Lazy path index, per distinct path term (four dict entries, boxed counts and one array view) and per source
+# (its cached token tuple and dict entry), besides the token strings and the exact int64 postings.
+_PATH_INDEX_BYTES_PER_TERM = 640
+_PATH_INDEX_BYTES_PER_SOURCE = 256
+_PATH_INDEX_BYTES_PER_ROW = 56  # path length column plus the boxed source position iterated while filling
+# Source cartography, per active row (its retained columns beside the gather, sort and count workspace) and per
+# distinct source (name, remap, family, folder and membership slots), besides the derived parent / folder strings.
+_CARTOGRAPHY_BYTES_PER_ROW = 80
+_CARTOGRAPHY_BYTES_PER_SOURCE = 768
+
+
+def _admit_lazy_build(nbytes: int, label: str) -> None:
+    """Host-RAM admission of one phase of a lazily built pin index (small builds never sample RAM)."""
+    if nbytes >= _BM25_ADMIT_MIN_BYTES:
+        from atlas.gpu_guard import admit_host_ram_allocation
+        admit_host_ram_allocation(nbytes, label)
+
+
+def _cartography_peak_bytes(state: _EnginePinState) -> int:
+    """Conservative host bytes `_ensure_cartography` allocates for a cold pin (nothing is allocated here)."""
+    n_sources = state.n_active_sources or state.n_active
+    derived = 2 * sum(map(sys.getsizeof, state.src_names))  # parent and folder strings are never longer than a name
+    return state.n_active * _CARTOGRAPHY_BYTES_PER_ROW + n_sources * _CARTOGRAPHY_BYTES_PER_SOURCE + derived
 
 
 class _BinaryBM25:
@@ -1601,33 +1764,59 @@ class _BinaryBM25:
             if st is None:
                 self._path_ready = True
                 return
-            act = np.asarray(st.active_ids, dtype=np.int64)
-            path_post: dict[str, list[int]] = defaultdict(list)
+            _ensure_cartography(st)  # admits its own cold build
+            # Pass 1 counts per source, never per posting: it sizes the exact arrays below and keeps no
+            # token tuple. Its only growing workspace is the distinct-term table: before a source's terms would
+            # outgrow the admitted horizon, twice their projection is admitted and becomes the next horizon.
+            names, offsets = st._src_names, st._src_pos_off
+            counts: dict[str, int] = {}
+            n_postings = cache_bytes = term_bytes = start = 0
+            horizon = _BM25_ADMIT_MIN_BYTES - 1  # smaller tables need no admission
+            for i, sid in enumerate(names):
+                stop = int(offsets[i + 1])
+                units, start = stop - start, stop
+                ptoks = dict.fromkeys(tokenize_path(sid, version=self.tokenizer_version))
+                term_bytes += sum(_PATH_INDEX_BYTES_PER_TERM + sys.getsizeof(pt) for pt in ptoks if pt not in counts)
+                if term_bytes > horizon:
+                    horizon = 2 * term_bytes
+                    _admit_lazy_build(horizon, "lexical path term count")
+                n_postings += units * len(ptoks)
+                cache_bytes += _PATH_INDEX_BYTES_PER_SOURCE + sum(8 + sys.getsizeof(t) for t in ptoks)
+                for pt in ptoks:
+                    counts[pt] = counts.get(pt, 0) + units
+            _admit_lazy_build(term_bytes + cache_bytes + 8 * n_postings + _PATH_INDEX_BYTES_PER_ROW * self.n,
+                              "lexical path index build")
+            # Pass 2 fills one exact int64 buffer in active-position order (each term owns one slice).
+            flat = np.empty(n_postings, dtype=np.int64)
             path_dl = np.zeros(self.n, dtype=np.float64)
-            use_interned_sources = st.p_src is not None and bool(st.src_names)
+            cursor: dict[str, int] = {}
+            end = 0
+            for term, count in counts.items():
+                cursor[term] = end
+                end += count
+            path_postings = {t: flat[a:a + counts[t]] for t, a in cursor.items()}
             tok_cache: dict[str, tuple[str, ...]] = {}
-            src_seen: set[str] = set()
-            src_df: dict[str, int] = defaultdict(int)
-            for pos_i in range(self.n):
-                uid_i = int(act[pos_i])
-                sid = str(st.src_names[int(st.p_src[uid_i])]) if use_interned_sources else st.pointers[uid_i].source_id
+            src_df = dict.fromkeys(counts, 0)
+            write = memoryview(flat)
+            for pos_i, src_i in enumerate(st._pos_src_idx.tolist()):
+                sid = names[src_i]
                 ptoks = tok_cache.get(sid)
                 if ptoks is None:
                     ptoks = tuple(dict.fromkeys(tokenize_path(sid, version=self.tokenizer_version)))
                     tok_cache[sid] = ptoks
-                if sid not in src_seen:
-                    src_seen.add(sid)
                     for pt in ptoks:
                         src_df[pt] += 1
                 path_dl[pos_i] = float(len(ptoks))
                 for pt in ptoks:
-                    path_post[pt].append(pos_i)
-            self.path_postings = {t: np.asarray(ps, dtype=np.int64) for t, ps in path_post.items()}
-            self.path_src_df = dict(src_df)
-            self.n_distinct_sources = max(len(src_seen), 1)
+                    at = cursor[pt]
+                    write[at] = pos_i
+                    cursor[pt] = at + 1
+            write.release()
+            self.path_postings = path_postings
+            self.path_src_df = src_df
+            self.n_distinct_sources = max(len(tok_cache), 1)
             self.path_dl = path_dl
             self.path_avgdl = float(path_dl.mean()) if self.n else 1.0
-            _ensure_cartography(st)
             self._path_ready = True
 
     def sha_members(self, g: int) -> np.ndarray:
@@ -2588,6 +2777,13 @@ def _coverage_honest(result: OrientationResult) -> OrientationResult:
     return replace(result, orientation_text=text, warnings=tuple(warns))
 
 
+# Conservative host bytes of the non-array pin copies (dict slot at its lowest load, boxed key, read-only
+# proxy; source gather plus the `np.unique` working set).
+_PIN_BYTES_PER_IDF_TERM = 104
+_PIN_BYTES_PER_DELTA_ROW = 256
+_PIN_BYTES_PER_ACTIVE_ROW = 32
+
+
 def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
     """Capture the exact latent providers used by orient as a CoW immutable pin.
 
@@ -2595,7 +2791,14 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
     copy-on-write on the live snapshot. Raw rows are detached on access, and the private
     cold-cache z matrix is detached from every live-snapshot cache.
     """
+    from atlas.gpu_guard import admit_host_ram_allocation
+
     with snapshot._lock:
+        if freeze_bytes := snapshot._freeze_copy_bytes():
+            # freeze() copies first; the refusal names the phase it would have opened (a warm pin or a cold gather).
+            warm = snapshot._zcache is not None and snapshot._zcache[:2] == (snapshot.data_version, snapshot._n)
+            phase = "immutable serving pin copy" if warm else "active-row serving view gather"
+            admit_host_ram_allocation(freeze_bytes, f"{phase} (frozen view)")
         frozen = snapshot.freeze()
         n = int(frozen._n)
         _, _, active_view, z_view, id_to_pos_view = frozen._z_views()
@@ -2616,9 +2819,15 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             and (snapshot._zcache is None or snapshot._zcache[3] is not z_view)
         ):
             pin_copy_bytes += int(z_view.nbytes)
-        if pin_copy_bytes:
-            from atlas.gpu_guard import admit_host_ram_allocation
-            admit_host_ram_allocation(pin_copy_bytes, "immutable serving pin copy")
+        # Copied by every pin, warm or cold: token CSR, centre, whitening, IDF; then the pin's own scratch
+        # (one read-only proxy per delta row, the gathered + sorted source column of the active rows).
+        pin_copy_bytes += (
+            8 * (n + 1) + 4 * int(frozen._tok_off[n]) + 4 * int(frozen.mu_epoch.size)
+            + (0 if frozen.whiten_w0 is None else 4 * int(frozen.whiten_w0.size))
+            + max(sys.getsizeof(frozen.idf_epoch), 256 + _PIN_BYTES_PER_IDF_TERM * len(frozen.idf_epoch))
+            + _PIN_BYTES_PER_DELTA_ROW * len(frozen._delta_adj) + _PIN_BYTES_PER_ACTIVE_ROW * int(active_view.size)
+        )
+        admit_host_ram_allocation(pin_copy_bytes, "immutable serving pin copy")
         # Membership columns follow the z policy: a warm pin copies the live cache's arrays, a cold pin
         # adopts the frozen view's private ones, so nothing reachable from the live snapshot aliases them.
         active_ids = _pin_column(active_view, np.int32, None if cache is None else cache[2])
@@ -3116,12 +3325,16 @@ def _source_capped_dense_positions(
 
 
 def _ensure_cartography(state: _EnginePinState) -> None:
-    """Precompute lightweight, read-only source/family/line arrays for one immutable pin."""
+    """Precompute lightweight, read-only source/family/line arrays for one immutable pin.
+
+    The one place a cold pin's cartography is built, so its host-RAM admission covers every caller; a refusal
+    raises before anything is allocated and leaves the pin cold (the next call asks again)."""
     if state._pos_src_idx is not None:
         return
     with state._carto_lock:
         if state._pos_src_idx is not None:
             return
+        _admit_lazy_build(_cartography_peak_bytes(state), "source cartography build")
         if state.p_src is not None:
             old_pos = np.asarray(state.p_src[state.active_ids], dtype=np.int64)
             source_names = state.src_names
@@ -4459,6 +4672,43 @@ def _check_encoderless_dense_free(snapshot: AtlasSnapshot, encoder: Any) -> None
         )
 
 
+def _publication_destination(directory: str | Path) -> Destination:
+    """`(resolved path key, physical directory identity)`; the identity is None only while the directory is
+    absent. An existing directory whose identity cannot be read raises its OSError (never taken for absent)."""
+    try:
+        identity = _dir_identity(directory)
+    except FileNotFoundError:
+        identity = None
+    return _disk_key(directory), identity
+
+
+_ABORT_LOCK_TIMEOUT_S = 5.0  # a failed commit whose writer lock stays busy this long keeps its fence
+
+
+@contextlib.contextmanager
+def _authoritative_generation(
+    directory: str | Path, destination: Destination, token: str | None, *, timeout_s: float = 120.0,
+) -> Iterator[None]:
+    """Hold the Tier-0 writer lock of `directory` while it provably is `destination` and its live manifest is
+    exactly `token`, so no compliant writer can advance it before the publication decision made inside.
+
+    Raises SnapshotConflict otherwise; an absent directory or a missing / empty token never matches."""
+    def verify(stage: str) -> None:
+        if destination[1] is None or _publication_destination(directory) != destination:
+            raise SnapshotConflict(f"{directory} was redirected or replaced ({stage}); reads stay fenced")
+        live = _disk_manifest_token(directory)
+        if not _same_generation(live, token):
+            raise SnapshotConflict(f"{directory} manifest is {live!r}, not the reconciled generation {token!r} "
+                                   f"({stage}); reads stay fenced")
+        if _publication_destination(directory) != destination:  # the token has no single owner
+            raise SnapshotConflict(f"{directory} was redirected or replaced ({stage}); reads stay fenced")
+
+    verify("before the writer lock")
+    with _save_lock(directory, timeout_s=timeout_s):
+        verify("under the writer lock")
+        yield
+
+
 class Atlas:
     """Free-flowing Latent Atlas: orient(query) + maintain() only."""
 
@@ -4651,9 +4901,11 @@ class Atlas:
         """Persist the live snapshot; `before_replace(new_token)` runs under the Tier-0 writer
         lock after the CAS passes and before the manifest swap (e.g. Tier-1 revocation).
         `expected_manifest_token` / `expected_disk_key` pin the CAS base and the destination identity
-        (see `AtlasSnapshot.save`)."""
+        (see `AtlasSnapshot.save`). Refused (SnapshotConflict) to every destination while a durable commit
+        is unresolved: the live snapshot may still hold what that commit withdrew."""
         with self._maintenance_lock:
             self._require_writable("save")
+            self._require_fence_destination("save")
             owns_digest = _owns_serving_digest(self.snapshot, atlas_dir)
             out = self.snapshot.save(
                 atlas_dir, before_replace=before_replace, expected_manifest_token=expected_manifest_token,
@@ -4684,9 +4936,11 @@ class Atlas:
 
         The new manifest has the same epoch/data version, so keep the published serving pin's
         manifest digest synchronized. Callers must use the owning, already-loaded index directory.
+        Refused (SnapshotConflict) while a durable commit is unresolved, exactly like `save`.
         """
         with self._maintenance_lock:
             self._require_writable("compact_retired_dense_rows")
+            self._require_fence_destination("compact_retired_dense_rows")
             owns_digest = _owns_serving_digest(self.snapshot, atlas_dir)
             out = self.snapshot.compact_retired_dense_rows(atlas_dir)
             if not owns_digest:
@@ -4711,12 +4965,46 @@ class Atlas:
     # Job 1: maintain() — grow, update, enrich, withdraw, rotate
     # ------------------------------------------------------------------
 
+    def _require_fence_destination(self, operation: str, destination: Destination | None = None) -> None:
+        """Refuse any mutation or recovery that does not address the unresolved durable commit's own
+        destination (`_maintenance_lock` held, so the fence cannot change until the caller finishes)."""
+        pending = self._publication.pending_destination
+        if pending is not None and not same_destination(pending, destination):
+            raise SnapshotConflict(
+                f"{operation}: a durable commit to {pending[0]} is unresolved; refresh() from that exact "
+                "directory (or retry the commit there) first"
+            )
+
+    def _live_head_token(self, disk_key: str) -> str | None:
+        """Manifest token of the generation the PUBLISHED head provably mirrors at `disk_key`, or None.
+
+        `_disk_bases` alone is only CAS ancestry: it survives an in-memory mutation, whose published head carries
+        no committed manifest digest. Only a head stamped with that very manifest mirrors the destination."""
+        digest = self._publication.head().payload.loaded_manifest_sha256
+        base = self.snapshot.__dict__.get("_disk_bases", {}).get(disk_key)
+        return base if digest and base == f"sha256:{digest}" else None
+
+    def _refuse_competing_generation(self, disk_key: str, disk_token: str) -> None:
+        """Fenced `refresh()` only: refuse every generation of `disk_key` except one the unresolved commit itself
+        tried to swap in, and the one the published head already mirrors (which replaces nothing).
+
+        Any other was published by another writer, and may lack a withdrawal this Atlas or its unresolved commit
+        made. Neither its counters, its lineage nor an earlier save of the head proves otherwise."""
+        live = self._live_head_token(disk_key)
+        if disk_token in self._publication.pending_tokens or (live is not None and disk_token == live):
+            return
+        raise SnapshotConflict(
+            f"refresh: {disk_key} holds {disk_token!r}, which neither the unresolved commit nor the published head "
+            "wrote; reads stay fenced. Retry the commit there, or, when another writer has advanced it, open it with a "
+            "fresh Atlas.load() and replay the outstanding changes")
+
     def apply_whitening(
         self, shrinkage: str | float = "median_ridge", *, rebuild_graph: bool = True
     ) -> None:
         """Whiten the snapshot and atomically publish a fresh orientation pin."""
         with self._maintenance_lock:
             self._require_writable("apply_whitening")
+            self._require_fence_destination("apply_whitening")
             expected = self._publication.head()
             with self.snapshot._lock:
                 previous_state = self.snapshot.__dict__
@@ -4759,7 +5047,14 @@ class Atlas:
         `persist_dir` makes the change one transaction: reads are fenced, the candidate is
         saved (Tier-1 revocation runs under the writer lock after the CAS, before the manifest
         swap), then the new pin is adopted. A failure before the swap leaves disk and the live
-        head unchanged; an unknown disk outcome keeps reads fenced until `refresh()`.
+        head unchanged; an unknown disk outcome keeps reads fenced until `refresh()` or a retry of that
+        same `persist_dir`: every other destination (and any in-memory change) raises `SnapshotConflict`.
+        A failure while the live head holds changes never saved there also keeps reads fenced, and only
+        that retry resolves it (`refresh()` refuses a disk generation that lacks them). A retry that changes
+        nothing commits nothing, so it raises `SnapshotConflict` too. A `persist_dir` another writer has
+        republished meanwhile is always refused, fenced or not: nothing is merged. Open it with a fresh
+        `Atlas.load()` and replay the outstanding changes there. So is one this Atlas left by adopting another
+        directory's generation (`refresh()`): the live head no longer descends from what it holds.
 
         `before_commit()` (optional) runs only when the head changes, before any Tier-1
         revocation and before the head is published; with `persist_dir` it runs under the
@@ -4787,7 +5082,11 @@ class Atlas:
             store = self._tier1_store()
             store_root = getattr(store, "root", None)
             # Destination identity is resolved ONCE here and pinned through save(): never re-resolved.
-            dest_key = None if persist_dir is None else _disk_key(persist_dir)
+            destination = None if persist_dir is None else _publication_destination(persist_dir)
+            dest_key = None if destination is None else destination[0]
+            self._require_fence_destination("maintain", destination)
+            if dest_key is not None:  # before anything is staged or fenced
+                self.snapshot._refuse_diverged_destination(dest_key)
             if dest_key is not None and store_root is not None and _disk_key(store_root) == dest_key:
                 # Tier-1 revocation runs under the Tier-0 writer lock: one dir would self-deadlock.
                 raise ValueError("persist_dir must differ from the Tier-1 KV bank directory")
@@ -4797,6 +5096,10 @@ class Atlas:
                 dest_key is not None and dest_key not in self.snapshot.__dict__.get("_disk_bases", {})
             )
             if first_publication and _disk_manifest_token(persist_dir) is not None:
+                if self._publication.is_fenced:  # that commit landed after all, or another writer got there first
+                    raise SnapshotConflict(
+                        f"maintain: {persist_dir} was published while its first commit is unresolved; refresh() from "
+                        "it, or, when another writer did, open it with a fresh Atlas.load() and replay the changes")
                 raise ValueError(
                     f"persist_dir {persist_dir} already holds an index this Atlas was never bound to; "
                     "refusing to overwrite it (load that index, or choose an empty directory)"
@@ -4807,11 +5110,11 @@ class Atlas:
                 candidate = self.snapshot._fork_mutable()
                 # The explicit CAS base save() enforces at the pinned destination: absent for a first
                 # publication (a peer creating the manifest meanwhile is refused), else the generation
-                # this Atlas loaded or last saved there.
+                # this candidate descends from there (loaded or last saved).
                 cas_base = None
                 if dest_key is not None:
                     cas_base = (_ABSENT_MANIFEST_TOKEN if first_publication
-                                else self.snapshot.__dict__.get("_disk_bases", {}).get(dest_key))
+                                else candidate.__dict__.get("_disk_bases", {}).get(dest_key))
                     if cas_base is None:
                         raise SnapshotConflict(f"{persist_dir}: the recorded generation vanished; reload before saving")
                 report = candidate._maintain_in_place(
@@ -4850,12 +5153,12 @@ class Atlas:
                         candidate._revalidate_container_extractors()
                         if store is None:
                             return
-                        old_ids = expected.payload.active_ids
-                        gone = old_ids[~np.isin(old_ids, replacement_state.active_ids)]
-                        if gone.size:
+                        old_ids, new_ids = expected.payload.active_ids, replacement_state.active_ids
+                        gone = [expected.payload.pointers[int(uid)] for uid in old_ids[~np.isin(old_ids, new_ids)]]
+                        if gone:
                             self.last_tier1_revocation = revoke_tier1(
                                 store,
-                                [expected.payload.pointers[int(uid)] for uid in gone],
+                                gone,
                                 reason=(
                                     f"atlas.maintain retired units -> tier0 "
                                     f"e{report.epoch_id}.v{report.data_version}"
@@ -4866,9 +5169,13 @@ class Atlas:
                         revoke_retired()
                         self._adopt_and_publish(candidate, expected, replacement)
                     else:
-                        assert dest_key is not None and cas_base is not None
+                        assert destination is not None and cas_base is not None
                         self._commit_to_disk(candidate, expected, replacement, Path(persist_dir), revoke_retired,
-                                             dest_key=dest_key, cas_base=cas_base)
+                                             destination=destination, cas_base=cas_base)
+                elif self._publication.is_fenced:
+                    raise SnapshotConflict(
+                        "maintain: nothing changed, so nothing was committed and the unresolved durable commit still "
+                        "fences reads; refresh() from its directory, or retry it there with its changes")
             self._prune_sessions(self._publication.head().version)
         return report
 
@@ -4880,28 +5187,42 @@ class Atlas:
         persist_dir: Path,
         before_replace: Callable[[], None],
         *,
-        dest_key: str,
+        destination: Destination,
         cas_base: str,
     ) -> None:
         """Fence reads, durably save `candidate`, then adopt it (caller holds both locks).
 
-        On failure the fence lifts ONLY when the disk holds exactly the generation the LIVE head
-        mirrors (its persisted token, captured at load/commit time; never a token sampled outside
-        the writer lock). `disk_now != attempted` is never proof the swap did not land: a rival
-        may have published, in which case the disk differs from the live head and reads stay
-        fenced until `refresh()` re-mirrors the disk.
+        On failure the fence lifts ONLY when the disk holds, under the writer lock, exactly the
+        generation the PUBLISHED head mirrors (its own committed manifest digest, never the CAS base:
+        a head mutated in memory since its last save mirrors no disk generation, so its fence stays).
+        Neither `disk_now != attempted` nor the exception raised proves the swap did not land: a rival may
+        have published meanwhile. The attempted manifest token therefore joins the fence's pending ones as
+        the last step before the swap, and `refresh()` later adopts one of exactly those. Success is adopted
+        under that same lock, and only while the disk still holds the generation just committed.
 
-        `dest_key` / `cas_base` are the destination identity and manifest CAS base pinned at
-        maintain() entry; save() enforces both and never re-derives them from `persist_dir`."""
+        `destination` / `cas_base` are the destination identity and manifest CAS base pinned at
+        maintain() entry; save() enforces the path and the base and never re-derives them from
+        `persist_dir`. A first publication creates its directory here, BEFORE the fence exists, so an
+        unresolved fence always names one physical directory and every later step must address it."""
         publication = self._publication
-        live_base = self.snapshot.__dict__.get("_disk_bases", {}).get(dest_key)
-        seq = publication.begin_commit()
+        dest_key = destination[0]
+        live_token = self._live_head_token(dest_key)
+        if destination[1] is None:
+            persist_dir.mkdir(parents=True, exist_ok=True)
+        established = _publication_destination(persist_dir)
+        if (established[1] is None or established[0] != dest_key or destination[1] not in (None, established[1])
+                or not persist_dir.is_dir()):
+            raise SnapshotConflict(f"{persist_dir} was redirected or replaced before its commit; nothing was published")
+        destination = established
+        seq = publication.begin_commit(destination=destination)
         try:
             # rebind_serving_dir: the committed candidate goes live, so `persist_dir` becomes its serving
             # directory even when the Atlas was loaded from another one (else the pin would carry an empty
             # digest that a disk-backed MCP server rejects).
-            candidate.save(persist_dir, before_replace=lambda _token: before_replace(),
-                           expected_manifest_token=cas_base, expected_disk_key=dest_key, rebind_serving_dir=True)
+            candidate._save_impl(persist_dir, before_replace=lambda _token: before_replace(),
+                                 _swap_intent=(publication, seq), expected_manifest_token=cas_base,
+                                 expected_disk_key=dest_key, expected_dir_identity=destination[1],
+                                 rebind_serving_dir=True)
             digest = str(candidate._loaded_manifest_sha256)
             committed = candidate.__dict__.get("_disk_bases", {}).get(dest_key)
             if not digest or committed != f"sha256:{digest}":  # the unified manifest CAS token format
@@ -4910,13 +5231,10 @@ class Atlas:
                     f"generation {committed!r} (fail-closed; reads stay fenced until refresh())"
                 )
         except BaseException:
-            try:
-                disk_now = _disk_manifest_token(persist_dir)
-            except OSError:  # unreadable: the outcome is unknown, keep the fence
-                disk_unchanged = False
-            else:
-                disk_unchanged = bool(disk_now is not None and live_base is not None and disk_now == live_base)
-            publication.abort_commit(seq, disk_unchanged=disk_unchanged)
+            # Changed, unreadable, still locked by a rival, or never mirrored by the live head: the fence stays.
+            with contextlib.suppress(SnapshotConflict, OSError), _authoritative_generation(
+                    persist_dir, destination, live_token, timeout_s=_ABORT_LOCK_TIMEOUT_S):
+                publication.abort_commit(seq, disk_unchanged=True, destination=destination)
             raise
         # The pin was captured before save(): stamp the digest of the manifest bytes save() just
         # committed (never the pre-mutation digest). `replacement` is not yet published, so this
@@ -4924,19 +5242,20 @@ class Atlas:
         object.__setattr__(
             replacement.payload, "loaded_manifest_sha256", str(candidate._loaded_manifest_sha256),
         )
-        previous_state = self.snapshot.__dict__
-        self.snapshot._adopt_mutable(candidate)
-        try:
-            adopted = publication.finish_commit(expected, replacement, seq)
-        except BaseException:
-            if publication.head() is not replacement:
+        with _authoritative_generation(persist_dir, destination, committed):
+            previous_state = self.snapshot.__dict__
+            self.snapshot._adopt_mutable(candidate)
+            try:
+                adopted = publication.finish_commit(expected, replacement, seq, destination=destination)
+            except BaseException:
+                if publication.head() is not replacement:
+                    self.snapshot.__dict__ = previous_state
+                raise
+            if not adopted:
                 self.snapshot.__dict__ = previous_state
-            raise
-        if not adopted:
-            self.snapshot.__dict__ = previous_state
-            raise RuntimeError(
-                "Atlas publication head changed during a disk commit; reads stay fenced until refresh()"
-            )
+                raise RuntimeError(
+                    "Atlas publication head changed during a disk commit; reads stay fenced until refresh()"
+                )
         with self._bm25_lock:
             self._bm25_cache = None
             self._paths_cache = None
@@ -4950,6 +5269,7 @@ class Atlas:
         allow_epoch_jump: bool = False,
         allow_lineage_reset: bool = False,
         clear_fence: bool = False,
+        destination: Destination | None = None,
     ) -> None:
         """Adopt `candidate` into the live snapshot and CAS-publish `replacement`; roll the
         snapshot back on any failure. Caller holds `_maintenance_lock` and the snapshot lock."""
@@ -4958,7 +5278,7 @@ class Atlas:
         try:
             published = self._publication.publish(
                 expected, replacement, allow_epoch_jump=allow_epoch_jump,
-                allow_lineage_reset=allow_lineage_reset, clear_fence=clear_fence,
+                allow_lineage_reset=allow_lineage_reset, clear_fence=clear_fence, destination=destination,
             )
         except BaseException:
             # Only roll back if the CAS did NOT already commit `replacement` as head
@@ -4996,23 +5316,50 @@ class Atlas:
 
         Returns False (no array reload) when the on-disk `(epoch_id, data_version)` and committed
         generation (`_same_generation`) equal the published pin's, True after adopting another
-        generation (a same-version in-place rebuild included). Fails closed (`ValueError`) on an encoder
-        mismatch, any version regression, or a lexical tokenizer change that is not a sanctioned
-        lineage reset (a tokenizer is fixed per lineage). A jump of more than one epoch is refused
-        (non-successor pin) unless `allow_epoch_jump`; either way failure leaves the reader
+        generation (a same-version in-place rebuild, or another directory's manifest, included).
+        Fails closed (`ValueError`) on an encoder mismatch, any version regression, or a lexical
+        tokenizer change that is not a sanctioned lineage reset (a tokenizer is fixed per lineage).
+        A jump of more than one epoch is refused (non-successor pin) unless `allow_epoch_jump`; either way failure leaves the reader
         untouched. Monotonic `(epoch_id, data_version)` is enforced within one build lineage;
         with `allow_lineage_reset`, a different on-disk `lineage_id` (a fresh in-place rebuild,
         whose versions restart) is adopted instead of refused. A successful adoption lifts any
         commit fence (memory now mirrors disk), and so does finding the disk still holding the
-        exact generation the live head mirrors.
+        exact generation the live head mirrors. Any other generation, whatever its version, lineage and the
+        flags given, was not written by the unresolved commit and raises `SnapshotConflict`: retry that commit, or
+        open the directory with a fresh `Atlas.load()` and replay the outstanding changes. A fence left by a
+        durable commit is reconciled only against that commit's own directory: any other `atlas_dir`, and one
+        redirected, replaced or republished during this call, raises `SnapshotConflict` and leaves the head and
+        the fence untouched. The fence is cleared under the Tier-0 writer lock, against the exact live manifest.
+        A path redirected or replaced while its generation loads raises `SnapshotConflict`, fenced or not.
+        The CAS bases recorded for other directories survive an adoption, but another writer's generation does not
+        descend from them: every later save or durable commit there raises `SnapshotConflict` (it could restore
+        what that directory withdrew) until a `refresh()` from that directory. Recovering this Atlas's own
+        unresolved commit changes no other directory's standing.
         """
         with self._maintenance_lock:
+            destination = _publication_destination(atlas_dir)
+            self._require_fence_destination("refresh", destination)
+
+            fenced = self._publication.is_fenced  # stable: only this lock's holders set or clear it
+
+            def lift_unchanged() -> None:
+                """The disk holds exactly the generation the live head mirrors: a fenced writer whose commit
+                never landed must not stay fenced forever."""
+                if fenced:
+                    with _authoritative_generation(atlas_dir, destination, cur_base):
+                        if not self._publication.lift_fence(expected, destination=destination):
+                            raise SnapshotConflict("refresh: the publication head changed; reads stay fenced")
+                with self.snapshot._lock:  # the head IS that generation (e.g. a byte-identical replica)
+                    self.snapshot._diverged_disk_keys = self.snapshot._diverged_disk_keys - {dkey}
+
             expected = self._publication.head()
             current = (expected.payload.epoch_id, expected.payload.data_version)
             cur_tv = int(expected.payload.tokenizer_version)
             cur_lineage = str(self.snapshot.__dict__.get("lineage_id", ""))
-            dkey = _disk_key(Path(atlas_dir))
-            cur_base = self.snapshot.__dict__.get("_disk_bases", {}).get(dkey)
+            dkey = destination[0]  # pinned at entry: never re-resolved
+            # Only the published head's own manifest digest proves it mirrors the disk, fenced or not: a CAS base
+            # retained for this directory outlives the head's move to another one.
+            cur_base = self._live_head_token(dkey)
 
             def _check(
                 epoch_id: int, data_version: int, disk_encoder: str, disk_token: str, disk_lineage: str,
@@ -5020,11 +5367,14 @@ class Atlas:
             ) -> tuple[bool, bool]:
                 """`(adopt, is_reset)` for ONE observed generation; every call decides both from its
                 own inputs only (the pre-load and post-load observations never share state)."""
+                if fenced:  # first: a competing generation is a conflict, whatever else is wrong with it
+                    self._refuse_competing_generation(dkey, disk_token)
                 try:  # the centralized rule (id only: the arrays are not loaded yet)
                     validate_encoder_for_snapshot(disk_encoder, None, self.encoder)
                 except ValueError as exc:
                     raise ValueError(f"refresh: {atlas_dir} {exc}") from exc
-                if allow_lineage_reset and disk_lineage != cur_lineage:
+                reset = allow_lineage_reset and disk_lineage != cur_lineage
+                if reset:
                     return True, True  # a fresh rebuild: its versions (and tokenizer) restart, adopt it whole
                 if int(disk_tv) != cur_tv:
                     raise ValueError(
@@ -5039,41 +5389,50 @@ class Atlas:
                 if (epoch_id, data_version) != current:
                     return True, False
                 # Same (epoch, data_version): only skip reload if it is the same committed generation.
-                return bool(disk_token) and not _same_generation(disk_token, cur_base), False
+                return not _same_generation(disk_token, cur_base), False
 
             if not _check(*_manifest_identity(atlas_dir))[0]:
-                if self._publication.is_fenced:
-                    # The disk holds exactly the generation the live head mirrors: a fenced
-                    # writer whose commit never landed must not stay fenced forever.
-                    self._publication.lift_fence(expected)
+                lift_unchanged()
                 return False
             fresh = AtlasSnapshot.load(
                 atlas_dir, edge_scorer=edge_scorer, mmap=self._mmap,
                 load_dense=bool(getattr(self.snapshot, "dense_loaded", True)),  # BM25-only stays dense-free
             )
-            try:
-                validate_encoder_for_snapshot(fresh.encoder_id, fresh.dim, self.encoder)
-                _check_encoderless_dense_free(fresh, self.encoder)
-            except ValueError as exc:
-                raise ValueError(f"refresh: {atlas_dir} {exc}") from exc
             fresh_base = str(fresh.__dict__.get("_disk_bases", {}).get(dkey, ""))
+            # Fenced or not: what a redirected path loaded says nothing about the destination pinned at entry.
+            if not fresh_base or not same_destination(destination, _publication_destination(atlas_dir)):
+                raise SnapshotConflict(f"refresh: {atlas_dir} was redirected or replaced during the load; nothing "
+                                       "was adopted")
             # A save may land between the manifest read and the load: re-check what was loaded, and
             # take the reset decision from the LOADED generation only (never from the pre-load read).
             fresh_adopt, fresh_is_reset = _check(
                 int(fresh.epoch_id), int(fresh.data_version), str(fresh.encoder_id), fresh_base,
                 str(fresh.__dict__.get("lineage_id", "")), int(fresh.tokenizer_version),
             )
+            try:
+                validate_encoder_for_snapshot(fresh.encoder_id, fresh.dim, self.encoder)
+                _check_encoderless_dense_free(fresh, self.encoder)
+            except ValueError as exc:
+                raise ValueError(f"refresh: {atlas_dir} {exc}") from exc
             if not fresh_adopt:
-                if self._publication.is_fenced:
-                    self._publication.lift_fence(expected)
+                lift_unchanged()
                 return False
             replacement_state = _capture_engine_pin(fresh)
             replacement = Pin(replacement_state.epoch_id, expected.version + 1, replacement_state)
-            with self.snapshot._lock:
+            # Same lock order as save(): snapshot lock, then writer lock. An unfenced reader takes no disk lock.
+            with self.snapshot._lock, (_authoritative_generation(atlas_dir, destination, fresh_base) if fenced
+                                       else contextlib.nullcontext()):
                 fresh._lock = self.snapshot._lock  # adopt as a mutable fork of the live snapshot
+                # `fresh` knows only `atlas_dir`: keep every other directory's CAS obligation. This Atlas's own
+                # unresolved commit descends from whatever the live head does; any other generation from none of them.
+                bases = self.snapshot.__dict__.get("_disk_bases", {})
+                own = fenced and fresh_base in self._publication.pending_tokens
+                fresh._diverged_disk_keys = frozenset(
+                    {*self.snapshot._diverged_disk_keys, *(() if own else bases)} - {dkey})
+                fresh._disk_bases = {**bases, **fresh._disk_bases}
                 self._adopt_and_publish(
                     fresh, expected, replacement, allow_epoch_jump=allow_epoch_jump,
-                    allow_lineage_reset=fresh_is_reset, clear_fence=True,
+                    allow_lineage_reset=fresh_is_reset, clear_fence=fenced, destination=destination,
                 )
             self._prune_sessions(replacement.version)
             return True
@@ -5090,7 +5449,7 @@ class Atlas:
         *,
         k: int,
         n_seeds: int,
-        steps: int,
+        steps: int | None,
         alpha: float,
         frontier_cap: int,
         edge_budget: int | None,
@@ -5105,6 +5464,7 @@ class Atlas:
         precomputed_dense: np.ndarray | None = None,
         eligible_mask: np.ndarray | None = None,
         dense_transport: bool = False,
+        edge_ledger: _EdgeLedger | None = None,
     ) -> OrientationResult:
         """`eligible_mask` (optional) is the caller's shared `_ranking_eligibility` mask; it must already
         exclude `exclude_units` and replaces the per-unit dense masking.
@@ -5124,7 +5484,10 @@ class Atlas:
         sides of the frontier multivector MaxSim instead of scoring raw multivectors against the raw query.
 
         `dense_transport` empties the sparse query signature, so neither seed selection nor frontier direct
-        scores receive a lexical bonus; every dense, graph, diversity and eligibility step is unchanged."""
+        scores receive a lexical bonus; every dense, graph, diversity and eligibility step is unchanged.
+
+        `edge_ledger` is the caller's shared edge allowance (default: a fresh one of `edge_budget`); the
+        result reports the edges THIS lookup charged and is partial when any of its rows was denied."""
         if sha_index is not None and (
             not isinstance(sha_index, _BinaryBM25) or sha_index._state_ref() is not state
         ):
@@ -5133,6 +5496,9 @@ class Atlas:
         sha_canonical_pos = (
             sha_index.sha_canonical_pos if sha_index is not None and max_per_source is not None else None
         )
+        steps = _resolve_steps(steps, dense_transport)  # a direct caller may forward the public default
+        ledger = _EdgeLedger(edge_budget) if edge_ledger is None else edge_ledger
+        spent0, denials0 = ledger.spent, ledger.denials
         t0 = time.perf_counter()
         _ensure_cartography(state)
         pinned_epoch = state.epoch_id
@@ -5291,15 +5657,15 @@ class Atlas:
         seed_id_set = frozenset(seed_weights.keys())
 
         # 2. Bounded, latent-only truncated sparse diffusion via peers' atlas_transport.diffuse
-        tr: Transport = diffuse(
+        tr = _diffuse_charged(
             seed_weights,
             state.rows,
             active_set,
+            ledger,
             alpha=alpha,
             steps=steps,
             cap=frontier_cap,
             max_degree=state.max_degree,
-            edge_budget=edge_budget,
         )
 
         # 3. Calibrated frontier ranking with anchor-bridge pairing & near-duplicate suppression:
@@ -5327,7 +5693,9 @@ class Atlas:
             top3_seeds = [uid for uid, _ in chosen_seeds[:3]]
             for rank_s, s_uid in enumerate(top3_seeds):
                 s_decay = 1.0 / (1.0 + 0.35 * rank_s)
-                row_s = state.rows.get(s_uid, {})
+                row_s = ledger.row(state.rows, s_uid)
+                if row_s is None:
+                    break  # the shared allowance is exhausted: keep the anchors read so far
                 if not row_s:
                     continue
                 r_max = max(row_s.values())
@@ -5474,7 +5842,7 @@ class Atlas:
             max(0.0, min(1.0, 0.65 * min(max_seed_score / 0.65, 1.0) + 0.35 * top_mass))
         )
         dropped_total = float(sum(tr.dropped_mass))
-        is_partial = bool(tr.partial or dropped_total > drop_warn_threshold)
+        is_partial = bool(ledger.denials > denials0 or dropped_total > drop_warn_threshold)
         census = _path_census(state, sorted(frontier_ids, key=lambda u: (-rank_scores[u], u)))
 
         # Build concise, free-form planner orientation (ZERO raw file text read!)
@@ -5541,7 +5909,7 @@ class Atlas:
             n_active_units=n_pub,
             n_seeds=len(seed_weights),
             frontier_size=len(tr.frontier),
-            edges_examined=tr.edges_examined,
+            edges_examined=ledger.spent - spent0,
             dropped_mass_total=dropped_total,
             selected_total=len(ptrs),
             selected_direct_seeds=sum(r == "direct" for r in roles),
@@ -5593,12 +5961,13 @@ class Atlas:
         max_per_source: int | None = None,
         center_multivec: bool = False,
         exclude_units: set[int] | None = None,
+        edge_ledger: _EdgeLedger | None = None,
     ) -> OrientationResult:
         """Zero-LLM Tier-0 two-hop over one pin: hop-1 -> sparse-signature clue -> hop-2."""
         t0 = time.perf_counter()
         lookup, lookup2 = self._two_hop_lookups(
             k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
-            edge_budget=edge_budget, empty_seed_floor=empty_seed_floor,
+            edge_budget=edge_budget, edge_ledger=edge_ledger, empty_seed_floor=empty_seed_floor,
             drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
             center_multivec=center_multivec,
         )
@@ -5679,12 +6048,13 @@ class Atlas:
         max_per_source: int | None = None,
         center_multivec: bool = False,
         exclude_units: set[int] | None = None,
+        edge_ledger: _EdgeLedger | None = None,
     ) -> OrientationResult:
         """Pure pinned latent two-hop over one Tier-0 pin (hop-1 -> Tier-1 clue -> hop-2)."""
         t0 = time.perf_counter()
         lookup, lookup2 = self._two_hop_lookups(
             k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
-            edge_budget=edge_budget, empty_seed_floor=empty_seed_floor,
+            edge_budget=edge_budget, edge_ledger=edge_ledger, empty_seed_floor=empty_seed_floor,
             drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
             center_multivec=center_multivec,
         )
@@ -5910,10 +6280,13 @@ class Atlas:
         dense_blind: bool,
         intent_query: str | None = None,
         intent_subqueries: Sequence[str] = (),
+        graph_enabled: bool,
+        edge_ledger: _EdgeLedger,
     ) -> OrientationResult:
         """Shared preparation + fusion/follow epilogue of the Deep, signature and ordinary non-evidence
         routes: ONE `_ranking_eligibility` per pin feeds the route's base ranking (`base_fn(state,
-        exclude_units, eligible_mask)`), the hybrid fusion and the follow expansion."""
+        exclude_units, eligible_mask)`), the hybrid fusion and the follow expansion. The follow expansion
+        reads graph rows only on a `graph_enabled` route, from what the base ranking left in `edge_ledger`."""
         if opened_receipts or follow_id is not None:
             suppressed_mask, suppressed_uids, follow_uids, eligible_mask = self._ranking_eligibility(
                 state, opened_receipts, follow_id,
@@ -5929,11 +6302,15 @@ class Atlas:
                 max_per_source=max_per_source, rank_score_sink=rank_score_sink, eligible_mask=eligible_mask,
             )
         if follow_uids and suppressed_mask is not None:
+            denials0 = edge_ledger.denials
             result = self._merge_follow_expansion(
                 result, state, self._bm25_for(state), follow_uids, suppressed_mask, k=k,
                 max_per_source=max_per_source, query=query, q_raw=None if dense_blind else q_raw,
-                allow_dense=not dense_blind, allow_graph=not dense_blind,
+                allow_dense=not dense_blind, allow_graph=graph_enabled and not dense_blind,
+                edge_ledger=edge_ledger,
             )
+            if edge_ledger.denials > denials0:
+                result = replace(result, partial=True)
         return result
 
     def _paths_for(self, state: _EnginePinState) -> _PathIndex:
@@ -6117,13 +6494,16 @@ class Atlas:
         allow_graph: bool = True,
         seed_query_scores: np.ndarray | None = None,
         exclude_follow_sources: bool = True,
+        edge_ledger: _EdgeLedger | None = None,
     ) -> np.ndarray:
         """Bounded snapshot-derived neighbor scores for an explicitly followed verified receipt.
 
         Deterministically bounds seed work (<= 4 sorted active seed units; at most ONE aggregate
         mean-vector dense scan independent of source size) and strictly honors dense-blind and
-        lexical-only channel policies. Zero raw disk reads, zero persistent state.
+        lexical-only channel policies. Zero raw disk reads, zero persistent state. The graph channel
+        charges each seed row to `edge_ledger` (default: unrestricted) and stops at the first denial.
         """
+        ledger = _EdgeLedger(None) if edge_ledger is None else edge_ledger
         out = np.zeros(state.n_active, dtype=np.float64)
         if not follow_uids or state.n_active == 0:
             return out
@@ -6154,7 +6534,9 @@ class Atlas:
         if allow_graph:
             graph_raw = np.zeros(state.n_active, dtype=np.float64)
             for u in capped_seeds:
-                row = state.rows[u]
+                row = ledger.row(state.rows, u)
+                if row is None:
+                    break
                 for dst, w in row.items():
                     d_uid = int(dst)
                     if 0 <= d_uid < len(state.id_to_pos):
@@ -6216,6 +6598,7 @@ class Atlas:
         query: str = "",
         q_raw: np.ndarray | None = None,
         seed_query_scores: np.ndarray | None = None,
+        edge_ledger: _EdgeLedger | None = None,
     ) -> OrientationResult:
         """Promote bounded snapshot-derived neighbors into non-evidence results within budget `k`,
         rebuilding prose and pointer-aligned fields from the final ordered selection."""
@@ -6232,7 +6615,7 @@ class Atlas:
                     seed_query_scores[state.id_to_pos[u]] += max(0.0, float(np.dot(state.z_for(u), centered)))
         follow_scores = self._follow_neighbor_scores(
             state, bm25, follow_uids, suppressed_mask, k, seed_query_scores=seed_query_scores,
-            allow_dense=allow_dense, allow_graph=allow_graph,
+            allow_dense=allow_dense, allow_graph=allow_graph, edge_ledger=edge_ledger,
         )
         pos = np.flatnonzero(follow_scores > 0.0)
         if not pos.size:
@@ -6322,14 +6705,19 @@ class Atlas:
         inferred_facets: Sequence[str] = (),
         eligibility: tuple[np.ndarray, set[int], tuple[int, ...], np.ndarray],
         t0: float | None = None,
+        allow_graph: bool = True,
+        edge_ledger: _EdgeLedger | None = None,
     ) -> OrientationResult:
         """Pure bounded RRF (`A5_plain`, `c=8`, `coord_weight=0.0`, ordinary RSJ body/path IDF).
 
         Explicitly disables Cad21, rare/dense slot reserves, and all slot withholding (`main_cap = k`).
         `eligibility` is `_evidence_once`'s shared `_ranking_eligibility` tuple, applied before SHA
-        representatives and rank truncation.
+        representatives and rank truncation. Only the follow expansion reads graph rows: with
+        `allow_graph`, charged to `edge_ledger`.
         """
         t0 = time.perf_counter() if t0 is None else t0
+        ledger = _EdgeLedger(None) if edge_ledger is None else edge_ledger
+        spent0, denials0 = ledger.spent, ledger.denials
         bm25 = self._bm25_for(state)
         _ensure_cartography(state)
         bm25._ensure_path_index(state)
@@ -6401,6 +6789,7 @@ class Atlas:
             follow_arr = np.zeros(state.n_active, dtype=np.float64)
             follow_raw = self._follow_neighbor_scores(
                 state, bm25, follow_uids, suppressed_mask, k, seed_query_scores=seed_query_scores,
+                allow_graph=allow_graph, edge_ledger=ledger,
             )
             follow_sources = {state.pointers[u].source_id for u in follow_uids}
             f_best = np.zeros(n_groups, dtype=np.float64)
@@ -6518,7 +6907,7 @@ class Atlas:
             pointer_lanes=ptr_lanes,
             pointer_scores=ptr_scores,
             sufficiency_score=max((float(base_total[p]) for p in final_pos), default=0.0),
-            partial=False,
+            partial=ledger.denials > denials0,
             epoch_id=state.epoch_id,
             data_version=state.data_version,
             path_census=_path_census(state, order_ids[:_CENSUS_POOL]),
@@ -6528,7 +6917,7 @@ class Atlas:
                 n_active_units=state.public_n_units,
                 n_seeds=len(ptrs),
                 frontier_size=len(order_ids),
-                edges_examined=0,
+                edges_examined=ledger.spent - spent0,
                 dropped_mass_total=0.0,
                 selected_total=len(ptrs),
                 selected_direct_seeds=len(ptrs),
@@ -6581,6 +6970,7 @@ class Atlas:
         follow_id: Any = None,
         intent_query: str | None = None,
         intent_subqueries: Sequence[str] | None = None,
+        edge_ledger: _EdgeLedger | None = None,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -6611,7 +7001,10 @@ class Atlas:
         reserve, graph bridge, Hop-2 encode, z_matrix read or cosine); the lexical lane is always on,
         near-duplicate and revision checks use tokens, and Hop-2 scores clue postings lexically.
         `lexical_only` with fusion_mode="rrf" keeps the legacy rank-RRF binary-BM25 control.
-        `fusion_mode="bounded_rrf"` dispatches directly to `_bounded_rrf_once` (never falling through)."""
+        `fusion_mode="bounded_rrf"` dispatches directly to `_bounded_rrf_once` (never falling through).
+
+        Every facet's diffusion and anchors, the bridge checks and the follow expansion draw on ONE
+        `edge_ledger` (default: a fresh one of `orient_kw["edge_budget"]`), in that order."""
         if fusion_mode not in ("rrf", "tail_lift", "bounded_rrf"):
             raise ValueError(
                 f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'"
@@ -6627,6 +7020,11 @@ class Atlas:
             )
             if csr_tail:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
+        if "steps" in orient_kw:  # a direct caller may forward the public default
+            orient_kw = {**orient_kw, "steps": _resolve_steps(orient_kw["steps"])}
+        edges = _EdgeLedger(orient_kw.get("edge_budget")) if edge_ledger is None else edge_ledger
+        spent0, denials0 = edges.spent, edges.denials
+        graph_enabled = int(orient_kw.get("steps", 0)) > 0
         tail_lift = fusion_mode == "tail_lift"
         lam = 0.0 if lexical_only else (1.0 if dense_weight is None else float(dense_weight))
         if not tail_lift and lam != 1.0 and not lexical_only:
@@ -6649,7 +7047,7 @@ class Atlas:
             return self._bounded_rrf_once(
                 query, subqueries, vecs, state, k=k, folder_diversity=folder_diversity,
                 max_per_source=max_per_source, facets=facets, inferred_facets=inferred_facets,
-                eligibility=eligibility, t0=t0,
+                eligibility=eligibility, t0=t0, allow_graph=graph_enabled, edge_ledger=edges,
             )
         suppressed_mask, suppressed_uids, follow_uids, eligible_mask = eligibility
         pool = max(k * 4, 40)
@@ -6796,7 +7194,7 @@ class Atlas:
                 bases = [
                     self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_index=bm25,
                                       exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
-                                      precomputed_dense=dense_scores(vecs[i]), **orient_kw)
+                                      precomputed_dense=dense_scores(vecs[i]), edge_ledger=edges, **orient_kw)
                     for i, t in enumerate(texts[:requested_count])
                 ]
             else:
@@ -6846,7 +7244,7 @@ class Atlas:
             bases = [
                 self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_index=bm25,
                                   exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
-                                  precomputed_dense=dense_scores(vecs[i]), **orient_kw)
+                                  precomputed_dense=dense_scores(vecs[i]), edge_ledger=edges, **orient_kw)
                 for i, t in enumerate(texts)
             ]
             for i, (text, base) in enumerate(zip(texts, bases)):
@@ -6960,6 +7358,7 @@ class Atlas:
                 warnings=("UNCOVERED_FACET",),
                 funnel=replace(
                     bases[0].funnel, n_active_units=state.public_n_units, dropped_mass_total=max_drop,
+                    edges_examined=edges.spent - spent0,
                     route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0),
                 ),
                 zero_hit_terms=zh_empty,
@@ -7502,7 +7901,7 @@ class Atlas:
                     admit_origin[u_d] = "dense"  # zero-overlap semantic reserve
                     break
 
-        if dense_on and hybrid_bm25 and k >= 2 and int(orient_kw.get("steps", 0)) > 0:
+        if dense_on and hybrid_bm25 and k >= 2 and graph_enabled:
             # Zero-overlap bridge slots: candidates of a facet's dense+graph lane with NO facet term in the full
             # BM25 postings (keyword fusion buries them). dense_or_graph_score = max(centered dense cosine / the
             # facet's top dense cosine, orient rank score / the facet's top rank score). Every unit's dense
@@ -7512,6 +7911,23 @@ class Atlas:
             # instead needs orient rank score >= 0.50 * the facet's top rank score.
             quota = min(_BRIDGE_SLOTS, max(0, k - q2_reserve - len(selected)))
             bridge: dict[int, float] = {}
+            positive_edges: dict[int, frozenset[int]] = {}  # each lane row is charged once, across facets
+
+            def linked_units(lane: Sequence[int]) -> set[int]:
+                """Lane units joined to another lane unit by a positive pinned edge in either direction,
+                over the rows (lane order) the shared allowance admits."""
+                members, linked = set(lane), set()
+                for x in lane:
+                    if x not in positive_edges:
+                        row = edges.row(state.rows, x)
+                        if row is None:
+                            break
+                        positive_edges[x] = frozenset(dst for dst, w in row.items() if w > 0.0)
+                    if hits := (positive_edges[x] & members) - {x}:
+                        linked.add(x)
+                        linked |= hits
+                return linked
+
             for i, (text, base) in enumerate(zip(texts, bases)):
                 if not quota or not base.pointers:
                     continue
@@ -7520,7 +7936,7 @@ class Atlas:
                 if top_d <= 0.0 or top_s <= 0.0:
                     continue
                 tids = bm25.query_tids(text)
-                lane_ids = {p.unit_id for p in base.pointers}
+                linked: set[int] | None = None  # resolved only for a direct unit that passes every other gate
                 for p, role, s_ in zip(base.pointers, base.pointer_roles, base.pointer_scores):
                     u = p.unit_id
                     c, pos = canon.get(u), int(state.id_to_pos[u])
@@ -7532,13 +7948,13 @@ class Atlas:
                     if role != "bridge" and d < _BRIDGE_REL * top_d:
                         continue
                     rel = max(d / top_d, s_ / top_s)
-                    row = state.rows.get(u, {})
-                    if role != "bridge" and not any(
-                            d != u and (row.get(d, 0.0) > 0.0 or state.rows.get(d, {}).get(u, 0.0) > 0.0)
-                            for d in lane_ids):
-                        continue
                     if bm25.overlaps(pos, tids):
                         continue
+                    if role != "bridge":
+                        if linked is None:
+                            linked = linked_units([q.unit_id for q in base.pointers])
+                        if u not in linked:
+                            continue
                     bridge[c] = max(bridge.get(c, 0.0), rel)
             while quota > 0 and (u := best(bridge, capped=True)) is not None:
                 take(u)  # no qualifying candidate: the quota stays unused (never admits noise)
@@ -7854,7 +8270,8 @@ class Atlas:
             follow_scores = self._follow_neighbor_scores(
                 state, bm25, follow_uids, suppressed_mask, k,
                 seed_query_scores=seed_query_scores,
-                allow_dense=dense_on, allow_graph=(dense_on and not legacy_lex),
+                allow_dense=dense_on, allow_graph=(dense_on and not legacy_lex and graph_enabled),
+                edge_ledger=edges,
             )
             f_pos = np.flatnonzero(follow_scores > 0.0)
             if f_pos.size:
@@ -8287,12 +8704,13 @@ class Atlas:
             ),
             # weakest requested facet (abstentions included): never the optimistic max
             sufficiency_score=min(b.sufficiency_score for b in bases),
-            partial=any(b.partial for b in bases),
+            partial=any(b.partial for b in bases) or edges.denials > denials0,
             path_census=_path_census(state, cand[:n_cand]),
             sibling_sources=tuple(siblings(u) for u in final),
             warnings=("UNCOVERED_FACET",) if uncovered else (),
             funnel=replace(
                 bases[0].funnel,
+                edges_examined=edges.spent - spent0,
                 dropped_mass_total=max((float(b.funnel.dropped_mass_total) for b in bases), default=0.0),
                 selected_total=len(final),
                 selected_direct_seeds=sum(r == "direct" for r in roles),
@@ -8373,7 +8791,7 @@ class Atlas:
         session_id: str | None = None,
         k: int = 16,
         n_seeds: int = 8,
-        steps: int = 3,
+        steps: int | None = None,
         alpha: float = 0.45,
         frontier_cap: int = 512,
         edge_budget: int | None = 16384,
@@ -8470,6 +8888,9 @@ class Atlas:
         `hybrid_bm25` still fuses snapshot BM25 AFTER transport. Combining it with `evidence_set`,
         `subqueries`, `deep`, `sig_2hop` or `fusion_mode="bounded_rrf"` raises ValueError.
 
+        `steps` omitted (None) means one diffusion hop with `dense_transport`, three otherwise; an
+        explicit value always wins.
+
         `diversify_cad21` (default on) enables the Cad21 single-facet set-cover fill of a hybrid
         tail_lift evidence set (see `_evidence_once`); False restores the pooled fill exactly.
 
@@ -8478,11 +8899,17 @@ class Atlas:
         silent BM25F drop). At 0.0 the call is dense-blind: no query encode, no
         z_matrix read, and `sig_2hop` runs a purely lexical Hop-2. tail_lift evidence results also carry
         `bridge_terms` and `pointer_adds` (see `_bridge_facts`).
+        `edge_budget` (None = unrestricted) is ONE allowance for every graph row this call reads: diffusion,
+        anchors, evidence bridges and follow expansion, over all facets and both publication attempts. A row
+        that does not fit is never read and makes the result `partial`. An attempt whose snapshot was already
+        superseded reads no further row. `funnel.edges_examined` counts every entry the call read, discarded
+        attempts included, whether it was answered or ORIENTATION_ABORTED.
         `result.loaded_manifest_sha256` carries the accepted pin's manifest identity (not in to_dict()).
         """
         started = time.perf_counter()
         if not isinstance(dense_transport, bool):
             raise ValueError(f"dense_transport must be a bool (got {dense_transport!r})")
+        steps = _resolve_steps(steps, dense_transport)
         if dense_transport:
             unsupported = [name for name, used in (
                 ("evidence_set", bool(evidence_set)),
@@ -8636,6 +9063,7 @@ class Atlas:
             q_raw = self.encoder.encode_queries([effective_query])[0]
         initial_encode_ms = 0.0 if dense_blind else (time.perf_counter() - encode_t0) * 1000.0
         rank_score_sinks: dict[int, np.ndarray] = {}
+        ledger = _EdgeLedger(edge_budget)  # this call's ONE allowance, across both publication attempts
         if evidence:
             orient_kw = dict(
                 n_seeds=n_seeds, steps=steps, alpha=alpha, frontier_cap=frontier_cap, edge_budget=edge_budget,
@@ -8645,7 +9073,7 @@ class Atlas:
             callback = lambda pin: self._evidence_once(  # noqa: E731
                 effective_query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
-                residual=not dense_blind, orient_kw=orient_kw,
+                residual=not dense_blind, orient_kw=orient_kw, edge_ledger=ledger,
                 facets=bounded_texts if bounded_rrf else (auto or None),
                 inferred_facets=inferred_facets, q_anchor=q_raw,
                 sig_2hop=sig_2hop, hop1_seeds=hop1_seeds,
@@ -8686,6 +9114,7 @@ class Atlas:
                     max_per_source=max_per_source,
                     center_multivec=center_multivec,
                     exclude_units=excl,
+                    edge_ledger=ledger,
                 )
 
             base_fn = _deep_base
@@ -8708,6 +9137,7 @@ class Atlas:
                     max_per_source=max_per_source,
                     center_multivec=center_multivec,
                     exclude_units=excl,
+                    edge_ledger=ledger,
                 )
 
             base_fn = _sig_2hop_base
@@ -8732,6 +9162,7 @@ class Atlas:
                     rank_score_sink=rank_score_sinks,
                     eligible_mask=elig,
                     dense_transport=dense_transport,
+                    edge_ledger=ledger,
                 )
 
             base_fn = _plain_base
@@ -8741,6 +9172,7 @@ class Atlas:
                 follow_id=follow_id, fuse=fuse, k=k, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
                 max_per_source=max_per_source, rank_score_sink=rank_score_sinks, dense_blind=dense_blind,
                 intent_query=query, intent_subqueries=intent_subs,
+                graph_enabled=steps > 0 and not deep and not sig_2hop, edge_ledger=ledger,
             )
         if verified_binding is not None:
             inner_bound = callback
@@ -8757,6 +9189,8 @@ class Atlas:
 
         def routed(pin: Pin[_EnginePinState]) -> OrientationResult:
             nonlocal extra_encode_ms, total_route_ms, route_recorded
+            # Heads are never republished, so an attempt whose pin is no longer the head is already lost.
+            ledger.superseded = lambda: self._publication.head() is not pin
             result = attempt(pin)
             extra_encode_ms += result.encode_ms
             total_route_ms += result.funnel.route_ms
@@ -8784,7 +9218,7 @@ class Atlas:
                 epoch_id=0,
                 data_version=0,
                 funnel=FunnelTelemetry(
-                    0, 0, 0, 0, 0.0, 0, 0, 0,
+                    0, 0, 0, ledger.spent, 0.0, 0, 0, 0,
                     total_route_ms if route_recorded else max(0.0, (time.perf_counter() - started) * 1000.0 - encode_ms),
                 ),
                 encode_ms=encode_ms,
@@ -8794,7 +9228,7 @@ class Atlas:
         result = replace(
             read.value,
             encode_ms=initial_encode_ms + extra_encode_ms,
-            funnel=replace(read.value.funnel, route_ms=total_route_ms),
+            funnel=replace(read.value.funnel, route_ms=total_route_ms, edges_examined=ledger.spent),
             loaded_manifest_sha256=str(read.pin.payload.loaded_manifest_sha256),
             generation_instance_id=read.pin.payload.receipt_generation_id,
         )

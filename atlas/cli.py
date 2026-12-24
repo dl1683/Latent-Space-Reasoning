@@ -625,6 +625,20 @@ def _impact_options(path: str | None, follow: str | None, salient: bool) -> dict
     return extra
 
 
+def _receipt_binding(res: Any, pointers: Any, *states: Any) -> dict[str, str]:
+    """Accepted-generation identity every emitted pointer must be merged with to become a bound receipt.
+
+    `states` are the publication payloads captured around the read. Pointers that match none of them fail
+    closed; an answer without pointers (empty or fenced) carries no usable binding."""
+    from atlas.mcp_orient import _accepted_identity, _is_unbound
+
+    identity = _accepted_identity(res, *states)
+    if _is_unbound(res, identity, *states) or (pointers and not identity):
+        raise SystemExit("Atlas changed during orientation and its receipts cannot be bound to one accepted "
+                         "snapshot; retry (fail-closed).")
+    return identity if pointers else {}
+
+
 def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
     impact = _impact_options(getattr(args, "opened_json", None), getattr(args, "follow_id", None), args.salient)
     if int(args.k) < 1:
@@ -672,6 +686,7 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
             extra.update(evidence_set=True, n_seeds=max(8, int(args.k)))
         if fusion != "rrf":
             extra["fusion_mode"] = fusion
+        before = atlas.head().payload
         try:
             res = atlas.orient(
                 args.query, k=args.k, sig_2hop=args.sig_2hop, hop2_quota=min(3, max(args.k, 0)),
@@ -682,7 +697,8 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
                 raise SystemExit("Invalid --opened-json receipt binding or --follow-id") from None
             raise
         if args.json:
-            return res.to_dict()
+            return res.to_dict() | {"receipt_binding": _receipt_binding(
+                res, res.pointers, before, atlas.head().payload)}
         text, rows = res.orientation_text, zip(res.pointers, res.pointer_roles, res.pointer_scores)
     else:
         tok_enc = _token_encoder_for(enc)
@@ -713,6 +729,8 @@ def _orient(args: argparse.Namespace) -> dict[str, Any] | str:
         text = h1.orientation_text + (f" [+{added} salient G hop-2]" if added > 0 else "")
         if args.json:
             d = h1.to_dict()
+            # Merged pointers come from `state`, so only that captured pin may bind them.
+            d["receipt_binding"] = _receipt_binding(h1, ptrs, state)
             d["orientation_text"] = text
             d["pointers"] = [p.to_dict() | {"epoch_id": d["epoch_id"], "data_version": d["data_version"]} for p in ptrs]
             d["pointer_roles"] = list(roles)

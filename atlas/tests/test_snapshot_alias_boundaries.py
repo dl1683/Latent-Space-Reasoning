@@ -1,6 +1,9 @@
 """Focused source-boundary regressions for snapshot row/callback isolation."""
 import contextlib
+import gc
 import hashlib
+import itertools
+import json
 import tempfile
 import time
 import unittest
@@ -14,6 +17,7 @@ from unittest import mock
 
 import numpy as np
 
+import atlas.quant as quant_module
 import atlas.snapshot as snapshot_module
 from atlas.chunk import RawUnit
 from atlas.embed import HashingEncoder
@@ -1794,6 +1798,721 @@ class TestUnitStaging(unittest.TestCase):
                                   side_effect=lambda *_: alive.append([ref() is not None for ref in refs])):
             self._build(HashingEncoder(dim=16), 0)
         self.assertEqual(alive, [[False]])
+
+
+class _VectorEncoder:
+    """Each text names its routing vector: the `v<i>x` token selects row `i` of `table`."""
+
+    def __init__(self, table):
+        self.table = np.asarray(table, dtype=np.float32)
+        self.dim, self.model_id = self.table.shape[1], f'vectors:{self.table.shape}'
+
+    def encode_units(self, texts, *, max_subspans=4):
+        rows = np.stack([self.table[int(t.split('x', 1)[0][1:])] for t in texts])
+        return rows, [row[None, :] for row in rows]
+
+
+def _flipped_scorer(u, v, zu, zv, dsim, lsim, adj):
+    """Prefers the LEAST similar candidate, so a row depends on candidates that never entered it."""
+    return 2.0 - dsim + 0.1 * lsim
+
+
+class TestIncrementalRepairParity(unittest.TestCase):
+    """Incremental graph repair leaves exactly the rows an `enrich=True` rebuild of the same epoch does."""
+
+    @staticmethod
+    def _source(i, words=''):
+        return f's{i:03d}', f'v{i}x {words}'.strip().encode()
+
+    def _assert_enriched(self, snap, note=''):
+        """Every active effective row equals an independent twin's, rebuilt whole under the frozen epoch."""
+        twin = snap._fork_mutable()
+        epoch = twin.epoch_id
+        twin.maintain(enrich=True)
+        self.assertEqual(twin.epoch_id, epoch)
+        self.assertEqual(snap.active_ids, twin.active_ids)
+        for uid in sorted(snap.active_ids):
+            got, want = snap.get_row(uid), twin.get_row(uid)
+            self.assertEqual(list(got), list(want), (note, uid))  # destinations, direction and order
+            np.testing.assert_allclose(list(got.values()), list(want.values()), rtol=1e-5, atol=1e-6)
+
+    def _build(self, enc, sources, **kw):
+        return AtlasSnapshot.build_from_sources(
+            sources, enc, enable_moments=False, max_subspans=1, include_source_context=False, **kw)
+
+    def test_incremental_reverse_dense_churn_matches_enrich(self):
+        enc = _VectorEncoder([(1, 0), (.6, .8), (-1, 0), (-.6, -.8), (.96, .28)])
+        words = ['alpha', 'bravo', 'charlie', 'delta', 'echo']  # disjoint: no lexical edge at all
+        sources = [self._source(i, w) for i, w in enumerate(words)]
+        for storage in _STORAGES:
+            with self.subTest(storage=storage):
+                snap = self._build(enc, sources[:4], max_degree=1, dense_candidates=1, lex_candidates=0,
+                                   dense_storage=storage)
+                np.testing.assert_allclose(snap.mu_epoch, 0.0, atol=1e-3)
+                self.assertEqual(list(snap.get_row(0)), [1])
+                neighbours = []
+                for step in ('insert', 'withdraw', 'reinsert'):
+                    if step == 'withdraw':
+                        snap.maintain(withdraw_sources=[sources[4][0]])
+                    else:
+                        snap.maintain(add_or_edit_sources=[sources[4]], encoder=enc)
+                    self._assert_enriched(snap, step)
+                    neighbours.extend(snap.get_row(0))
+                self.assertEqual(neighbours, [4, 1, 5])  # the addition, the old neighbour, the new unit id
+                self.assertEqual(snap.epoch_id, 1)
+
+    def test_incremental_posting_threshold_churn_matches_enrich(self):
+        enc = _VectorEncoder(np.random.default_rng(3).standard_normal((420, 24)))
+        kw = dict(max_degree=3, dense_candidates=1, posting_df_cap=2)
+
+        # A posting crosses its own threshold: 2 members (eligible) -> 3 (suppressed) -> 2 -> 3.
+        snap = self._build(enc, [self._source(i, 'shared' if i < 2 else f'only{i}') for i in range(8)], **kw)
+        self.assertIn(1, snap.get_row(0))
+        third = self._source(8, 'shared')
+        linked = []
+        for step in ('suppress', 'restore', 'suppress again'):
+            if step == 'restore':
+                snap.maintain(withdraw_sources=[third[0]])
+            else:
+                snap.maintain(add_or_edit_sources=[third], encoder=enc)
+            self.assertEqual(len(snap.postings['shared']), 2 if step == 'restore' else 3)
+            self._assert_enriched(snap, step)
+            linked.append(1 in snap.get_row(0))
+        self.assertEqual(linked, [False, True, False])
+
+        # The cap itself moves (19 units: 2, 20 units: 3) under an unchanged three-member posting.
+        self.assertEqual([effective_df_cap(n, 2) for n in (19, 20)], [2, 3])
+        snap = self._build(enc, [self._source(i, 'trio' if i < 3 else f'only{i}') for i in range(20)], **kw)
+        self.assertLessEqual({1, 2}, set(snap.get_row(0)))
+        spare, linked = self._source(19, 'only19'), []
+        for step in ('shrink', 'grow', 'shrink again'):
+            if step == 'grow':
+                snap.maintain(add_or_edit_sources=[spare], encoder=enc)
+            else:
+                snap.maintain(withdraw_sources=[spare[0]])
+            self.assertEqual(sorted(snap.postings['trio']), [0, 1, 2])
+            self._assert_enriched(snap, step)
+            linked.append({1, 2} <= set(snap.get_row(0)))
+        self.assertEqual(linked, [False, True, False])
+
+        # One added member of a wide posting changes every owner's row, far past 256 of them; owners the
+        # per-source posting cap keeps out of the posting are still owners.
+        wide = [self._source(i, f'common v410x p{i // 2}') for i in range(400)]  # v410x: not novel later
+        wide.append(('s_many', b'\n'.join(b'v%dx common a%d' % (i, i) for i in (401, 402, 403))))
+        snap = self._build(enc, wide, max_degree=3, dense_candidates=1, lex_candidates=2, posting_df_cap=500,
+                           posting_source_cap=1, min_bytes=1, max_bytes=24)
+        capped = [u for u in snap.source_to_units['s_many'] if u not in snap.postings['common']]
+        self.assertTrue(capped)
+        snap.maintain(add_or_edit_sources=[self._source(410, 'common')], encoder=enc)
+        new = snap.source_to_units['s410'][0]
+        for uid in (0, 255, 256, 257, 399, capped[-1]):
+            self.assertIn(new, snap.get_row(uid))
+        self._assert_enriched(snap, 'wide')
+
+    def test_incremental_random_churn_matches_enrich(self):
+        enc = _VectorEncoder(np.random.default_rng(11).standard_normal((400, 12)))
+        for storage in _STORAGES:
+            for scorer in (None, _flipped_scorer):
+                with self.subTest(storage=storage, scorer=scorer):
+                    rng = np.random.default_rng(7)
+
+                    def source(i):
+                        return self._source(i, ' '.join(f't{t}' for t in rng.integers(0, 40, size=5)))
+
+                    live = list(range(60))
+                    snap = self._build(enc, [source(i) for i in live], max_degree=3, dense_candidates=5,
+                                       lex_candidates=3, posting_df_cap=6, posting_source_cap=2,
+                                       dense_storage=storage, edge_scorer=scorer)
+                    fresh = iter(range(60, 400))
+                    for step in range(8):
+                        gone = rng.choice(live, size=int(rng.integers(0, 4)), replace=False).tolist()
+                        live = [i for i in live if i not in gone]
+                        edited = rng.choice(live, size=int(rng.integers(0, 3)), replace=False).tolist()
+                        added = [next(fresh) for _ in range(int(rng.integers(0, 5)))]
+                        live += added
+                        snap.maintain(add_or_edit_sources=[source(i) for i in edited + added],
+                                      withdraw_sources=[f's{i:03d}' for i in gone], encoder=enc)
+                        self._assert_enriched(snap, step)
+
+    def _tie_steps(self, storage, table, extra, **kw):
+        """Insert row `extra` of `table`, withdraw it, reinsert it; every step matches a full rebuild made before
+        AND after it, so the incumbents were ordered under three different matrix shapes."""
+        enc = _VectorEncoder(table)
+        snap = self._build(enc, [self._source(i) for i in range(extra)], lex_candidates=0, dense_storage=storage, **kw)
+        rows = [list(snap.get_row(0))]
+        for step in ('insert', 'withdraw', 'reinsert'):
+            for enriched_first in (False, True):
+                case = snap._fork_mutable()
+                if enriched_first:
+                    case.maintain(enrich=True)
+                if step == 'withdraw':
+                    case.maintain(withdraw_sources=[f's{extra:03d}'])
+                else:
+                    case.maintain(add_or_edit_sources=[self._source(extra)], encoder=enc)
+                self._assert_enriched(case, (storage, step, enriched_first))
+                rows.append(list(case.get_row(0)))
+            snap = case
+        return rows
+
+    def test_incumbent_ties_are_matrix_shape_independent(self):
+        # Two identical incumbents and an unrelated, negatively correlated addition: FP32 matrix scores of the
+        # incumbents differ by one rounding step whose sign follows the matrix shape.
+        for storage, seed, dim in (('fp32', 32, 8), ('int8', 43, 17)):
+            with self.subTest(storage=storage):
+                table = np.random.default_rng(seed).standard_normal((32, dim))
+                table[1] = table[0] + 0.1 * table[2]
+                table[30] = table[1]
+                table[31] = -table[0]
+                rows = self._tie_steps(storage, table, 31, max_degree=1, dense_candidates=1)
+                self.assertEqual(rows, [[1]] * 7)  # an exact tie always goes to the lower unit id
+
+    @staticmethod
+    def _fp32_ranking():
+        """The graph builder that wrote every manifest without a graph-order marker: candidates ranked by the FP32
+        matrix scores themselves, the others scored by single FP32 dot products."""
+        def topk(Q, Z, k, col_block, *, _phase_stats=None):
+            return list(zip(*snapshot_module._topk_dot_indices(Q, Z, k, col_block=col_block)))
+
+        def dots(q, Z, cols, block):
+            return np.array([float(q @ Z[int(col)]) for col in cols], dtype=np.float64)
+
+        return mock.patch.multiple(snapshot_module, _topk_exact=topk, _exact_dots=dots)
+
+    def test_legacy_adjacency_is_normalized_once(self):
+        for storage, seed, dim in (('fp32', 32, 8), ('int8', 43, 17)):
+            table = np.random.default_rng(seed).standard_normal((34, dim))
+            table[1] = table[0] + 0.1 * table[2]
+            table[30] = table[1]
+            table[31] = -table[0]
+            enc = _VectorEncoder(table)
+            with self._fp32_ranking():
+                legacy = self._build(enc, [self._source(i) for i in range(31)], lex_candidates=0, max_degree=1,
+                                     dense_candidates=1, dense_storage=storage)
+            legacy._graph_order_exact = False  # that writer knew no marker
+            self.assertEqual(list(legacy.get_row(0)), [30])  # premise: the exact tie went to the higher unit id
+            commits = {'insert': dict(add_or_edit_sources=[self._source(31)], encoder=enc),
+                       'withdraw': dict(withdraw_sources=['s005']), 'rotate': dict(rotate_epoch=True),
+                       'enrich': dict(enrich=True)}
+            for name, commit in commits.items():
+                for mmap in (False, True)[:2 if name == 'insert' else 1]:
+                    with self.subTest(storage=storage, mmap=mmap, commit=name), tempfile.TemporaryDirectory() as tmp:
+                        self._normalize_once(legacy, enc, commit, Path(tmp), mmap)
+                        gc.collect()  # releases the mapped columns before the directory goes
+            self.assertEqual(list(legacy.get_row(0)), [30])
+
+    def _normalize_once(self, legacy, enc, commit, root, mmap):
+        def order_marker(directory):
+            return json.loads((directory / 'manifest.json').read_bytes()).get('graph_order')
+
+        legacy.save(root / 'old')
+        self.assertIsNone(order_marker(root / 'old'))
+        snap = AtlasSnapshot.load(root / 'old', mmap=mmap)
+        self.assertEqual(list(snap.get_row(0)), [30])  # loading alone rewrites nothing
+
+        # Neither a re-export nor a commit without graph work normalizes, or claims to have.
+        with mock.patch.object(AtlasSnapshot, '_build_edges_for_units', side_effect=AssertionError('rebuilt')):
+            snap.maintain(empty_sources=['blank'])
+        snap.save(root / 'copy')
+        self.assertIsNone(order_marker(root / 'copy'))
+
+        # A discarded candidate leaves the live graph as it was loaded.
+        snap._fork_mutable().maintain(**commit)
+        self.assertEqual((list(snap.get_row(0)), snap._graph_order_exact), ([30], False))
+
+        real_build, built = AtlasSnapshot._build_edges_for_units, []
+
+        def build(self_, targets, **okw):
+            built.extend(map(int, targets))
+            return real_build(self_, targets, **okw)
+
+        with mock.patch.object(AtlasSnapshot, '_build_edges_for_units', autospec=True, side_effect=build):
+            snap.maintain(**commit)
+            self.assertEqual(sorted(built), sorted(snap.active_ids))  # every active row, once
+            self.assertEqual(list(snap.get_row(0)), [1])
+            self._assert_enriched(snap)
+
+            # From here on, across a round trip too, repair is strictly incremental.
+            snap.save(root / 'new')
+            self.assertEqual(order_marker(root / 'new'), snapshot_module._GRAPH_ORDER_EXACT)
+            for later in (snap, AtlasSnapshot.load(root / 'new', mmap=mmap)):
+                built.clear()
+                later.maintain(add_or_edit_sources=[self._source(32)], encoder=enc)
+                self.assertIn(later._n - 1, built)
+                self.assertLess(len(built), len(later.active_ids))
+                self._assert_enriched(later)
+
+    def test_unknown_graph_order_marker_is_normalized(self):
+        enc = _VectorEncoder(np.random.default_rng(1).standard_normal((12, 8)))
+        snap = self._build(enc, [self._source(i) for i in range(10)], max_degree=2, dense_candidates=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            snap.save(tmp)
+            path = Path(tmp) / 'manifest.json'
+            meta = json.loads(path.read_bytes())
+            self.assertTrue(AtlasSnapshot.load(tmp)._graph_order_exact)
+            for marker in (True, 1, None, 'fp64-exact-2', ['fp64-exact-1']):
+                path.write_text(json.dumps({**meta, 'graph_order': marker}), encoding='utf-8')
+                self.assertFalse(AtlasSnapshot.load(tmp)._graph_order_exact)
+
+    def _reload_then_insert(self, snap, enc, source, *, certified, **load_kw):
+        """Save and reload `snap`, check whether its graph is certified, insert `source`: every row matches enrich."""
+        with tempfile.TemporaryDirectory() as tmp:
+            snap.save(tmp)
+            marker = json.loads((Path(tmp) / 'manifest.json').read_bytes()).get('graph_order')
+            self.assertEqual(marker, snapshot_module._GRAPH_ORDER_EXACT if certified else None)
+            loaded = AtlasSnapshot.load(tmp, **load_kw)
+        self.assertEqual(loaded._graph_order_exact, certified and not load_kw)
+        loaded.maintain(add_or_edit_sources=[source], encoder=enc)
+        self.assertEqual(loaded._graph_order_exact, loaded.edge_scorer is default_edge_scorer)
+        self._assert_enriched(loaded)
+        return loaded
+
+    def test_graph_cleared_without_a_rebuild_is_never_certified(self):
+        enc = _VectorEncoder(np.random.default_rng(21).standard_normal((62, 8)))
+        for storage in _STORAGES:
+            for rebuild in (False, True):
+                with self.subTest(storage=storage, rebuild_graph=rebuild):
+                    snap = self._build(enc, [self._source(i, f'pair{i // 2}') for i in range(60)], max_degree=3,
+                                       dense_candidates=2, posting_df_cap=6, dense_storage=storage)
+                    self.assertTrue(snap._graph_order_exact)
+                    snap.apply_whitening(rebuild_graph=rebuild)
+                    self.assertEqual((snap._graph_order_exact, bool(snap.get_row(0))), (rebuild, rebuild))
+                    loaded = self._reload_then_insert(snap, enc, self._source(60), certified=rebuild)
+                    self.assertTrue(all(loaded.get_row(u) for u in loaded.active_ids))
+                    snap.maintain(add_or_edit_sources=[self._source(60)], encoder=enc)  # in memory alike
+                    self._assert_enriched(snap)
+                    self._reload_then_insert(snap, enc, self._source(61), certified=True)  # rebuilt once, now exact
+
+    def test_custom_scored_graph_is_never_certified(self):
+        enc = _VectorEncoder(np.random.default_rng(22).standard_normal((62, 8)))
+        kw = dict(max_degree=3, dense_candidates=5, lex_candidates=0)
+        for storage in _STORAGES:
+            sources = [self._source(i) for i in range(60)]
+            plain = self._build(enc, sources, dense_storage=storage, **kw)
+            built = self._build(enc, sources, dense_storage=storage, edge_scorer=_flipped_scorer, **kw)
+            rescored = plain._fork_mutable()
+            rescored.maintain(new_edge_scorer=_flipped_scorer)
+            for name, snap in (('built', built), ('rescored', rescored)):
+                with self.subTest(storage=storage, scored=name):
+                    self.assertNotEqual(list(snap.get_row(0)), list(plain.get_row(0)))  # premise
+                    loaded = self._reload_then_insert(snap, enc, self._source(60), certified=False)
+                    self.assertIs(loaded.edge_scorer, snapshot_module.default_edge_scorer)
+                    self._reload_then_insert(loaded, enc, self._source(61), certified=True)  # default-scored by now
+                    self._reload_then_insert(snap, enc, self._source(60), certified=False, edge_scorer=_flipped_scorer)
+            with self.subTest(storage=storage, scored='default, loaded under a custom scorer'):
+                self._reload_then_insert(plain, enc, self._source(60), certified=True, edge_scorer=_flipped_scorer)
+
+    def test_scorer_assignment_invalidates_the_certificate(self):
+        enc = _VectorEncoder(np.random.default_rng(22).standard_normal((62, 8)))
+        kw = dict(max_degree=3, dense_candidates=5, lex_candidates=0)
+        for storage in _STORAGES:
+            sources = [self._source(i) for i in range(60)]
+            snap = self._build(enc, sources, dense_storage=storage, edge_scorer=_flipped_scorer, **kw)
+            plain = self._build(enc, sources, dense_storage=storage, **kw)
+            self.assertEqual((snap._graph_order_exact, plain._graph_order_exact), (False, True))
+            for name, case in (('custom rows, default scorer assigned', snap), ('default rows, reassigned', plain)):
+                with self.subTest(storage=storage, case=name):
+                    rows = {u: case.get_row(u) for u in case.active_ids}
+                    frozen = case.freeze()
+                    certified = case._graph_order_exact
+                    case.edge_scorer = default_edge_scorer
+                    self.assertFalse(case._graph_order_exact)
+                    self.assertFalse(case._fork_mutable()._graph_order_exact)
+                    self.assertEqual(frozen._graph_order_exact, certified)  # an earlier view keeps its own state
+                    self.assertEqual({u: case.get_row(u) for u in case.active_ids}, rows)  # assigning rebuilds nothing
+                    loaded = self._reload_then_insert(case, enc, self._source(60), certified=False)
+                    self._reload_then_insert(loaded, enc, self._source(61), certified=True)
+                    case.maintain(enrich=True)
+                    self.assertTrue(case._graph_order_exact)
+
+    def test_graph_parameter_changes_invalidate_the_certificate(self):
+        enc = _VectorEncoder(np.random.default_rng(22).standard_normal((62, 8)))
+        kw = dict(max_degree=3, dense_candidates=5, lex_candidates=0)
+        for storage in _STORAGES:
+            built = self._build(enc, [self._source(i) for i in range(60)], dense_storage=storage, **kw)
+            for name, value in (('dense_candidates', 1), ('max_degree', 1), ('lex_candidates', 4),
+                                ('posting_df_cap', 2), ('posting_source_cap', 1)):
+                with self.subTest(storage=storage, parameter=name):
+                    snap, original = built._fork_mutable(), getattr(built, name)
+                    setattr(snap, name, value)
+                    self.assertEqual((built._graph_order_exact, snap._graph_order_exact), (True, False))
+                    setattr(snap, name, original)
+                    self.assertTrue(snap._graph_order_exact)  # the stored rows are that configuration's again
+                    setattr(snap, name, value)
+                    loaded = self._reload_then_insert(snap, enc, self._source(60), certified=False)
+                    self._reload_then_insert(loaded, enc, self._source(61), certified=True)  # rebuilt under it
+                    snap.maintain(add_or_edit_sources=[self._source(60)], encoder=enc)  # in memory alike
+                    self._assert_enriched(snap)
+            with self.subTest(storage=storage, parameter='edited manifest'), tempfile.TemporaryDirectory() as tmp:
+                built.save(tmp)
+                path = Path(tmp) / 'manifest.json'
+                meta = json.loads(path.read_bytes())
+                self.assertTrue(AtlasSnapshot.load(tmp)._graph_order_exact)
+                path.write_text(json.dumps({**meta, 'dense_candidates': 1}), encoding='utf-8')
+                self.assertFalse(AtlasSnapshot.load(tmp)._graph_order_exact)
+
+    def _check_raised_degree(self, source, mmap, before, change, out):
+        """One maintenance call on a snapshot persisted with `max_degree=3` over `before`-wide rows."""
+        snap = AtlasSnapshot.load(source, mmap=mmap)
+        self.assertEqual((snap.max_degree, snap._adj_dst.shape[1]), (3, before))  # premise
+        rows, stored, state = {u: snap.get_row(u) for u in snap.active_ids}, snap._adj_dst, snap.__dict__
+        view = snap.freeze()
+
+        def run():
+            snap.apply_whitening() if change is None else snap.maintain(**change)
+
+        # Refused before anything changes, and still as savable as it was.
+        with mock.patch.object(snapshot_module, '_admit_dense_host_bytes', side_effect=MemoryError('no RAM')) as admit, \
+                self.assertRaises(MemoryError):
+            run()
+        self.assertEqual(admit.call_args_list, [mock.call(stored.shape[0] * 3 * (4 + 8), 'graph row widening')])
+        self.assertIs(snap.__dict__, state)
+        self.assertIs(snap._adj_dst, stored)
+        snap.save(out / 'refused')
+
+        run()
+        self.assertEqual((snap._adj_dst.shape[1], snap._adj_w.shape[1]), (3, 3))
+        self.assertEqual({u: view.get_row(u) for u in view.active_ids}, rows)
+        after = {u: snap.get_row(u) for u in snap.active_ids}
+        if 'empty_sources' in (change or {}):  # a census-only commit rebuilds no row
+            self.assertEqual(after, rows)
+        else:
+            self.assertTrue(snap._graph_order_exact)
+            self.assertEqual(max(map(len, after.values())), 3)
+            self._assert_enriched(snap)
+        snap.save(out / 'saved')
+        loaded = AtlasSnapshot.load(out / 'saved')
+        self.assertEqual(loaded._graph_order_exact, snap._graph_order_exact)
+        self.assertEqual({u: loaded.get_row(u) for u in loaded.active_ids}, after)
+
+    def test_raised_degree_bound_widens_the_stored_rows(self):
+        enc = _VectorEncoder(np.random.default_rng(22).standard_normal((13, 8)))
+        changes = {
+            'withdraw': dict(withdraw_sources=['s000']),
+            'add': dict(add_or_edit_sources=[self._source(12)], encoder=enc),
+            'enrich': dict(enrich=True),
+            'rescore': dict(new_edge_scorer=default_edge_scorer),
+            'withdraw and rotate': dict(withdraw_sources=['s000'], rotate_epoch=True),
+            'census only': dict(empty_sources=['void']),
+            'whiten': None,
+        }
+        for storage in _STORAGES:
+            for before, mmap in ((1, False), (1, True), (0, True)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    narrow = self._build(enc, [self._source(i) for i in range(12)], max_degree=before,
+                                         dense_storage=storage, dense_candidates=5, lex_candidates=0)
+                    narrow.max_degree = 3
+                    narrow.save(Path(tmp) / 'narrow')
+                    for name, change in changes.items():
+                        with self.subTest(storage=storage, before=before, mmap=mmap, change=name):
+                            self._check_raised_degree(Path(tmp) / 'narrow', mmap, before, change, Path(tmp) / name)
+                    gc.collect()  # Windows deletes no file that is still mapped
+
+    def test_disabled_graph_is_never_certified_by_whitening(self):
+        enc = _VectorEncoder(np.random.default_rng(21).standard_normal((9, 8)))
+        for storage in _STORAGES:
+            for rebuild in (False, True):
+                with self.subTest(storage=storage, rebuild_graph=rebuild), tempfile.TemporaryDirectory() as tmp:
+                    snap = self._build(enc, [self._source(i) for i in range(8)], max_degree=0, dense_storage=storage)
+                    snap._graph_order_exact = True  # as if certified: whitening constructs no graph, so it must go
+                    snap.apply_whitening(rebuild_graph=rebuild)
+                    self.assertFalse(snap._graph_order_exact)
+                    snap.save(tmp)
+                    self.assertNotIn('graph_order', json.loads((Path(tmp) / 'manifest.json').read_bytes()))
+                    self.assertFalse(AtlasSnapshot.load(tmp)._graph_order_exact)
+
+    def test_signature_owner_discovery_skips_retired_rows(self):
+        enc = _VectorEncoder(np.random.default_rng(23).standard_normal((9, 8)))
+        snap = self._build(enc, [self._source(i, f'pair{i // 2}') for i in range(8)], max_degree=3,
+                           dense_candidates=1, posting_df_cap=6)
+        real, seen = AtlasSnapshot._mark_signature_owners, []
+
+        def mark(self_, terms, n_prev, repair):
+            alone = np.zeros_like(repair)
+            real(self_, terms, n_prev, alone)
+            seen.append(np.flatnonzero(alone).tolist())
+            repair |= alone
+
+        with mock.patch.object(AtlasSnapshot, '_mark_signature_owners', autospec=True, side_effect=mark):
+            for batch in (256, 2):  # one mixed block; then blocks of retired history only are skipped whole
+                with mock.patch.object(snapshot_module, '_EDGE_BATCH_ROWS', batch):
+                    case = snap._fork_mutable()
+                    case.maintain(withdraw_sources=['s000'])
+                    case.maintain(withdraw_sources=['s001'])
+                    case.maintain(add_or_edit_sources=[self._source(8, 'pair0 pair1')], encoder=enc)
+                    self._assert_enriched(case)
+        self.assertEqual(seen, [[1], [], [2, 3]] * 2)  # never the retired units 0 and 1
+
+    def test_nonpositive_dense_candidates_select_nothing(self):
+        table = np.random.default_rng(2).standard_normal((42, 8))
+        enc = _VectorEncoder(table)
+        rows = (table / np.linalg.norm(table, axis=1, keepdims=True)).astype(np.float32)
+        for k in (0, -1, -17, -100):
+            for view in (rows, quant_module.Int8UnitRows(*quant_module.quantize_unit_int8(rows))):
+                got = snapshot_module._topk_exact(rows[:3], view, k, 16)
+                self.assertEqual([(cols.size, scores.size) for cols, scores in got], [(0, 0)] * 3)
+        for storage in _STORAGES:
+            for candidates in (-1, -2, -18):
+                with self.subTest(storage=storage, dense_candidates=candidates):
+                    snap = self._build(enc, [self._source(i) for i in range(40)], lex_candidates=0,
+                                       dense_candidates=candidates, dense_storage=storage)
+                    snap.maintain(add_or_edit_sources=[self._source(40)], withdraw_sources=['s003'], encoder=enc)
+                    self.assertEqual(sum(len(snap.get_row(u)) for u in snap.active_ids), 0)
+                    self._assert_enriched(snap)
+
+    def test_near_tied_incumbents_match_enrich(self):
+        for storage in _STORAGES:
+            for noise in (0.0, 3e-8, 1e-6):
+                for dim, per_cluster in ((7, 3), (33, 30)):  # 30 near-ties outgrow the FP32 shortlist
+                    with self.subTest(storage=storage, noise=noise, dim=dim):
+                        rng = np.random.default_rng(dim)
+                        n = 2 * per_cluster + 9
+                        table = rng.standard_normal((n + 1, dim))
+                        for c in range(2):
+                            members = slice(c * per_cluster, (c + 1) * per_cluster)
+                            table[members] = table[c] + noise * rng.standard_normal((per_cluster, dim))
+                        table[n] = -table[0]
+                        self._tie_steps(storage, table, n, max_degree=2, dense_candidates=3)
+
+    def test_exact_topk_matches_a_full_fp64_ranking(self):
+        rng = np.random.default_rng(5)
+        for trial in range(40):
+            n, dim = int(rng.integers(3, 90)), int(rng.integers(2, 40))
+            centres = rng.standard_normal((3, dim))
+            rows = centres[rng.integers(0, 3, n)] + rng.choice([0, 1e-7, 1.0]) * rng.standard_normal((n, dim))
+            rows = (rows / np.linalg.norm(rows, axis=1, keepdims=True)).astype(np.float32)
+            view = rows
+            if trial % 2:
+                view = quant_module.Int8UnitRows(*quant_module.quantize_unit_int8(rows))
+                rows = view[0:n]
+            k = int(rng.integers(1, min(n, 9) + 1))
+            scores = [snapshot_module._exact_dots(row, rows, np.arange(n), 11) for row in rows]
+            for col_block in (4, 32, 4096):
+                for batch in (1, n):  # one query at a time, or all of them
+                    got = [pair for a in range(0, n, batch)
+                           for pair in snapshot_module._topk_exact(rows[a:a + batch], view, k, col_block)]
+                    for row, (cols, exact) in zip(scores, got):
+                        want = np.lexsort((np.arange(n), -row))[:k]
+                        np.testing.assert_array_equal(cols, want)
+                        np.testing.assert_array_equal(exact, row[want])  # bit for bit
+
+    def test_discovery_state_exists_only_for_moved_units(self):
+        enc = _VectorEncoder(np.random.default_rng(9).standard_normal((40, 8)))
+        snap = self._build(enc, [self._source(i, f'pair{i // 2} only{i}') for i in range(30)], max_degree=3,
+                           dense_candidates=2, posting_df_cap=6)
+        n, vocab = snap._n, len(snap._vocab)
+        self.assertNotEqual(n, vocab)
+        real_zeros, real_full, sized = np.zeros, np.full, []
+
+        def spy(real, sizes):
+            def call(shape, *args, **kw):
+                out = real(shape, *args, **kw)
+                if out.ndim == 1 and out.size in sizes and out.dtype in (np.bool_, np.int32):
+                    sized.append((out.size, out.dtype))
+                return out
+            return call
+
+        def patched():
+            sized.clear()
+            return mock.patch.multiple(snapshot_module.np, zeros=spy(real_zeros, (n, n + 1)),
+                                       full=spy(real_full, (vocab,)))
+
+        for name, call in (('no-op', {}), ('0-byte census', dict(empty_sources=['blank'])),
+                           ('unknown withdrawal', dict(withdraw_sources=['never-seen']))):
+            with self.subTest(call=name), patched(), \
+                    mock.patch.object(AtlasSnapshot, '_repair_workspace', side_effect=AssertionError('allocated')), \
+                    mock.patch.object(AtlasSnapshot, '_build_edges_for_units', side_effect=AssertionError('built')):
+                snap.maintain(**call)
+            self.assertEqual(sized, [])
+        with patched():  # premise: the spy sees both arrays of a real commit
+            snap.maintain(add_or_edit_sources=[self._source(30, 'pair1')], encoder=enc)
+        self.assertIn((n + 1, np.dtype(np.bool_)), sized)
+        self.assertIn((vocab, np.dtype(np.int32)), sized)
+        self._assert_enriched(snap)
+
+    def test_changed_terms_are_scanned_in_bounded_admitted_blocks(self):
+        enc = _VectorEncoder(np.random.default_rng(9).standard_normal((60, 8)))
+        snap = self._build(enc, [self._source(i, f'pair{i // 2} trio{i // 3} only{i}') for i in range(50)],
+                           max_degree=3, dense_candidates=2, posting_df_cap=6)
+        vocab = len(snap._vocab)
+        before = np.full(vocab, -1, dtype=np.int32)
+        before[:] = [len(snap.postings.get(term, ())) for term in snap._vocab]  # every known term changed
+        whole = snap._changed_terms(before, 6)
+        real, blocks = np.flatnonzero, []
+
+        def flatnonzero(mask):
+            blocks.append(mask.size)
+            return real(mask)
+
+        with mock.patch.object(snapshot_module, '_TERM_SCAN_ROWS', 7), \
+                mock.patch.object(snapshot_module.np, 'flatnonzero', side_effect=flatnonzero):
+            blocked = snap._changed_terms(before, 6)
+        np.testing.assert_array_equal(blocked, whole)
+        self.assertTrue(whole.any())
+        self.assertEqual((sum(blocks), max(blocks)), (vocab, 7))
+
+        # The projection charges the per-term arrays and, when it is the largest phase, the scanned block.
+        with mock.patch.object(snapshot_module, '_TERM_SCAN_BYTES', 1 << 30):
+            self.assertGreaterEqual(snap._commit_peak_bytes(1, 1, 1, rebuild_graph=False), vocab << 30)
+        base = snap._commit_peak_bytes(1, 1, 1, rebuild_graph=False)
+        with mock.patch.object(snapshot_module, '_CHANGED_TERM_BYTES', snapshot_module._CHANGED_TERM_BYTES + 100):
+            self.assertEqual(snap._commit_peak_bytes(1, 1, 1, rebuild_graph=False) - base, 100 * vocab)
+
+    def test_vocabulary_growth_stays_inside_the_admitted_discovery(self):
+        enc = _VectorEncoder(np.random.default_rng(9).standard_normal((12, 8)))
+        words = 100_000
+        huge = (self._source(10)[0], b'v10x pair1 ' + ' '.join(
+            'w' + ''.join(t) for t in itertools.islice(itertools.product('bcdfghjklm', repeat=5), words)).encode())
+        snap = self._build(enc, [self._source(i, f'pair{i // 2}') for i in range(10)], max_degree=3,
+                           dense_candidates=1, posting_df_cap=6)
+        vocab, n_prev = len(snap._vocab), snap._n
+        allowance = vocab * snapshot_module._CHANGED_TERM_BYTES
+        real_terms, real_owners, real_admit = (
+            AtlasSnapshot._changed_terms, AtlasSnapshot._mark_signature_owners, snapshot_module._admit_dense_host_bytes)
+        found, owners, admitted = [], [], {}
+
+        def admit(nbytes, label):
+            admitted[label] = nbytes
+            return real_admit(nbytes, label)
+
+        def changed(self_, before, old_cap):
+            self.assertEqual(before.size, vocab)
+            tracemalloc.start()
+            try:
+                mask = real_terms(self_, before, old_cap)
+                found.append((mask.size, mask.nbytes + before.nbytes, tracemalloc.get_traced_memory()[1], int(mask.sum())))
+            finally:
+                tracemalloc.stop()
+            return mask
+
+        def mark(self_, terms, stop, repair):
+            alone = np.zeros_like(repair)
+            real_owners(self_, terms, stop, alone)
+            owners.append((stop, np.flatnonzero(alone).tolist()))
+            repair |= alone
+
+        with mock.patch.object(snapshot_module, '_admit_dense_host_bytes', side_effect=admit), \
+                mock.patch.object(AtlasSnapshot, '_changed_terms', autospec=True, side_effect=changed), \
+                mock.patch.object(AtlasSnapshot, '_mark_signature_owners', autospec=True, side_effect=mark):
+            snap.maintain(add_or_edit_sources=[huge], withdraw_sources=['s000'], encoder=enc, max_bytes=1 << 21)
+        self.assertEqual(snap._n, n_prev + 1)  # one unit holds every new token
+        self.assertGreaterEqual(len(snap._vocab), vocab + words)
+        ((size, held, peak, n_changed),) = found
+        self.assertEqual(size, vocab)  # the mask covers the vocabulary the commit was admitted for, nothing newer
+        self.assertLessEqual(held, allowance)
+        self.assertLess(peak, words // 10)
+        self.assertLess(peak, admitted['unit staging'])
+        self.assertGreater(n_changed, 0)
+        ((stop, marked),) = owners
+        self.assertEqual(stop, n_prev)
+        self.assertIn(1, marked)  # the surviving owner of the withdrawn unit's term
+        self._assert_enriched(snap)
+
+        # The cap moves across postings of old and brand-new terms alike: only the old ones have a slot.
+        snap = self._build(enc, [self._source(i, f'pair{i // 2}') for i in range(10)], max_degree=3, posting_df_cap=6)
+        before = np.full(len(snap._vocab), -1, dtype=np.int32)
+        novel = snap._term_id('brandnew')
+        snap.postings['brandnew'] = dict(snap.postings['pair1'])
+        mask = snap._changed_terms(before, 1)  # the cap grew over the two-member postings
+        self.assertEqual((mask.size, novel), (before.size, before.size))
+        self.assertTrue(mask[snap._vocab_lookup['pair1']])
+
+    def test_repair_batches_carry_only_the_unfinished_tail(self):
+        enc = _VectorEncoder(np.random.default_rng(13).standard_normal((60, 8)))
+        for scan in (3, 8, 64):
+            with self.subTest(scan=scan):
+                snap = self._build(enc, [self._source(i, 'common') for i in range(40)], max_degree=2,
+                                   dense_candidates=2, lex_candidates=2, posting_df_cap=100)
+                real, batches = AtlasSnapshot._build_edges_for_units, []
+
+                def build(self_, targets, **okw):
+                    batches.append(list(targets))
+                    return real(self_, targets, **okw)
+
+                with mock.patch.object(snapshot_module, '_EDGE_BATCH_ROWS', 5), \
+                        mock.patch.object(snapshot_module, '_ACTIVE_SCAN_ROWS', scan), \
+                        mock.patch.object(AtlasSnapshot, '_build_edges_for_units', autospec=True, side_effect=build):
+                    snap.maintain(add_or_edit_sources=[self._source(40, 'common')], withdraw_sources=['s007'],
+                                  encoder=enc)
+                repaired = [u for batch in batches for u in batch]
+                self.assertEqual(repaired, sorted(snap.active_ids))  # every owner of `common`, once, in id order
+                self.assertEqual([len(b) for b in batches], [5] * 8)
+                self._assert_enriched(snap)
+
+    def test_reverse_repair_is_blocked_and_admitted(self):
+        enc = _VectorEncoder(np.random.default_rng(5).standard_normal((90, 8)))
+        sources = [self._source(i, f'pair{i // 2} trio{i // 3}') for i in range(80)]
+        kw = dict(max_degree=3, dense_candidates=2, posting_df_cap=6)
+        edit = dict(add_or_edit_sources=[self._source(80, 'pair3 trio1'), self._source(81, 'pair9'),
+                                         self._source(5, 'pair7')], withdraw_sources=['s010', 's011'], encoder=enc)
+        real_score, real_build = snapshot_module._score_block, AtlasSnapshot._build_edges_for_units
+        real_decode = quant_module.dequantize_unit_int8
+        for storage in _STORAGES:
+            with self.subTest(storage=storage):
+                snap = self._build(enc, sources, dense_storage=storage, **kw)
+                view = snap.freeze()
+                before = {u: view.get_row(u) for u in range(80)}
+                version = snap.data_version
+
+                # Refused before any discovery, allocation or mutation.
+                for label, call in (('unit staging', edit), ('maintenance commit', dict(withdraw_sources=['s010']))):
+                    def refuse(nbytes, name, label=label):
+                        if name == label:
+                            raise MemoryError('insufficient headroom')
+
+                    with mock.patch.object(snapshot_module, '_admit_dense_host_bytes', side_effect=refuse), \
+                            mock.patch.object(AtlasSnapshot, '_incoming_rows') as incoming, \
+                            mock.patch.object(snapshot_module, '_score_block') as score, \
+                            self.assertRaises(MemoryError):
+                        snap.maintain(**call)
+                    incoming.assert_not_called(), score.assert_not_called()
+                    self.assertEqual((snap.data_version, len(snap.active_ids)), (version, 80))
+
+                shapes, decoded, batches = [], [], []
+
+                def score(q, c):
+                    shapes.append((q.shape[0], c.shape[0]))
+                    return real_score(q, c)
+
+                def decode(q, inv, *args, **okw):
+                    decoded.append(1 if np.ndim(q) == 1 else len(q))
+                    return real_decode(q, inv, *args, **okw)
+
+                def build(self_, targets, **okw):
+                    self.assertFalse(okw.get('to_base', False))
+                    batches.append(list(targets))
+                    return real_build(self_, targets, **okw)
+
+                with mock.patch.object(snapshot_module, '_EDGE_BATCH_ROWS', 4), \
+                        mock.patch.object(snapshot_module, '_EDGE_COL_BLOCK', 8), \
+                        mock.patch.object(snapshot_module, '_DECODE_CHUNK_ROWS', 8), \
+                        mock.patch.object(snapshot_module, '_ACTIVE_SCAN_ROWS', 8), \
+                        mock.patch.object(snapshot_module, '_score_block', side_effect=score), \
+                        mock.patch.object(quant_module, 'dequantize_unit_int8', side_effect=decode), \
+                        mock.patch.object(AtlasSnapshot, '_build_edges_for_units', autospec=True, side_effect=build):
+                    snap.maintain(**edit)
+                self.assertTrue(shapes)
+                self.assertLessEqual(max(r for r, _ in shapes), 4)
+                self.assertLessEqual(max(c for _, c in shapes), 8)
+                self.assertEqual(bool(decoded), storage == 'int8')
+                self.assertLessEqual(max(decoded, default=0), 8)
+                self.assertLessEqual(max(map(len, batches)), 4)
+                repaired = [u for batch in batches for u in batch]
+                self.assertEqual(len(repaired), len(set(repaired)))  # every changed row exactly once
+                self.assertLessEqual({80, 81, 82}, set(repaired))
+                self.assertLess(len(repaired), len(snap.active_ids))  # never an unconditional full rebuild
+                self._assert_enriched(snap)
+                self.assertEqual({u: view.get_row(u) for u in range(80)}, before)
+
+        # Full rebuilds and graph-free snapshots run no incremental discovery at all.
+        disabled = self._build(enc, sources, **{**kw, 'max_degree': 0})
+        for snap, extra in ((snap, dict(enrich=True)), (snap, dict(rotate_epoch=True)),
+                            (snap, dict(new_edge_scorer=_flipped_scorer)), (disabled, {})):
+            with self.subTest(extra=extra), \
+                    mock.patch.object(snapshot_module, '_score_block', side_effect=AssertionError('dense screen')), \
+                    mock.patch.object(AtlasSnapshot, '_incoming_rows', side_effect=AssertionError('reverse scan')), \
+                    mock.patch.object(AtlasSnapshot, '_mark_signature_owners', side_effect=AssertionError('owners')):
+                snap.maintain(add_or_edit_sources=[self._source(82 + len(extra), 'pair2')],
+                              withdraw_sources=['s020' if extra else 's021'], encoder=enc, **extra)
 
 
 if __name__ == '__main__':

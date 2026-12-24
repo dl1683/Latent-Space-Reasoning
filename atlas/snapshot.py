@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import struct
+import sys
 import threading
 import time
 from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Sequence
@@ -55,6 +56,7 @@ from .chunk import (
     redact_source_bytes_v3,
     tokenize_generic,
 )
+from .custody import Publication, is_plain_identity
 from .embed import (
     Encoder, _encoder_batch_gen, _encoder_fingerprint, _encoder_tx_state, validate_encoder_for_snapshot,
 )
@@ -336,6 +338,13 @@ def _encoder_texts(units: Sequence[RawUnit], use_ctx: bool, tokenizer_version: i
 # Content-addressed encoder reuse: a generation-local key per active unit (uint8 [n_active, 32], ordered
 # by active unit id). An all-zero row means "no key" (withheld path) and never matches.
 _REUSE_SCHEMA_VERSION = 1
+# Manifest marker of a stored graph whose rows were all ranked by exact FP64 scores (`_topk_exact`) under the default
+# edge scorer. Incremental repair relies on both; a custom scorer is not persisted, so its graph is never marked, and
+# a manifest without the marker (or with another value) certifies nothing. Neither does one whose graph parameters
+# differ from the configuration stored beside the marker, under which its rows were ranked.
+_GRAPH_ORDER_KEY = "graph_order"
+_GRAPH_ORDER_CFG_KEY = "graph_order_cfg"
+_GRAPH_ORDER_EXACT = "fp64-exact-1"
 _SUBSPAN_ALGORITHM_VERSION = 1
 _REUSE_KEY_BYTES = 32
 _KEY_TEXT_CHARS = 4096  # characters encoded at a time while hashing a key field of any length
@@ -865,6 +874,11 @@ _EDGE_SCORE_CELL_BYTES = 16
 _EDGE_DECODE_CELL_BYTES = 12
 _EDGE_QUERY_CELL_BYTES = 12
 _EDGE_TOPK_BYTES = 96
+# Exact boundary refinement: extra FP32 candidates kept past the cutoff, pairs scored per FP64 block, and bytes per
+# cell of such a block (its FP32 gather or decode, its FP64 copy).
+_EDGE_TIE_SLACK = 16
+_EDGE_PAIR_ROWS = 256
+_EDGE_PAIR_CELL_BYTES = 24
 
 
 def _rotation_dense_peak_bytes(
@@ -911,9 +925,11 @@ def _moment_unit_bytes(features: int, dim: int, subspans: int) -> int:
 def _graph_dense_peak_bytes(n: int, dim: int, *, n_total: int, topk: int, q8: bool) -> int:
     """Dense graph retrieval over `n` active of `n_total` rows: the packed serving view and one query batch."""
     rows, cols = min(n, _EDGE_BATCH_ROWS), min(n, _DECODE_CHUNK_ROWS if q8 else _EDGE_COL_BLOCK)
+    topk = topk + _EDGE_TIE_SLACK if topk > 0 else 0
     view = n * (dim + 4 if q8 else dim * 4) + n * 12 + n_total * 4  # packed active rows + id maps
     return (view + rows * cols * _EDGE_SCORE_CELL_BYTES + (cols * dim * _EDGE_DECODE_CELL_BYTES if q8 else 0)
-            + rows * (dim * _EDGE_QUERY_CELL_BYTES + min(topk, n) * _EDGE_TOPK_BYTES))
+            + rows * (dim * _EDGE_QUERY_CELL_BYTES + min(topk, n) * _EDGE_TOPK_BYTES)
+            + min(cols, _EDGE_PAIR_ROWS) * dim * _EDGE_PAIR_CELL_BYTES)
 
 
 # Unit-level columns `_append_unit` grows one row at a time (name, fill), and the CSR offset columns.
@@ -937,6 +953,18 @@ _INGEST_TABLE_ROW_BYTES = 160
 _INGEST_MEMBER_ROW_BYTES = 256
 _INCOMING_CELL_BYTES = 32
 _DELTA_EDGE_BYTES = 128
+# Incremental graph invalidation: per vocabulary term its recorded posting length and changed mark; the vocabulary
+# rows of one scanned block and, per row, its mask, id and boxed list entry; per unit row of a reverse edge scan its
+# hit mask, id and boxed list entry; per unit row of a repair scan its mask, ids and the carried batch; per signature
+# entry of a scanned owner block its hit mask, hit offset and owner row; and the first candidate block of the
+# reverse dense screen (most rows exclude an addition within a few hundred candidates; the block then doubles).
+_CHANGED_TERM_BYTES = 8
+_TERM_SCAN_ROWS = 4096
+_TERM_SCAN_BYTES = 64
+_INCOMING_ROW_BYTES = 64
+_REPAIR_SCAN_BYTES = 32
+_OWNER_CELL_BYTES = 40
+_SCREEN_FIRST_BLOCK = 512
 # Provenance, which grows with the observed sources (0-byte ones included) and not with the units: one new or
 # rewritten census entry with its staging; one entry's slots in the copied census and line-digest tables; one
 # copied retirement record; one block's slots in the three tables of a forked moment forest.
@@ -944,6 +972,7 @@ _CENSUS_ENTRY_BYTES = 1024
 _CENSUS_SLOT_BYTES = 128
 _RETIRED_ROW_BYTES = 96
 _MOMENT_FORK_BLOCK_BYTES = 384
+_FREEZE_OVERHEAD_BYTES = 4096  # a frozen view's object, lock, array header and small sets
 # Epoch vectors, which grow with the dimension and not with the rows: a snapshot's FP32 center and FP64 live sum,
 # plus one FP64 running total and one FP64 partial sum while a center or live sum is being replaced.
 _EPOCH_VECTOR_CELL_BYTES = 28
@@ -1222,6 +1251,9 @@ def _reject_npy_trailing_bytes(fh: Any, name: str) -> None:
         raise ValueError(f"{name} has unexpected trailing bytes (fail-closed)")
 
 
+_NO_REPAIR = (np.zeros(0, dtype=np.bool_), np.zeros(0, dtype=np.int32))  # a commit without incremental graph work
+
+
 def _select_topk_row_tiebreak(
     scores: np.ndarray,
     col_ids: np.ndarray,
@@ -1299,6 +1331,80 @@ def _select_topk_row_tiebreak(
             selected_cols[row] = col_ids[row, order]
             selected_scores[row] = scores[row, order]
     return selected_cols, selected_scores
+
+
+def _score_block(Q: np.ndarray, C: np.ndarray) -> np.ndarray:
+    """Dot products of one query batch against one bounded candidate block (the reverse dense screen)."""
+    return Q @ C.T
+
+
+def _exact_dots(q: np.ndarray, Z: Any, cols: Any, block: int) -> np.ndarray:
+    """FP64 dot products of `q` with rows `cols` of `Z`, gathered `block` rows at a time.
+
+    FP32 products are exact in FP64 and every row is summed on its own in one fixed order, so a value depends
+    only on its two vectors: never on which, or how many, rows are scored beside it."""
+    out = np.empty(len(cols), dtype=np.float64)
+    q64 = np.asarray(q, dtype=np.float64)
+    for a in range(0, len(cols), block):
+        rows = np.array(Z[cols[a:a + block]], dtype=np.float64, order="C")
+        rows *= q64
+        out[a:a + block] = rows.sum(axis=1)
+    return out
+
+
+def _dense_score_tolerance(dim: int) -> float:
+    """FP32 scores of unit rows further apart than this order exactly like their exact values. One FP32 dot
+    product is off by at most `dim * eps / 2` whatever its block shape, so two are by `dim * eps`; doubled."""
+    return 2.0 * dim * float(np.finfo(np.float32).eps)
+
+
+def _topk_exact(
+    Q: np.ndarray, Z: Any, k: int, col_block: int, *, _phase_stats: dict[str, Any] | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Per row of `Q`, its top `k` columns of the unit rows `Z` by (exact FP64 score descending, column), with
+    those scores.
+
+    FP32 matrix scores change with the matrix shape, so they only shortlist: every column within their rounding of
+    the k-th one is re-scored by `_exact_dots`. A row with more such near-ties than the shortlist holds rescans all
+    columns in blocks, once per distinct vector. The workspace stays one score block, one decoded block and one
+    pair block. `k <= 0` (a nonpositive candidate setting) selects nothing."""
+    if k <= 0:
+        return [(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64))] * Q.shape[0]
+    n_cols, tol = Z.shape[0], _dense_score_tolerance(Q.shape[1])
+    pair_rows = min(_EDGE_PAIR_ROWS, col_block)
+    idx, approx = _topk_dot_indices(Q, Z, min(k + _EDGE_TIE_SLACK, n_cols), col_block=col_block,
+                                    _phase_stats=_phase_stats)
+    floors = np.partition(approx, -k, axis=1)[:, -k].astype(np.float64) - tol
+
+    def best(cols: np.ndarray, scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        order = np.lexsort((cols, -scores))[:k]
+        return cols[order], scores[order]
+
+    out: list[Any] = [None] * Q.shape[0]
+    crowded: dict[bytes, list[int]] = {}
+    for i, floor in enumerate(floors):
+        near = approx[i] >= floor
+        if near.all() and idx.shape[1] < n_cols:  # the near-ties may continue past the shortlist
+            crowded.setdefault(Q[i].tobytes(), []).append(i)
+        else:
+            cols = idx[i][near]
+            out[i] = best(cols, _exact_dots(Q[i], Z, cols, pair_rows))
+    if crowded:
+        reps = [rows[0] for rows in crowded.values()]
+        found = [(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64))] * len(reps)
+        for c0 in range(0, n_cols, col_block):
+            block = Z[c0:min(c0 + col_block, n_cols)]
+            scores = Q[reps] @ block.T
+            for j, i in enumerate(reps):
+                near_cols = np.flatnonzero(scores[j] >= floors[i])
+                if near_cols.size:
+                    cols, exact = found[j]
+                    found[j] = best(np.concatenate((cols, near_cols + c0)),
+                                    np.concatenate((exact, _exact_dots(Q[i], block, near_cols, pair_rows))))
+        for rows, result in zip(crowded.values(), found):
+            for i in rows:
+                out[i] = result
+    return out
 
 
 def _topk_dot_indices(
@@ -2498,6 +2604,9 @@ class AtlasSnapshot:
     """Mutable-under-atomic-manifest epoch-versioned Latent Atlas store."""
 
     frozen: bool = False
+    # Destinations in `_disk_bases` whose generation this snapshot does not descend from: `Atlas.refresh()` has
+    # adopted another directory's since. Immutable and only ever rebound, so forks and frozen views keep their own.
+    _diverged_disk_keys: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -2559,7 +2668,11 @@ class AtlasSnapshot:
         self.enable_moments = bool(enable_moments)
         self.moment_features = int(moment_features)
         self.moment_leaf_size = int(moment_leaf_size)
-        self.edge_scorer: EdgeScorerFn = edge_scorer or default_edge_scorer
+        # The `_graph_config()` under which every stored row was ranked by exact scores, or None. Only a graph
+        # construction (`_certify_graph_order`) or a certified manifest sets it; assigning a scorer or clearing the
+        # graph resets it.
+        self._graph_order_cfg: tuple[int | bool, ...] | None = None
+        self.edge_scorer = edge_scorer or default_edge_scorer
         # Opt-in per-epoch shrinkage whitening of centered routing vectors
         self.whiten = bool(whiten)
         self.whiten_shrinkage: str | float = whiten_shrinkage
@@ -2687,6 +2800,34 @@ class AtlasSnapshot:
         self._adj_w = np.zeros((0, deg), dtype=np.float64)
         self._adj_len = np.zeros(0, dtype=np.int32)
         self._delta_adj: dict[int, dict[int, float]] = {}
+
+    @property
+    def edge_scorer(self) -> EdgeScorerFn:
+        return self._edge_scorer
+
+    @edge_scorer.setter
+    def edge_scorer(self, scorer: EdgeScorerFn) -> None:
+        self._edge_scorer = scorer
+        self._graph_order_exact = False  # nothing proves which scorer ranked the rows already stored
+
+    def _graph_config(self) -> tuple[int | bool, ...]:
+        """Every parameter that decides which edges the row builder retains."""
+        return (self.max_degree, self.dense_candidates, self.lex_candidates, self.posting_df_cap,
+                self.posting_source_cap, self.edge_scorer is default_edge_scorer)
+
+    @property
+    def _graph_order_exact(self) -> bool:
+        """Whether the stored rows are certified for the CURRENT graph parameters: changing any of them directly
+        revokes it. A commit that adds or retires units re-ranks every row while this is False."""
+        return self._graph_order_cfg is not None and self._graph_order_cfg == self._graph_config()
+
+    @_graph_order_exact.setter
+    def _graph_order_exact(self, exact: bool) -> None:
+        self._graph_order_cfg = self._graph_config() if exact else None
+
+    def _certify_graph_order(self) -> None:
+        """Every stored row was just built, or incrementally repaired from certified ones, under `edge_scorer`."""
+        self._graph_order_exact = self.edge_scorer is default_edge_scorer
 
     # ------------------------------------------------------------------
     # Backward-compatible read views
@@ -3109,6 +3250,14 @@ class AtlasSnapshot:
             self._owned_terms.add(term)
         return plist
 
+    def _freeze_copy_bytes(self) -> int:
+        """Conservative host bytes `freeze()` copies before it returns (0 for a view that already is frozen):
+        the FP64 live sum, the save-lineage and build-timing tables, and the view's own containers."""
+        if self.frozen:
+            return 0
+        tables = (self.__dict__, self.build_timings, self.__dict__.get("_disk_bases", {}), _COW_FIELDS)
+        return int(self._live_x_sum.nbytes) + 2 * sum(map(sys.getsizeof, tables)) + _FREEZE_OVERHEAD_BYTES
+
     def freeze(self) -> "AtlasSnapshot":
         """Return an immutable O(1) read view of the current state (copy-on-write).
 
@@ -3464,6 +3613,21 @@ class AtlasSnapshot:
             if len(self._delta_adj) > self._delta_limit():
                 self._compact_delta()
 
+    def _widen_graph_rows(self) -> None:
+        """Give the base adjacency `max_degree` columns after the bound was raised above its stored width, so every
+        rebuilt row fits it. Maintenance candidates only: admitted first, then rebound, never written in place."""
+        rows, width = self._adj_dst.shape
+        if self.max_degree <= width:
+            return
+        _admit_dense_host_bytes(
+            rows * self.max_degree * (self._adj_dst.itemsize + self._adj_w.itemsize), "graph row widening")
+        for name, fill in (("_adj_dst", -1), ("_adj_w", 0)):
+            stored = getattr(self, name)
+            wide = np.full((rows, self.max_degree), fill, dtype=stored.dtype)
+            wide[:, :width] = stored
+            setattr(self, name, wide)
+            self._shared.discard(name)
+
     def _graph_storage_is_disabled(self) -> bool:
         """Whether this snapshot has a structurally empty, zero-degree graph.
 
@@ -3489,23 +3653,108 @@ class AtlasSnapshot:
         self._adj_w[uid] = 0.0
         self._adj_len[uid] = 0
 
-    def _incoming_rows(self, retired: Sequence[int]) -> set[int]:
-        """Vectorized reverse lookup: units whose effective row points into `retired`."""
+    # Incremental graph invalidation. Each pass sets, in one bool mask over the unit ids, the surviving rows
+    # whose bounded candidate set may have changed; `_maintain_in_place` then rebuilds every marked row once,
+    # with the ordinary row builder. Marking too many rows only costs work; marking too few leaves a stale row.
+
+    def _repair_workspace(self, n_new: int) -> tuple[np.ndarray, np.ndarray]:
+        """`(repair, postings_before)` of one incremental commit appending `n_new` units: the row mask, and per
+        term id its posting length before the commit's first write to it (-1: not written). A term first seen in
+        this commit needs no entry: only appended units, always rebuilt, can hold it."""
+        return np.zeros(self._n + n_new, dtype=np.bool_), np.full(len(self._vocab), -1, dtype=np.int32)
+
+    def _incoming_rows(self, retired: Sequence[int], repair: np.ndarray) -> None:
+        """Mark the units whose effective row points into `retired` (blockwise reverse lookup)."""
         if not retired:
-            return set()
+            return
         n = self._n
-        rset = set(int(u) for u in retired)
-        targets = np.fromiter(rset, dtype=np.int32, count=len(rset))
-        hit = np.isin(self._adj_dst[:n], targets).any(axis=1)
-        out: set[int] = set()
-        if self._delta_adj:
-            keys = np.fromiter(self._delta_adj.keys(), dtype=np.int64, count=len(self._delta_adj))
-            hit[keys] = False  # base row is overridden by delta
-            for u, row in self._delta_adj.items():
-                if any(d in rset for d in row):
-                    out.add(u)
-        out.update(np.flatnonzero(hit).tolist())
-        return out
+        gone = np.zeros(n, dtype=np.bool_)
+        gone[np.asarray(retired, dtype=np.int64)] = True
+        delta = self._delta_adj
+        for a in range(0, n, _ACTIVE_SCAN_ROWS):
+            dst = self._adj_dst[a:min(a + _ACTIVE_SCAN_ROWS, n)]
+            for u in (np.flatnonzero((gone[dst] & (dst >= 0)).any(axis=1)) + a).tolist():
+                if u not in delta:  # else the base row is overridden
+                    repair[u] = True
+        for u, row in delta.items():
+            if any(gone[d] for d in row):
+                repair[u] = True
+
+    def _changed_terms(self, before: np.ndarray, old_cap: int) -> np.ndarray | None:
+        """Mask, over the vocabulary known before this commit, of the terms whose eligible posting changed, or None.
+
+        Terms first seen in this commit are left out: only appended units, always rebuilt, can hold them, so the
+        mask never outgrows the vocabulary the commit was admitted for.
+
+        `before` holds, per term known before this commit, the length of its posting before the first write (-1:
+        never written). A written posting counts when it is eligible (within the document-frequency cap) before or
+        after; an unwritten one only when the cap itself, which follows the active count, moved across its length."""
+        new_cap = effective_df_cap(self._n_active, self.posting_df_cap)
+        mask = np.zeros(before.size, dtype=np.bool_)
+        for a in range(0, before.size, _TERM_SCAN_ROWS):
+            for tid in (np.flatnonzero(before[a:a + _TERM_SCAN_ROWS] >= 0) + a).tolist():
+                if 0 < before[tid] <= old_cap or 0 < len(self.postings.get(self._vocab[tid], ())) <= new_cap:
+                    mask[tid] = True
+        if new_cap != old_cap:
+            low, high = sorted((old_cap, new_cap))
+            for term, plist in self.postings.items():
+                if low < len(plist) <= high and (tid := self._vocab_lookup[term]) < before.size:
+                    mask[tid] = True
+        return mask if mask.any() else None
+
+    def _mark_signature_owners(self, terms: np.ndarray, n_prev: int, repair: np.ndarray) -> None:
+        """Mark every active unit below `n_prev` whose sparse signature holds one of `terms` (a `_changed_terms` mask,
+        which covers every term such a unit can hold). Posting membership is not enough: `posting_source_cap` keeps
+        units out of postings their own rows still query."""
+        off = self._sig_off
+        for a in range(0, n_prev, _EDGE_BATCH_ROWS):
+            b = min(a + _EDGE_BATCH_ROWS, n_prev)
+            if not self._active[a:b].any():
+                continue  # retired history only
+            start = int(off[a])
+            hits = np.flatnonzero(terms[self._sig_tid[start:int(off[b])]]) + start
+            owners = np.searchsorted(off[a:b + 1], hits, side="right") - 1 + a
+            repair[owners[self._active[owners]]] = True
+
+    def _mark_reverse_dense(self, moved: Sequence[int], n_prev: int, repair: np.ndarray) -> None:
+        """Mark the surviving rows below unit `n_prev` whose dense candidates may include one of `moved`.
+
+        The builder keeps the top `dense_candidates + 1` active units (itself included) by exact FP64 score, then
+        unit id. A row is untouched only when that many survivors provably beat its best score over `moved`; they
+        are counted in bounded blocks until that is proven. FP32 scores within rounding of the bar never count, so
+        every ambiguous row is rebuilt; an untouched one keeps its incumbents, whose exact order cannot change."""
+        need = self.dense_candidates + 1
+        if need <= 0:
+            return  # no dense candidate is ever retrieved
+        _, _, ids, Z, _ = self._z_views()
+        Zf: Any = self._Zb
+        if self._is_q8:
+            Z, Zf = Int8UnitRows(Z, self._z_inv_view()), Int8UnitRows(self._Zb, self._Zb_inv)
+        max_block = _DECODE_CHUNK_ROWS if self._is_q8 else _EDGE_COL_BLOCK
+        moved_ids = np.asarray(moved, dtype=np.int64)
+        n_surv = int(np.searchsorted(ids, n_prev))
+        tol = 2.0 * _dense_score_tolerance(self.dim)
+        for a in range(0, n_surv, _EDGE_BATCH_ROWS):
+            rows = ids[a:min(a + _EDGE_BATCH_ROWS, n_surv)]
+            rows = rows[~repair[rows]]
+            if not rows.size:
+                continue
+            Q = Zf[rows]
+            bar = np.full(rows.size, -np.inf, dtype=np.float32)
+            for m in range(0, moved_ids.size, _EDGE_BATCH_ROWS):
+                block = _score_block(Q, Zf[moved_ids[m:m + _EDGE_BATCH_ROWS]])
+                np.maximum(bar, block.max(axis=1), out=bar)
+            bar += tol
+            ahead = np.zeros(rows.size, dtype=np.int64)
+            lo, width = 0, _SCREEN_FIRST_BLOCK
+            while lo < n_surv and rows.size:
+                hi = min(lo + min(width, max_block), n_surv)
+                ahead += np.count_nonzero(_score_block(Q, Z[lo:hi]) > bar[:, None], axis=1)
+                open_ = ahead < need
+                if not open_.all():
+                    rows, Q, bar, ahead = rows[open_], Q[open_], bar[open_], ahead[open_]
+                lo, width = hi, 2 * width
+            repair[rows] = True
 
     def _build_lexical_csr(
         self, active_ids_arr: np.ndarray, id_to_pos: np.ndarray, df_cap: int
@@ -3624,7 +3873,9 @@ class AtlasSnapshot:
         """Build bounded-degree co-inspection rows for selected target units.
 
         Dense candidate retrieval scans every active candidate for each target in bounded
-        blocks, so a full base build still performs quadratic pairwise work. Full base builds
+        blocks, so a full base build still performs quadratic pairwise work. Candidates are ordered by exact
+        FP64 dot products (`_topk_exact`), so a row depends only on the active vectors, never on the shape of
+        the matrices they were scored in. Full base builds
         (to_base with >= 64 targets) score rare-term candidates with an FP64 sparse matmul;
         incremental repairs and small batches use the posting dicts. Both lexical paths produce
         identical rows. _force_lexical_csr overrides the choice (tests).
@@ -3676,12 +3927,7 @@ class AtlasSnapshot:
                     _dense_phase_stats.get("query_block_access_decode_seconds", 0.0)
                 ) + time.perf_counter() - query_decode_started
             k_d = min(self.dense_candidates + 1, n_act)
-            if _dense_phase_stats is None:
-                top_idx, top_scores = _topk_dot_indices(Q, Z, k_d, col_block=col_block)
-            else:
-                top_idx, top_scores = _topk_dot_indices(
-                    Q, Z, k_d, col_block=col_block, _phase_stats=_dense_phase_stats
-                )
+            dense_top = _topk_exact(Q, Z, k_d, col_block, _phase_stats=_dense_phase_stats)
 
             lex_top: list[tuple[np.ndarray, np.ndarray]] = []
             if use_csr:
@@ -3694,9 +3940,9 @@ class AtlasSnapshot:
 
             for bi, u in enumerate(chunk):
                 cands: dict[int, tuple[float, float, bool]] = {}
+                unscored: dict[int, int] = {}  # candidates outside the dense top: unit id -> active position
                 # (a) Dense centered candidates
-                cols = top_idx[bi]
-                dense_scores = top_scores[bi]
+                cols, dense_scores = dense_top[bi]
                 for v, dsim in zip(active_ids_arr[cols].tolist(), dense_scores.tolist()):
                     if v == u:
                         continue
@@ -3712,7 +3958,8 @@ class AtlasSnapshot:
                             dsim, _, adj = cands[v]
                             cands[v] = (dsim, float(lsim), adj)
                         else:
-                            cands[v] = (float(Q[bi] @ Z[col]), float(lsim), False)
+                            cands[v] = (0.0, float(lsim), False)
+                            unscored[v] = col
                 elif b > a:
                     df_cap = effective_df_cap(self._n_active, self.posting_df_cap)
                     lex_acc: dict[int, float] = defaultdict(float)
@@ -3734,9 +3981,8 @@ class AtlasSnapshot:
                                 dsim, _, adj = cands[v]
                                 cands[v] = (dsim, float(lsim), adj)
                             else:
-                                pos_v = int(id_to_pos[v])
-                                dsim = float(Q[bi] @ Z[pos_v]) if pos_v >= 0 else 0.0
-                                cands[v] = (dsim, float(lsim), False)
+                                cands[v] = (0.0, float(lsim), False)
+                                unscored[v] = int(id_to_pos[v])
 
                 # (c) Same-source adjacent units
                 src = self._src_names[int(self._p_src[u])]
@@ -3757,9 +4003,13 @@ class AtlasSnapshot:
                                         dsim, lsim, _ = cands[v]
                                         cands[v] = (dsim, lsim, True)
                                     else:
-                                        pos_v = int(id_to_pos[v])
-                                        dsim = float(Q[bi] @ Z[pos_v]) if pos_v >= 0 else 0.0
-                                        cands[v] = (dsim, 0.0, True)
+                                        cands[v] = (0.0, 0.0, True)
+                                        unscored[v] = int(id_to_pos[v])
+
+                if unscored:
+                    exact = _exact_dots(Q[bi], Z, list(unscored.values()), min(_EDGE_PAIR_ROWS, col_block))
+                    for v, dsim in zip(unscored, exact.tolist()):
+                        cands[v] = (dsim, *cands[v][1:])
 
                 # Score candidates via pluggable co-inspection scorer & retain top-k
                 scored_edges: list[tuple[float, int]] = []
@@ -4138,6 +4388,7 @@ class AtlasSnapshot:
         t = time.perf_counter()
         if not snap._graph_storage_is_disabled():
             snap._build_edges_for_units(list(range(n)), to_base=True)
+            snap._certify_graph_order()
         timings["edges_s"] = time.perf_counter() - t
         return snap
 
@@ -4197,8 +4448,8 @@ class AtlasSnapshot:
     ) -> int:
         """Peak dense host bytes of committing `n_new` staged units (at most `mv_new` sub-spans) and retiring
         `n_retired` (no new or retired unit holding more than `mv_unit` sub-spans), beyond the staged arrays: columns
-        that grow by doubling or detach from a shared / read-only backing, touched moment blocks, and the reverse edge
-        scan and graph repair. Without new units nothing is appended: a retirement rewrites only the active mask and
+        that grow by doubling or detach from a shared / read-only backing, touched moment blocks, and the graph
+        invalidation scans and repair. Without new units nothing is appended: a retirement rewrites only the active mask and
         the graph rows, `rebuild_graph` (a full rebuild of every active row) only the graph rows, and a census-only
         commit no column at all. An epoch rotation in the same call is admitted separately."""
         need = self._n + n_new
@@ -4237,11 +4488,21 @@ class AtlasSnapshot:
             if n_new or n_retired:  # a full rebuild adds no overlay row, it only drops them
                 overlay = min(need, max(4096, need // 8) + 1)  # `_delta_limit` rows, then folded into the base
                 columns += overlay * self.max_degree * _DELTA_EDGE_BYTES
+            moved = n_new + n_retired
+            if moved:
+                # Held across the scans: the row mask, the retired mask and the recorded posting lengths.
+                columns += need + self._n + len(self._vocab) * _CHANGED_TERM_BYTES
+                phases.append(min(len(self._vocab), _TERM_SCAN_ROWS) * _TERM_SCAN_BYTES)
+                phases.append(min(need, _EDGE_BATCH_ROWS) * self.sparse_top_l * _OWNER_CELL_BYTES)
             if n_retired:
-                phases.append(self._n * self.max_degree * _INCOMING_CELL_BYTES)
+                phases.append(min(self._n, _ACTIVE_SCAN_ROWS)
+                              * (self.max_degree * _INCOMING_CELL_BYTES + _INCOMING_ROW_BYTES))
             if n_active > 1:
+                # The reverse dense screen runs over the same view, query batch and score block, one phase earlier.
+                screen = min(moved, _EDGE_BATCH_ROWS) * self.dim * (_EDGE_DECODE_CELL_BYTES if self._is_q8 else 4)
+                screen += min(need, _ACTIVE_SCAN_ROWS) * _REPAIR_SCAN_BYTES  # held while its batches are built
                 phases.append(_graph_dense_peak_bytes(n_active, self.dim, n_total=need, topk=self.dense_candidates + 1,
-                                                      q8=self._is_q8) + largest)
+                                                      q8=self._is_q8) + largest + screen)
         return (columns + moments + need * _INGEST_TABLE_ROW_BYTES + n_new * _ROTATE_ROW_BYTES
                 + self.dim * _EPOCH_VECTOR_CELL_BYTES + max(phases))
 
@@ -4394,6 +4655,7 @@ class AtlasSnapshot:
             # Avoid eagerly copying every read-only mmap column. Rewritten rows
             # detach through _own(); append-only columns detach in _grow only
             # when the current mapping is read-only or lacks the needed capacity.
+            self._widen_graph_rows()  # first: every admission below reads the stored row width
             v_start = self.data_version
 
             # Pre-stage and validate ALL replacement chunks + embeddings BEFORE mutating
@@ -4542,7 +4804,16 @@ class AtlasSnapshot:
                 self.moments = self.moments.fork()
 
             retired_uids: list[int] = []
-            affected_neighbors: set[int] = set()
+            # Rows the commit invalidates, collected only when step 4 repairs incrementally.
+            incremental = not (rotate_epoch or rebuild_graph or self._graph_storage_is_disabled())
+            incremental = incremental and bool(retiring or staged_new_units)  # no moved unit, no graph work
+            repair, postings_before = self._repair_workspace(len(staged_new_units)) if incremental else _NO_REPAIR
+            old_df_cap = effective_df_cap(self._n_active, self.posting_df_cap)
+
+            def record_posting(term: str) -> None:
+                tid = self._vocab_lookup.get(term, len(postings_before))
+                if tid < len(postings_before) and postings_before[tid] < 0:
+                    postings_before[tid] = len(self.postings.get(term, ()))
 
             # 1. Withdraw retired sources (exact subtraction from moments & postings)
             prev_active = self._active  # the mask `prev_keys` is ordered by
@@ -4569,6 +4840,7 @@ class AtlasSnapshot:
                     for term, _ in self._sig_items(uid):
                         plist = self.postings.get(term)
                         if plist is not None and uid in plist:
+                            record_posting(term)
                             plist = self._plist_for_write(term)
                             plist.pop(uid, None)
                             if not plist:
@@ -4580,9 +4852,9 @@ class AtlasSnapshot:
             if retired_uids and self._n_active == 0:
                 self._live_x_sum.fill(0.0)  # no live rows: drop accumulated rounding residue exactly
 
-            # Track incoming neighbors for bounded local refill (vectorized reverse scan)
             if retired_uids and not self._graph_storage_is_disabled():
-                affected_neighbors.update(self._incoming_rows(retired_uids))
+                if incremental:
+                    self._incoming_rows(retired_uids, repair)
                 for uid in retired_uids:
                     self._clear_row(uid)
 
@@ -4618,16 +4890,10 @@ class AtlasSnapshot:
                     for term, w in sig.items():
                         key = (term, u.source_id)
                         if self._term_source_counts[key] < self.posting_source_cap:
+                            record_posting(term)
                             plist = self._plist_for_write(term, create=True)
                             plist[uid] = w
                             self._term_source_counts[key] += 1
-                            # Existing units sharing rare terms may benefit from refill
-                            if self.max_degree > 0 and len(affected_neighbors) < 256:
-                                for existing in plist:
-                                    if existing != uid and self._is_active(existing):
-                                        affected_neighbors.add(existing)
-                                        if len(affected_neighbors) >= 256:
-                                            break
 
                     if self.moments is not None:
                         self._moment_add(uid)
@@ -4641,19 +4907,37 @@ class AtlasSnapshot:
                     or new_edge_scorer is not None):
                 self.data_version += 1
 
-            # 4. Bounded local adjacency repair (or full enrich / scorer refresh);
+            # 4. Adjacency repair of exactly the rows this commit can change (or full enrich / scorer refresh);
             #    skipped under rotation, which rebuilds every active row anyway.
-            if not self._graph_storage_is_disabled():
-                if rotate_epoch:
-                    pass
-                elif enrich or new_edge_scorer is not None:
-                    self._build_edges_for_units(sorted(self.active_ids), to_base=True)
-                else:
-                    repair_targets = list(added_uids) + [
-                        u for u in sorted(affected_neighbors) if self._is_active(u)
-                    ]
-                    if repair_targets:
-                        self._build_edges_for_units(repair_targets, to_base=False)
+            if rebuild_graph:
+                self._build_edges_for_units(sorted(self.active_ids), to_base=True)
+                self._certify_graph_order()
+            elif incremental:
+                repair[n_prev:] = True  # the appended units
+                if not self._graph_order_exact:
+                    # The stored rows are not certified (they predate exact ordering, were cleared, or belong to another
+                    # scorer), so no screen below can vouch for one of them: rebuild them all through the same
+                    # admitted batches.
+                    repair[:] = True
+                elif self.max_degree > 0 and self._n_active > 1:
+                    if self.lex_candidates != 0:
+                        terms = self._changed_terms(postings_before, old_df_cap)
+                        if terms is not None:
+                            self._mark_signature_owners(terms, n_prev, repair)
+                    # A retired candidate its row never retained is replaced by a weaker one, which the default
+                    # (monotone) scorer cannot retain either: only the added units need the reverse screen.
+                    if added_uids:
+                        self._mark_reverse_dense(added_uids, n_prev, repair)
+                tail = np.zeros(0, dtype=np.int64)  # the unfinished batch carried between scan blocks
+                for a in range(0, self._n, _ACTIVE_SCAN_ROWS):
+                    b = min(a + _ACTIVE_SCAN_ROWS, self._n)
+                    rows = np.concatenate((tail, np.flatnonzero(repair[a:b] & self._active[a:b]) + a))
+                    cursor = 0
+                    while rows.size - cursor >= _EDGE_BATCH_ROWS or (cursor < rows.size and b == self._n):
+                        self._build_edges_for_units(rows[cursor:cursor + _EDGE_BATCH_ROWS].tolist(), to_base=False)
+                        cursor += _EDGE_BATCH_ROWS
+                    tail = rows[cursor:].copy()
+                self._certify_graph_order()
 
             # 5. Optional epoch rotation (re-centers mu_e, refreshes IDF, compacts base graph)
             if rotate_epoch:
@@ -4897,6 +5181,7 @@ class AtlasSnapshot:
         failure leaves `self` half rotated: only call this on a candidate the caller discards on error.
         """
         n_active, blocks = self._count_active_and_moment_blocks()
+        self._widen_graph_rows()
         _admit_dense_host_bytes(self._rotation_peak_bytes(n_active, blocks, rebuild_graph=rebuild_graph),
                                 "epoch rotation")
         active_arr = np.flatnonzero(self._active[: self._n])
@@ -4921,6 +5206,7 @@ class AtlasSnapshot:
         self._owned_terms = set()
         self._term_source_counts = Counter()
         self._delta_adj = {}
+        self._graph_order_exact = False  # no row survives: certified only once actually rebuilt
         self._shared -= {"_adj_dst", "_adj_w", "_adj_len"}
         self._adj_dst = np.full_like(self._adj_dst, -1)
         self._adj_w = np.zeros_like(self._adj_w)
@@ -5016,6 +5302,7 @@ class AtlasSnapshot:
 
         if rebuild_graph and not self._graph_storage_is_disabled():
             self._build_edges_for_units(active, to_base=True)
+            self._certify_graph_order()
 
     def drift_report(
         self, *, added_units: int = 0, retired_units: int = 0
@@ -5202,7 +5489,8 @@ class AtlasSnapshot:
     def save(
         self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
         compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
-        expected_disk_key: str | None = None, rebind_serving_dir: bool = False,
+        expected_disk_key: str | None = None, expected_dir_identity: tuple[int, int] | None = None,
+        rebind_serving_dir: bool = False,
     ) -> Path:
         """Persist the snapshot as versioned column .npy files; the manifest swap is the commit.
 
@@ -5228,9 +5516,48 @@ class AtlasSnapshot:
         destination's `_disk_key` pinned by the caller. A resolved-identity change (or a directory
         swapped under the same path) at entry, under the writer lock, or after staging raises
         SnapshotConflict before columns are staged, respectively before `before_replace` and the swap.
+        `expected_dir_identity` additionally pins the physical directory (`_dir_identity`) at every one of
+        those stages; it must already exist and is never re-created here.
         The identity pin and the manifest CAS are re-verified AFTER `before_replace` returns, right
         before the swap, so a shift or foreign manifest landing during the callback is never overwritten.
+        No caller code runs after that.
+
+        A destination whose recorded generation this snapshot does not descend from (`Atlas.refresh()` adopted
+        another directory's) raises SnapshotConflict, whatever base is passed.
         """
+        return self._save_impl(
+            directory, before_replace=before_replace, compact_retired_dense=compact_retired_dense,
+            expected_manifest_token=expected_manifest_token, expected_disk_key=expected_disk_key,
+            expected_dir_identity=expected_dir_identity, rebind_serving_dir=rebind_serving_dir,
+        )
+
+    def _refuse_diverged_destination(self, disk_key: str) -> None:
+        """Refuse to publish over a generation this snapshot does not descend from: its CAS base may still match
+        the disk, yet overwriting it could restore a source that was withdrawn there."""
+        if disk_key in self._diverged_disk_keys:
+            raise SnapshotConflict(
+                f"{disk_key} holds a generation this snapshot does not descend from (another directory's was adopted "
+                "since); refresh() from it, or open it with a fresh load, and replay the changes there")
+
+    def _save_impl(
+        self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
+        compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
+        expected_disk_key: str | None = None, expected_dir_identity: tuple[int, int] | None = None,
+        rebind_serving_dir: bool = False, _swap_intent: tuple[Publication, int] | None = None,
+    ) -> Path:
+        """`save()`, plus the durable commit's own `_swap_intent` (its publication and sequence id, passed only by
+        `Atlas._commit_to_disk`): the new token is recorded there as the very last step before the swap, so a commit
+        that never reaches it provably never landed, and one that does may have, whatever is raised afterwards."""
+        # Compared again after the final manifest read: exact built-in types run no caller-defined code there.
+        if (any(v is not None and type(v) is not str for v in (expected_manifest_token, expected_disk_key))
+                or not is_plain_identity(expected_dir_identity)):
+            raise TypeError("save: the expected manifest token, disk key and directory identity must be plain "
+                            "str, str and (int, int) values")
+        if _swap_intent is not None:
+            if type(_swap_intent) is not tuple or [type(v) for v in _swap_intent] != [Publication, int]:
+                raise TypeError("_swap_intent must be an exact (Publication, sequence id) pair")
+            if expected_disk_key is None:
+                raise ValueError("_swap_intent requires the caller-pinned expected_disk_key")
         if not self.dense_loaded:
             raise ValueError("save: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         out = Path(directory)
@@ -5252,9 +5579,18 @@ class AtlasSnapshot:
                     f"{out} no longer resolves to the pinned destination {expected_disk_key!r} ({stage}); "
                     "nothing was published"
                 )
+            if expected_dir_identity is not None:
+                try:
+                    identity = _dir_identity(out)
+                except FileNotFoundError:
+                    identity = None
+                if identity != expected_dir_identity:
+                    raise SnapshotConflict(f"{out} was replaced by another directory ({stage}); nothing was published")
 
         check_pinned_key("at entry")
-        out.mkdir(parents=True, exist_ok=True)
+        self._refuse_diverged_destination(expected_disk_key if expected_disk_key is not None else _disk_key(out))
+        if expected_dir_identity is None:
+            out.mkdir(parents=True, exist_ok=True)
         with self._lock:
             if compact_retired_dense is not None and type(compact_retired_dense) is not bool:
                 raise ValueError("compact_retired_dense must be a bool or None")
@@ -5499,6 +5835,9 @@ class AtlasSnapshot:
                 _LINE_HASH_KEY_REDACTED: line_sources,  # never the legacy key (see _LINE_HASH_KEY_REDACTED)
                 "line_hash_version": _LINE_HASH_VERSION_REDACTED,
             }
+            if self._graph_order_exact:
+                meta[_GRAPH_ORDER_KEY] = _GRAPH_ORDER_EXACT
+                meta[_GRAPH_ORDER_CFG_KEY] = list(self._graph_config())
             if active_dense_spec is not None:
                 meta["active_dense_rows"] = active_dense_spec
             if reuse_meta is not None:
@@ -5515,6 +5854,7 @@ class AtlasSnapshot:
             with _save_lock(out):
                 check_pinned_key("under the writer lock")
                 key = expected_disk_key if expected_disk_key is not None else _disk_key(out)
+                self._refuse_diverged_destination(key)  # the path may have been redirected since the entry check
                 pinned_dir = _dir_identity(out) if expected_disk_key is not None else None
                 bases = self.__dict__.setdefault("_disk_bases", {})
                 # ONE authoritative manifest read drives both the CAS and predecessor retention,
@@ -5677,6 +6017,11 @@ class AtlasSnapshot:
                     if before_replace is not None:
                         before_replace(new_token)
                     check_publication("before manifest replace")
+                    if _swap_intent is not None:
+                        publication, seq = _swap_intent
+                        if not publication.bind_destination(seq, (key, pinned_dir), token=new_token):
+                            raise SnapshotConflict(f"{out} is not the destination of the unresolved commit; "
+                                                   "nothing was published")
                     _replace_with_retry(tmp, final)
                     replaced = True  # the manifest swap IS the commit: adir is now live
                     if active_dense_only:
@@ -5905,6 +6250,9 @@ class AtlasSnapshot:
         else:
             anchors = snap._load_v1(root, meta, **dense_kw)
             has_moments = True
+        snap._graph_order_exact = (meta.get(_GRAPH_ORDER_KEY) == _GRAPH_ORDER_EXACT
+                                   and meta.get(_GRAPH_ORDER_CFG_KEY) == list(snap._graph_config())
+                                   and snap.edge_scorer is default_edge_scorer)
         snap._load_provenance(meta)
         snap._load_derived(root / meta["arrays_dir"] if fmt in _DERIVED_FORMATS else None, meta, fmt)
         snap.lineage_id = str(meta.get("lineage_id", ""))
