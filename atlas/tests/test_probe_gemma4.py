@@ -5,6 +5,7 @@ import contextlib
 import json
 import re
 import threading
+import unittest
 from collections import deque
 from types import SimpleNamespace
 
@@ -18,6 +19,20 @@ from atlas.benchmarks.eval_gated_reader_swap import _Runtime
 from atlas.benchmarks.eval_neighbor_ctx_kv import SmokeTokenizer
 
 SMALL = {"H_q": 4, "H_kv": 2, "head_dim": 16, "scale": 1.0}
+
+
+def load_tests(loader, tests, pattern):
+    """`python -m unittest` collects no pytest-style function, so run every test that drives a real GpuThermalGuard
+    rig (fake clock, no model) through pytest as one case. The slow tiny-model tests stay pytest-only."""
+    rigs = {"_real_guard_burst", "_latch_rig", "_transfer_rig"}
+    nodes = [f"{__file__}::{name}" for name, fn in globals().items()
+             if name.startswith("test_") and rigs & set(fn.__code__.co_names)]
+
+    def run_guard_rig_tests():
+        code = pytest.main([*nodes, "-q", "-p", "no:cacheprovider"])
+        assert nodes and code == 0, f"pytest exit code {int(code)} for {len(nodes)} guard-rig tests"
+
+    return unittest.TestSuite([unittest.FunctionTestCase(run_guard_rig_tests)])
 
 
 @pytest.fixture(scope="module")
@@ -749,12 +764,20 @@ def _tel(power_w: float, ts: float, temp_c: float = 60.0) -> GpuTelemetry:
                         vram_total_mib=8.0, ac_online=True)
 
 
+def _supervise(g: GpuThermalGuard) -> None:
+    """Explicitly mocked supervision: these rigs script every sample on a fake clock, so a live watchdog thread is
+    stood in for by one that reports itself running."""
+    g._watchdog = SimpleNamespace(is_alive=lambda: True)
+    g._active = True
+
+
 def _real_guard_burst(monkeypatch, maxlen: int = 4):
     """A real GpuThermalGuard whose bounded `samples` deque holds `maxlen` entries, already wrapped around by
     pre-burst samples (the newest of which carries invalid power), plus a runtime driving guarded_burst."""
     clk = _FakeClock()
     monkeypatch.setattr(P, "time", SimpleNamespace(perf_counter=clk.now, monotonic=clk.now, sleep=clk.sleep))
     g = GpuThermalGuard()
+    _supervise(g)
     g._max_samples = maxlen
     cool = _tel(50.0, 0.0)
     g.sample = lambda: cool  # hysteresis reads never touch nvidia-smi
@@ -971,6 +994,7 @@ def _latch_rig(monkeypatch, script, *, read_s: float = 0.0, ram_s: float | None 
     state = {"i": 0, "ram": script[0][2]}
     g = GpuThermalGuard(max_temp_c=76.0, soft_temp_c=72.0, resume_temp_c=68.0, max_ram_gib=56.0,
                         pace_ram_gib=52.0, resume_ram_gib=50.0)
+    _supervise(g)
 
     def record():
         temp_c, power_w, ram = script[min(state["i"], len(script) - 1)]

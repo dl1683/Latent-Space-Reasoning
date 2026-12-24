@@ -1253,9 +1253,15 @@ class TestSaveReloadParity(unittest.TestCase):
 
     def test_gpu_guard_fail_closed_cooldown_and_trip_sticky(self) -> None:
         import time
+        from types import SimpleNamespace
         from atlas.gpu_guard import GpuTelemetry, GpuThermalGuard
 
+        ram = patch("atlas.gpu_guard._host_ram_used_gib", return_value=8.0)  # host-independent
+        ram.start()
+        self.addCleanup(ram.stop)
         g = GpuThermalGuard(gpu_index=0, max_temp_c=74.0, soft_temp_c=70.0, resume_temp_c=65.0)
+        g._watchdog = SimpleNamespace(is_alive=lambda: True)  # an admitted burst, without its real poll and thread
+        g._burst_active = g._active = True
         g.t_start = time.perf_counter()
         g.samples.append(
             GpuTelemetry(
@@ -1269,11 +1275,13 @@ class TestSaveReloadParity(unittest.TestCase):
                 ac_online=True,
             )
         )
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "GPU failed to cool"):
             g.pace(soft_temp_c=70.0, sleep_s=0.01, max_wait_s=0.02)
-        g._trip_reason = "synthetic watchdog trip"
-        with self.assertRaises(RuntimeError):
-            g.checkpoint("final", force_poll=True)
+        self.assertGreaterEqual(g.cooldown_pauses, 1)
+        self.assertIn("GPU failed to cool", g._trip_reason)
+        for force_poll in (False, True):  # sticky: refused before any physical poll
+            with self.assertRaisesRegex(RuntimeError, "Watchdog tripped before 'final'.*GPU failed to cool"):
+                g.checkpoint("final", force_poll=force_poll)
 
     def test_p0_thermal_guard_default_hard_ceiling_76c(self) -> None:
         from atlas.gpu_guard import GpuThermalGuard

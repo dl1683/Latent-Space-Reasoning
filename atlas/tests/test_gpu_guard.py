@@ -146,6 +146,18 @@ def _fake_torch(*, normalize_fails=False):
     )
 
 
+class _StandInWatchdog:
+    """A watchdog thread that reports itself running until it is joined."""
+
+    alive = True
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def join(self, timeout=None) -> None:
+        self.alive = False
+
+
 class GpuGuardContractTests(unittest.TestCase):
     """CPU-only contract for atlas.gpu_guard: poll floor, host-RAM protection, shared bridge lease."""
 
@@ -164,8 +176,9 @@ class GpuGuardContractTests(unittest.TestCase):
         return gg.GpuTelemetry(timestamp=perf_counter(), gpu_index=0, name="mock", temp_c=temp, power_w=30.0,
                                 vram_used_mib=100.0, vram_total_mib=8192.0, ac_online=True)
 
-    def _guard(self, ram=8.0, **kw) -> tuple["gg.GpuThermalGuard", Mock, Mock]:
-        """Guard with mocked telemetry, RAM reader, and module clock sleep (no nvidia-smi, no real waits)."""
+    def _guard(self, ram=8.0, *, supervised: bool = False, **kw) -> tuple["gg.GpuThermalGuard", Mock, Mock]:
+        """Guard with mocked telemetry, RAM reader, and module clock sleep (no nvidia-smi, no real waits).
+        `supervised` mocks an admitted burst without admission's poll or a real watchdog thread."""
         q = Mock(return_value=self._tel())
         r = Mock(side_effect=ram) if isinstance(ram, list) else Mock(return_value=ram)
         for p in (patch.object(gg, "query_gpu_telemetry", q), patch.object(gg, "_host_ram_used_gib", r),
@@ -173,7 +186,32 @@ class GpuGuardContractTests(unittest.TestCase):
                                                             sleep=lambda s: None))):
             p.start()
             self.addCleanup(p.stop)
-        return gg.GpuThermalGuard(**kw), q, r
+        g = gg.GpuThermalGuard(**kw)
+        if supervised:
+            self._supervise(g)
+        return g, q, r
+
+    @staticmethod
+    def _supervise(g: "gg.GpuThermalGuard") -> None:
+        g._watchdog = _StandInWatchdog()
+        g._burst_active = g._active = True
+
+    def _assert_refused(self, g: "gg.GpuThermalGuard", q: Mock, r: Mock) -> None:
+        """Every supervised operation is refused before any poll, RAM read or sleep, and without a sticky trip."""
+        calls = {
+            "checkpoint": lambda: g.checkpoint("cp"),
+            "forced": lambda: g.checkpoint("cp", force_poll=True),
+            "pace": lambda: g.pace(duty_sleep_s=0.5),
+            "latch_cooled": lambda: g.latch_cooled("cp"),
+            "latch_cooled_expired": lambda: g.latch_cooled("cp", deadline=-1.0),
+        }
+        polls = (q.call_count, r.call_count)
+        with patch.object(gg.time, "sleep", side_effect=AssertionError("slept while unsupervised")):
+            for name, call in calls.items():
+                with self.subTest(call=name), self.assertRaisesRegex(RuntimeError, "outside active supervision"):
+                    call()
+        self.assertEqual((q.call_count, r.call_count), polls)
+        self.assertIsNone(g._trip_reason)
 
     # ---- poll cadence -------------------------------------------------------------------------
     def test_poll_floor_and_serialized_force_refresh(self) -> None:
@@ -189,7 +227,7 @@ class GpuGuardContractTests(unittest.TestCase):
                    {"soft_temp_c": float("nan")}, {"soft_temp_c": float("inf")}, {"resume_temp_c": -float("inf")}):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 gg.GpuThermalGuard(**kw)
-        g, q, _ = self._guard()
+        g, q, _ = self._guard(supervised=True)
         clock, sleeps = iter([100.0, 100.3, 101.0, 102.5, 102.5]), []
         gg.time.monotonic, gg.time.sleep = lambda: next(clock), sleeps.append
         for _ in range(3):
@@ -222,7 +260,7 @@ class GpuGuardContractTests(unittest.TestCase):
         # (interval, limit): 4 polls with a 5 s floor, never beyond MAX_SAMPLE_AGE_S.
         for interval, limit in ((1.0, 5.0), (3.0, 12.0), (15.0, 30.0)):
             with self.subTest(interval=interval):
-                g, _, _ = self._guard(poll_interval_s=interval)
+                g, _, _ = self._guard(supervised=True, poll_interval_s=interval)
                 g._append_sample_locked(self._tel())
                 stamp = g.samples[-1].timestamp
                 gg.time.perf_counter = lambda: stamp + limit - 0.5
@@ -232,7 +270,7 @@ class GpuGuardContractTests(unittest.TestCase):
                     g.checkpoint("old")
 
     def test_stale_telemetry_is_a_sticky_trip(self) -> None:
-        g, q, _ = self._guard()
+        g, q, _ = self._guard(supervised=True)
         g._append_sample_locked(self._tel())
         stamp = g.samples[-1].timestamp
         gg.time.perf_counter = lambda: stamp + 60.0
@@ -249,7 +287,7 @@ class GpuGuardContractTests(unittest.TestCase):
             g.stop(raise_on_trip=True)
 
     def _assert_burst_closed(self, g: "gg.GpuThermalGuard") -> None:
-        self.assertFalse(g._burst_active)
+        self.assertFalse(g._burst_active or g._active)
         self.assertEqual(g._burst_cooldown_final, 0)
         self.assertIsNone(g._life_agg["prev"])
         self.assertIsNone(g._watchdog)
@@ -400,6 +438,287 @@ class GpuGuardContractTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "Watchdog tripped"):
                         g.checkpoint("after")
 
+    # ---- lifecycle: one admitted burst at a time, checkpoints only inside it -------------------
+    def test_nested_entry_is_refused_and_leaves_the_active_burst_intact(self) -> None:
+        g, q, _ = self._guard()
+        with g:
+            wd, t_start = g._watchdog, g.t_start
+            for nested in (g.admit, g.__enter__):
+                with self.assertRaisesRegex(RuntimeError, "already active: nested admission refused"):
+                    nested()
+            self.assertEqual(q.call_count, 1)  # refused before any poll
+            self.assertIs(g._watchdog, wd)
+            self.assertTrue(wd.is_alive())
+            self.assertEqual((g.t_start, g._burst_active, g._trip_reason), (t_start, True, None))
+            g.checkpoint("still_supervised")
+        self._assert_burst_closed(g)
+        g, q, _ = self._guard()  # a tripped burst: nested entry must not clear the sticky trip
+        with self.assertRaisesRegex(RuntimeError, "Watchdog tripped during burst shutdown: synthetic trip"):
+            with g:
+                g._latch("synthetic trip")
+                with self.assertRaisesRegex(RuntimeError, "nested admission refused"):
+                    g.admit()
+                self.assertEqual(g._trip_reason, "synthetic trip")
+        self.assertEqual(q.call_count, 1)
+
+    def test_admission_is_refused_while_a_previous_watchdog_is_still_alive(self) -> None:
+        g, q, _ = self._guard()
+        g.admit()
+        g._stop_evt.set()
+        g._watchdog.join(5.0)
+        g._watchdog = hung = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
+        g.stop()
+        with self.assertRaisesRegex(RuntimeError, "nested admission refused"):
+            g.admit()
+        self.assertIs(g._watchdog, hung)
+        self.assertRegex(g._trip_reason, "still alive")
+        self.assertEqual(q.call_count, 1)
+
+    def test_concurrent_admissions_admit_exactly_one_burst(self) -> None:
+        g, q, r = self._guard()
+        entered, gate = threading.Event(), threading.Event()
+
+        def ram() -> float:  # the first admission blocks mid-transaction, before it marks the burst active
+            entered.set()
+            gate.wait(5.0)
+            return 8.0
+
+        r.side_effect = ram
+        errs: list[BaseException] = []
+
+        def admit() -> None:
+            try:
+                g.admit()
+            except BaseException as exc:
+                errs.append(exc)
+
+        first, second = threading.Thread(target=admit), threading.Thread(target=admit)
+        first.start()
+        self.assertTrue(entered.wait(5.0))
+        second.start()
+        second.join(0.2)
+        self.assertTrue(second.is_alive())  # serialized behind the in-flight admission
+        gate.set()
+        first.join(5.0)
+        second.join(5.0)
+        self.assertEqual(q.call_count, 1)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("nested admission refused", str(errs[0]))
+        g.stop(raise_on_trip=True)
+        self._assert_burst_closed(g)
+
+    def test_checkpoints_outside_supervision_are_refused(self) -> None:
+        g, q, r = self._guard()
+        self._assert_refused(g, q, r)  # never admitted
+        g.samples.append(self._tel())  # `samples` is public: a fresh injected sample is not supervision
+        self._assert_refused(g, q, r)
+        g._append_sample_locked(self._tel(), 8.0)
+        self._assert_refused(g, q, r)
+        with g:
+            g.checkpoint("inside")
+            g.pace()
+            self.assertTrue(g.latch_cooled("inside"))
+            self.assertFalse(g.latch_cooled("inside", deadline=-1.0))  # supervised: expiry is still just not-cooled
+        self._assert_refused(g, q, r)  # cleanly stopped, although the cached shutdown sample is still fresh
+
+    def test_startup_pending_admission_is_not_supervision(self) -> None:
+        g, q, r = self._guard()
+        real_start, probes = threading.Thread.start, []
+
+        def start(thread) -> None:
+            self._assert_refused(g, q, r)  # admission sample recorded, watchdog not started yet
+            real_start(thread)
+            self._assert_refused(g, q, r)  # thread running, but start() has not returned to admit()
+            probes.append(thread)
+
+        with patch.object(gg.threading.Thread, "start", start):
+            g.admit()
+        self.assertEqual(probes, [g._watchdog])
+        g.checkpoint("admitted")
+        g.stop(raise_on_trip=True)
+        self._assert_burst_closed(g)
+
+    def test_shutdown_pending_burst_is_not_supervision(self) -> None:
+        g, q, r = self._guard()
+        g.admit()
+        g.checkpoint("admitted")
+        wd, probes = g._watchdog, []
+        real_join = wd.join
+
+        def join(timeout=None) -> None:
+            self.assertTrue(g._stop_evt.is_set())
+            self._assert_refused(g, q, r)  # stop requested, watchdog not joined yet
+            real_join(timeout)
+            self.assertFalse(wd.is_alive())
+            self._assert_refused(g, q, r)  # joined, shutdown still pending
+            probes.append("join")
+
+        def shutdown_poll(**_: object) -> "gg.GpuTelemetry":
+            self._assert_refused(g, q, r)  # during the final shutdown poll
+            probes.append("poll")
+            return self._tel()
+
+        wd.join, q.side_effect = join, shutdown_poll
+        g.stop(raise_on_trip=True)
+        self.assertEqual(probes, ["join", "poll"])
+        self.assertEqual(g.burst_summary()["samples"], 2)  # the shutdown sample still counts towards the burst
+        self._assert_burst_closed(g)
+
+    def test_a_check_that_outlasts_supervision_never_succeeds(self) -> None:
+        g, q, _ = self._guard(supervised=True)
+        q.side_effect = lambda **_: (setattr(g, "_active", False), self._tel())[1]  # stop() begins mid-poll
+        with self.assertRaisesRegex(RuntimeError, "outside active supervision"):
+            g.checkpoint("forced", force_poll=True)
+        for call in (lambda g: g.latch_cooled("cp"), lambda g: g.pace()):
+            g, _, r = self._guard(supervised=True)
+            g._append_sample_locked(self._tel())
+            r.side_effect = lambda: (setattr(g, "_active", False), 8.0)[1]  # ... or mid RAM read
+            with self.assertRaisesRegex(RuntimeError, "supervision ended during"):
+                call(g)
+        g, _, _ = self._guard(supervised=True)
+        g._append_sample_locked(self._tel())
+        g._watchdog.alive = False  # a watchdog that is gone supervises nothing, whatever the flag says
+        with self.assertRaisesRegex(RuntimeError, "outside active supervision"):
+            g.checkpoint("cp")
+
+    def test_an_operation_never_survives_into_a_later_admission(self) -> None:
+        # Each case trips, stops and re-admits the guard at one point inside an operation of the first burst.
+        def after_poll(g, r, rearm):
+            real = g._poll_and_record
+            g._poll_and_record = lambda label, **kw: (real(label, **kw), rearm())[0]
+
+        def while_queued(g, r, rearm):
+            real = g._poll_and_record
+            g._poll_and_record = lambda label, **kw: (rearm(), real(label, **kw))[1]
+
+        def on_clock(g, r, rearm):
+            gg.time.perf_counter = lambda: (rearm(), perf_counter())[1]
+
+        def on_ram_read(g, r, rearm):
+            r.side_effect = lambda: 53.0 if rearm() else 8.0  # the interrupted read itself is over the pace threshold
+
+        def on_sleep(g, r, rearm):
+            gg.time.sleep = lambda s: rearm()
+
+        def on_sleep_past_bound(g, r, rearm):
+            skew = [0.0]
+            gg.time.perf_counter = lambda: perf_counter() + skew[0]
+            gg.time.sleep = lambda s: skew.__setitem__(0, 1.0) if rearm() else None
+
+        forced = lambda g: g.checkpoint("cp", force_poll=True)  # noqa: E731
+        cached = lambda g: g.checkpoint("cp")  # noqa: E731
+        cooled = lambda g: g.latch_cooled("cp")  # noqa: E731
+        ended = "supervision ended during"
+        cases = {  # name: (operation, injection point, latch the first burst hot, error)
+            "forced/polled": (forced, after_poll, False, ended),
+            "forced/queued": (forced, while_queued, False, ended),
+            "cached/clock": (cached, on_clock, False, ended),
+            "latch_cooled/ram": (cooled, on_ram_read, False, ended),
+            "latch_cooled/checkpoint": (cooled, on_clock, False, ended),
+            "pace/ram": (lambda g: g.pace(), on_ram_read, False, ended),
+            "pace/duty_sleep": (lambda g: g.pace(duty_sleep_s=0.5), on_sleep, False, ended),
+            "pace/cooldown_sleep": (lambda g: g.pace(), on_sleep, True, ended),
+            "pace/cooldown_timeout": (lambda g: g.pace(max_wait_s=0.5), on_sleep_past_bound, True, "failed to cool"),
+        }
+        for name, (operation, inject, hot, error) in cases.items():
+            with self.subTest(case=name), \
+                    patch.object(gg.GpuThermalGuard, "_watchdog_loop", lambda self: self._stop_evt.wait()):
+                g, q, r = self._guard()
+                q.side_effect = lambda **_: self._tel()
+                g.admit()
+                first = (g._admission_gen, g._watchdog)
+                if hot:
+                    g._append_sample_locked(self._tel(73.0))
+                armed = [True]
+
+                def rearm() -> bool:
+                    if not armed:
+                        return False
+                    armed.clear()  # before re-entering the mocked clock, sleep and RAM reader
+                    g._latch("AC power lost")
+                    g.stop()
+                    g._latched_hot = False  # the new burst starts cool
+                    g.admit()
+                    return True
+
+                inject(g, r, rearm)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    operation(g)
+                self.assertEqual(armed, [])
+                self.assertEqual(g._admission_gen, first[0] + 1)
+                self.assertIsNot(g._watchdog, first[1])
+                self.assertEqual(q.call_count, 3 if name == "forced/polled" else 2)  # a stale operation never polls
+                # The refusal belongs to the ended burst only: the new one is untripped, unlatched and usable.
+                self.assertEqual((g._trip_reason, g._latched_hot, g._latched_full), (None, False, False))
+                self.assertEqual(g.burst_summary()["cooldown_pauses"], 0)
+                g.checkpoint("new", force_poll=True)
+                self.assertTrue(g.latch_cooled("new"))
+                g.pace()
+                g.stop(raise_on_trip=True)
+        g, _, _ = self._guard(supervised=True)  # the generation alone tells bursts apart, whatever the thread object
+        g._append_sample_locked(self._tel())
+        gg.time.perf_counter = lambda: (setattr(g, "_admission_gen", g._admission_gen + 1), perf_counter())[1]
+        with self.assertRaisesRegex(RuntimeError, ended):
+            g.checkpoint("cp")
+
+    def test_a_stale_pace_never_counts_a_cooldown_into_a_later_admission(self) -> None:
+        with patch.object(gg.GpuThermalGuard, "_watchdog_loop", lambda self: self._stop_evt.wait()):
+            for readmitted in (True, False):
+                with self.subTest(readmitted=readmitted):
+                    g, q, _ = self._guard()
+                    q.side_effect = lambda **_: self._tel()
+                    g.admit()
+                    g._append_sample_locked(self._tel(73.0))
+                    real = g._cooled_check
+
+                    def hot_then_ended(*args, **kw):
+                        out = real(*args, **kw)
+                        self.assertFalse(out[0])  # hot: pace() is about to count a cooldown pause
+                        g.stop()
+                        if readmitted:
+                            g._latched_hot = False
+                            g.admit()
+                        gg.time.sleep = Mock(side_effect=AssertionError("slept while stale"))
+                        return out
+
+                    error = "supervision ended during" if readmitted else "outside active supervision"
+                    with patch.object(g, "_cooled_check", hot_then_ended), self.assertRaisesRegex(RuntimeError, error):
+                        g.pace()
+                    gg.time.sleep = lambda s: None
+                    self.assertEqual((g.cooldown_pauses, g.burst_summary()["cooldown_pauses"]), (0, 0))
+                    self.assertIsNone(g._trip_reason)
+                    if readmitted:
+                        g.stop(raise_on_trip=True)
+
+    def test_sequential_reentry_after_clean_exit(self) -> None:
+        g, q, _ = self._guard()
+        for burst in (1, 2, 3):
+            q.side_effect = lambda **_: self._tel()
+            with g:
+                self.assertTrue(g._watchdog.is_alive())
+                g.checkpoint("work")
+                g.pace()
+            self._assert_burst_closed(g)
+            self.assertIsNone(g._trip_reason)
+            self.assertEqual(q.call_count, 2 * burst)  # admission + shutdown poll per burst
+        self.assertEqual((g.burst_summary()["samples"], g.summary()["samples"]), (2, 6))
+
+    def test_failed_watchdog_start_never_leaves_an_unsupervised_burst(self) -> None:
+        # Thread construction fails, or .start() itself does (the thread exists but never ran, so cannot be joined).
+        for target, name in ((gg.threading, "Thread"), (gg.threading.Thread, "start")):
+            with self.subTest(fails=name):
+                g, q, _ = self._guard()
+                with patch.object(target, name, side_effect=RuntimeError("can't start new thread")):
+                    with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                        g.admit()
+                self._assert_burst_closed(g)
+                self.assertEqual(q.call_count, 1)  # admission only: a tripped burst takes no shutdown poll
+                for call in (lambda: g.checkpoint("after"), g.pace, lambda: g.latch_cooled("after", deadline=-1.0)):
+                    with self.assertRaisesRegex(RuntimeError, "Watchdog tripped.*failed to start"):
+                        call()
+                with g:  # not wedged: a later admission works
+                    g.checkpoint("work")
+
     # ---- host RAM -----------------------------------------------------------------------------
     def test_ram_workstation_defaults_env_precedence_and_invalid_config(self) -> None:
         g, _, r = self._guard(ram=8.0)
@@ -546,7 +865,7 @@ class GpuGuardContractTests(unittest.TestCase):
             g.checkpoint("after", force_poll=True)
         self.assertEqual(q.call_count, 4)  # sticky trip blocks fresh polls
         self.assertEqual(g.summary()["peak_ram_gib"], 17.0)
-        g, q, _ = self._guard(ram=[20.0], max_ram_gib=16.0)
+        g, q, _ = self._guard(ram=[20.0], supervised=True, max_ram_gib=16.0)
         with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'force'"):
             g.checkpoint("force", force_poll=True)
         with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff"):
@@ -563,7 +882,7 @@ class GpuGuardContractTests(unittest.TestCase):
         ]
         for temps, rams, cooled, reads in cases:
             with self.subTest(temps=temps, rams=rams):
-                g, _, r = self._guard(ram=rams, **kw)
+                g, _, r = self._guard(ram=rams, supervised=True, **kw)
                 g.checkpoint = Mock(side_effect=[self._tel(t) for t in temps])
                 if cooled:
                     g.pace(sleep_s=1.0, max_wait_s=2.0)
@@ -572,11 +891,11 @@ class GpuGuardContractTests(unittest.TestCase):
                         g.pace(sleep_s=1.0, max_wait_s=2.0)
                 self.assertEqual(r.call_count, reads)
                 self.assertEqual(g.cooldown_pauses, int(reads > 1))
-        g, _, r = self._guard(ram=[17.0], **kw)
+        g, _, r = self._guard(ram=[17.0], supervised=True, **kw)
         g.checkpoint = Mock(return_value=self._tel(60.0))
         with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'pace_check'"):
             g.pace()
-        g, _, r = self._guard(ram=15.0, max_ram_gib=16.0)  # hard cutoff only: pace() never reads RAM
+        g, _, r = self._guard(ram=15.0, supervised=True, max_ram_gib=16.0)  # hard cutoff only: pace() never reads RAM
         g.checkpoint = Mock(return_value=self._tel(60.0))
         g.pace()
         self.assertEqual(r.call_count, 0)
@@ -592,7 +911,7 @@ class GpuGuardContractTests(unittest.TestCase):
                  (0.25, 0.5, 1.0, [53.0, 51.0]), (0.25, 0.25, 1.25, [53.0, 51.0])]
         for ck_s, ram_s, sleep_s, rams in cases:
             with self.subTest(ck_s=ck_s, ram_s=ram_s, sleep_s=sleep_s, rams=rams):
-                g, _, r = self._guard()
+                g, _, r = self._guard(supervised=True)
                 now = [0.0]
                 tick = lambda s: now.__setitem__(0, now[0] + max(0.0, float(s)))
                 p = patch.object(gg, "time", SimpleNamespace(perf_counter=lambda: now[0],
@@ -632,7 +951,7 @@ class GpuGuardContractTests(unittest.TestCase):
         mid_read = object()  # a watchdog sample lands while pace() is reading host RAM
 
         def guard(temps: list[float], rams: list, *, poll_on_sleep: bool):
-            g, q, r = self._guard(**kw)
+            g, q, r = self._guard(supervised=True, **kw)
             temp_q, ram_q = list(temps), list(rams)
             q.side_effect = lambda **_: self._tel(temp_q.pop(0))
 
@@ -697,7 +1016,7 @@ class GpuGuardContractTests(unittest.TestCase):
 
     # ---- regression: serialized poll transaction + sticky failures ------------------------------
     def test_forced_poll_cannot_overtake_inflight_watchdog_trip(self) -> None:
-        g, q, r = self._guard(max_ram_gib=16.0)
+        g, q, r = self._guard(supervised=True, max_ram_gib=16.0)
         q.side_effect = lambda **_: self._tel()  # fresh perf_counter timestamp per physical poll
         entered, gate = threading.Event(), threading.Event()
 
@@ -733,21 +1052,21 @@ class GpuGuardContractTests(unittest.TestCase):
         self.assertEqual((q.call_count, r.call_count, len(g.samples)), (1, 1, 1))  # no poll after the trip
 
     def test_forced_poll_and_pace_ram_failures_latch_sticky_trip(self) -> None:
-        g, q, _ = self._guard()
+        g, q, _ = self._guard(supervised=True)
         g.checkpoint("seed", force_poll=True)  # a fresh cached sample exists
         q.side_effect = RuntimeError("smi gone")
         with self.assertRaisesRegex(RuntimeError, "smi gone"):
             g.checkpoint("forced", force_poll=True)
         with self.assertRaisesRegex(RuntimeError, "Watchdog tripped before 'cached'.*smi gone"):
             g.checkpoint("cached")
-        g, _, _ = self._guard(ram=[8.0, 17.0], max_ram_gib=16.0, pace_ram_gib=12.0, resume_ram_gib=10.0)
+        g, _, _ = self._guard(ram=[8.0, 17.0], supervised=True, max_ram_gib=16.0, pace_ram_gib=12.0, resume_ram_gib=10.0)
         g.checkpoint("seed", force_poll=True)
         with self.assertRaisesRegex(RuntimeError, "Host RAM cutoff at 'pace_check'"):
             g.pace()
         with self.assertRaisesRegex(RuntimeError, "Watchdog tripped before 'cached'.*Host RAM cutoff"):
             g.checkpoint("cached")
-        g, _, _ = self._guard(ram=[8.0, OSError("no meminfo")], max_ram_gib=16.0, pace_ram_gib=12.0,
-                              resume_ram_gib=10.0)
+        g, _, _ = self._guard(ram=[8.0, OSError("no meminfo")], supervised=True, max_ram_gib=16.0,
+                              pace_ram_gib=12.0, resume_ram_gib=10.0)
         g.checkpoint("seed", force_poll=True)
         with self.assertRaisesRegex(RuntimeError, "RAM telemetry unavailable at 'pace_check'"):
             g.pace()
@@ -755,7 +1074,7 @@ class GpuGuardContractTests(unittest.TestCase):
             g.checkpoint("cached")
 
     def test_watchdog_wait_exception_latches_trip(self) -> None:
-        g, q, _ = self._guard()
+        g, q, _ = self._guard(supervised=True)
         g.checkpoint("seed", force_poll=True)
         g._stop_evt = SimpleNamespace(wait=Mock(side_effect=OverflowError("timeout value is too large")))
         g._watchdog_loop()  # must not escape; latches instead
@@ -1124,6 +1443,7 @@ class GpuGuardContractTests(unittest.TestCase):
             g.checkpoint("after_failed_admit")
         # Non-finite soft_temp_c in pace() raises ValueError (cannot bypass cooldown).
         g2 = gg.GpuThermalGuard(gpu_index=0, max_temp_c=74.0, soft_temp_c=70.0, resume_temp_c=65.0)
+        self._supervise(g2)
         g2._append_sample_locked(self._tel(72.0))
         for bad_soft in (float("nan"), float("inf"), float("-inf")):
             with self.assertRaises(ValueError):
@@ -1340,7 +1660,7 @@ class GpuGuardContractTests(unittest.TestCase):
 
                     torch, transformers = self._fake_benchmark_modules([])
                     transformers.AutoModel.from_pretrained = load
-                    with preparer, patch.object(gg.GpuThermalGuard, "_watchdog_loop", lambda self: None), \
+                    with preparer, patch.object(gg.GpuThermalGuard, "_watchdog_loop", lambda self: self._stop_evt.wait()), \
                             patch.object(gg, "cuda_admission", lambda device: contextlib.nullcontext(0)), \
                             patch.dict(sys.modules, {"torch": torch, "transformers": transformers}), \
                             self.assertRaisesRegex(RuntimeError, error):

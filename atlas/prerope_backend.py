@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import gc
 import hashlib
 import json
@@ -21,8 +22,10 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import time
 from typing import Any, Callable
+import weakref
 
 import torch
 
@@ -32,6 +35,15 @@ NAME = "tier1_prerope_kvzip"
 MIN_FREE_VRAM_MIB = 10500.0
 MAX_START_TEMP_C = 75.5
 WITHDRAWN_MSG = "snapshot changed or withdrew; refusing stale output"
+_WEIGHT_INDEXES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+_MODEL_FILES = ("config.json", "generation_config.json", "tokenizer_config.json", "tokenizer.json", "vocab.json",
+                "merges.txt", *_WEIGHT_INDEXES)
+_WEIGHT_SUFFIXES = (".safetensors", ".bin")
+_METADATA_SUFFIXES = (".json", ".jsonl", ".txt", ".md", ".py", ".model", ".jinja", ".yaml", ".yml")
+_PIN_SHARE_MODE = 0x1  # Win32 FILE_SHARE_READ only: no FILE_SHARE_WRITE, no FILE_SHARE_DELETE
+_OPEN_LINK_ITSELF = 0x02200000  # Win32 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+_JUNCTION_TAG = 0xA0000003  # Win32 IO_REPARSE_TAG_MOUNT_POINT; `stat` defines it on Windows only
+_MAX_LINKS = 40  # per path, as in Linux path resolution
 
 
 class SnapshotWithdrawn(RuntimeError):
@@ -62,18 +74,274 @@ def _snapshot_pointer_digest(snap: Any) -> str:
     return h.hexdigest()
 
 
-def _model_fingerprint(model_dir: Path) -> str:
-    h = hashlib.sha256()
-    h.update(f"{str(model_dir.resolve())}\n".encode("utf-8"))
-    for fname in ("config.json", "generation_config.json", "tokenizer_config.json", "tokenizer.json",
-                  "vocab.json", "merges.txt", "model.safetensors.index.json"):
-        fp = model_dir / fname
-        if fp.exists():
-            h.update(f"{fname}:{hashlib.sha256(fp.read_bytes()).hexdigest()}\n".encode("utf-8"))
-    for shard in sorted(model_dir.glob("*.safetensors")):
-        st = shard.stat()
-        h.update(f"shard:{shard.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+def _file_sha256(path: Path) -> str:
+    """Streaming content digest through one reused 1 MiB buffer (weight shards are never held in RAM)."""
+    h, buf = hashlib.sha256(), bytearray(1 << 20)
+    view = memoryview(buf)
+    with open(path, "rb", buffering=0) as fh:
+        while n := fh.readinto(buf):
+            h.update(view[:n])
     return h.hexdigest()
+
+
+def _cache_repo(root: Path) -> Path | None:
+    """The repo directory of a Hugging Face cache snapshot (models--*/snapshots/<rev>), None for any other `root`."""
+    repo = root.parent.parent
+    return repo if root.parent.name == "snapshots" and repo.name.startswith("models--") else None
+
+
+def _resolve_model_file(root: Path, name: str, *, weights: bool = False) -> Path:
+    """Link-free path of `name` under the resolved model `root`. The target must be an existing regular file inside
+    `root` or, for a Hugging Face cache snapshot, that same repo's blobs directory. With `weights`, `name` must be a
+    weight file with content, and so must its target: a weight suffix, or a cache blob named by its bare hex digest."""
+    try:
+        target = (root / name).resolve(strict=True)
+        st = target.stat()
+    except (OSError, RuntimeError) as exc:  # missing, broken link or link loop
+        raise ValueError(f"missing model file or broken link: {name!r} ({type(exc).__name__})") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"model file is not a regular file: {name!r}")
+    if weights and not name.lower().endswith(_WEIGHT_SUFFIXES):
+        raise ValueError(f"weight index references a non-weight file: {name!r}")
+    if weights and st.st_size <= 0:
+        raise ValueError(f"empty model weight file: {name!r}")
+    repo = _cache_repo(root)
+    is_blob = repo is not None and target.is_relative_to(repo / "blobs")
+    if not (target.is_relative_to(root) or is_blob):
+        raise ValueError(f"model file links outside its model directory or cache blobs: {name!r}")
+    if weights and not (target.name.lower().endswith(_WEIGHT_SUFFIXES)
+                        or (is_blob and re.fullmatch(r"[0-9a-fA-F]+", target.name))):
+        raise ValueError(f"weight name resolves to a non-weight file: {name!r}")
+    return target
+
+
+def _file_id(path: Path) -> tuple[int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
+
+
+def _index_shards(index_name: str, raw: bytes) -> set[str]:
+    """Every shard path a weight index references; malformed or empty maps and unsafe paths raise ValueError."""
+    try:
+        weight_map = json.loads(raw)["weight_map"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"malformed weight index {index_name}: {type(exc).__name__}") from exc
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"malformed weight index {index_name}: empty or non-object weight_map")
+    shards: set[str] = set()
+    for shard in weight_map.values():
+        # Relative POSIX names only: no absolute path, drive, backslash, or empty / "." / ".." component.
+        if (not isinstance(shard, str) or any(c in shard for c in "\\:\0")
+                or any(part in ("", ".", "..") for part in shard.split("/"))):
+            raise ValueError(f"unsafe shard path in {index_name}: {shard!r}")
+        shards.add(shard)
+    return shards
+
+
+def _model_layout(root: Path) -> tuple[list[tuple[str, Path, str | None]], list[tuple[str, Path]]]:
+    """Files the fingerprint covers under the resolved `root`: (name, target, digest if already read) of the config,
+    tokenizer and index files, then (name, target) of every top-level weight file and index-referenced shard.
+
+    A directory without a loadable weight layout (model.safetensors, pytorch_model.bin or a weight index), a missing,
+    empty or non-weight shard (one sharing its file with a top-level metadata name included), or an unsafe link raises
+    ValueError."""
+    entries = os.listdir(root)
+    shards = {n for n in entries if n.lower().endswith(_WEIGHT_SUFFIXES)}
+    loadable = not shards.isdisjoint(("model.safetensors", "pytorch_model.bin"))
+    metadata: list[tuple[str, Path, str | None]] = []
+    for fname in _MODEL_FILES:
+        if not os.path.lexists(root / fname):  # a broken link is refused below, never treated as absent
+            continue
+        path = _resolve_model_file(root, fname)
+        if fname in _WEIGHT_INDEXES:
+            with open(path, "rb") as fh:  # one read: the bytes parsed are the bytes hashed
+                raw = fh.read()
+            shards |= _index_shards(fname, raw)
+            loadable = True
+            metadata.append((fname, path, hashlib.sha256(raw).hexdigest()))
+        else:
+            metadata.append((fname, path, None))
+    if not loadable:
+        raise ValueError(f"no loadable model weights (single file or weight index) in {root}")
+    weights = [(name, _resolve_model_file(root, name, weights=True)) for name in sorted(shards)]
+    # A hard link, or a cache blob both names link to, carries no suffix that would tell: compare file identities.
+    metadata_ids = {_file_id(path) for _, path, _ in metadata}
+    for entry in entries:
+        if entry.lower().endswith(_METADATA_SUFFIXES):
+            with contextlib.suppress(OSError):  # an uncovered broken link aliases nothing
+                metadata_ids.add(_file_id(root / entry))
+    for name, path in weights:
+        if _file_id(path) in metadata_ids:
+            raise ValueError(f"weight name resolves to a non-weight file: {name!r}")
+    return metadata, weights
+
+
+def _model_fingerprint(model_dir: Path) -> str:
+    """Digest of the model path plus the CONTENT of every file in its `_model_layout` (never size / mtime)."""
+    root = model_dir.resolve()
+    metadata, shards = _model_layout(root)
+    h = hashlib.sha256()
+    h.update(f"{root}\n".encode("utf-8"))
+    for name, path, digest in metadata:
+        h.update(f"{name}:{digest or _file_sha256(path)}\n".encode("utf-8"))
+    for name, path in shards:
+        h.update(f"shard:{name}:{_file_sha256(path)}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _open_pinned(path: Path) -> Any:
+    """Unbuffered read handle on `path`. On Windows it shares read access only, so while it is open the OS refuses to
+    write, truncate, replace, rename or delete the file, and is itself refused while any writer has the file open."""
+    if os.name != "nt":
+        return open(path, "rb", buffering=0)
+    import _winapi
+    import msvcrt
+
+    handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, _PIN_SHARE_MODE, 0, _winapi.OPEN_EXISTING, 0, 0)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_NOINHERIT)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+    try:
+        return os.fdopen(fd, "rb", buffering=0)
+    except BaseException:
+        os.close(fd)  # the descriptor owns the handle by now
+        raise
+
+
+def _is_link(path: Path) -> bool:
+    """True for a symlink and for a Windows junction."""
+    st = os.lstat(path)
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) == _JUNCTION_TAG
+
+
+def _link_state(path: Path) -> tuple[Any, ...]:
+    """Where a link points and what its last change of any kind left behind. On Windows a junction can be retargeted in
+    place without a trace in the `lstat` timestamps (`st_ctime` is its creation time), so that is the NTFS change time
+    and, as that one can be set back, the change journal's sequence number. Without that number (the read fails, or the
+    volume has recorded none for the link) such a change could go unseen: OSError, never a stand-in value."""
+    if os.name != "nt":
+        return os.readlink(path), os.lstat(path).st_ctime_ns
+    import _winapi
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    info = (ctypes.c_int64 * 5)()  # FILE_BASIC_INFO: creation, access, write and change time, attributes
+    record, size = ctypes.create_string_buffer(1024), ctypes.c_ulong()  # USN_RECORD, version 2 or 3
+    handle = _winapi.CreateFile(str(path), 0x80, 0x7, 0, _winapi.OPEN_EXISTING, _OPEN_LINK_ITSELF, 0)
+    try:
+        if not kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(handle), 0, info, ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        usn, why = 0, "no change number recorded"
+        if kernel32.DeviceIoControl(ctypes.c_void_p(handle), 0x000900EB, None, 0, record, len(record),
+                                    ctypes.byref(size), None):  # FSCTL_READ_FILE_USN_DATA
+            at = 24 if record.raw[4:6] == b"\x02\x00" else 40  # version 3 has 128-bit file ids before the number
+            usn = int.from_bytes(record.raw[at:at + 8], "little")
+        else:
+            why = f"read failed with Win32 error {ctypes.get_last_error()}"
+    finally:
+        _winapi.CloseHandle(handle)
+    if not usn:
+        raise OSError(f"change journal has no evidence for link {path.name!r}: {why}")
+    return os.readlink(path), info[3], usn
+
+
+def _route(root: Path, name: str) -> list[Path]:
+    """Every directory and link passed through to open `name` under the link-free `root`, following links one hop at a
+    time; the last entry is the file itself."""
+    here, route, links = root, [root], 0
+    todo = list(reversed(Path(name).parts))
+    while todo:
+        part = todo.pop()
+        here = here.parent if part == os.pardir else here / part  # `here` is link-free, an absolute part replaces it
+        route.append(here)
+        if _is_link(here):
+            links += 1
+            if links > _MAX_LINKS:
+                raise ValueError(f"too many links in model file path: {name!r}")
+            todo.extend(reversed(Path(os.readlink(here)).parts))
+            here = here.parent
+    return route
+
+
+def _close_all(closers: list[Callable[[], None]]) -> None:
+    """Release every pin: one that fails to close neither keeps the others nor hides the outcome of the call."""
+    while closers:
+        with contextlib.suppress(Exception):
+            closers.pop()()
+
+
+class _ModelPins:
+    """Open handles on every file a model fingerprint covers, held while a reader loads (no content is copied).
+
+    Windows: covered files cannot change while pinned (`_open_pinned`), nor can a link on the way to one be renamed or
+    deleted. Everywhere, `verify()` also compares the identity and timestamps of each file and of every link and
+    directory passed through on the way to it (`_route`, intermediate links included) with those at pin time. That
+    catches what a handle cannot refuse: a file added to the model directory, or a link retargeted, then put back; and
+    on POSIX, where nothing refuses a write, a change-and-restore of the content (it moves the inode's ctime).
+    Directories above the model directory (for a cache snapshot, above its repo) are not watched: unrelated files come
+    and go there."""
+
+    def __init__(self, model_dir: Path) -> None:
+        root = model_dir.resolve()
+        closers: list[Callable[[], None]] = []
+        self.close = weakref.finalize(self, _close_all, closers)  # idempotent; also runs if never closed explicitly
+        try:
+            layout = _model_layout(root)
+            self._targets: list[tuple[Any, Path]] = []
+            for _, target, *_ in (*layout[0], *layout[1]):
+                fh = _open_pinned(target)
+                closers.append(fh.close)
+                self._targets.append((fh, target))
+            watched = self._watched(root, layout)
+            if os.name == "nt":
+                for path in watched:
+                    if _is_link(path):
+                        closers.append(self._pin_link(path))
+            self._signatures = {path: self._signature(path) for path in watched}
+            if _model_layout(root) != layout or self._watched(root, layout) != watched:
+                raise ValueError("model layout changed while it was being pinned")
+            self.verify()
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _watched(root: Path, layout: tuple[list[Any], list[Any]]) -> set[Path]:
+        """The model directory (with its cache repo) and everything on the route to each file of `layout`."""
+        top = _cache_repo(root) or root
+        above = {_file_id(path) for path in top.parents}  # by identity: an absolute link may spell them differently
+        watched = {root, *(path for path in root.parents if path.is_relative_to(top))}
+        for name, target, *_ in (*layout[0], *layout[1]):
+            route = _route(root, name)
+            if not os.path.samefile(route[-1], target):
+                raise ValueError(f"{name!r} was redirected while it was being pinned")
+            watched |= {target, *(path for path in route if _is_link(path) or _file_id(path) not in above)}
+        return watched
+
+    @staticmethod
+    def _pin_link(path: Path) -> Callable[[], None]:
+        """Hold a Windows link itself open under the pin share mode; returns what releases it."""
+        import _winapi
+
+        return functools.partial(_winapi.CloseHandle, _winapi.CreateFile(
+            str(path), _winapi.GENERIC_READ, _PIN_SHARE_MODE, 0, _winapi.OPEN_EXISTING, _OPEN_LINK_ITSELF, 0))
+
+    @staticmethod
+    def _signature(path: Path) -> tuple[Any, ...]:
+        st = os.lstat(path)
+        signature = st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        return (*signature, *_link_state(path)) if _is_link(path) else signature
+
+    def verify(self) -> None:
+        """Raise unless every pinned path still is the very file, link or directory it was when pinned."""
+        for path, signature in self._signatures.items():
+            if self._signature(path) != signature:
+                raise ValueError(f"{path.name!r} was modified or replaced while pinned")
+        for fh, target in self._targets:
+            if not os.path.samestat(os.fstat(fh.fileno()), os.lstat(target)):
+                raise ValueError(f"{target.name!r} is no longer the pinned file")
 
 
 def _build_identity(*, snap: Any, model_dir: Path, mean_keep: int, max_per_head: int, max_block_tokens: int,
@@ -190,6 +458,8 @@ def _bridge_query(text: str) -> str:
 class PreRopeBackend:
     kind = "tier1"
     name = NAME
+    _reader: Any = None  # verified CPU reader, cached only while calls succeed
+    _reader_pins: _ModelPins | None = None  # held exactly as long as `_reader`, whose weights stay memory-mapped
 
     def __init__(self, atlas: Any, bank_dir: str | Path, *, device: str, top_blocks: int = 4, max_new_tokens: int = 96,
                  max_total_tokens: int = 6144, index: str | Path | None = None,
@@ -216,12 +486,13 @@ class PreRopeBackend:
             raise ValueError(f"malformed {manifest}: {exc}") from exc
         if not model_dir.is_dir():
             raise FileNotFoundError(f"model directory from manifest not found: {model_dir}")
-        self.model_dir = model_dir
+        self.model_dir = model_dir.resolve()  # link-free: a link above it retargeted later never redirects a load
         snap = atlas.snapshot
         self.snapshot_digest = _snapshot_pointer_digest(snap)
-        _, current = _build_identity(snap=snap, model_dir=model_dir, **settings)
+        current_ident, current = _build_identity(snap=snap, model_dir=model_dir, **settings)
         if current != self.build_identity_sha256:
             raise ValueError("build_identity_sha256 mismatch: snapshot or model changed since the bank was built")
+        self.model_fingerprint = str(current_ident["model_fingerprint"])
         self.stage_dir = (bank_dir / stage_subdir).resolve()
         if not self.stage_dir.is_dir() or not self.stage_dir.is_relative_to(bank_dir):
             raise FileNotFoundError(f"staged bank directory missing or outside bank dir: {self.stage_dir}")
@@ -238,9 +509,25 @@ class PreRopeBackend:
         for bid, b in self._blocks.items():  # fail closed on any corrupt / foreign block at startup
             if self._load_block(bid) is None:
                 raise ValueError(f"block {bid} failed startup validation (corrupt or identity/manifest mismatch)")
-        self._reader: Any = None
         self._default_reader = _reader_factory is None
         self._reader_factory = self._load_reader if _reader_factory is None else _reader_factory
+
+    def close(self) -> None:
+        """Release the cached reader and the pins on its model files. Idempotent; a later orient() loads anew."""
+        reader, pins = self._reader, self._reader_pins
+        self._reader = self._reader_pins = None
+        try:
+            if reader is not None and hasattr(reader, "close"):
+                reader.close()
+        finally:
+            if pins is not None:
+                pins.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # nobody can handle it here; the pins are released either way
+            pass
 
     def _load_block(self, bid: str) -> dict[str, Any] | None:
         return _load_and_validate_block(self.stage_dir / f"{bid}.pt", blk=self._blocks[bid],
@@ -264,6 +551,50 @@ class PreRopeBackend:
                 raise SnapshotWithdrawn(WITHDRAWN_MSG) from exc
             if on_disk != self.snapshot_digest:
                 raise SnapshotWithdrawn(WITHDRAWN_MSG)
+
+    @contextlib.contextmanager
+    def _pinned_model(self):
+        """Pins on the validated model files around a reader load and its use, or None when no reader will be loaded.
+
+        The files are hashed only once pinned, before the GPU lease is taken. A CPU reader maps its weights from disk
+        lazily, so the pins of a reader that ends up cached are kept with it instead of being closed here, and the
+        reader is dropped and loaded anew if its files were touched since (possible only where pins cannot lock). If
+        that cannot be told (e.g. an unreadable change journal), it is dropped and this call fails: only a later call
+        may load again."""
+        if self._reader is not None and self._reader_pins is not None:  # CPU only: a CUDA reader is never cached
+            try:
+                self._reader_pins.verify()
+            except (OSError, ValueError) as exc:
+                with contextlib.suppress(Exception):  # never replaces the reason; the pins are released either way
+                    self.close()
+                if isinstance(exc, OSError):  # no evidence either way: never retried within the call
+                    raise
+            else:
+                yield None
+                return
+        when = "since startup validation; refusing reader load"
+        try:
+            pins = _ModelPins(self.model_dir)
+        except (OSError, ValueError) as exc:  # includes a file some other process holds open for writing
+            raise ValueError(f"model content changed or cannot be pinned {when}: {exc}") from exc
+        try:
+            self._revalidate_model(when)
+            yield pins
+        finally:
+            if self._reader_pins is not pins:
+                pins.close()
+
+    def _revalidate_model(self, when: str, pins: _ModelPins | None = None) -> None:
+        """Fail closed unless the model files still hash to the content this backend was validated against and, with
+        `pins`, were never touched since they were pinned (a change that was undone again included)."""
+        try:
+            changed = "" if _model_fingerprint(self.model_dir) == self.model_fingerprint else "content digest mismatch"
+            if pins is not None and not changed:
+                pins.verify()
+        except (OSError, ValueError) as exc:  # a covered file vanished or its layout became invalid
+            changed = str(exc) or repr(exc)
+        if changed:
+            raise ValueError(f"model content changed {when}: {changed}")
 
     def _load_reader(self, after_model_load: Callable[[], None] | None = None) -> Any:
         from atlas.kv_reader import CHAT_SINK_PREFIX, NativeKvReader
@@ -305,6 +636,7 @@ class PreRopeBackend:
         free = torch.cuda.mem_get_info(torch.device(self.device))[0] / 2**20
         if free < MIN_FREE_VRAM_MIB:
             raise RuntimeError(f"free VRAM {free:.0f} MiB < {MIN_FREE_VRAM_MIB:.0f} MiB; refusing model load")
+
     def _receipt(self, status: str, admitted: list[str], used: list[str], budget: dict[str, Any],
                  reader_invocations: int | None = None) -> dict[str, Any]:
         fallback = status == "fallback"
@@ -318,20 +650,29 @@ class PreRopeBackend:
         }
 
     def orient(self, query: str, *, k: int, hop2_quota: int, max_per_source: int) -> tuple[OrientationResult, dict[str, Any]]:
-        self._fence()
-        base = self.atlas.orient(query, k=k, sig_2hop=False, hop2_quota=0, max_per_source=max_per_source)
-        prog: dict[str, Any] = {"admitted": [], "used": [], "reader_invocations": 0}
+        """Tier-0 leads plus latent memory, with a receipt. The cached reader and its pins outlive only a call that used
+        them successfully: a fallback, a withdrawal or any other error, wherever it occurs, releases both."""
+        succeeded = False
         try:
-            out = self._orient_with_memory(query, base, k, hop2_quota, max_per_source, prog)
-        except SnapshotWithdrawn:
-            raise
-        except (OSError, RuntimeError, ValueError) as exc:
-            reason = f"{type(exc).__name__}: {exc}"[:240]
-            out = base, self._receipt("fallback", prog["admitted"], prog["used"],
-                                      {"pad_len": 0, "pos_offset": 0, "est_vram_mib": 0.0, "reason": reason},
-                                      reader_invocations=prog["reader_invocations"])
-        self._fence()  # discard BOTH tiers if the snapshot moved during generation
-        return out
+            self._fence()
+            base = self.atlas.orient(query, k=k, sig_2hop=False, hop2_quota=0, max_per_source=max_per_source)
+            prog: dict[str, Any] = {"admitted": [], "used": [], "reader_invocations": 0}
+            try:
+                out = self._orient_with_memory(query, base, k, hop2_quota, max_per_source, prog)
+            except SnapshotWithdrawn:
+                raise
+            except (OSError, RuntimeError, ValueError) as exc:
+                reason = f"{type(exc).__name__}: {exc}"[:240]
+                out = base, self._receipt("fallback", prog["admitted"], prog["used"],
+                                          {"pad_len": 0, "pos_offset": 0, "est_vram_mib": 0.0, "reason": reason},
+                                          reader_invocations=prog["reader_invocations"])
+            self._fence()  # discard BOTH tiers if the snapshot moved during generation
+            succeeded = not out[1]["fallback"]
+            return out
+        finally:
+            if not succeeded:
+                with contextlib.suppress(Exception):  # never hides the outcome; the pins are released either way
+                    self.close()
 
     def _orient_with_memory(self, query: str, base: OrientationResult, k: int, hop2_quota: int,
                             max_per_source: int, prog: dict[str, Any]) -> tuple[OrientationResult, dict[str, Any]]:
@@ -358,8 +699,9 @@ class PreRopeBackend:
         pos_offset = pad_len = 0
         est_mib = 0.0
         fitted: list[dict[str, Any]] = []
-        with self._burst() as guard:
+        with self._pinned_model() as pins, self._burst() as guard:  # pinned and hashed before taking the GPU lease
             reader = None
+            succeeded = False
             try:
                 if cuda:  # never retain a live CUDA reader past the GPU lock
                     self._preload_gate(guard)
@@ -367,6 +709,10 @@ class PreRopeBackend:
 
                     def _post_load() -> None:
                         nonlocal post_load_checked
+                        # Every model file has been read by now: re-check, so content swapped while the reader was
+                        # loading (even if since restored) never computes. Before the guard gate, which must directly
+                        # precede compute.
+                        self._revalidate_model("during reader load; refusing reader compute", pins)
                         guard.checkpoint("after_model_load", force_poll=True)
                         guard.pace()  # a post-load latch (e.g. host RAM >= pace) pauses BEFORE any compute
                         post_load_checked = True
@@ -378,9 +724,11 @@ class PreRopeBackend:
                     if not post_load_checked:
                         _post_load()
                 else:
-                    if self._reader is None:
-                        self._reader = self._reader_factory()
                     reader = self._reader
+                    if reader is None:
+                        reader = self._reader_factory()
+                        self._revalidate_model("during reader load; refusing reader compute", pins)
+                        self._reader, self._reader_pins = reader, pins  # cached only once verified; else closed below
                 prompt = PROMPT.format(question=query.strip())
                 q_toks = len(reader.tokenizer(prompt, add_special_tokens=False)["input_ids"])
                 free = torch.cuda.mem_get_info(torch.device(self.device))[0] / 2**20 if guard is not None else None
@@ -413,6 +761,7 @@ class PreRopeBackend:
                     )
                     used = list(visible_blocks)
                     prog["used"] = used
+                    succeeded = True
                 finally:
                     bank = vis = bias = uid_pad = None
             except SnapshotWithdrawn:
@@ -421,12 +770,22 @@ class PreRopeBackend:
                 # Strip traceback frame references to intermediate CUDA tensors before lock release.
                 deferred_err = (type(exc), str(exc))
             finally:
-                if cuda:  # release the model BEFORE the GPU lock is dropped, on success and on every error
-                    if reader is not None and hasattr(reader, "close"):
+                # Only the verified CPU reader is kept, and only if this call succeeded: any failure releases it with
+                # its pins. A CUDA reader is released BEFORE the GPU lock is dropped, on success and on every error.
+                try:
+                    if reader is self._reader:
+                        if not succeeded:
+                            self.close()
+                    elif reader is not None and hasattr(reader, "close"):
                         reader.close()
+                except Exception:
+                    if succeeded:  # otherwise a failure is already in flight or deferred: never replace it
+                        raise
+                finally:
                     reader = None
-                    gc.collect()
-                    torch.cuda.empty_cache()
+                    if cuda:
+                        gc.collect()
+                        torch.cuda.empty_cache()
         if deferred_err is not None:
             raise deferred_err[0](deferred_err[1])
         admitted = bids[: len(fitted)]

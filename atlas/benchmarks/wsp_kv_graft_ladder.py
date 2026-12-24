@@ -19,23 +19,16 @@ Tests BOTH:
 from __future__ import annotations
 
 import argparse
-import gc
-import json
 import os
 from pathlib import Path
 import sys
-import time
 from typing import Any
-
-import numpy as np
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 if not __package__:  # direct `python atlas/benchmarks/<file>.py`: make the repo root importable
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from atlas.benchmarks._output_guard import fresh_untracked_output_path, write_text_exclusive
 
 ROOT = Path(__file__).resolve().parents[2]
 QWEN4B_SNAP = (
@@ -373,158 +366,6 @@ def main() -> int:
         "wsp_kv_graft_ladder: disabled because this 4B BF16 CUDA script bypasses the "
         "atlas/gpu_guard.py lease / thermal / RAM guard. Migrate it to GpuThermalGuard before running.\n",
     )
-
-    t0 = time.perf_counter()
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    print("Loading frozen Qwen3-4B (bf16) for Pre-RoPE + Attention-Sink KV Memory Graft Ladder...", flush=True)
-    tok = AutoTokenizer.from_pretrained(str(QWEN4B_SNAP), local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        str(QWEN4B_SNAP), local_files_only=True, dtype=torch.bfloat16, device_map="cuda"
-    ).eval()
-    sink_ks, sink_vs, sink_len = _extract_sink_kv(model, tok)
-    sink_kv = (sink_ks, sink_vs)
-    print(f"Shared Attention Sink cached once: sink_len={sink_len} tokens", flush=True)
-
-    def _eval_single_swaps(mode: str, unit_kv_fn=None) -> dict[str, Any]:
-        strict_flips = 0
-        pos_shifts = 0
-        details = {}
-        slot_counts = []
-        for p in SINGLE_UNIT_SWAPS:
-            if mode == "no_memory":
-                ma, ga = _score_sequence_with_kv_bank(model, tok, None, p["query"], p["ans_a"], p["ans_b"])
-                mb, gb = ma, ga
-            elif mode == "raw_oracle":
-                ma, ga = _score_sequence_with_kv_bank(model, tok, None, p["query"], p["ans_a"], p["ans_b"], raw_context=p["text_a"])
-                mb, gb = _score_sequence_with_kv_bank(model, tok, None, p["query"], p["ans_a"], p["ans_b"], raw_context=p["text_b"])
-            else:
-                u_a = unit_kv_fn(p["text_a"])
-                u_b = unit_kv_fn(p["text_b"])
-                slot_counts.extend([int(u_a[0][0].shape[2]), int(u_b[0][0].shape[2])])
-                bank_a = _compose_prerope_bank(model, sink_kv, [u_a])
-                bank_b = _compose_prerope_bank(model, sink_kv, [u_b])
-                ma, ga = _score_sequence_with_kv_bank(model, tok, bank_a, p["query"], p["ans_a"], p["ans_b"])
-                mb, gb = _score_sequence_with_kv_bank(model, tok, bank_b, p["query"], p["ans_a"], p["ans_b"])
-            flipped = (ma > 0.0) and (mb < 0.0)
-            if flipped:
-                strict_flips += 1
-            if (ma - mb) > 0.0:
-                pos_shifts += 1
-            details[p["id"]] = {
-                "m_A": round(ma, 3),
-                "m_B": round(mb, 3),
-                "shift": round(ma - mb, 3),
-                "strict_flip": flipped,
-                "gen_A": ga,
-                "gen_B": gb,
-            }
-        res = {
-            "strict_pairwise_flip_acc": f"{strict_flips}/{len(SINGLE_UNIT_SWAPS)}",
-            "positive_shift_acc": f"{pos_shifts}/{len(SINGLE_UNIT_SWAPS)}",
-            "mean_shift": round(float(np.mean([d["shift"] for d in details.values()])), 3),
-            "details": details,
-        }
-        if slot_counts:
-            res["mean_slots_per_unit"] = round(float(np.mean(slot_counts)), 1)
-        return res
-
-    def _eval_multi_unit_comp(mode: str, unit_kv_fn=None) -> dict[str, Any]:
-        strict_flips = 0
-        details = {}
-        for p in MULTI_UNIT_COMPOSITION:
-            if mode == "raw_oracle":
-                ctx_a = f"- {p['unit0']}\n- {p['unit1_a']}"
-                ctx_b = f"- {p['unit0']}\n- {p['unit1_b']}"
-                ctx_w = f"- {p['unit0']}\n- {DISTRACTOR}"
-                ma, ga = _score_sequence_with_kv_bank(model, tok, None, p["query"], p["ans_a"], p["ans_b"], raw_context=ctx_a)
-                mb, gb = _score_sequence_with_kv_bank(model, tok, None, p["query"], p["ans_a"], p["ans_b"], raw_context=ctx_b)
-                mw, gw = _score_sequence_with_kv_bank(model, tok, None, p["query"], p["ans_a"], p["ans_b"], raw_context=ctx_w)
-            else:
-                u0 = unit_kv_fn(p["unit0"])
-                u1a = unit_kv_fn(p["unit1_a"])
-                u1b = unit_kv_fn(p["unit1_b"])
-                ud = unit_kv_fn(DISTRACTOR)
-                # Compose independently stored Pre-RoPE unit blocks + exact withdrawal (omit u1a)!
-                bank_a = _compose_prerope_bank(model, sink_kv, [u0, u1a])
-                bank_b = _compose_prerope_bank(model, sink_kv, [u0, u1b])
-                bank_w = _compose_prerope_bank(model, sink_kv, [u0, ud])
-                bank_u0_only = _compose_prerope_bank(model, sink_kv, [u0])
-                ma, ga = _score_sequence_with_kv_bank(model, tok, bank_a, p["query"], p["ans_a"], p["ans_b"])
-                mb, gb = _score_sequence_with_kv_bank(model, tok, bank_b, p["query"], p["ans_a"], p["ans_b"])
-                mw, gw = _score_sequence_with_kv_bank(model, tok, bank_w, p["query"], p["ans_a"], p["ans_b"])
-                mu0, gu0 = _score_sequence_with_kv_bank(model, tok, bank_u0_only, p["query"], p["ans_a"], p["ans_b"])
-            flipped = (ma > 0.0) and (mb < 0.0)
-            if flipped:
-                strict_flips += 1
-            entry = {
-                "m_A": round(ma, 3),
-                "m_B": round(mb, 3),
-                "shift": round(ma - mb, 3),
-                "m_withdrawn_distractor": round(mw, 3),
-                "strict_flip": flipped,
-                "gen_A": ga,
-                "gen_B": gb,
-                "gen_withdrawn": gw,
-            }
-            if mode != "raw_oracle":
-                entry["m_unit0_only_withdrawn"] = round(mu0, 3)
-                entry["gen_unit0_only"] = gu0
-            details[p["id"]] = entry
-        return {"strict_pairwise_flip_acc": f"{strict_flips}/{len(MULTI_UNIT_COMPOSITION)}", "details": details}
-
-    print("Evaluating Rung 0 (No Memory) & Rung 1 (Raw-Text Oracle)...", flush=True)
-    r0_single = _eval_single_swaps("no_memory")
-    r1_single = _eval_single_swaps("raw_oracle")
-    r1_multi = _eval_multi_unit_comp("raw_oracle")
-
-    print("Evaluating Rung 2a (Full Pre-RoPE Unit KV + Shared Sink, bf16, ZERO raw text)...", flush=True)
-    fn_2a = lambda txt: _extract_unit_prerope_kv(model, tok, txt, sink_len=sink_len, max_slots=None, int8_quant=False)
-    r2a_single = _eval_single_swaps("prerope_full_bf16", unit_kv_fn=fn_2a)
-    r2a_multi = _eval_multi_unit_comp("prerope_full_bf16", unit_kv_fn=fn_2a)
-
-    print("Evaluating Rung 2b (Full Pre-RoPE Unit KV + Shared Sink, INT8 quantized)...", flush=True)
-    fn_2b = lambda txt: _extract_unit_prerope_kv(model, tok, txt, sink_len=sink_len, max_slots=None, int8_quant=True)
-    r2b_single = _eval_single_swaps("prerope_full_int8", unit_kv_fn=fn_2b)
-    r2b_multi = _eval_multi_unit_comp("prerope_full_int8", unit_kv_fn=fn_2b)
-
-    print("Evaluating Rung 2c (Compact 10-Slot Salient Pre-RoPE KV + Sink, INT8)...", flush=True)
-    fn_2c = lambda txt: _extract_unit_prerope_kv(model, tok, txt, sink_len=sink_len, max_slots=10, int8_quant=True)
-    r2c_single = _eval_single_swaps("prerope_10slot_int8", unit_kv_fn=fn_2c)
-    r2c_multi = _eval_multi_unit_comp("prerope_10slot_int8", unit_kv_fn=fn_2c)
-
-    print("Evaluating Rung 2d (Compact 6-Slot Salient Pre-RoPE KV + Sink, INT8)...", flush=True)
-    fn_2d = lambda txt: _extract_unit_prerope_kv(model, tok, txt, sink_len=sink_len, max_slots=6, int8_quant=True)
-    r2d_single = _eval_single_swaps("prerope_6slot_int8", unit_kv_fn=fn_2d)
-    r2d_multi = _eval_multi_unit_comp("prerope_6slot_int8", unit_kv_fn=fn_2d)
-
-    del model, tok
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    receipt = {
-        "benchmark": "prerope_sink_kv_memory_graft_ladder",
-        "backbone": "Qwen3-4B (frozen bf16, 36 layers, 8 GQA KV heads x 128)",
-        "sink_len_tokens": sink_len,
-        "bytes_per_slot_int8_all36": 8 * 128 * 2 * 36,
-        "rung0_no_memory_single": r0_single,
-        "rung1_raw_oracle_single": r1_single,
-        "rung1_raw_oracle_multi": r1_multi,
-        "rung2a_prerope_full_bf16_single": r2a_single,
-        "rung2a_prerope_full_bf16_multi": r2a_multi,
-        "rung2b_prerope_full_int8_single": r2b_single,
-        "rung2b_prerope_full_int8_multi": r2b_multi,
-        "rung2c_prerope_10slot_int8_single": r2c_single,
-        "rung2c_prerope_10slot_int8_multi": r2c_multi,
-        "rung2d_prerope_6slot_int8_single": r2d_single,
-        "rung2d_prerope_6slot_int8_multi": r2d_multi,
-        "wall_seconds": round(time.perf_counter() - t0, 2),
-    }
-    write_text_exclusive(args.output, json.dumps(receipt, indent=2))
-    print("\n=== PRE-ROPE + ATTENTION-SINK KV MEMORY GRAFT RECEIPT ===")
-    print(json.dumps(receipt, indent=2), flush=True)
-    return 0
 
 
 if __name__ == "__main__":

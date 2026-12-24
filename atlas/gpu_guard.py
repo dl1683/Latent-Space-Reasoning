@@ -292,14 +292,23 @@ class GpuThermalGuard:
         self.cooldown_pauses: int = 0
         self._burst_cooldown_start: int = 0
         self._burst_cooldown_final: int | None = None
-        self._burst_active: bool = False
+        self._burst_active: bool = False  # burst accounting: admission sample through the shutdown poll
+        # Live supervision, a strict subset of _burst_active: set only once the watchdog thread has started, cleared
+        # before it is asked to stop (both under _lifecycle_lock, published under _lock).
+        self._active: bool = False
         self._life_agg, self._burst_agg = self._new_agg(), self._new_agg()
         self._lock = threading.Lock()
         self._poll_lock = threading.Lock()  # lock order: _poll_lock before _lock; never sleep under _lock
+        # Serializes admit() / stop(), always taken before both locks above and never by checkpoints or the watchdog
+        # (stop() joins it here). Reentrant: a failed watchdog start inside admit() closes the burst through stop().
+        self._lifecycle_lock = threading.RLock()
         self._last_poll_mono: float | None = None
         self._stop_evt = threading.Event()
         self._trip_reason: str | None = None
         self._watchdog: threading.Thread | None = None
+        # Monotonic admission count (guarded by _lock). With the watchdog identity it names one burst: an operation
+        # captures both at entry, so it can never carry over a trip, stop() and re-admission.
+        self._admission_gen: int = 0
         # Sticky soft-pause latches (guarded by _lock): EVERY recorded sample at/over the pause threshold
         # (soft_temp_c / pace_ram_gib; non-finite counts as over) sets one and bumps _latch_seq, so a later,
         # cooler read can never erase an excursion. Only a pace() cooldown that confirms every latched
@@ -330,12 +339,12 @@ class GpuThermalGuard:
             raise RuntimeError(f"Invalid host RAM reading at {label!r}: {v!r} GiB (fail-closed).")
         return v
 
-    def _latch(self, reason: str) -> str:
-        """Publish `reason` as the sticky trip unless one is already latched; returns the latched trip."""
+    def _latch(self, reason: str, token: tuple[int, Any] | None = None) -> None:
+        """Publish `reason` as the sticky trip unless one is already latched. An operation passes its supervision
+        `token`, so a failure it carries over from an earlier admission never trips the current one."""
         with self._lock:
-            if self._trip_reason is None:
+            if self._trip_reason is None and (token is None or token[0] == self._admission_gen):
                 self._trip_reason = reason
-            return self._trip_reason
 
     def _poll_telemetry_locked(self) -> GpuTelemetry:
         """The only physical telemetry read (caller holds _poll_lock): spaced >= MIN_POLL_INTERVAL_S apart."""
@@ -353,14 +362,19 @@ class GpuThermalGuard:
             return f"GPU burst deadline exceeded {where}: > {self.max_burst_seconds:.1f}s."
         return None
 
-    def _poll_and_record(self, label: str, *, check_deadline: bool = False) -> tuple[GpuTelemetry, str | None]:
+    def _poll_and_record(self, label: str, *, check_deadline: bool = False,
+                         token: tuple[int, Any] | None = None) -> tuple[GpuTelemetry, str | None]:
         """One transaction under _poll_lock (then _lock): poll, RAM read, validate, append, publish trip.
 
         A forced poll queued behind the watchdog therefore sees its trip (and raises without polling) and samples
         stay chronological. A telemetry-read failure, or an interrupt of the RAM read / validation, latches the
-        sticky trip before re-raising; any other failure is latched and returned.
+        sticky trip before re-raising; any other failure is latched and returned. With a supervision `token`, an
+        operation whose admission ended while it queued is refused before polling (no admission can complete later in
+        the transaction: admit() needs _poll_lock too).
         """
         with self._poll_lock:
+            if token is not None:
+                self._require_supervised(label, token)
             with self._lock:
                 trip = self._trip_reason
             if trip is not None:  # tripped while we queued for _poll_lock: no further physical poll
@@ -452,7 +466,19 @@ class GpuThermalGuard:
             self._latch(f"GPU watchdog failed (fail-closed): {exc!r}")
 
     def admit(self) -> GpuTelemetry:
-        """Fail-closed admission check (thermal, AC, host RAM) + start the independent watchdog thread."""
+        """Fail-closed admission check (thermal, AC, host RAM) + start the independent watchdog thread.
+
+        Refuses (before any poll, leaving the running burst and its trip state untouched) while a burst is active or
+        a previous watchdog thread is still alive; sequential re-admission after stop() is fine."""
+        with self._lifecycle_lock:
+            with self._lock:
+                active = self._burst_active
+            if active or (self._watchdog is not None and self._watchdog.is_alive()):
+                raise RuntimeError("GPU guard is already active: nested admission refused (fail-closed).")
+            return self._admit_serialized()
+
+    def _admit_serialized(self) -> GpuTelemetry:
+        """admit() body; the caller holds _lifecycle_lock and has ruled out an active burst."""
         with self._poll_lock:  # same _poll_lock -> _lock transaction as every other physical poll
             try:
                 t = self._poll_telemetry_locked()
@@ -472,11 +498,19 @@ class GpuThermalGuard:
                 self._life_agg["prev"] = None
                 self._burst_agg = self._new_agg()
                 self._append_sample_locked(t, ram)
+                self._admission_gen += 1  # with the trip reset: operations of any earlier admission are now stale
                 self._trip_reason = None
-        self.t_start = time.perf_counter()
-        self._stop_evt.clear()
-        self._watchdog = threading.Thread(target=self._watchdog_loop, name="gpu-thermal-watchdog", daemon=True)
-        self._watchdog.start()
+        try:
+            self.t_start = time.perf_counter()
+            self._stop_evt.clear()
+            self._watchdog = threading.Thread(target=self._watchdog_loop, name="gpu-thermal-watchdog", daemon=True)
+            self._watchdog.start()
+            with self._lock:
+                self._active = True
+        except BaseException as exc:  # never leave a burst marked active without its watchdog
+            self._latch(f"GPU watchdog failed to start (fail-closed): {exc!r}")
+            self.stop()
+            raise
         return t
 
     def stop(self, *, raise_on_trip: bool = False) -> None:
@@ -486,6 +520,13 @@ class GpuThermalGuard:
         after its last tick still latches. A failed poll, an interrupted join or a watchdog that outlives its join
         latches too, and is raised only through `raise_on_trip` (never over a context-body exception, whatever the
         join or poll raised); burst cleanup always completes."""
+        with self._lifecycle_lock:
+            self._stop_serialized(raise_on_trip)
+
+    def _stop_serialized(self, raise_on_trip: bool) -> None:
+        """stop() body; the caller holds _lifecycle_lock. Supervision ends before the watchdog is asked to stop."""
+        with self._lock:
+            self._active = False
         self._stop_evt.set()
         wd = self._watchdog
         still_alive = False
@@ -529,48 +570,78 @@ class GpuThermalGuard:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop(raise_on_trip=(exc_type is None))
 
-    def checkpoint(self, label: str = "", *, force_poll: bool = False) -> GpuTelemetry:
-        """Fail-closed in-memory watchdog check; only explicit force_poll=True reads fresh telemetry."""
+    def _supervised_locked(self, token: tuple[int, Any] | None = None) -> bool:
+        """True only while an admitted burst's watchdog thread is running and, with a `token`, only while that burst
+        is the one the token was captured in (caller holds _lock)."""
+        if not self._active or self._watchdog is None or not self._watchdog.is_alive():
+            return False
+        return token is None or (token[0] == self._admission_gen and token[1] is self._watchdog)
+
+    def _require_supervised(
+        self, label: str, token: tuple[int, Any] | None = None,
+    ) -> tuple[GpuTelemetry | None, tuple[int, Any]]:
+        """(newest recorded sample, supervision token); raises on a sticky trip, then outside live watchdog
+        supervision (never admitted, startup or shutdown pending, stopped), whatever samples are recorded, then when
+        `token` (captured here at the operation's entry) belongs to an earlier admission."""
         with self._lock:
             trip = self._trip_reason
             last = self.samples[-1] if self.samples else None
+            supervised, bound = self._supervised_locked(), self._supervised_locked(token)
+            current = (self._admission_gen, self._watchdog)
         if trip is not None:
             raise RuntimeError(f"Watchdog tripped before {label!r}: {trip}")
+        if not supervised:
+            raise RuntimeError(f"GPU checkpoint {label!r} outside active supervision (fail-closed): admit() first.")
+        if not bound:
+            raise RuntimeError(f"GPU supervision ended during {label!r}: its admission was replaced (fail-closed).")
+        return last, current
+
+    def checkpoint(self, label: str = "", *, force_poll: bool = False,
+                   _token: tuple[int, Any] | None = None) -> GpuTelemetry:
+        """Fail-closed in-memory watchdog check; only explicit force_poll=True reads fresh telemetry. Refused outside
+        live supervision, including when the call outlasts the admission it began under (`_token`: that of an
+        enclosing pace() / latch_cooled())."""
+        last, token = self._require_supervised(label, _token)
         if force_poll:
-            last, trip = self._poll_and_record(label)
+            last, trip = self._poll_and_record(label, token=token)
             if trip is not None:
                 raise RuntimeError(trip)
         deadline = self._deadline_error(f"at {label!r}")
         if deadline is not None:
             raise RuntimeError(deadline)
-        if force_poll:
-            return last
         if last is None:
             raise RuntimeError(f"GPU telemetry missing at {label!r} (fail-closed).")
-        age = time.perf_counter() - last.timestamp
-        if age > min(max(self.poll_interval_s * 4.0, 5.0), self.MAX_SAMPLE_AGE_S):
-            msg = f"GPU telemetry stale at {label!r}: age={age:.1f}s (fail-closed)."
-            self._latch(msg)  # sticky: a later sample never hides an unsupervised gap
-            raise RuntimeError(msg)
+        if not force_poll:
+            age = time.perf_counter() - last.timestamp
+            if age > min(max(self.poll_interval_s * 4.0, 5.0), self.MAX_SAMPLE_AGE_S):
+                msg = f"GPU telemetry stale at {label!r}: age={age:.1f}s (fail-closed)."
+                self._latch(msg, token)  # sticky: a later sample never hides an unsupervised gap
+                raise RuntimeError(msg)
+        self._require_supervised(label, token)  # a trip, stop() or re-admission may have landed since entry
         return last
 
     def _cooled_check(self, label: str, soft: float, deadline: float | None = None,
-                      clock: Callable[[], float] | None = None) -> tuple[bool, float, float | None, bool]:
+                      clock: Callable[[], float] | None = None,
+                      token: tuple[int, Any] | None = None) -> tuple[bool, float, float | None, bool]:
         """One non-sleeping sticky-latch check -> (cooled, temp_c, ram_gib, ram_latched); clears the latches only
         when confirmed. Trips (and RAM read / hard-cutoff failures, latched first) raise RuntimeError. With a
         `deadline` in the domain of `clock` (default time.perf_counter), no GPU or RAM read starts at/after it: the
-        check returns not-cooled (newest recorded values) so the caller fails closed."""
+        check returns not-cooled (newest recorded values) so the caller fails closed. Live supervision is required
+        first, expired deadline or not, and again in the final transaction, always under the admission of `token`
+        (default: the one this check begins in)."""
         def expired(temp: float | None) -> tuple[bool, float, float | None, bool] | None:
             if deadline is None or (time.perf_counter if clock is None else clock)() < deadline:
                 return None
+            self._require_supervised(label, token)
             with self._lock:
                 last = self.samples[-1].temp_c if self.samples else math.nan
                 return False, last if temp is None else temp, self._last_ram_gib, self._latched_full
+        _, token = self._require_supervised(label, token)
         with self._lock:
             seq0 = self._latch_seq
         if (out := expired(None)) is not None:
             return out
-        t = self.checkpoint(label)
+        t = self.checkpoint(label, _token=token)
         ram: float | None = None
         if self.pace_ram_gib is not None:
             if (out := expired(t.temp_c)) is not None:
@@ -578,14 +649,16 @@ class GpuThermalGuard:
             try:  # RAM read failure or hard cutoff latches the sticky trip before raising
                 ram = self._read_ram(label)
                 with self._lock:
-                    self._note_ram_locked(ram)  # latches RAM at/over pace
+                    if token[0] == self._admission_gen:  # never recorded into a newer burst (refused below)
+                        self._note_ram_locked(ram)  # latches RAM at/over pace
                 self._ram_cutoff(ram, label)
             except BaseException as exc:
-                self._latch(str(exc) or repr(exc))
+                self._latch(str(exc) or repr(exc), token)
                 raise
         with self._lock:  # one transaction: trip check, latch, decide on the newest reads, clear
             trip = self._trip_reason  # a watchdog trip (e.g. NaN) landed mid-check: never return
-            if trip is None:
+            supervised = self._supervised_locked(token)  # nor once stop() began, or a newer admission replaced it
+            if trip is None and supervised:
                 if not (math.isfinite(t.temp_c) and t.temp_c < soft):
                     self._latched_hot = True
                 hot, full = self._latched_hot, self._latched_full
@@ -604,6 +677,8 @@ class GpuThermalGuard:
                     self._latched_hot = self._latched_full = False
         if trip is not None:
             raise RuntimeError(f"Watchdog tripped during {label!r}: {trip}")
+        if not supervised:
+            raise RuntimeError(f"GPU supervision ended during {label!r} (fail-closed).")
         return cooled, t.temp_c, ram, full
 
     def latch_cooled(self, label: str = "latch_check", *, deadline: float | None = None,
@@ -611,8 +686,9 @@ class GpuThermalGuard:
         """Non-sleeping form of pace()'s cooldown check, for callers that run their own deadline-bounded wait
         loop: True only when no thermal / host-RAM latch is set (or every latched resource is confirmed strictly
         below resume, which clears it) and the fresh reads are below the pause thresholds. Never sleeps and
-        never latches a timeout trip; a watchdog trip or RAM cutoff raises RuntimeError. With the caller's
-        `deadline` (in the domain of `clock`, default time.perf_counter), no read starts at/after it: False."""
+        never latches a timeout trip; a watchdog trip, a RAM cutoff or missing live supervision raises RuntimeError.
+        With the caller's `deadline` (in the domain of `clock`, default time.perf_counter), no read starts at/after
+        it: False."""
         return self._cooled_check(label, self.soft_temp_c, deadline=deadline, clock=clock)[0]
 
     def pace(self, *, soft_temp_c: float | None = None, sleep_s: float = 1.5, duty_sleep_s: float = 0.0,
@@ -628,20 +704,25 @@ class GpuThermalGuard:
         elapsed wall time reaches `max_wait_s` (a check that straddles it fails closed). A per-call
         `soft_temp_c` applies to this call's own read only: recorded samples latch at the constructor's
         `soft_temp_c`, so an override can lower the pause threshold but never raise it past a latched
-        excursion.
+        excursion. The whole call belongs to the admission it began under: it raises, without touching the newer
+        burst, once that admission ended, even if the guard was admitted again meanwhile.
         """
         if (not isinstance(max_wait_s, (int, float)) or isinstance(max_wait_s, bool) or not math.isfinite(max_wait_s)
                 or max_wait_s < 0):
             raise ValueError(f"max_wait_s must be a finite number >= 0, got {max_wait_s!r}")
+        _, token = self._require_supervised("pace_check")  # refuse before any duty sleep
         if duty_sleep_s > 0.0:
             time.sleep(float(duty_sleep_s))
         soft = self.soft_temp_c if soft_temp_c is None else float(soft_temp_c)
         if not math.isfinite(soft):
             raise ValueError(f"soft_temp_c must be finite, got {soft_temp_c}")
-        cooled, temp, ram, full = self._cooled_check("pace_check", soft)
+        cooled, temp, ram, full = self._cooled_check("pace_check", soft, token=token)
         if cooled:  # untriggered, or latched resources already below resume (max_wait_s == 0 included)
             return
-        self.cooldown_pauses += 1
+        with self._lock:  # one transaction: a pause is never counted into a newer admission's burst
+            if self._supervised_locked(token):
+                self.cooldown_pauses += 1
+        self._require_supervised("pace_check", token)
         t0 = time.perf_counter()
         end = t0 + max_wait_s  # absolute bound: after it, no further check runs and no success returns
         slept = 0.0
@@ -654,18 +735,19 @@ class GpuThermalGuard:
             slept += step
             if time.perf_counter() >= end:  # the sleep reached the bound: no check past it
                 break
-            cooled, temp, ram, full = self._cooled_check("pace_cool_wait", soft, deadline=end)
+            cooled, temp, ram, full = self._cooled_check("pace_cool_wait", soft, deadline=end, token=token)
             if cooled:  # a check that straddled the bound never returns success (falls to the raise)
                 break
         if not cooled and time.perf_counter() < end:  # loop left on the requested-sleep floor only
-            cooled, temp, ram, full = self._cooled_check("pace_cool_timeout", soft, deadline=end)
+            cooled, temp, ram, full = self._cooled_check("pace_cool_timeout", soft, deadline=end, token=token)
         if not (cooled and time.perf_counter() < end):
             waited = max(slept, time.perf_counter() - t0)
             ram_note = f" / < {self.resume_ram_gib:.2f} GiB RAM (still {ram:.2f} GiB)" if full else ""
             msg = (f"GPU failed to cool to < {self.resume_temp_c:.1f}C{ram_note} after {waited:.1f}s "
                    f"(still {temp:.1f}C; fail-closed).")
-            self._latch(msg)
+            self._latch(msg, token)
             raise RuntimeError(msg)
+        self._require_supervised("pace_cool_wait", token)
 
     def _summarize_agg(self, agg: dict[str, Any], cooldown_pauses: int) -> dict[str, Any]:
         n = int(agg["count"])
