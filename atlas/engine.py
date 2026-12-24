@@ -932,6 +932,14 @@ class OrientationResult:
     loaded_manifest_sha256: str = ""
     # The accepted pin's `receipt_generation_id` ("" = manifest-bound); same receipt-only provenance.
     generation_instance_id: str = field(default="", compare=False, repr=False)
+    # Set only by orient(lazy_anchors=True); omitted from to_dict() when empty. Per pointer: its unit was in BOTH
+    # the lexical candidate lane and the dense seed lane (set membership, never a score threshold).
+    pointer_agreement: tuple[bool, ...] = ()
+    # Relational discovery leads, never in `pointers`; per lead the unit ids of the anchors whose exact row
+    # proposed it, strongest first. `bridge_anchors` holds the pointers of every anchor so named.
+    bridge_pointers: tuple[Pointer, ...] = ()
+    bridge_via: tuple[tuple[int, ...], ...] = ()
+    bridge_anchors: tuple[Pointer, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         out = self._base_dict()
@@ -989,16 +997,24 @@ class OrientationResult:
             out["bridge_terms"] = [[str(t), int(d), int(n)] for t, d, n in self.bridge_terms]
         if any(self.pointer_adds):
             out["pointer_adds"] = [list(a) for a in self.pointer_adds]
+        if self.pointer_agreement:
+            out["pointer_agreement"] = list(self.pointer_agreement)
+        if self.bridge_pointers:
+            out["bridge_pointers"] = self._bound_pointers(self.bridge_pointers)
+            out["bridge_via"] = [list(v) for v in self.bridge_via]
+            out["bridge_anchors"] = self._bound_pointers(self.bridge_anchors)
         return out
+
+    def _bound_pointers(self, pointers: Sequence[Pointer]) -> list[dict[str, Any]]:
+        # Receipt binding = this result's generation (CoreReadSession / MCP parity): an unchanged
+        # unit keeps its first-observed data_version, which `opened` would reject as stale.
+        return [p.to_dict() | {"epoch_id": self.epoch_id, "data_version": self.data_version} for p in pointers]
 
     def _base_dict(self) -> dict[str, Any]:
         return {
             "query": self.query,
             "orientation_text": self.orientation_text,
-            # Receipt binding = this result's generation (CoreReadSession / MCP parity): an unchanged
-            # unit keeps its first-observed data_version, which `opened` would reject as stale.
-            "pointers": [p.to_dict() | {"epoch_id": self.epoch_id, "data_version": self.data_version}
-                         for p in self.pointers],
+            "pointers": self._bound_pointers(self.pointers),
             "pointer_roles": list(self.pointer_roles),
             "pointer_scores": [round(float(s), 6) for s in self.pointer_scores],
             "sufficiency_score": round(float(self.sufficiency_score), 4),
@@ -1154,6 +1170,24 @@ class _EdgeLedger:
             return None
         self.spent += degree
         return row
+
+    def affordable_rows(self, count: int, degree: int) -> int:
+        """How many of `count` rows of at most `degree` entries fit, asked BEFORE any of them is built; a shortfall
+        is one denial, like the first refused `row`. The caller adds what it then receives to `spent`."""
+        remaining = self.remaining
+        fit = count if remaining is None or degree <= 0 else min(count, max(remaining, 0) // degree)
+        self.denials += fit < count
+        return fit
+
+
+@dataclass(frozen=True, slots=True)
+class _LazyQueryPass:
+    """What one `_orient_once` pass already computed, for the lazy anchor bridges of the same attempt."""
+
+    seeds: tuple[int, ...]  # chosen seeds, best first
+    dense_lane: frozenset[int]  # chosen seeds the dense window itself retrieved
+    lexical_lane: frozenset[int]  # rare-term hits; replaced by the BM25 lane when that is fused
+    direct_score: Callable[[int], float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1499,6 +1533,12 @@ class _EnginePinState:
         if norm <= 1e-12:
             return {}
         return {term: float(weight / norm) for weight, term in top}
+
+    def build_exact_rows_readonly(self, target_uids: Sequence[int], *, degree: int = 16) -> dict[int, dict[int, float]]:
+        """`AtlasSnapshot.build_exact_rows_readonly` over exactly the frozen generation this pin serves."""
+        if self._generation is None:
+            raise ValueError("build_exact_rows_readonly: pin has no frozen snapshot generation (fail-closed)")
+        return self._generation.build_exact_rows_readonly(target_uids, degree=degree)
 
     def multivec(self, uid: int) -> np.ndarray:
         start, end = int(self.mv_off[uid]), int(self.mv_off[uid + 1])
@@ -5465,6 +5505,7 @@ class Atlas:
         eligible_mask: np.ndarray | None = None,
         dense_transport: bool = False,
         edge_ledger: _EdgeLedger | None = None,
+        lazy_sink: dict[int, _LazyQueryPass] | None = None,
     ) -> OrientationResult:
         """`eligible_mask` (optional) is the caller's shared `_ranking_eligibility` mask; it must already
         exclude `exclude_units` and replaces the per-unit dense masking.
@@ -5487,7 +5528,9 @@ class Atlas:
         scores receive a lexical bonus; every dense, graph, diversity and eligibility step is unchanged.
 
         `edge_ledger` is the caller's shared edge allowance (default: a fresh one of `edge_budget`); the
-        result reports the edges THIS lookup charged and is partial when any of its rows was denied."""
+        result reports the edges THIS lookup charged and is partial when any of its rows was denied.
+
+        `lazy_sink` receives this pass's `_LazyQueryPass` under `id(state)`; the result does not depend on it."""
         if sha_index is not None and (
             not isinstance(sha_index, _BinaryBM25) or sha_index._state_ref() is not state
         ):
@@ -5709,21 +5752,31 @@ class Atlas:
         direct_scores: dict[int, float] = {}
         rank_scores: dict[int, float] = {}
         q_mv = q_cent if center_multivec else q_raw
-        for uid in frontier_ids:
+
+        def direct_score(uid: int) -> float:
             pos = int(id_to_pos[uid])
             d_cent = float(dense_scores[pos]) if pos >= 0 else 0.0
             mv = state.multivec(uid)
             if center_multivec and mv.shape[0] > 0:
                 mv = state.center_rows(mv)
             mv_max = d_cent if mv.shape[0] == 0 else float(np.max(mv @ q_mv))
-            l_val = lex_cal.get(uid, 0.0)
-            norm_lmass = log_masses[uid] / max(max_lmass, 1e-12)
-            ab_val = anchor_bridge.get(uid, 0.0)
-            direct_scores[uid] = (
+            return (
                 0.45 * max(d_cent, 0.0)
                 + 0.20 * max(mv_max, 0.0)
-                + 0.35 * l_val
+                + 0.35 * lex_cal.get(uid, 0.0)
             )
+
+        if lazy_sink is not None:
+            window = {int(active_ids_arr[pos]) for pos in d_idx if dense_scores[pos] > 0.0}
+            lazy_sink[id(state)] = _LazyQueryPass(
+                seeds=tuple(uid for uid, _ in chosen_seeds), dense_lane=frozenset(window & seed_id_set),
+                lexical_lane=frozenset(lex_cal), direct_score=direct_score,
+            )
+
+        for uid in frontier_ids:
+            norm_lmass = log_masses[uid] / max(max_lmass, 1e-12)
+            ab_val = anchor_bridge.get(uid, 0.0)
+            direct_scores[uid] = direct_score(uid)
             if steps <= 0:
                 rank_scores[uid] = direct_scores[uid]
             else:
@@ -6282,11 +6335,15 @@ class Atlas:
         intent_subqueries: Sequence[str] = (),
         graph_enabled: bool,
         edge_ledger: _EdgeLedger,
+        lazy_sink: dict[int, _LazyQueryPass] | None = None,
+        lazy_degree: int = 16,
+        max_bridges: int = 0,
     ) -> OrientationResult:
         """Shared preparation + fusion/follow epilogue of the Deep, signature and ordinary non-evidence
         routes: ONE `_ranking_eligibility` per pin feeds the route's base ranking (`base_fn(state,
         exclude_units, eligible_mask)`), the hybrid fusion and the follow expansion. The follow expansion
-        reads graph rows only on a `graph_enabled` route, from what the base ranking left in `edge_ledger`."""
+        reads graph rows only on a `graph_enabled` route, from what the base ranking left in `edge_ledger`.
+        With `lazy_sink`, the anchor bridges are added last, against the final direct pointers."""
         if opened_receipts or follow_id is not None:
             suppressed_mask, suppressed_uids, follow_uids, eligible_mask = self._ranking_eligibility(
                 state, opened_receipts, follow_id,
@@ -6300,6 +6357,7 @@ class Atlas:
             result = self._fuse_hybrid(
                 query, state, result, k=k, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
                 max_per_source=max_per_source, rank_score_sink=rank_score_sink, eligible_mask=eligible_mask,
+                lazy_sink=lazy_sink,
             )
         if follow_uids and suppressed_mask is not None:
             denials0 = edge_ledger.denials
@@ -6311,7 +6369,81 @@ class Atlas:
             )
             if edge_ledger.denials > denials0:
                 result = replace(result, partial=True)
+        if lazy_sink is not None:
+            result = self._add_lazy_bridges(
+                state, result, lazy_sink.get(id(state)), eligible_mask, edge_ledger,
+                degree=lazy_degree, max_bridges=max_bridges,
+            )
         return result
+
+    @staticmethod
+    def _add_lazy_bridges(
+        state: _EnginePinState,
+        result: OrientationResult,
+        query_pass: _LazyQueryPass | None,
+        eligible_mask: np.ndarray | None,
+        ledger: _EdgeLedger,
+        *,
+        degree: int,
+        max_bridges: int,
+    ) -> OrientationResult:
+        """Lexical/dense agreement of the final direct pointers, plus the separate relational leads of the top three
+        seeds: exact `degree` rows, built for this call over the pin and dropped with it. `pointers` is untouched.
+
+        Each row's worst case is reserved in `ledger` before the builder runs; an anchor that does not fit ends the
+        list (weaker anchors are not tried) and makes the result partial. Leads rank by `direct + 0.20 * bridge`;
+        those already direct, ineligible (withheld or `opened`), or an exact or near copy of a listed span go."""
+        if query_pass is None:  # nothing was seeded: no lane agreed and there is no anchor
+            return replace(result, pointer_agreement=(False,) * len(result.pointers))
+        t0 = time.perf_counter()
+        agreed = query_pass.dense_lane & query_pass.lexical_lane
+        result = replace(result, pointer_agreement=tuple(p.unit_id in agreed for p in result.pointers))
+        anchors = query_pass.seeds[:3]
+        row_bound = min(degree, state.n_active - 1)
+        if max_bridges <= 0 or row_bound <= 0:
+            return result
+        fit = ledger.affordable_rows(len(anchors), row_bound)
+        if fit < len(anchors):
+            result = replace(result, partial=True)
+        rows = state.build_exact_rows_readonly(anchors[:fit], degree=degree) if fit else {}
+        ledger.spent += sum(map(len, rows.values()))
+
+        proposals: dict[int, list[tuple[float, int, int]]] = defaultdict(list)  # (-bridge value, anchor rank, anchor)
+        for rank_s, s_uid in enumerate(anchors[:fit]):
+            s_decay = 1.0 / (1.0 + 0.35 * rank_s)
+            r_max = max(rows[s_uid].values(), default=0.0)
+            for dst, w_edge in rows[s_uid].items():
+                proposals[dst].append((-(s_decay * (w_edge / max(r_max, 1e-9))), rank_s, s_uid))
+        listed = {p.unit_id for p in result.pointers}
+        if eligible_mask is None:  # the route read a pin whose cartography the base ranking then built
+            eligible_mask = state._pos_safe_mask
+        scores = {
+            uid: query_pass.direct_score(uid) + 0.20 * -min(proposed)[0]
+            for uid, proposed in proposals.items()
+            if uid not in listed and eligible_mask[int(state.id_to_pos[uid])]
+        }
+        # Ranking / content-grouping ONLY (span-content digest, raw or derived): never receipt custody.
+        hashes = {pointer_content_sha256(p) for p in result.pointers}
+        vecs = [state.z_for(p.unit_id) for p in result.pointers]
+        chosen: list[int] = []
+        for uid in sorted(scores, key=lambda u: (-scores[u], u)):
+            if len(chosen) >= max_bridges:
+                break
+            digest, z = pointer_content_sha256(state.pointers[uid]), state.z_for(uid)
+            if digest in hashes or any(float(np.dot(z, v)) > 0.92 for v in vecs):
+                continue
+            chosen.append(uid)
+            hashes.add(digest)
+            vecs.append(z)
+        via = tuple(tuple(s_uid for _, _, s_uid in sorted(proposals[uid])) for uid in chosen)
+        named = {s_uid for v in via for s_uid in v}
+        return replace(
+            result,
+            bridge_pointers=tuple(state.pointers[uid] for uid in chosen),
+            bridge_via=via,
+            bridge_anchors=tuple(state.pointers[uid] for uid in anchors if uid in named),
+            funnel=replace(result.funnel, route_ms=result.funnel.route_ms + (time.perf_counter() - t0) * 1000.0),
+        )
 
     def _paths_for(self, state: _EnginePinState) -> _PathIndex:
         """Path-prefix index cached strictly by immutable publication pin object identity."""
@@ -6358,6 +6490,7 @@ class Atlas:
         max_per_source: int | None,
         rank_score_sink: dict[int, np.ndarray] | None = None,
         eligible_mask: np.ndarray | None = None,
+        lazy_sink: dict[int, _LazyQueryPass] | None = None,
     ) -> OrientationResult:
         """RRF-fuse the dense/orient list with snapshot BM25, then reserve bounded folder slots.
 
@@ -6377,6 +6510,8 @@ class Atlas:
                 u for u in self._bm25_for(state).top(query, pool, safe_mask=fuse_safe)
                 if not _is_public_secret_path(state.pointers[u].source_id, tv)
             ])
+            if lazy_sink and (query_pass := lazy_sink.get(id(state))) is not None:
+                lazy_sink[id(state)] = replace(query_pass, lexical_lane=frozenset(lists[1]))
         fused: dict[int, float] = {}
         for ranked in lists:
             for rank, uid in enumerate(ranked, start=1):
@@ -8825,6 +8960,9 @@ class Atlas:
         delta_binding: Mapping[str, Any] | None = None,
         arm4_isolated: bool = False,
         dense_transport: bool = False,
+        lazy_anchors: bool = False,
+        lazy_anchor_degree: int = 16,
+        max_bridges: int | None = None,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -8888,6 +9026,14 @@ class Atlas:
         `hybrid_bm25` still fuses snapshot BM25 AFTER transport. Combining it with `evidence_set`,
         `subqueries`, `deep`, `sig_2hop` or `fusion_mode="bounded_rrf"` raises ValueError.
 
+        `lazy_anchors` (opt-in, default off; plain route only, `hybrid_bm25` / `folder_diversity` allowed) serves two
+        separate lanes from one query pass. `pointers` are the direct leads of the same call at `steps=0,
+        transport_quota=0` (forced; an explicit `steps > 0` raises), with `pointer_agreement` marking lexical/dense
+        membership. `bridge_pointers` (at most `max_bridges`, default `k`) are relational discovery leads, never
+        factual claims, from exact `lazy_anchor_degree` rows of the top three seeds rebuilt for this call: the stored
+        graph is neither needed nor read, and nothing is cached. `bridge_via` names each lead's proposing anchors.
+        `max_per_source` caps direct leads only. The rows are charged to `edge_budget` before they are built.
+
         `steps` omitted (None) means one diffusion hop with `dense_transport`, three otherwise; an
         explicit value always wins.
 
@@ -8909,17 +9055,26 @@ class Atlas:
         started = time.perf_counter()
         if not isinstance(dense_transport, bool):
             raise ValueError(f"dense_transport must be a bool (got {dense_transport!r})")
+        if not isinstance(lazy_anchors, bool):
+            raise ValueError(f"lazy_anchors must be a bool (got {lazy_anchors!r})")
+        if lazy_anchors:
+            if steps is not None and steps > 0:
+                raise ValueError(f"lazy_anchors=True serves graph-free direct leads: steps must be 0 (got {steps})")
+            for name, value, low in (("lazy_anchor_degree", lazy_anchor_degree, 1), ("max_bridges", max_bridges, 0)):
+                if (name, value) != ("max_bridges", None) and (type(value) is not int or value < low):
+                    raise ValueError(f"{name} must be an integer >= {low} (got {value!r})")
+            steps, transport_quota = 0, 0
         steps = _resolve_steps(steps, dense_transport)
-        if dense_transport:
+        for option, on in (("dense_transport", dense_transport), ("lazy_anchors", lazy_anchors)):
             unsupported = [name for name, used in (
                 ("evidence_set", bool(evidence_set)),
                 ("subqueries", subqueries is not None and len(subqueries) > 0),
                 ("deep", bool(deep)),
                 ("sig_2hop", bool(sig_2hop)),
                 ("fusion_mode='bounded_rrf'", fusion_mode == "bounded_rrf"),
-            ) if used]
+            ) if on and used]
             if unsupported:
-                raise ValueError(f"dense_transport=True cannot combine with {', '.join(unsupported)}")
+                raise ValueError(f"{option}=True cannot combine with {', '.join(unsupported)}")
         if fusion_mode not in ("rrf", "tail_lift", "bounded_rrf"):
             raise ValueError(
                 f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'"
@@ -9063,6 +9218,7 @@ class Atlas:
             q_raw = self.encoder.encode_queries([effective_query])[0]
         initial_encode_ms = 0.0 if dense_blind else (time.perf_counter() - encode_t0) * 1000.0
         rank_score_sinks: dict[int, np.ndarray] = {}
+        lazy_sink: dict[int, _LazyQueryPass] | None = {} if lazy_anchors else None
         ledger = _EdgeLedger(edge_budget)  # this call's ONE allowance, across both publication attempts
         if evidence:
             orient_kw = dict(
@@ -9163,6 +9319,7 @@ class Atlas:
                     eligible_mask=elig,
                     dense_transport=dense_transport,
                     edge_ledger=ledger,
+                    lazy_sink=lazy_sink,
                 )
 
             base_fn = _plain_base
@@ -9173,6 +9330,7 @@ class Atlas:
                 max_per_source=max_per_source, rank_score_sink=rank_score_sinks, dense_blind=dense_blind,
                 intent_query=query, intent_subqueries=intent_subs,
                 graph_enabled=steps > 0 and not deep and not sig_2hop, edge_ledger=ledger,
+                lazy_sink=lazy_sink, lazy_degree=lazy_anchor_degree, max_bridges=k if max_bridges is None else max_bridges,
             )
         if verified_binding is not None:
             inner_bound = callback

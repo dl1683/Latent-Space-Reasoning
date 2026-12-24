@@ -1,7 +1,7 @@
 """Stdio MCP server exposing ONE tool, `atlas_orient`, over one trusted local Atlas snapshot.
 
   python -B -P -m atlas.mcp_orient --index <atlas_dir> [--encoder auto] [--default-k 12] [--max-per-source 1]
-      [--sig-2hop]
+      [--sig-2hop] [--lean-mcp --lazy-anchors]
       [--backend-factory module:callable --receipt-log <jsonl> --run-id <question-id>]
 
 Stdlib-only JSON-RPC 2.0 over newline-delimited UTF-8. The protocol owns a private dup of the
@@ -45,6 +45,7 @@ PROTOCOLS = ("2025-11-25", "2025-06-18")  # non-batching versions only
 MAX_QUERY_CHARS, MAX_K, TOP_FOLDERS = 2000, 30, 16
 MAX_SUBQUERIES, MAX_SUBQUERY_CHARS = 6, 400
 TOKEN_ENV, AUTH_TIMEOUT_S, MAX_FRAME_BYTES = "ATLAS_MCP_TOKEN", 5.0, 1 << 20
+MAX_LAZY_FRAME_BYTES = 2048  # --lazy-anchors: one whole serialized tools/call reply frame, newline included
 MAX_CONNECTIONS = 16  # warm daemon: concurrent connections (incl. pre-auth); excess are closed at accept
 _DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}
 _RECEIPT_FIELDS = {
@@ -247,6 +248,26 @@ def _json_integer(value: Any) -> Any:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+def _encode_frame(reply: Any) -> str:
+    """The one serialization of an outgoing JSON-RPC frame (ASCII, so its length is its UTF-8 byte count)."""
+    return json.dumps(reply, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
+
+
+def _pack_lanes(n_direct: int, n_bridges: int, fits: Any) -> tuple[list[int], list[int]]:
+    """Indices of the whole leads to serve from two ranked lanes, rank order kept: one of each lane first (the best
+    pair that fits), then both in turn. `fits(direct, bridges)` measures a selection; what does not fit is skipped."""
+    pairs = sorted(((i, j) for i in range(n_direct) for j in range(n_bridges)), key=lambda p: (sum(p), p))
+    lanes: tuple[list[int], list[int]] = next((([i], [j]) for i, j in pairs if fits([i], [j])), ([], []))
+    for rank in range(max(n_direct, n_bridges)):
+        for lane, size in ((0, n_direct), (1, n_bridges)):
+            if rank < size and rank not in lanes[lane]:
+                trial = list(lanes)
+                trial[lane] = sorted([*lanes[lane], rank])
+                if fits(*trial):
+                    lanes = (trial[0], trial[1])
+    return lanes
+
+
 def _supports_impact_orient(backend: Any) -> bool:
     return getattr(backend, "supports_impact_orient", False) is True
 
@@ -321,12 +342,16 @@ class AtlasBackend:
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
         evidence_set: bool = False, tail_sources: int = 0, dedup_revisions: bool = False,
         csr_tail: bool = False, lexical_only: bool = False, fusion_mode: str = "rrf",
-        diversify_cad21: bool = True,
+        diversify_cad21: bool = True, lazy_anchors: bool = False,
     ) -> None:
         self.atlas = atlas
         self.diversify_cad21 = bool(diversify_cad21)
+        self.lazy_anchors = bool(lazy_anchors)
+        if self.lazy_anchors and (evidence_set or sig_2hop or tail_sources or dedup_revisions or csr_tail
+                                  or lexical_only or fusion_mode != "rrf"):
+            raise ValueError("lazy_anchors=True serves the plain route only (hybrid_bm25 / folder_diversity allowed)")
         # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
-        self.supports_subqueries = bool(evidence_set or not sig_2hop)
+        self.supports_subqueries = bool(evidence_set or not sig_2hop) and not self.lazy_anchors
         self.evidence_set = evidence_set
         self.dedup_revisions = bool(dedup_revisions)
         self.csr_tail = bool(csr_tail)
@@ -360,7 +385,8 @@ class AtlasBackend:
             "tier0_bounded_rrf" if self.fusion_mode == "bounded_rrf"
             else ("tier0_lexical" if self.lexical_only
                   else ("tier0_tail_lift" if (self.fusion_mode == "tail_lift" and self.evidence_set)
-                        else ("tier0_signature" if sig_2hop else "tier0_structural")))
+                        else ("tier0_signature" if sig_2hop
+                              else "tier0_lazy_anchors" if self.lazy_anchors else "tier0_structural")))
         )
 
     def orient(
@@ -393,6 +419,9 @@ class AtlasBackend:
             extra["lexical_only"] = True
         if self.fusion_mode != "rrf":
             extra["fusion_mode"] = self.fusion_mode
+        if self.lazy_anchors:
+            extra["lazy_anchors"] = True
+            extra["dense_transport"] = True  # locked contract: dense-only seeds and zero-overlap bridge scores
         extra["diversify_cad21"] = self.diversify_cad21  # Cad21 set-cover fill (single-facet tail_lift only)
         # Seeds never fewer than the pointer budget, so graph-free (steps=0) frontiers can fill k sources.
         result = self.atlas.orient(
@@ -531,6 +560,7 @@ class OrientServer:
         index_dir: str | Path | None = None,
         include_structured_content: bool | None = None,
         diversify_cad21: bool = True,
+        lazy_anchors: bool = False,
     ) -> None:
         if fusion_mode == "bounded_rrf":
             if dedup_revisions:
@@ -564,8 +594,13 @@ class OrientServer:
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
             evidence_set=evidence_set, tail_sources=tail_sources, dedup_revisions=dedup_revisions,
             csr_tail=csr_tail, lexical_only=lexical_only, fusion_mode=fusion_mode,
-            diversify_cad21=self.diversify_cad21,
+            diversify_cad21=self.diversify_cad21, lazy_anchors=lazy_anchors,
         )
+        self.lazy_anchors = getattr(self.backend, "lazy_anchors", False) is True
+        if lazy_anchors and not self.lazy_anchors:
+            raise ValueError("lazy_anchors=True needs the built-in Tier-0 backend")
+        if self.lazy_anchors and not self.lean_mcp:
+            raise ValueError("lazy_anchors=True requires lean_mcp=True (its wire is the bounded lean JSON payload)")
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
         if getattr(self.backend, "kind", None) == "tier1":
@@ -1129,7 +1164,7 @@ class OrientServer:
     def _stale_generation_response(self) -> dict[str, Any]:
         """Brand-new empty partial answer: no pointer or content from any generation is released."""
         note = "ORIENTATION_ABORTED: the on-disk snapshot changed during this query; retry."
-        if self.lean_mcp and self.output_style == "pointers_only":
+        if self.lean_mcp and self.output_style == "pointers_only" and not self.lazy_anchors:
             # pointers_only keeps its exact non-identity snapshot keys, always with null identity/counts: the
             # generation changed mid-query, so no head (accepted, fenced or rejected) is read and no
             # epoch/version/count of any pin is released. `partial` + zero pointers mark the abort.
@@ -1142,6 +1177,8 @@ class OrientServer:
             payload = {"pointers": [], "snapshot": {
                 "partial": True, "top_k_only": True, "live_disk": False, "generation_changed": True,
             }}
+            if self.lazy_anchors:
+                payload.update(bridges=[], truncated=False)
             text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         else:
             payload = {"pointers": [], "orientation_text": note, "warnings": ["PARTIAL_RESULT", ABSENCE_CLAUSE],
@@ -1160,7 +1197,61 @@ class OrientServer:
         out["isError"] = bool(is_error)
         return out
 
-    def call_orient(self, args: Any) -> dict[str, Any]:
+    def _lazy_result(self, res: Any, pointers: list[dict[str, Any]], snapshot: Mapping[str, Any],
+                     request_id: Any) -> dict[str, Any]:
+        """The --lazy-anchors wire: direct leads (`pointers`) and relational leads (`bridges`) apart, whole records
+        only, packed so the complete reply frame for `request_id` stays within `MAX_LAZY_FRAME_BYTES`.
+
+        Every record carries full custody; `via` names the anchors that proposed a bridge, strongest first. Any lead
+        left out sets `truncated` and its lane's flag. Only a request id too long for an empty answer can exceed it."""
+        def lead(p: dict[str, Any]) -> dict[str, Any]:
+            lines = {key: p[key] for key in ("line_start", "line_end") if "line_start" in p}
+            return {**_custody_fields(p), **lines}
+
+        direct = [{**lead(p), **({"agreement": True} if agreed else {})}
+                  for p, agreed in zip(pointers, res.pointer_agreement, strict=True)]
+        anchors = {p.unit_id: {"source_id": p.source_id, "unit_id": int(p.unit_id)} for p in res.bridge_anchors}
+        bridges = [
+            {**lead(self._wire_pointer(p.to_dict(), res.epoch_id, res.data_version)), "via": [anchors[u] for u in via]}
+            for p, via in zip(res.bridge_pointers, res.bridge_via, strict=True)
+        ]
+
+        def result(d_idx: list[int], b_idx: list[int]) -> dict[str, Any]:
+            cut_direct, cut_bridges = len(d_idx) < len(direct), len(b_idx) < len(bridges)
+            payload: dict[str, Any] = {
+                "pointers": [direct[i] for i in d_idx], "bridges": [bridges[i] for i in b_idx],
+                "truncated": cut_direct or cut_bridges,
+                **({"direct_truncated": True} if cut_direct else {}),
+                **({"bridges_truncated": True} if cut_bridges else {}),
+                "snapshot": dict(snapshot),
+            }
+            return self._mcp_tool_result(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), payload)
+
+        def fits(d_idx: list[int], b_idx: list[int]) -> bool:
+            frame = _encode_frame({"jsonrpc": "2.0", "id": request_id, "result": result(d_idx, b_idx)})
+            return len(frame) + 1 <= MAX_LAZY_FRAME_BYTES
+
+        return result(*_pack_lanes(len(direct), len(bridges), fits))
+
+    @staticmethod
+    def _wire_pointer(p: Mapping[str, Any], epoch_id: int, data_version: int) -> dict[str, Any]:
+        """A served copy of one serialized pointer, bound to the answer's generation, without empty line spans."""
+        p = dict(p)
+        # Receipt binding = the accepted orientation generation (core_read_session parity): an
+        # unchanged unit keeps its first-observed data_version, which the engine would reject
+        # when echoed back as `opened`. Span custody (source_id, span, sha256) is untouched.
+        p["epoch_id"], p["data_version"] = epoch_id, data_version
+        line_start = int(p.get("line_start", 0) or 0)
+        line_end = int(p.get("line_end", 0) or 0)
+        if line_start > 0 and line_end >= line_start:
+            p["line_start"], p["line_end"] = line_start, line_end
+        else:
+            p.pop("line_start", None)
+            p.pop("line_end", None)
+        return p
+
+    def call_orient(self, args: Any, *, request_id: Any = 2**63) -> dict[str, Any]:
+        """One tools/call. `request_id` is the JSON-RPC id the reply will carry (default: the widest 64-bit one)."""
         if not isinstance(args, dict):
             raise RpcError(-32602, "arguments must be an object")
         q, k = args.get("query"), args.get("k")
@@ -1318,18 +1409,7 @@ class OrientServer:
         warnings = list(d.get("warnings") or [])
         pointers = []
         for i, p in enumerate(d["pointers"]):
-            p = dict(p)
-            # Receipt binding = the accepted orientation generation (core_read_session parity): an
-            # unchanged unit keeps its first-observed data_version, which the engine would reject
-            # when echoed back as `opened`. Span custody (source_id, span, sha256) is untouched.
-            p["epoch_id"], p["data_version"] = d["epoch_id"], d["data_version"]
-            line_start = int(p.get("line_start", 0) or 0)
-            line_end = int(p.get("line_end", 0) or 0)
-            if line_start > 0 and line_end >= line_start:
-                p["line_start"], p["line_end"] = line_start, line_end
-            else:
-                p.pop("line_start", None)
-                p.pop("line_end", None)
+            p = self._wire_pointer(p, d["epoch_id"], d["data_version"])
             if i < len(sibs) and sibs[i]:
                 p["sibling_sources"] = list(sibs[i])
             if i < len(terms) and terms[i]:
@@ -1342,6 +1422,18 @@ class OrientServer:
             identity = {}
         # Lean wire first: it never builds the legacy payload / folder census / backend metadata below.
         if self.lean_mcp:
+            snapshot_facts = {
+                "epoch_id": d["epoch_id"],
+                "data_version": d["data_version"],
+                "n_sources": n_sources,
+                "n_units": n_units,
+                "partial": partial,
+                "top_k_only": True,
+                "live_disk": False,
+                **identity,
+            }
+            if self.lazy_anchors:
+                return self._lazy_result(res, pointers, snapshot_facts, request_id)
             matched_all = list(getattr(res, "pointer_matched_terms", ()) or ())
             lanes_all = list(getattr(res, "pointer_lanes", ()) or ())
             overlap_all = list(getattr(res, "pointer_q_overlap", ()) or ())
@@ -1398,16 +1490,7 @@ class OrientServer:
                 bl_pointers.append(item)
             bl_payload: dict[str, Any] = {
                 "pointers": bl_pointers,
-                "snapshot": {
-                    "epoch_id": d["epoch_id"],
-                    "data_version": d["data_version"],
-                    "n_sources": n_sources,
-                    "n_units": n_units,
-                    "partial": partial,
-                    "top_k_only": True,
-                    "live_disk": False,
-                    **identity,
-                },
+                "snapshot": snapshot_facts,
             }
             zero_terms = list(getattr(res, "zero_hit_terms", ()) or ())
             uncov = list(getattr(res, "uncovered_terms", ()) or ())
@@ -1677,7 +1760,16 @@ class OrientServer:
                             "in unreturned sources, score-tail facts, and unlisted sibling paths and coverage "
                             "warnings (when present)."
                         )
-                    if self.output_style != "pointers_only":
+                    if self.lazy_anchors:
+                        returns_desc = (
+                            f"Returns two separate ranked lists: `pointers`, direct leads (source_id, {spans}, sha256; "
+                            "agreement=true when lexical and dense retrieval both found the span), and `bridges`, "
+                            "relational leads with the same fields plus `via`, the anchor spans whose neighborhood "
+                            "proposed them (a lead to check, not a claim that they are related). `truncated` reports "
+                            "leads left out of this bounded reply."
+                        )
+                        line_note = ""
+                    elif self.output_style != "pointers_only":
                         returns_desc += " For short files with indexed_lines <= 250, a single full read avoids re-slicing."
                     returns_desc += line_note
                     # Arm-neutral: the same factual text for every built-in retrieval configuration.
@@ -1709,7 +1801,7 @@ class OrientServer:
                 if not isinstance(params, dict) or params.get("name") != TOOL:
                     raise RpcError(-32601, f"Tool not found: {params.get('name') if isinstance(params, dict) else None}")
                 try:
-                    result = self.call_orient(params.get("arguments", {}))
+                    result = self.call_orient(params.get("arguments", {}), request_id=mid)
                 except RpcError:
                     raise
                 except ImportError as exc:  # e.g. torch/transformers absent for a semantic index
@@ -1739,7 +1831,7 @@ def _reply_text(server: Any, raw: Any) -> str | None:
     if reply is None:
         return None
     try:
-        return json.dumps(reply, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
+        return _encode_frame(reply)
     except ValueError:  # NaN/inf in a result: report instead of crashing the server
         return json.dumps({"jsonrpc": "2.0", "id": reply.get("id"), "error": {
             "code": -32603, "message": "Internal error: non-finite value in result"}})
@@ -1804,12 +1896,15 @@ def _proxy_main(argv: list[str]) -> int:
     ap.add_argument("--csr-tail", action="store_true")
     ap.add_argument("--evidence-set", action="store_true")
     ap.add_argument("--bm25-only", action="store_true")
+    ap.add_argument("--lazy-anchors", action="store_true")
     ap.add_argument("--backend-factory")
     args, _ = ap.parse_known_args(argv)
     if args.bm25_only:
         ap.error("--bm25-only is a daemon startup option and cannot be set on --connect-tcp proxy")
     if args.csr_tail:
         ap.error("--csr-tail is a daemon startup option and cannot be set on --connect-tcp proxy")
+    if args.lazy_anchors:
+        ap.error("--lazy-anchors is a daemon startup option and cannot be set on --connect-tcp proxy")
     if args.dedup_revisions and (args.backend_factory is not None or not args.evidence_set):
         ap.error("--dedup-revisions requires --evidence-set and cannot be used with --backend-factory")
     host, port = _parse_loopback(args.connect_tcp, allow_port_zero=False)
@@ -2037,6 +2132,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--structured-content", action="store_true",
                     help="--lean-mcp only: also emit structuredContent beside the lossless JSON text "
                          "(legacy mode always emits it)")
+    ap.add_argument("--lazy-anchors", action="store_true",
+                    help="--lean-mcp only: separate direct and relational leads (exact rows of the top three "
+                         f"anchors, rebuilt per call) in one reply of at most {MAX_LAZY_FRAME_BYTES} bytes")
     ap.add_argument("--compact", action="store_true", help="compact structuredContent and terse saccade-card text")
     ap.add_argument("--serve-tcp", metavar="127.0.0.1:PORT", help="warm loopback daemon (token in ATLAS_MCP_TOKEN)")
     ap.add_argument("--idle-timeout-s", type=float, default=900.0, help="daemon per-connection idle bound")
@@ -2078,6 +2176,10 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--backend-factory and --sig-2hop select different startup backends")
     if args.backend_factory and (hybrid or folder or evidence or args.dedup_revisions):
         ap.error("--hybrid-bm25/--folder-diversity/--evidence-set/--dedup-revisions apply to the built-in Tier-0 backend only")
+    if args.lazy_anchors and (not args.lean_mcp or args.backend_factory or args.bm25_only or args.sig_2hop or evidence
+                              or args.dedup_revisions or args.tail_sources or args.csr_tail or fusion != "rrf"):
+        ap.error("--lazy-anchors requires --lean-mcp and the plain Tier-0 route "
+                 "(only --hybrid-bm25 / --folder-diversity combine with it)")
     if bool(args.receipt_log) != bool(args.run_id):
         ap.error("--receipt-log and --run-id must be supplied together")
     if args.backend_factory and not args.receipt_log:
@@ -2122,7 +2224,7 @@ def main(argv: list[str] | None = None) -> int:
         lexical_only=args.bm25_only, fusion_mode=fusion,
         lean_mcp=args.lean_mcp, output_style=args.output_style,
         include_structured_content=True if args.structured_content else None,
-        diversify_cad21=not (args.no_diversify_cad21 or args.bounded_rrf),
+        diversify_cad21=not (args.no_diversify_cad21 or args.bounded_rrf), lazy_anchors=args.lazy_anchors,
     )
     if args.serve_tcp:
         ident = _warmup_server(server, atlas, enc, args)

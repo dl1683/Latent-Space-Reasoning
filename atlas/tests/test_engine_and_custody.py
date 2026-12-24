@@ -10953,3 +10953,263 @@ class ServingAdmissionTests(unittest.TestCase):
         for query in ("auth login token", "shared body readme", "guide"):
             np.testing.assert_array_equal(bm25.scores_bm25f(query), clean.scores_bm25f(query))
         self.assertTrue(np.any(clean.scores_bm25f("guide") > 0.0))  # a path-only term still ranks
+
+
+def _lazy_corpus() -> dict[str, bytes]:
+    """Leads that match the query, links that share only a relay id with one lead, copies (exact and tied) and noise."""
+    topics = "beacon mizzen quartz tundra falcon anchor".split()
+    files = {f"lead/{i:02d}.md": f"copper lantern harbor {topics[i % 6]} names relay_{i}_omega".encode() for i in range(8)}
+    files |= {f"link/{i:02d}.md": f"relay_{i}_omega ends inside vault {topics[i % 5]} cellar {i}".encode() for i in range(8)}
+    files |= {f"copy/{i}.md": files["link/00.md"] for i in range(2)}
+    files |= {f"noise/{i:02d}.md": f"newsletter {i} cafeteria {topics[i % 6]} parking menus".encode() for i in range(24)}
+    return files
+
+
+class LazyAnchorTests(unittest.TestCase):
+    """orient(lazy_anchors=True): exact degree-16 rows of three anchors, rebuilt per call over a flat generation."""
+
+    QUERY = "copper lantern harbor"
+    KW = dict(k=4, n_seeds=4)
+
+    def setUp(self) -> None:
+        self.enc = HashingEncoder(dim=128, seed=5)
+        self.files = _lazy_corpus()
+
+    def _snap(self, degree: int = 0, storage: str = "fp32") -> AtlasSnapshot:
+        return AtlasSnapshot.build_from_sources(
+            sorted(self.files.items()), self.enc, max_degree=degree, max_subspans=1, dense_storage=storage)
+
+    def _atlas(self, storage: str = "fp32") -> Atlas:
+        return Atlas(self._snap(storage=storage), self.enc)
+
+    @staticmethod
+    def _answer(res: Any) -> dict[str, Any]:
+        """Everything an answer carries except its wall time."""
+        out = res.to_dict()
+        out["funnel"].pop("route_ms")
+        return out
+
+    @staticmethod
+    def _receipt(atlas: Atlas, ptr: Any) -> dict[str, Any]:
+        state = atlas.head().payload
+        return {**{key: getattr(ptr, key) for key in ("source_id", "byte_start", "byte_end", "sha256")},
+                "epoch_id": state.epoch_id, "data_version": state.data_version}
+
+    def test_readonly_rows_equal_an_independent_graph_bearing_generation(self) -> None:
+        edit = {"lead/01.md": b"copper lantern moved to relay_7_omega", "new/a.md": b"relay_1_omega harbor cellar"}
+        for storage in ("fp32", "int8"):
+            with self.subTest(storage=storage):
+                flat, ref = self._atlas(storage), Atlas(self._snap(16, storage), self.enc)
+                for generation in range(2):
+                    if generation:  # S1: the same edits, then an independent enrichment of the reference only
+                        for atlas in (flat, ref):
+                            atlas.maintain(add_or_edit_sources=sorted(edit.items()), withdraw_sources=["link/02.md"])
+                        ref.maintain(enrich=True)
+                    snap, state = flat.snapshot, flat.head().payload
+                    before = _view_digest(snap), _view_digest(state._generation), snap._zcache
+                    uids = list(range(snap._n))  # retired units included
+                    want = [(u, list(ref.snapshot.get_row(u).items())) for u in uids]
+                    self.assertEqual({len(row) for u, row in want if u in snap.active_ids}, {16})
+                    for owner in (snap, state):
+                        rows = owner.build_exact_rows_readonly(uids)
+                        self.assertEqual([(u, list(row.items())) for u, row in rows.items()], want)
+                        self.assertEqual(owner.build_exact_rows_readonly(uids[:3], degree=5),
+                                         {u: dict(row[:5]) for u, row in want[:3]})
+                        self.assertEqual(owner.build_exact_rows_readonly([0, 1], degree=0), {0: {}, 1: {}})
+                        self.assertEqual(owner.build_exact_rows_readonly([len(uids)]), {len(uids): {}})
+                    self.assertEqual(before[:2], (_view_digest(snap), _view_digest(state._generation)))
+                    self.assertIs(snap._zcache, before[2])
+                    self.assertTrue(snap._graph_storage_is_disabled())
+                self.assertFalse(snap._active[: snap._n].all())  # premise: retired rows were asked for
+
+    def test_readonly_rows_fail_closed(self) -> None:
+        snap = self._snap()
+        for bad in (True, 1.0, "16", None):
+            with self.subTest(degree=bad), self.assertRaisesRegex(ValueError, "degree must be an integer"):
+                snap.build_exact_rows_readonly([0], degree=bad)
+        with patch("atlas.snapshot._admit_dense_host_bytes", side_effect=MemoryError("refused")), \
+                patch("atlas.snapshot._topk_exact", side_effect=AssertionError("scored unadmitted rows")), \
+                self.assertRaisesRegex(MemoryError, "refused"):
+            snap.build_exact_rows_readonly([0])
+        single = AtlasSnapshot.build_from_sources([("a.md", b"copper lantern")], self.enc, max_degree=0)
+        self.assertEqual(single.build_exact_rows_readonly([0]), {0: {}})
+        with tempfile.TemporaryDirectory() as tmp:
+            snap.save(tmp)
+            blind = AtlasSnapshot.load(tmp, load_dense=False)
+            with self.assertRaisesRegex(ValueError, "load_dense=False"):
+                blind.build_exact_rows_readonly([0])
+
+    def test_lanes_are_separate_exact_and_mutation_free(self) -> None:
+        ref = self._snap(16)
+        for storage, kw in (("fp32", dict(dense_transport=True)), ("int8", dict(dense_transport=True, hybrid_bm25=True)),
+                            ("fp32", dict(hybrid_bm25=True)), ("fp32", dict(max_per_source=1))):
+            with self.subTest(storage=storage, **kw):
+                atlas = self._atlas(storage)
+                state = atlas.head().payload
+                plain = atlas.orient(self.QUERY, steps=0, transport_quota=0, **self.KW, **kw)
+                before = _view_digest(atlas.snapshot), _view_digest(state._generation)
+                with patch("builtins.open", side_effect=AssertionError("raw read")), \
+                        patch.object(Path, "open", side_effect=AssertionError("raw read")):
+                    res = atlas.orient(self.QUERY, lazy_anchors=True, **self.KW, **kw)
+                self.assertEqual(before, (_view_digest(atlas.snapshot), _view_digest(state._generation)))
+                self.assertIs(atlas.head().payload, state)
+                self.assertTrue(atlas.snapshot._graph_storage_is_disabled())
+                for name in ("pointers", "pointer_roles", "pointer_scores", "orientation_text", "partial"):
+                    self.assertEqual(getattr(res, name), getattr(plain, name), name)
+                self.assertEqual(res.funnel.edges_examined, 3 * 16)
+                self.assertEqual(len(res.bridge_pointers), 4)  # max_bridges defaults to k
+                if storage == "int8" or "dense_transport" not in kw:
+                    continue
+
+                # The frozen formula by hand: every unit's direct score, the anchors, rows of another generation.
+                every = atlas.orient(self.QUERY, k=state.n_active, n_seeds=state.n_active, steps=0, transport_quota=0,
+                                     dense_transport=True)
+                direct = {p.unit_id: s for p, s in zip(every.pointers, every.pointer_scores)}
+                self.assertEqual(len(direct), state.n_active)
+                dense = state.score_dense(state.center_vector(self.enc.encode_queries([self.QUERY])[0]))
+                anchors = np.lexsort((state.active_ids, -dense))[:3].tolist()
+                proposed: dict[int, list[tuple[float, int, int]]] = {}
+                for rank, s in enumerate(anchors):
+                    row = ref.get_row(s)
+                    for u, w in row.items():
+                        proposed.setdefault(u, []).append((-w / max(row.values()) / (1 + 0.35 * rank), rank, s))
+                score = {u: direct[u] - 0.20 * min(p)[0] for u, p in proposed.items()}
+                kept, want = list(res.pointers), []
+                for u in sorted(score, key=lambda u: (-round(score[u], 12), u)):
+                    ptr = state.pointers[u]
+                    if len(want) < 4 and ptr.unit_id not in {p.unit_id for p in kept} and all(
+                            p.sha256 != ptr.sha256 and state.z_for(u) @ state.z_for(p.unit_id) <= 0.92 for p in kept):
+                        kept.append(ptr)
+                        want.append((u, tuple(s for _, _, s in sorted(proposed[u]))))
+                self.assertEqual([(p.unit_id, via) for p, via in zip(res.bridge_pointers, res.bridge_via)], want)
+                self.assertEqual({p.unit_id for p in res.bridge_anchors}, {s for _, via in want for s in via})
+                self.assertEqual(len({p.sha256 for p in kept}), 8)
+
+    def test_agreement_is_membership_of_both_lanes(self) -> None:
+        self.files |= {"odd/a.md": b"zzyzx copper", "odd/b.md": b"zzyzx beacon parking menus"}
+        atlas, q = self._atlas(), "zzyzx copper lantern harbor"
+        state = atlas.head().payload
+        res = atlas.orient(q, k=10, n_seeds=5, hybrid_bm25=True, dense_transport=True, lazy_anchors=True)
+        lexical = set(atlas._bm25_for(state).top(q, 40))
+        dense = state.score_dense(state.center_vector(self.enc.encode_queries([q])[0]))
+        seeds = set(np.lexsort((state.active_ids, -dense))[:5].tolist())
+        self.assertEqual(res.pointer_agreement, tuple(p.unit_id in lexical & seeds for p in res.pointers))
+        self.assertEqual(set(res.pointer_agreement), {True, False})
+        # With one lane only, nothing can agree.
+        self.assertFalse(any(atlas.orient(q, dense_transport=True, lazy_anchors=True, **self.KW).pointer_agreement))
+
+    def test_default_off_and_unsupported_combinations(self) -> None:
+        atlas = Atlas(self._snap(16), self.enc)
+        with patch.object(AtlasSnapshot, "build_exact_rows_readonly", side_effect=AssertionError("built lazily")):
+            for kw in ({}, dict(hybrid_bm25=True), dict(evidence_set=True, hybrid_bm25=True), dict(sig_2hop=True)):
+                got = self._answer(atlas.orient(self.QUERY, **kw))
+                self.assertEqual(got, self._answer(atlas.orient(self.QUERY, lazy_anchors=False, **kw)))
+                self.assertFalse({"pointer_agreement", "bridge_pointers", "bridge_via", "bridge_anchors"} & set(got))
+        for kw in (dict(steps=1), dict(evidence_set=True), dict(subqueries=["x"]), dict(sig_2hop=True), dict(deep=True),
+                   dict(lazy_anchor_degree=0), dict(lazy_anchor_degree=True), dict(max_bridges=-1)):
+            with self.subTest(**kw), self.assertRaises(ValueError):
+                atlas.orient(self.QUERY, lazy_anchors=True, **kw)
+        none = atlas.orient(self.QUERY, lazy_anchors=True, max_bridges=0, **self.KW)
+        self.assertEqual((none.bridge_pointers, none.funnel.edges_examined, none.partial), ((), 0, False))
+
+    def test_shared_budget_denies_rows_before_they_are_built(self) -> None:
+        import atlas.engine as engine
+
+        real, asked = engine._EnginePinState.build_exact_rows_readonly, []
+
+        def spy(state: Any, uids: Any, **kw: Any) -> Any:
+            asked.append(list(uids))
+            return real(state, uids, **kw)
+
+        with patch.object(engine._EnginePinState, "build_exact_rows_readonly", spy):
+            free = self._atlas().orient(self.QUERY, lazy_anchors=True, edge_budget=None, **self.KW)
+            for budget, anchors in ((0, 0), (15, 0), (16, 1), (47, 2), (48, 3)):
+                with self.subTest(budget=budget):
+                    asked.clear()
+                    res = self._atlas().orient(self.QUERY, lazy_anchors=True, edge_budget=budget, **self.KW)
+                    self.assertEqual([len(a) for a in asked], [anchors] if anchors else [])
+                    self.assertEqual((res.funnel.edges_examined, res.partial), (16 * anchors, anchors < 3))
+                    self.assertEqual("PARTIAL_FRONTIER" in res.warnings, res.partial)
+                    self.assertEqual(res.pointers, free.pointers)  # direct leads never depend on the budget
+                    self.assertEqual(bool(res.bridge_pointers), anchors > 0)
+            # (publication lands after / before the first attempt's rows, budget) -> rows asked per attempt, partial
+            for entry, budget, want, partial in (
+                ("_add_lazy_bridges", None, [3, 3], False), ("_add_lazy_bridges", 48, [3], True),
+                ("_add_lazy_bridges", 64, [3, 1], True), ("_orient_once", 48, [3], False),
+            ):
+                with self.subTest(published_after=entry, budget=budget):
+                    asked.clear()
+                    atlas, calls = self._atlas(), []
+                    inner = getattr(atlas, entry)
+
+                    def racy(*args: Any, **kw: Any) -> Any:
+                        out = inner(*args, **kw)
+                        calls.append(1)
+                        if len(calls) == 1:
+                            atlas.maintain(add_or_edit_sources=[("late.md", b"copper lantern harbor late")])
+                        return out
+
+                    with patch.object(atlas, entry, racy):
+                        res = atlas.orient(self.QUERY, lazy_anchors=True, edge_budget=budget, **self.KW)
+                    self.assertEqual((len(calls), [len(a) for a in asked]), (2, want))
+                    self.assertEqual((res.funnel.edges_examined, res.partial), (16 * sum(want), partial))
+                    self.assertEqual(res.data_version, atlas.snapshot.data_version)
+
+    def test_opened_and_follow_apply_to_both_lanes(self) -> None:
+        atlas = self._atlas()
+        first = atlas.orient(self.QUERY, lazy_anchors=True, **self.KW)
+        bridge = first.bridge_pointers[0]
+        for name, opened in (("direct", first.pointers[0]), ("bridge", bridge)):
+            with self.subTest(opened=name):
+                kw = dict(self.KW, opened=[self._receipt(atlas, opened)])
+                for extra in ({}, dict(follow_id=0)):
+                    res = atlas.orient(self.QUERY, lazy_anchors=True, **kw, **extra)
+                    plain = atlas.orient(self.QUERY, steps=0, transport_quota=0, **kw, **extra)
+                    self.assertEqual((res.pointers, res.pointer_roles), (plain.pointers, plain.pointer_roles))
+                    self.assertEqual(len(res.pointer_agreement), len(res.pointers))
+                    self.assertTrue(res.bridge_pointers)
+                    direct, bridges = ({p.sha256 for p in lane} for lane in (res.pointers, res.bridge_pointers))
+                    self.assertFalse(direct & bridges)
+                    self.assertNotIn(opened.sha256, direct | bridges)
+                    self.assertNotIn(opened.unit_id, {u for via in res.bridge_via for u in via})
+                    self.assertEqual("follow" in res.pointer_roles, bool(extra))
+
+    def test_reloaded_edit_withdraw_restore_cycle_moves_bridges(self) -> None:
+        # The query reaches lead/00 alone; link/00 shares only its relay id with it, never a query word.
+        self.files["lead/00.md"], query = b"zephyr telemetry names relay_0_omega", "zephyr telemetry"
+        original = self.files["link/00.md"]
+        for name in ("copy/0.md", "copy/1.md"):
+            del self.files[name]
+        moved = {"link/00.md": b"annual orchard harvest figures", "link/new.md": b"relay_0_omega now sits in the attic"}
+        steps = (("S0", {}), ("S1", dict(add_or_edit_sources=sorted(moved.items()))),
+                 ("S2", dict(withdraw_sources=["link/new.md"])),
+                 ("S3", dict(add_or_edit_sources=[("link/00.md", original)])))
+        kw = dict(k=1, n_seeds=1, max_bridges=3, lazy_anchors=True)
+        served, receipts = {}, []
+        with tempfile.TemporaryDirectory() as tmp:
+            self._atlas().save(tmp)
+            for name, change in steps:
+                if change:
+                    writer = Atlas.load(tmp, self.enc)
+                    writer.maintain(**change)
+                    writer.save(tmp)
+                atlas = Atlas.load(tmp, self.enc)  # nothing in memory survives a step
+                for stale in receipts:
+                    with self.assertRaises(ValueError):
+                        atlas.orient(query, opened=[stale], **kw)
+                res = atlas.orient(query, **kw)
+                live = {(p.source_id, p.sha256) for p in atlas.head().payload.pointers.values()}
+                got = [(p.source_id, p.sha256) for p in (*res.pointers, *res.bridge_pointers)]
+                self.assertLessEqual(set(got), live)
+                self.assertEqual(got[0][0], "lead/00.md")
+                self.assertEqual(set(res.bridge_via), {(res.pointers[0].unit_id,)})
+                served[name] = got[1:]
+                receipts += [self._receipt(atlas, p) for p in (res.pointers[0], res.bridge_pointers[0])]
+                atlas.orient(query, opened=receipts[-2:], **kw)  # current ones are accepted
+                del atlas
+        sources = {name: {sid for sid, _ in got} for name, got in served.items()}
+        self.assertIn("link/00.md", sources["S0"])
+        self.assertIn("link/new.md", sources["S1"])
+        self.assertNotIn("link/00.md", sources["S1"] | sources["S2"])
+        self.assertNotIn("link/new.md", sources["S2"] | sources["S3"])
+        self.assertIn(("link/00.md", hashlib.sha256(original).hexdigest()), served["S3"])

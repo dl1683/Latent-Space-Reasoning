@@ -922,11 +922,16 @@ def _moment_unit_bytes(features: int, dim: int, subspans: int) -> int:
     return max(features * dim * 24, subspans * dim * _MOMENT_VALUE_CELL_BYTES)
 
 
-def _graph_dense_peak_bytes(n: int, dim: int, *, n_total: int, topk: int, q8: bool) -> int:
-    """Dense graph retrieval over `n` active of `n_total` rows: the packed serving view and one query batch."""
+def _graph_dense_peak_bytes(
+    n: int, dim: int, *, n_total: int, topk: int, q8: bool, targets: int | None = None,
+) -> int:
+    """Dense graph retrieval over `n` active of `n_total` rows: the packed serving view and one query batch.
+    `targets` bounds a read of that many rows over a view that is already resident (the workspace alone)."""
     rows, cols = min(n, _EDGE_BATCH_ROWS), min(n, _DECODE_CHUNK_ROWS if q8 else _EDGE_COL_BLOCK)
     topk = topk + _EDGE_TIE_SLACK if topk > 0 else 0
     view = n * (dim + 4 if q8 else dim * 4) + n * 12 + n_total * 4  # packed active rows + id maps
+    if targets is not None:
+        rows, view = min(rows, targets), 0
     return (view + rows * cols * _EDGE_SCORE_CELL_BYTES + (cols * dim * _EDGE_DECODE_CELL_BYTES if q8 else 0)
             + rows * (dim * _EDGE_QUERY_CELL_BYTES + min(topk, n) * _EDGE_TOPK_BYTES)
             + min(cols, _EDGE_PAIR_ROWS) * dim * _EDGE_PAIR_CELL_BYTES)
@@ -3885,6 +3890,58 @@ class AtlasSnapshot:
                 self._set_row(int(u), {}, to_base=to_base)
             return
 
+        valid_targets = [int(u) for u in target_uids if self._is_active(int(u))]
+        use_csr = _force_lexical_csr
+        if use_csr is None:
+            use_csr = to_base and len(valid_targets) >= 64 and self.lex_candidates >= 0
+            if use_csr:
+                # Dict path keeps non-positive lex sums that the CSR path drops; signature
+                # weights are positive by construction, but stay exact if that ever breaks.
+                n_sig = int(self._sig_off[self._n])
+                use_csr = not bool((np.asarray(self._sig_w[:n_sig]) <= 0.0).any())
+        for u, row in AtlasSnapshot._iter_exact_rows(
+            self, valid_targets, self.max_degree, use_csr=use_csr, _dense_phase_stats=_dense_phase_stats,
+        ):
+            self._set_row(u, row, to_base=to_base)
+
+    def build_exact_rows_readonly(self, target_uids: Sequence[int], *, degree: int = 16) -> dict[int, dict[int, float]]:
+        """The rows `_build_edges_for_units` would store for `target_uids` at `max_degree=degree`, returned only.
+
+        `{uid: {neighbour: weight}}`, neighbours best first, by the shared exact row builder, whatever graph this
+        snapshot stores (a flat `max_degree=0` generation included). An inactive uid, a corpus of at most one
+        active unit and `degree <= 0` give an empty row. Nothing is stored, cached or written on the snapshot;
+        the scoring workspace is admitted against host RAM first. Dense-free snapshots raise ValueError."""
+        if isinstance(degree, bool) or not isinstance(degree, (int, np.integer)):
+            raise ValueError(f"degree must be an integer (got {degree!r})")
+        with self._lock:
+            if not self.dense_loaded:
+                raise ValueError("build_exact_rows_readonly: snapshot was loaded with load_dense=False (fail-closed)")
+            rows: dict[int, dict[int, float]] = {int(u): {} for u in target_uids}
+            targets = [u for u in rows if self._is_active(u)]
+            if not targets or self._n_active <= 1 or degree <= 0:
+                return rows
+            _admit_dense_host_bytes(
+                _graph_dense_peak_bytes(self._n_active, self.dim, n_total=self._n, topk=self.dense_candidates + 1,
+                                        q8=self._is_q8, targets=len(targets)),
+                "read-only graph rows",
+            )
+            zcache = self._zcache
+            try:
+                rows.update(self._iter_exact_rows(targets, int(degree)))
+            finally:
+                self._zcache = zcache  # a cold snapshot stays cold
+            return rows
+
+    def _iter_exact_rows(
+        self,
+        valid_targets: Sequence[int],
+        degree: int,
+        *,
+        use_csr: bool = False,
+        _dense_phase_stats: dict[str, Any] | None = None,
+    ) -> Iterator[tuple[int, dict[int, float]]]:
+        """`(uid, row)` of every active target, in order: the ONE exact row builder. It reads the snapshot (and may
+        fill its `_z_views` cache) and never writes a graph, posting or unit column."""
         _, _, active_ids_arr, Z, id_to_pos = self._z_views()
         n_act = len(active_ids_arr)
         act = self._active
@@ -3901,15 +3958,6 @@ class AtlasSnapshot:
         # Process dense candidate retrieval in bounded batches to cap RAM
         batch = _EDGE_BATCH_ROWS
         lex_batch = 64
-        valid_targets = [int(u) for u in target_uids if self._is_active(int(u))]
-        use_csr = _force_lexical_csr
-        if use_csr is None:
-            use_csr = to_base and len(valid_targets) >= 64 and self.lex_candidates >= 0
-            if use_csr:
-                # Dict path keeps non-positive lex sums that the CSR path drops; signature
-                # weights are positive by construction, but stay exact if that ever breaks.
-                n_sig = int(self._sig_off[self._n])
-                use_csr = not bool((np.asarray(self._sig_w[:n_sig]) <= 0.0).any())
         df_cap = 0
         M_post: Any = None
         row_nonempty = np.zeros(0, dtype=np.bool_)
@@ -4024,8 +4072,7 @@ class AtlasSnapshot:
                     if sc > 0.0 and math.isfinite(sc):
                         scored_edges.append((sc, v))
                 scored_edges.sort(key=lambda p: (-p[0], p[1]))
-                row = {v: float(sc) for sc, v in scored_edges[: self.max_degree]}
-                self._set_row(u, row, to_base=to_base)
+                yield u, {v: float(sc) for sc, v in scored_edges[:degree]}
 
     # ------------------------------------------------------------------
     # Initial build (Epoch 1)
