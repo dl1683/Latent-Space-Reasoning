@@ -323,6 +323,28 @@ def test_term_edited_into_an_uncited_file(corpus, target, cited, data, monkeypat
     assert retired == {} and reads == [target]  # one read shared by evidence checks and every watcher
 
 
+@pytest.mark.parametrize("term,data", [
+    ("SSI", b"Safe Superintelligence (SSI)"),
+    ("SSI", b"SSI's terms"),
+    ("cross-origin", b"Allow Cross-Origin, but only once."),
+    ("early-stage equity", b"Holds Early-Stage\nEquity."),
+])
+def test_terms_match_whole_tokens_only(corpus, term, data):
+    state = ws.create_working_state(corpus)
+    region = [{"source_id": "region/base.md", "exact_quote": "Oslo"}]
+    commit(state, corpus, "term", region, scope_guards=[{"kind": "term_watch", "terms": [term]}])
+    inside = b"accessible assist mission professionals across-origin early-stage equityholder"
+    write(corpus, "memos/inside.md", inside)
+    write(corpus, "notes/scratch.md", inside)
+    assert ws.maintain_working_state(state, corpus) == []
+    write(corpus, "memos/whole.md", data)
+    write(corpus, "notes/scratch.md", data)
+    retired = ws.maintain_working_state(state, corpus)
+    assert [(t["claim_id"], t["invalidation_reasons"]) for t in retired] == [("term", [
+        {"code": "term_watch_addition", "term": term, "affected_sources": ["memos/whole.md"]},
+        {"code": "term_watch_modification", "term": term, "affected_sources": ["notes/scratch.md"]}])]
+
+
 def test_oversized_raw_files_are_unverifiable_and_never_read(corpus, monkeypatch):
     assert ws.MAX_RAW_READ_BYTES == 32 * 1024 * 1024
     monkeypatch.setattr(ws, "MAX_RAW_READ_BYTES", 64)

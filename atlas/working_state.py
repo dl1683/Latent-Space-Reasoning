@@ -105,6 +105,14 @@ def _norm(text: str) -> str:
     return _one_line(text).casefold()
 
 
+def _term_pattern(term: str) -> re.Pattern[str]:
+    """Whole-token pattern for normalized text, so "SSI" never matches inside "accessible"."""
+    needle = _norm(term)
+    left = r"(?<![0-9a-z_])" if needle and (needle[0].isalnum() or needle[0] == "_") else ""
+    right = r"(?![0-9a-z_])" if needle and (needle[-1].isalnum() or needle[-1] == "_") else ""
+    return re.compile(f"{left}{re.escape(needle)}{right}")
+
+
 # --- corpus scan ---
 
 def _is_secret_source(source_id: str) -> bool:
@@ -410,8 +418,9 @@ class _Delta:
                    "term_watch_modification": [s for s in self.modified if s not in cited]}
         reasons = []
         for term in guard["terms"]:
+            pattern = _term_pattern(term)
             for code, sources in watched.items():
-                hits = [s for s in sources if _norm(term) in (self.text(s) or "")]
+                hits = [s for s in sources if pattern.search(self.text(s) or "")]
                 if hits:
                     reasons.append({"code": code, "term": term, "affected_sources": hits})
         unreadable = sorted(s for sources in watched.values() for s in sources if self.text(s) is None)
