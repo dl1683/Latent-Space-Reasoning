@@ -6894,10 +6894,10 @@ class LazyAnchorWireTests(unittest.TestCase):
         fields = mcp_orient._DERIVED_RECEIPT_FIELDS if "locator" in lead else mcp_orient._RECEIPT_FIELDS
         return {key: lead[key] for key in fields}
 
-    def _check(self, atlas: Atlas, wire: dict, k: int) -> Any:
+    def _check(self, atlas: Atlas, wire: dict, k: int, **kw) -> Any:
         """Every lead is a whole, correctly bound engine record, and truncation is reported iff a lead is missing."""
         res = atlas.orient(self.QUERY, k=k, n_seeds=max(8, k), max_per_source=1, hybrid_bm25=True,
-                           lazy_anchors=True, dense_transport=True)
+                           lazy_anchors=True, dense_transport=True, **kw)
         state = atlas.head().payload
         for lane, ptrs, flag in (("pointers", res.pointers, "direct_truncated"),
                                  ("bridges", res.bridge_pointers, "bridges_truncated")):
@@ -6911,8 +6911,14 @@ class LazyAnchorWireTests(unittest.TestCase):
                 if lane == "pointers":
                     self.assertEqual(lead.get("agreement", False), res.pointer_agreement[rank])
                 else:
-                    self.assertEqual(lead["via"], [{"source_id": state.pointers[u].source_id, "unit_id": u}
-                                                   for u in res.bridge_via[rank]])
+                    self.assertEqual(lead["via"], list(res.bridge_via[rank]))
+        named = {u for lead in wire["bridges"] for u in lead["via"]}  # of the delivered bridges only
+        self.assertEqual(wire.get("anchors"), {str(u): state.pointers[u].source_id for u in named} or None)
+        self.assertTrue({"top_k_only", "live_disk"}.isdisjoint(wire["snapshot"]))
+        self.assertEqual({key: wire["snapshot"][key] for key in ("epoch_id", "data_version", "n_units", "partial")},
+                         {"epoch_id": res.epoch_id, "data_version": res.data_version, "n_units": state.n_active,
+                          "partial": res.partial})
+        self.assertEqual(wire["snapshot"]["n_sources"], res.active_source_count)
         self.assertEqual(wire["truncated"], any(key in wire for key in ("direct_truncated", "bridges_truncated")))
         self.assertEqual({key: wire["snapshot"][key] for key in _identity(state)}, _identity(state))
         return res
@@ -6926,22 +6932,98 @@ class LazyAnchorWireTests(unittest.TestCase):
             "derived": self._atlas(self._files(lambda i, kind: f"{kind}/{i:02d}.docx", cc._docx), include_containers=True),
         }
         for name, atlas in corpora.items():
-            for kw in ({}, dict(include_structured_content=True), dict(output_style="pointers_only")):
+            for kw in ({}, dict(output_style="pointers_only")):
                 for k, rid in ((2, 1), (12, 2**63), (30, "r" * 120)):
                     with self.subTest(corpus=name, k=k, **kw):
                         size, wire = self._call(self._server(atlas, **kw), rid, k=k)
                         self.assertLessEqual(size, 2048)
                         res = self._check(atlas, wire, k)
                         self.assertTrue(res.bridge_pointers or k == 30)  # at k=30 the neighbours are direct leads
-                        if not kw.get("include_structured_content"):  # two copies of long records may not fit twice
-                            self.assertTrue(wire["pointers"], wire)
-                            self.assertEqual(bool(wire["bridges"]), bool(res.bridge_pointers), wire)
+                        self.assertTrue(wire["pointers"], wire)
+                        self.assertEqual(bool(wire["bridges"]), bool(res.bridge_pointers), wire)
                         self.assertTrue(wire["truncated"] or k == 2)
         _, wire = self._call(self._server(corpora["short"]), k=2)
         self.assertEqual((len(wire["pointers"]), len(wire["bridges"]), wire["truncated"]), (2, 2, False))
         self.assertTrue(any(p.get("agreement") for p in wire["pointers"]))
         _, wire = self._call(self._server(corpora["derived"]), k=2)
         self.assertTrue(all("locator" in lead for lead in (*wire["pointers"][:1], *wire["bridges"][:1])))
+
+    def test_loaded_index_with_realistic_paths_fits_two_leads_per_lane(self) -> None:
+        def path(i: int, kind: str) -> str:
+            folder, ext = ("quarterly-review", "docx") if (kind, i) == ("lead", 0) else ("quarterly-reviews", "md")
+            return f"projects/{folder}/{kind}/minutes_{i:02d}.{ext}"
+
+        files = {}
+        for name, data in self._files(path).items():
+            files[name] = cc._docx(data.decode()) if name.endswith(".docx") else data
+        self.assertEqual({len(name) for name in files if name.startswith("projects/")}, {45, 46})
+        with tempfile.TemporaryDirectory() as tmp:
+            self._atlas(files, include_containers=True).save(tmp)
+            atlas = Atlas.load(tmp, HashingEncoder(dim=128, seed=5))
+            for k in (2, 12):
+                with self.subTest(k=k):
+                    size, wire = self._call(self._server(atlas), 2**63, k=k)
+                    self.assertLessEqual(size, 2048)
+                    self._check(atlas, wire, k)
+                    self.assertGreaterEqual(min(len(wire["pointers"]), len(wire["bridges"])), 2, wire)
+                    self.assertTrue(any("locator" in lead for lead in (*wire["pointers"], *wire["bridges"])))
+                    self.assertRegex(wire["snapshot"]["loaded_manifest_sha256"], "^[0-9a-f]{64}$")
+                    self.assertTrue(wire["snapshot"]["snapshot_lineage_id"])
+            del atlas
+
+    def test_zero_max_bridges_is_the_same_direct_ranking_without_rows(self) -> None:
+        atlas = self._atlas(self._files())
+        flat, paired = self._server(atlas, max_bridges=0), self._server(atlas, max_bridges=12)
+        results, orient = [], atlas.orient
+
+        def spy(*args, **kw):
+            results.append((kw, orient(*args, **kw)))
+            return results[-1][1]
+
+        with mock.patch.object(atlas, "orient", side_effect=spy):
+            size, wire = self._call(flat, k=12)
+            _, both = self._call(paired, k=12)
+            _, default = self._call(self._server(atlas), k=12)
+        (flat_kw, flat_res), (paired_kw, paired_res), (default_kw, _) = results
+        self.assertLessEqual(size, 2048)
+        self.assertEqual((flat_kw.pop("max_bridges"), paired_kw.pop("max_bridges")), (0, 12))
+        self.assertEqual(flat_kw, paired_kw)  # the option is the only difference
+        self.assertEqual(flat_kw, default_kw)  # and it is not sent unless set
+        self.assertEqual(both, default)
+        self.assertEqual((flat_res.funnel.edges_examined, paired_res.funnel.edges_examined), (0, 3 * 16))
+        self.assertEqual((flat_res.bridge_pointers, flat_res.partial), ((), False))
+        self.assertEqual((flat_res.pointers, flat_res.pointer_agreement),
+                         (paired_res.pointers, paired_res.pointer_agreement))
+        self._check(atlas, wire, 12, max_bridges=0)
+        self._check(atlas, both, 12, max_bridges=12)
+        self.assertEqual(wire["bridges"], [])
+        self.assertNotIn("anchors", wire)
+        self.assertTrue(both["bridges"] and both["anchors"])
+        self.assertGreater(len(wire["pointers"]), len(both["pointers"]))
+        self.assertEqual(wire["pointers"][: len(both["pointers"])], both["pointers"])
+        listed = [srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) for srv in (flat, paired)]
+        self.assertEqual(*listed)
+        opened = [self._receipt(wire["pointers"][0])]
+        for follow in ({}, {"follow_id": 0}):
+            with self.subTest(**follow):
+                _, nxt = self._call(flat, k=12, opened=opened, **follow)
+                self._check(atlas, nxt, 12, max_bridges=0, opened=opened, **follow)
+                self.assertNotIn(opened[0], [self._receipt(p) for p in nxt["pointers"]])
+                self.assertEqual(nxt["bridges"], [])
+
+    def test_lazy_handshake_text_is_factual_and_ignores_max_bridges(self) -> None:
+        atlas, texts = self._atlas(self._files()), []
+        for max_bridges in (None, 0):
+            srv = self._server(atlas, max_bridges=max_bridges)
+            init, listed = (srv.handle({"jsonrpc": "2.0", "id": 1, "method": method})["result"]
+                            for method in ("initialize", "tools/list"))
+            texts.append((init["instructions"], listed["tools"][0]["description"]))
+            for text in texts[-1]:
+                for nudge in ("Call atlas_orient first", "before broad"):
+                    with self.subTest(max_bridges=max_bridges, nudge=nudge):
+                        self.assertNotIn(nudge, text)
+        self.assertEqual(*texts)
+        self.assertEqual(texts[0][0], mcp_orient.LAZY_INSTRUCTIONS)
 
     def test_one_oversized_lead_never_hides_the_other_lane(self) -> None:
         sizes = ([1500, 300, 300], [300, 300])
@@ -6981,10 +7063,10 @@ class LazyAnchorWireTests(unittest.TestCase):
             srv = OrientServer(atlas, **kw)
             with mock.patch.object(atlas, "orient", side_effect=atlas.orient) as orient:
                 got = srv.call_orient(args)
-            self.assertTrue({"lazy_anchors", "dense_transport"}.isdisjoint(orient.call_args.kwargs))
+            self.assertTrue({"lazy_anchors", "dense_transport", "max_bridges"}.isdisjoint(orient.call_args.kwargs))
             self.assertEqual(srv.backend.name, "tier0_structural")
             payload = got.get("structuredContent") or _bl(got)
-            self.assertFalse({"bridges", "truncated", "direct_truncated", "bridges_truncated"} & set(payload))
+            self.assertFalse({"bridges", "anchors", "truncated", "direct_truncated", "bridges_truncated"} & set(payload))
             self.assertFalse(any("agreement" in p for p in payload["pointers"]))
         with mock.patch.object(atlas, "orient", side_effect=atlas.orient) as orient:
             self.assertFalse(self._server(atlas).call_orient(args)["isError"])
@@ -6993,41 +7075,71 @@ class LazyAnchorWireTests(unittest.TestCase):
         self.assertIs(orient.call_args.kwargs["dense_transport"], True)
         listed = self._server(atlas).handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]
         self.assertIn("`bridges`", listed["description"])
+        self.assertIn("`anchors`, present when a bridge is, maps each `via` unit id to its source_id",
+                      listed["description"])
         self.assertNotIn("subqueries", listed["inputSchema"]["properties"])
         self.assertNotIn("hot bands", listed["description"])  # never advertises what this wire does not carry
         for kw in (dict(lean_mcp=False), dict(evidence_set=True), dict(sig_2hop=True), dict(tail_sources=2),
                    dict(backend=AtlasBackend(atlas))):
             with self.subTest(**{k: str(v)[:20] for k, v in kw.items()}), self.assertRaises(ValueError):
-                OrientServer(atlas, **{"lean_mcp": True, "lazy_anchors": True, **kw})
+                OrientServer(atlas, **{"lean_mcp": True, "hybrid_bm25": True, "lazy_anchors": True, **kw})
+        lazy = AtlasBackend(atlas, hybrid_bm25=True, lazy_anchors=True)
+        for kw, message in (
+            (dict(include_structured_content=True), "text-only"), (dict(hybrid_bm25=False), "requires hybrid_bm25=True"),
+            (dict(backend=lazy, include_structured_content=True), "text-only"),
+            (dict(backend=lazy, max_bridges=0), "set it on the supplied backend"),
+            (dict(max_bridges=0, lazy_anchors=False), "max_bridges requires lazy_anchors=True"),
+            *((dict(max_bridges=bad), "max_bridges must be an integer >= 0") for bad in (-1, True, 1.0, "0")),
+        ):
+            with self.subTest(**{k: str(v)[:20] for k, v in kw.items()}), self.assertRaisesRegex(ValueError, message):
+                OrientServer(atlas, **{"lean_mcp": True, "hybrid_bm25": True, "lazy_anchors": True, **kw})
         for argv in ([], ["--lean-mcp", "--evidence-set"], ["--lean-mcp", "--sig-2hop"], ["--lean-mcp", "--bounded-rrf"]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as stderr, \
                     self.assertRaises(SystemExit) as raised:
                 mcp_orient.main(["--index", "x", "--lazy-anchors", *argv])
             self.assertEqual(raised.exception.code, 2)
             self.assertIn("--lazy-anchors requires --lean-mcp", stderr.getvalue())
-        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as raised, \
-                mock.patch.object(mcp_orient.socket, "create_connection") as connect:
-            mcp_orient.main(["--connect-tcp", "127.0.0.1:9", "--lazy-anchors"])
-        self.assertEqual(raised.exception.code, 2)
-        self.assertIn("--lazy-anchors is a daemon startup option", stderr.getvalue())
-        connect.assert_not_called()
+        hybrid, wired = ["--lean-mcp", "--hybrid-bm25"], ["--lean-mcp", "--hybrid-bm25", "--lazy-anchors"]
+        for argv, message in (
+            (["--lean-mcp", "--lazy-anchors"], "--lazy-anchors requires --hybrid-bm25"),
+            ([*wired, "--structured-content"], "--lazy-anchors cannot combine with --structured-content"),
+            ([*wired, "--max-bridges", "-1"], "--max-bridges must be >= 0"),
+            ([*wired, "--max-bridges", "1.5"], "invalid int value"),
+            ([*hybrid, "--max-bridges", "0"], "--max-bridges requires --lazy-anchors"),
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as raised:
+                mcp_orient.main(["--index", "x", *argv])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(message, stderr.getvalue())
+        for argv in (["--lazy-anchors"], ["--max-bridges", "0"]):
+            with self.subTest(proxy=argv), contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as raised, \
+                    mock.patch.object(mcp_orient.socket, "create_connection") as connect:
+                mcp_orient.main(["--connect-tcp", "127.0.0.1:9", *argv])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(f"{argv[0]} is a daemon startup option", stderr.getvalue())
+            connect.assert_not_called()
 
     def test_real_stdio_process_serves_the_bounded_wire(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             self._atlas(self._files()).save(tmp)
             request = {"jsonrpc": "2.0", "id": "x", "method": "tools/call",
                        "params": {"name": "atlas_orient", "arguments": {"query": self.QUERY}}}
-            proc = subprocess.run(
-                [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", tmp, "--encoder", "hashing",
-                 "--lean-mcp", "--hybrid-bm25", "--lazy-anchors"],
-                input=json.dumps(request).encode() + b"\n", capture_output=True, cwd=REPO_ROOT, timeout=300,
-                env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "CUDA_VISIBLE_DEVICES": "-1"},
-            )
-        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
-        self.assertLessEqual(len(proc.stdout), 2048)
-        wire = json.loads(json.loads(proc.stdout)["result"]["content"][0]["text"])
-        self.assertTrue(wire["pointers"] and wire["bridges"] and wire["truncated"])
-        self.assertRegex(wire["snapshot"]["loaded_manifest_sha256"], "^[0-9a-f]{64}$")
+            for extra in ([], ["--max-bridges", "0"]):
+                with self.subTest(extra=extra):
+                    proc = subprocess.run(
+                        [sys.executable, "-B", "-P", "-m", "atlas.mcp_orient", "--index", tmp, "--encoder", "hashing",
+                         "--lean-mcp", "--hybrid-bm25", "--lazy-anchors", *extra],
+                        input=json.dumps(request).encode() + b"\n", capture_output=True, cwd=REPO_ROOT, timeout=300,
+                        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "CUDA_VISIBLE_DEVICES": "-1"},
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+                    self.assertLessEqual(len(proc.stdout), 2048)
+                    wire = json.loads(json.loads(proc.stdout)["result"]["content"][0]["text"])
+                    self.assertTrue(wire["pointers"] and wire["truncated"])
+                    self.assertEqual((bool(wire["bridges"]), "anchors" in wire), (not extra, not extra))
+                    self.assertRegex(wire["snapshot"]["loaded_manifest_sha256"], "^[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":

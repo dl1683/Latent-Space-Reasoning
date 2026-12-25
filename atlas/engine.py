@@ -6372,7 +6372,7 @@ class Atlas:
         if lazy_sink is not None:
             result = self._add_lazy_bridges(
                 state, result, lazy_sink.get(id(state)), eligible_mask, edge_ledger,
-                degree=lazy_degree, max_bridges=max_bridges,
+                degree=lazy_degree, max_bridges=max_bridges, follow_uids=follow_uids,
             )
         return result
 
@@ -6386,19 +6386,26 @@ class Atlas:
         *,
         degree: int,
         max_bridges: int,
+        follow_uids: Sequence[int] = (),
     ) -> OrientationResult:
-        """Lexical/dense agreement of the final direct pointers, plus the separate relational leads of the top three
-        seeds: exact `degree` rows, built for this call over the pin and dropped with it. `pointers` is untouched.
+        """Lexical/dense agreement of the final direct pointers, plus the separate relational leads of three anchors:
+        exact `degree` rows, built for this call over the pin and dropped with it. `pointers` is untouched.
 
+        The anchors are the top seeds, preceded by the units of a followed receipt (its first three): those are opened,
+        so they only propose leads and are never one.
         Each row's worst case is reserved in `ledger` before the builder runs; an anchor that does not fit ends the
         list (weaker anchors are not tried) and makes the result partial. Leads rank by `direct + 0.20 * bridge`;
         those already direct, ineligible (withheld or `opened`), or an exact or near copy of a listed span go."""
-        if query_pass is None:  # nothing was seeded: no lane agreed and there is no anchor
+        if query_pass is None:  # nothing was seeded: no lane agreed and no lead can be scored
             return replace(result, pointer_agreement=(False,) * len(result.pointers))
         t0 = time.perf_counter()
         agreed = query_pass.dense_lane & query_pass.lexical_lane
         result = replace(result, pointer_agreement=tuple(p.unit_id in agreed for p in result.pointers))
-        anchors = query_pass.seeds[:3]
+        followed = [
+            u for u in map(int, follow_uids[:3])
+            if u in state.active_set and state._pos_safe_mask[int(state.id_to_pos[u])]
+        ]
+        anchors = tuple(dict.fromkeys((*followed, *query_pass.seeds)))[:3]
         row_bound = min(degree, state.n_active - 1)
         if max_bridges <= 0 or row_bound <= 0:
             return result
@@ -9030,8 +9037,9 @@ class Atlas:
         separate lanes from one query pass. `pointers` are the direct leads of the same call at `steps=0,
         transport_quota=0` (forced; an explicit `steps > 0` raises), with `pointer_agreement` marking lexical/dense
         membership. `bridge_pointers` (at most `max_bridges`, default `k`) are relational discovery leads, never
-        factual claims, from exact `lazy_anchor_degree` rows of the top three seeds rebuilt for this call: the stored
-        graph is neither needed nor read, and nothing is cached. `bridge_via` names each lead's proposing anchors.
+        factual claims, from exact `lazy_anchor_degree` rows of three anchors rebuilt for this call: the stored
+        graph is neither needed nor read, and nothing is cached. The anchors are the top seeds, after the units
+        `follow_id` selects when it is given. `bridge_via` names each lead's proposing anchors.
         `max_per_source` caps direct leads only. The rows are charged to `edge_budget` before they are built.
 
         `steps` omitted (None) means one diffusion hop with `dense_transport`, three otherwise; an

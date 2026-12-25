@@ -1,7 +1,7 @@
 """Stdio MCP server exposing ONE tool, `atlas_orient`, over one trusted local Atlas snapshot.
 
   python -B -P -m atlas.mcp_orient --index <atlas_dir> [--encoder auto] [--default-k 12] [--max-per-source 1]
-      [--sig-2hop] [--lean-mcp --lazy-anchors]
+      [--sig-2hop] [--lean-mcp --hybrid-bm25 --lazy-anchors [--max-bridges <n>]]
       [--backend-factory module:callable --receipt-log <jsonl> --run-id <question-id>]
 
 Stdlib-only JSON-RPC 2.0 over newline-delimited UTF-8. The protocol owns a private dup of the
@@ -153,6 +153,11 @@ INSTRUCTIONS = (  # MCP initialize `instructions`: zero-config routing hint for 
     "carry line/byte spans: open those spans directly with your own file-reading tools. Document pointers "
     "carry a derived locator (pdf:page=N / docx:para=N) over extracted text, not raw bytes: open that page "
     "or paragraph with a PDF/DOCX-aware tool."
+)
+LAZY_INSTRUCTIONS = (  # --lazy-anchors: facts only, no routing nudge
+    "Optional local corpus map (`atlas_orient`): returns ranked corpus-relative pointers to open directly with your "
+    "own file-reading tools. Text pointers carry line/byte spans; document pointers carry a derived locator "
+    "(pdf:page=N / docx:para=N) over extracted text."
 )
 SUBQUERIES_HINT = " For multi-part questions pass each part in `subqueries`."  # stripped when not offered
 # Same literal as atlas.engine.ABSENCE_CLAUSE (kept local: this module must stay importable stdlib-only).
@@ -342,7 +347,7 @@ class AtlasBackend:
         self, atlas: Any, *, sig_2hop: bool = False, hybrid_bm25: bool = False, folder_diversity: bool = False,
         evidence_set: bool = False, tail_sources: int = 0, dedup_revisions: bool = False,
         csr_tail: bool = False, lexical_only: bool = False, fusion_mode: str = "rrf",
-        diversify_cad21: bool = True, lazy_anchors: bool = False,
+        diversify_cad21: bool = True, lazy_anchors: bool = False, max_bridges: int | None = None,
     ) -> None:
         self.atlas = atlas
         self.diversify_cad21 = bool(diversify_cad21)
@@ -350,6 +355,13 @@ class AtlasBackend:
         if self.lazy_anchors and (evidence_set or sig_2hop or tail_sources or dedup_revisions or csr_tail
                                   or lexical_only or fusion_mode != "rrf"):
             raise ValueError("lazy_anchors=True serves the plain route only (hybrid_bm25 / folder_diversity allowed)")
+        if self.lazy_anchors and not hybrid_bm25:
+            raise ValueError("lazy_anchors=True requires hybrid_bm25=True (one lane alone can never report agreement)")
+        if max_bridges is not None and (type(max_bridges) is not int or max_bridges < 0):
+            raise ValueError(f"max_bridges must be an integer >= 0 (got {max_bridges!r})")
+        if max_bridges is not None and not self.lazy_anchors:
+            raise ValueError("max_bridges requires lazy_anchors=True")
+        self.max_bridges = max_bridges  # None: the engine default (k); 0: direct leads only, no row is built
         # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
         self.supports_subqueries = bool(evidence_set or not sig_2hop) and not self.lazy_anchors
         self.evidence_set = evidence_set
@@ -422,6 +434,8 @@ class AtlasBackend:
         if self.lazy_anchors:
             extra["lazy_anchors"] = True
             extra["dense_transport"] = True  # locked contract: dense-only seeds and zero-overlap bridge scores
+            if self.max_bridges is not None:
+                extra["max_bridges"] = self.max_bridges
         extra["diversify_cad21"] = self.diversify_cad21  # Cad21 set-cover fill (single-facet tail_lift only)
         # Seeds never fewer than the pointer budget, so graph-free (steps=0) frontiers can fill k sources.
         result = self.atlas.orient(
@@ -561,6 +575,7 @@ class OrientServer:
         include_structured_content: bool | None = None,
         diversify_cad21: bool = True,
         lazy_anchors: bool = False,
+        max_bridges: int | None = None,
     ) -> None:
         if fusion_mode == "bounded_rrf":
             if dedup_revisions:
@@ -594,13 +609,17 @@ class OrientServer:
             atlas, sig_2hop=sig_2hop, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
             evidence_set=evidence_set, tail_sources=tail_sources, dedup_revisions=dedup_revisions,
             csr_tail=csr_tail, lexical_only=lexical_only, fusion_mode=fusion_mode,
-            diversify_cad21=self.diversify_cad21, lazy_anchors=lazy_anchors,
+            diversify_cad21=self.diversify_cad21, lazy_anchors=lazy_anchors, max_bridges=max_bridges,
         )
         self.lazy_anchors = getattr(self.backend, "lazy_anchors", False) is True
         if lazy_anchors and not self.lazy_anchors:
             raise ValueError("lazy_anchors=True needs the built-in Tier-0 backend")
         if self.lazy_anchors and not self.lean_mcp:
             raise ValueError("lazy_anchors=True requires lean_mcp=True (its wire is the bounded lean JSON payload)")
+        if self.lazy_anchors and self.include_structured_content:
+            raise ValueError("lazy_anchors=True is text-only: a structuredContent copy would halve its bounded frame")
+        if backend is not None and max_bridges is not None:
+            raise ValueError("max_bridges configures the built-in Tier-0 backend: set it on the supplied backend")
         self.receipt_path = Path(receipt_path) if receipt_path is not None else None
         self.run_id = run_id or (str(uuid.uuid4()) if self.receipt_path is not None else None)
         if getattr(self.backend, "kind", None) == "tier1":
@@ -1202,28 +1221,32 @@ class OrientServer:
         """The --lazy-anchors wire: direct leads (`pointers`) and relational leads (`bridges`) apart, whole records
         only, packed so the complete reply frame for `request_id` stays within `MAX_LAZY_FRAME_BYTES`.
 
-        Every record carries full custody; `via` names the anchors that proposed a bridge, strongest first. Any lead
-        left out sets `truncated` and its lane's flag. Only a request id too long for an empty answer can exceed it."""
+        Every record carries full custody; `via` holds the unit ids of the anchors that proposed a bridge, strongest
+        first, and `anchors` maps each id a served bridge names to its source. Any lead left out sets `truncated` and
+        its lane's flag. Only a request id too long for an empty answer can exceed the bound."""
         def lead(p: dict[str, Any]) -> dict[str, Any]:
             lines = {key: p[key] for key in ("line_start", "line_end") if "line_start" in p}
             return {**_custody_fields(p), **lines}
 
         direct = [{**lead(p), **({"agreement": True} if agreed else {})}
                   for p, agreed in zip(pointers, res.pointer_agreement, strict=True)]
-        anchors = {p.unit_id: {"source_id": p.source_id, "unit_id": int(p.unit_id)} for p in res.bridge_anchors}
+        anchor_sources = {int(p.unit_id): p.source_id for p in res.bridge_anchors}
         bridges = [
-            {**lead(self._wire_pointer(p.to_dict(), res.epoch_id, res.data_version)), "via": [anchors[u] for u in via]}
+            {**lead(self._wire_pointer(p.to_dict(), res.epoch_id, res.data_version)), "via": [int(u) for u in via]}
             for p, via in zip(res.bridge_pointers, res.bridge_via, strict=True)
         ]
+        facts = {key: value for key, value in snapshot.items() if key not in ("top_k_only", "live_disk")}
 
         def result(d_idx: list[int], b_idx: list[int]) -> dict[str, Any]:
             cut_direct, cut_bridges = len(d_idx) < len(direct), len(b_idx) < len(bridges)
+            named = dict.fromkeys(u for i in b_idx for u in bridges[i]["via"])
             payload: dict[str, Any] = {
                 "pointers": [direct[i] for i in d_idx], "bridges": [bridges[i] for i in b_idx],
+                **({"anchors": {str(u): anchor_sources[u] for u in named}} if named else {}),
                 "truncated": cut_direct or cut_bridges,
                 **({"direct_truncated": True} if cut_direct else {}),
                 **({"bridges_truncated": True} if cut_bridges else {}),
-                "snapshot": dict(snapshot),
+                "snapshot": facts,
             }
             return self._mcp_tool_result(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), payload)
 
@@ -1680,7 +1703,7 @@ class OrientServer:
                         "name": "atlas-orient", "version": "1.0",
                         "backend": self._public_backend_name(),
                     },
-                    "instructions": INSTRUCTIONS,
+                    "instructions": LAZY_INSTRUCTIONS if self.lazy_anchors else INSTRUCTIONS,
                 }
             elif method == "ping":
                 result = {}
@@ -1764,19 +1787,23 @@ class OrientServer:
                         returns_desc = (
                             f"Returns two separate ranked lists: `pointers`, direct leads (source_id, {spans}, sha256; "
                             "agreement=true when lexical and dense retrieval both found the span), and `bridges`, "
-                            "relational leads with the same fields plus `via`, the anchor spans whose neighborhood "
-                            "proposed them (a lead to check, not a claim that they are related). `truncated` reports "
-                            "leads left out of this bounded reply."
+                            "relational leads with the same fields plus `via`, the unit ids of the anchor spans whose "
+                            "neighborhood proposed them, strongest first (a lead to check, not a claim that they are "
+                            "related). `anchors`, present when a bridge is, maps each `via` unit id to its source_id. "
+                            "`truncated` reports leads left out of this bounded reply."
                         )
                         line_note = ""
                     elif self.output_style != "pointers_only":
                         returns_desc += " For short files with indexed_lines <= 250, a single full read avoids re-slicing."
                     returns_desc += line_note
-                    # Arm-neutral: the same factual text for every built-in retrieval configuration.
+                    # Arm-neutral: one factual text per wire; --lazy-anchors also drops the when-to-query sentence.
+                    usage = "" if self.lazy_anchors else (
+                        "Query it before broad directory listings or recursive greps: one compact "
+                        "call returns ranked candidate files and spans. "
+                    )
                     desc = (
                         f"Corpus map: ranked span search over a pre-built local latent snapshot of this corpus"
-                        f"{custody_desc}. Query it before broad directory listings or recursive greps: one compact "
-                        f"call returns ranked candidate files and spans. {returns_desc} "
+                        f"{custody_desc}. {usage}{returns_desc} "
                         f"{SOURCE_ID_HINT} "
                         "Returns pointers, not raw file text; non-exhaustive (top-k only) and does not reflect "
                         "unsaved disk edits, so verify exact text directly in the source files."
@@ -1897,6 +1924,7 @@ def _proxy_main(argv: list[str]) -> int:
     ap.add_argument("--evidence-set", action="store_true")
     ap.add_argument("--bm25-only", action="store_true")
     ap.add_argument("--lazy-anchors", action="store_true")
+    ap.add_argument("--max-bridges")
     ap.add_argument("--backend-factory")
     args, _ = ap.parse_known_args(argv)
     if args.bm25_only:
@@ -1905,6 +1933,8 @@ def _proxy_main(argv: list[str]) -> int:
         ap.error("--csr-tail is a daemon startup option and cannot be set on --connect-tcp proxy")
     if args.lazy_anchors:
         ap.error("--lazy-anchors is a daemon startup option and cannot be set on --connect-tcp proxy")
+    if args.max_bridges is not None:
+        ap.error("--max-bridges is a daemon startup option and cannot be set on --connect-tcp proxy")
     if args.dedup_revisions and (args.backend_factory is not None or not args.evidence_set):
         ap.error("--dedup-revisions requires --evidence-set and cannot be used with --backend-factory")
     host, port = _parse_loopback(args.connect_tcp, allow_port_zero=False)
@@ -2133,8 +2163,10 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="--lean-mcp only: also emit structuredContent beside the lossless JSON text "
                          "(legacy mode always emits it)")
     ap.add_argument("--lazy-anchors", action="store_true",
-                    help="--lean-mcp only: separate direct and relational leads (exact rows of the top three "
-                         f"anchors, rebuilt per call) in one reply of at most {MAX_LAZY_FRAME_BYTES} bytes")
+                    help="--lean-mcp --hybrid-bm25 only: separate direct and relational leads (exact rows of three "
+                         f"anchors, rebuilt per call) in one text-only reply of at most {MAX_LAZY_FRAME_BYTES} bytes")
+    ap.add_argument("--max-bridges", type=int, default=None,
+                    help="--lazy-anchors only: most relational leads per call (default: k; 0 = direct leads only)")
     ap.add_argument("--compact", action="store_true", help="compact structuredContent and terse saccade-card text")
     ap.add_argument("--serve-tcp", metavar="127.0.0.1:PORT", help="warm loopback daemon (token in ATLAS_MCP_TOKEN)")
     ap.add_argument("--idle-timeout-s", type=float, default=900.0, help="daemon per-connection idle bound")
@@ -2180,6 +2212,14 @@ def main(argv: list[str] | None = None) -> int:
                               or args.dedup_revisions or args.tail_sources or args.csr_tail or fusion != "rrf"):
         ap.error("--lazy-anchors requires --lean-mcp and the plain Tier-0 route "
                  "(only --hybrid-bm25 / --folder-diversity combine with it)")
+    if args.lazy_anchors and not hybrid:
+        ap.error("--lazy-anchors requires --hybrid-bm25 (one lane alone can never report agreement)")
+    if args.lazy_anchors and args.structured_content:
+        ap.error("--lazy-anchors cannot combine with --structured-content (its bounded reply is text-only)")
+    if args.max_bridges is not None and args.max_bridges < 0:
+        ap.error("--max-bridges must be >= 0 (0 = direct leads only)")
+    if args.max_bridges is not None and not args.lazy_anchors:
+        ap.error("--max-bridges requires --lazy-anchors")
     if bool(args.receipt_log) != bool(args.run_id):
         ap.error("--receipt-log and --run-id must be supplied together")
     if args.backend_factory and not args.receipt_log:
@@ -2225,6 +2265,7 @@ def main(argv: list[str] | None = None) -> int:
         lean_mcp=args.lean_mcp, output_style=args.output_style,
         include_structured_content=True if args.structured_content else None,
         diversify_cad21=not (args.no_diversify_cad21 or args.bounded_rrf), lazy_anchors=args.lazy_anchors,
+        max_bridges=args.max_bridges,
     )
     if args.serve_tcp:
         ident = _warmup_server(server, atlas, enc, args)

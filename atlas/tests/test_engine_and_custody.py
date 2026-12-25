@@ -11156,14 +11156,25 @@ class LazyAnchorTests(unittest.TestCase):
                     self.assertEqual(res.data_version, atlas.snapshot.data_version)
 
     def test_opened_and_follow_apply_to_both_lanes(self) -> None:
-        atlas = self._atlas()
+        import atlas.engine as engine
+
+        atlas, real, asked = self._atlas(), engine._EnginePinState.build_exact_rows_readonly, []
+
+        def spy(state: Any, uids: Any, **kw: Any) -> Any:
+            asked.append(list(uids))
+            return real(state, uids, **kw)
+
         first = atlas.orient(self.QUERY, lazy_anchors=True, **self.KW)
         bridge = first.bridge_pointers[0]
         for name, opened in (("direct", first.pointers[0]), ("bridge", bridge)):
             with self.subTest(opened=name):
                 kw = dict(self.KW, opened=[self._receipt(atlas, opened)])
+                row = atlas.snapshot.build_exact_rows_readonly([opened.unit_id])[opened.unit_id]
+                seeds: list[int] = []  # the anchors of the same call without `follow_id`
                 for extra in ({}, dict(follow_id=0)):
-                    res = atlas.orient(self.QUERY, lazy_anchors=True, **kw, **extra)
+                    asked.clear()
+                    with patch.object(engine._EnginePinState, "build_exact_rows_readonly", spy):
+                        res = atlas.orient(self.QUERY, lazy_anchors=True, **kw, **extra)
                     plain = atlas.orient(self.QUERY, steps=0, transport_quota=0, **kw, **extra)
                     self.assertEqual((res.pointers, res.pointer_roles), (plain.pointers, plain.pointer_roles))
                     self.assertEqual(len(res.pointer_agreement), len(res.pointers))
@@ -11171,8 +11182,19 @@ class LazyAnchorTests(unittest.TestCase):
                     direct, bridges = ({p.sha256 for p in lane} for lane in (res.pointers, res.bridge_pointers))
                     self.assertFalse(direct & bridges)
                     self.assertNotIn(opened.sha256, direct | bridges)
-                    self.assertNotIn(opened.unit_id, {u for via in res.bridge_via for u in via})
                     self.assertEqual("follow" in res.pointer_roles, bool(extra))
+                    self.assertEqual(res.funnel.edges_examined, 3 * 16)
+                    named = {u for via in res.bridge_via for u in via}
+                    self.assertEqual({p.unit_id for p in res.bridge_anchors}, named)
+                    if not extra:
+                        seeds, = asked
+                        self.assertNotIn(opened.unit_id, seeds)
+                        self.assertNotIn(opened.unit_id, named)
+                        continue
+                    self.assertEqual(asked, [[opened.unit_id, *seeds[:2]]])  # the followed lead first, then the seeds
+                    self.assertIn(opened.unit_id, named)
+                    for ptr, via in zip(res.bridge_pointers, res.bridge_via):
+                        self.assertEqual(opened.unit_id in via, ptr.unit_id in row)
 
     def test_reloaded_edit_withdraw_restore_cycle_moves_bridges(self) -> None:
         # The query reaches lead/00 alone; link/00 shares only its relay id with it, never a query word.
