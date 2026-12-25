@@ -1,6 +1,8 @@
-# Latent Atlas Design — Active Research Architecture & Decision Boundaries
+# Latent Atlas Design — Consumer-Hardware Multimodal Self-Maintaining MCP
 
-> **Role:** Active research architecture and falsification boundaries toward [GOAL.md](GOAL.md). For exact shipped behavior and custody rules see [ARCHITECTURE.md](ARCHITECTURE.md); for verified wins and retired dead ends see [LESSONS.md](LESSONS.md).
+> **Role:** Active architecture and falsification boundaries toward [GOAL.md](GOAL.md). For exact shipped behavior and custody rules see [ARCHITECTURE.md](ARCHITECTURE.md); for verified wins and retired dead ends see [LESSONS.md](LESSONS.md).
+>
+> **Scope Reset (2026-12-25):** Standalone large-model (`8B+`) / GPU KV-cache memory research is explicitly **out of scope / retired**. The sole active architecture target is a **consumer-hardware (everyday laptop CPU / modest RAM), multimodal, self-maintaining, self-evolving Latent Atlas MCP** usable by any agent harness (Claude Code, OpenCode, Codex, Cursor).
 
 ## 1. The core problem
 
