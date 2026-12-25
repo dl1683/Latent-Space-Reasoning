@@ -411,7 +411,11 @@ def test_flat_dependency_evidence_and_guards_retract_composed_claims_after_reloa
     # A separate source edit checks inherited positive evidence rather than term-watch coverage.
     write(corpus, "region/base.md", b"Primary region is Bergen.\n")
     assert {t["claim_id"] for t in ws.maintain_working_state(states["direct-evidence"], corpus)} == {"A"}
-    assert {t["claim_id"] for t in ws.maintain_working_state(states["flat-evidence"], corpus)} == {"A", "B", "C"}
+    evidence_retired = ws.maintain_working_state(states["flat-evidence"], corpus)
+    assert {t["claim_id"] for t in evidence_retired} == {"A", "B", "C"}
+    assert {t["claim_id"]: [r["code"] for r in t["invalidation_reasons"]]
+            for t in evidence_retired if t["claim_id"] in {"B", "C"}} == {
+                "B": ["span_modified"], "C": ["span_modified"]}
 
     for name, state, expected in (("direct-guard", states["direct-guard"], {"B", "C", "D"}),
                                   ("flat-guard", states["flat-guard"], {"D"}),
