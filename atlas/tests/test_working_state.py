@@ -380,6 +380,54 @@ def test_full_change_cycle(corpus, tmp_path, override, data):
     assert state == before
 
 
+def test_flat_dependency_evidence_and_guards_retract_composed_claims_after_reload(corpus, tmp_path):
+    """A -> B -> C needs inherited evidence and guards; direct-only is an explicit negative control."""
+    write(corpus, "legal/contract.md", b"Notice period is 60 days.\n")
+    write(corpus, "finance/cost.md", b"Reserve is 5 units.\n")
+    region = {"source_id": "region/base.md", "exact_quote": "Oslo"}
+    contract = {"source_id": "legal/contract.md", "line_start": 1, "line_end": 1}
+    cost = {"source_id": "finance/cost.md", "line_start": 1, "line_end": 1}
+    watch = {"kind": "term_watch", "terms": ["data residency"]}
+
+    def composed_state(inherit_evidence, inherit_guard):
+        state = ws.create_working_state(corpus)
+        commit(state, corpus, "A", [region], scope_guards=[watch])
+        guard = [watch] if inherit_guard else []
+        commit(state, corpus, "B", [region, contract] if inherit_evidence else [contract], scope_guards=guard)
+        commit(state, corpus, "C", [region, contract, cost] if inherit_evidence else [cost], scope_guards=guard)
+        commit(state, corpus, "D", [{"source_id": "config/limits.py", "line_start": 1, "line_end": 1}])
+        return state
+
+    states = {"direct-guard": composed_state(False, False), "flat-guard": composed_state(True, True),
+              "direct-evidence": composed_state(False, False), "flat-evidence": composed_state(True, False)}
+    assert [c["claim_id"] for c in states["direct-guard"].claims if c["scope_guards"]] == ["A"]
+    assert [c["claim_id"] for c in states["flat-guard"].claims if c["scope_guards"]] == ["A", "B", "C"]
+
+    # One additive override fires A's watch. B and C only inherit that protection in the flat arm.
+    write(corpus, "policy/override.md", b"Data residency follows the Bergen override.\n")
+    assert {t["claim_id"] for t in ws.maintain_working_state(states["direct-guard"], corpus)} == {"A"}
+    assert {t["claim_id"] for t in ws.maintain_working_state(states["flat-guard"], corpus)} == {"A", "B", "C"}
+
+    # A separate source edit checks inherited positive evidence rather than term-watch coverage.
+    write(corpus, "region/base.md", b"Primary region is Bergen.\n")
+    assert {t["claim_id"] for t in ws.maintain_working_state(states["direct-evidence"], corpus)} == {"A"}
+    assert {t["claim_id"] for t in ws.maintain_working_state(states["flat-evidence"], corpus)} == {"A", "B", "C"}
+
+    for name, state, expected in (("direct-guard", states["direct-guard"], {"B", "C", "D"}),
+                                  ("flat-guard", states["flat-guard"], {"D"}),
+                                  ("direct-evidence", states["direct-evidence"], {"B", "C", "D"}),
+                                  ("flat-evidence", states["flat-evidence"], {"D"})):
+        path = tmp_path / f"{name}.json"
+        ws.save_working_state(state, path)
+        loaded = ws.load_working_state(path)
+        assert {claim["claim_id"] for claim in loaded.claims} == expected
+        briefing = ws.render_working_state_briefing(loaded)
+        retired_ids = {"A"} if name.startswith("direct-") else {"A", "B", "C"}
+        for retired_id in retired_ids:
+            assert f"SENTINEL_{retired_id}" not in briefing
+        assert "SENTINEL_D" in briefing
+
+
 @pytest.mark.parametrize("target,cited,data", [
     ("notes/scratch.md", {"exact_quote": "Nothing cited"}, RAW_OVERRIDE.encode()),
     (PDF, {"locator": "pdf:page=1", "exact_quote": "90 days"}, pdf("Records are kept for 7 years.", RAW_OVERRIDE)),
