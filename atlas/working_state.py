@@ -15,6 +15,10 @@ Custody rules:
   a modified file that already contained the term also retires the claim. A changed container that
   yields no text, or a raw file that is binary, not valid UTF-8, or over `MAX_RAW_READ_BYTES`, retires
   its watchers; image-only pages inside an otherwise readable PDF are not seen (no OCR).
+- No file over `MAX_RAW_READ_BYTES` is read whole. Citing one is rejected at commit, and a cited file that
+  grows past the cap retires its claims as `source_oversized`.
+- A quarantined claim keeps its record through maintenance. Only `recertify_quarantined_claim`, after a raw
+  re-read and a fresh check of every span and guard, makes it `VALID` again.
 - A container whose extractor spec changed counts as modified, even when its bytes did not.
 - `closed_world=True` auto-guards are recursive `**` `content` watches. A claim persisted with an earlier,
   narrow `/*` `membership` auto-guard keeps only that coverage: re-certify it, never carry it forward as
@@ -23,14 +27,17 @@ Custody rules:
 from __future__ import annotations
 
 import codecs
+import copy
 import hashlib
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from bisect import bisect_right
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from glob import escape as glob_escape
@@ -62,7 +69,8 @@ SCHEMA_VERSION = "atlas.working_state.v1"
 STATE_FILENAME = "working_state.v1.json"  # never scanned as corpus content
 # Version control, this package's own store, and generated tool caches.
 DEFAULT_EXCLUDE_DIRS = (".git", "__pycache__", ".atlas", ".pytest_cache", ".mypy_cache", ".ruff_cache")
-MAX_RAW_READ_BYTES = 32 * 1024 * 1024  # largest raw file `term_watch` reads; matches the container cap
+MAX_RAW_READ_BYTES = 32 * 1024 * 1024  # largest file read whole; matches the container cap
+MAX_DELTA_CACHE_BYTES = 64 * 1024 * 1024  # regions and normalized text kept by one maintenance call, together
 _BINARY_MAGIC = (b"PK\x03\x04", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"%PDF-", b"\x1f\x8b", b"OggS")
 MAX_LISTED_SOURCES = 20  # per rendered list; the remainder is counted, never silently dropped
 
@@ -90,6 +98,7 @@ class WorkingState:
     claims: list[dict[str, Any]]
     tombstones: list[dict[str, Any]]
     schema: str = SCHEMA_VERSION
+    quarantines: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _require(ok: Any, reason: str, detail: str = "") -> None:
@@ -198,11 +207,17 @@ def create_working_state(corpus_root: str | Path) -> WorkingState:
 def _load_regions(root: Path, source_id: str, entry: Mapping[str, Any]) -> dict[str | None, bytes]:
     """`{None: raw bytes}` for a raw file, `{locator: text bytes}` for a container.
 
-    The bytes must be exactly those named by the manifest entry."""
+    The bytes must be exactly those named by the manifest entry. At most `MAX_RAW_READ_BYTES + 1` bytes are
+    read, even when the file grows after its size was checked."""
+    path, oversized = root / source_id, f"{source_id} is over {MAX_RAW_READ_BYTES} bytes"
+    _require(entry["byte_len"] <= MAX_RAW_READ_BYTES, "source_oversized", oversized)
     try:
-        raw = (root / source_id).read_bytes()
+        _require(path.stat().st_size <= MAX_RAW_READ_BYTES, "source_oversized", oversized)
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_RAW_READ_BYTES + 1)
     except OSError as exc:
         raise WorkingStateError("stale_manifest", f"{source_id} is not readable; run maintenance") from exc
+    _require(len(raw) <= MAX_RAW_READ_BYTES, "source_oversized", oversized)
     _require(_sha256(raw) == entry["file_sha256"], "stale_manifest", f"{source_id} changed; run maintenance")
     container = container_kind(source_id)
     if container is None:
@@ -344,6 +359,11 @@ def _line_span(raw: bytes, first: Any, last: Any) -> tuple[int, int]:
     return start, end - 1 if end > start and raw[end - 1:end] == b"\r" else end
 
 
+def _line_numbers(raw: bytes, start: int, end: int) -> tuple[int, int]:
+    """1-indexed first and last line touched by a non-empty byte span."""
+    return raw.count(b"\n", 0, start) + 1, raw.count(b"\n", 0, end - 1) + 1
+
+
 def _resolve_evidence(state: WorkingState, root: Path, spec: Any) -> dict[str, Any]:
     """Resolve one caller spec to an exact, hashed span of the live file named by the manifest."""
     _require(isinstance(spec, Mapping), "invalid_evidence", "evidence spec must be a mapping")
@@ -374,8 +394,9 @@ def _resolve_evidence(state: WorkingState, root: Path, spec: Any) -> dict[str, A
         first, last = _find_unique(raw[start:end], quote, source_id)
         start, end = start + first, start + last
     _require(raw[start:end].strip(), "empty_span", source_id)
-    return {**common, "line_start": raw.count(b"\n", 0, start) + 1, "line_end": raw.count(b"\n", 0, end - 1) + 1,
-            "byte_start": start, "byte_end": end, "span_sha256": _sha256(raw[start:end])}
+    first, last = _line_numbers(raw, start, end)
+    return {**common, "line_start": first, "line_end": last, "byte_start": start, "byte_end": end,
+            "span_sha256": _sha256(raw[start:end])}
 
 
 def _glob_match(pattern: Sequence[str], parts: Sequence[str]) -> bool:
@@ -455,9 +476,10 @@ def commit_claim(state: WorkingState, corpus_root: str | Path, *, topic: str, as
         parents = dict.fromkeys(d["source_id"].rpartition("/")[0] for d in deps)
         guards += [_path_guard(f"{glob_escape(p)}/**" if p else "**", "content", state.corpus_manifest)
                    for p in parents]
-    kept = [topic, claim_id or "", *(t for g in guards for t in g.get("terms", ()))]
+    kept = [topic, claim_id or "", *(t for g in guards for t in g.get("terms", ())),
+            *(q[name] for q in state.quarantines for name in _PUBLISHED)]
     _require(all(_norm(assertion) not in _norm(text) for text in kept), "assertion_leak",
-             "topic, claim_id, and terms must not contain the assertion")
+             "topic, claim_id, terms, and existing quarantine records must not contain the assertion")
     claim = {"claim_id": claim_id or f"claim-{uuid.uuid4()}", "topic": topic, "assertion": assertion,
              "status": "VALID", "certified_epoch": state.epoch_id, "verified_epoch": state.epoch_id,
              "closed_world": bool(closed_world), "evidence_deps": deps, "scope_guards": guards}
@@ -465,10 +487,92 @@ def commit_claim(state: WorkingState, corpus_root: str | Path, *, topic: str, as
     return claim
 
 
+# --- quarantine ---
+
+_PUBLISHED = ("guard_kind", "trigger_source_id")  # caller text that a quarantine record puts in briefings and deltas
+
+
+def _check_published(quarantines: Iterable[Mapping[str, Any]], claims: Iterable[Mapping[str, Any]]) -> None:
+    """No published text looks like a credential, as stored or on one line, or contains any claim's assertion."""
+    texts = [(name, q[name]) for q in quarantines for name in _PUBLISHED]
+    for name, text in texts:
+        _clean_text(text, name)
+        _clean_text(_one_line(text), name)
+    published = [(name, _norm(text)) for name, text in texts]
+    for assertion in [_norm(c["assertion"]) for c in claims] if published else ():
+        for name, text in published:
+            _require(assertion not in text, "assertion_leak", name)
+
+
+def quarantine_claims(state: WorkingState, records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Withhold live claims until they are re-certified; all-or-nothing, returns copies of the stamped records.
+
+    `quarantined_at_epoch` is always the current epoch, so a record that supplies another one is rejected."""
+    _validate(vars(state))
+    live, held = {c["claim_id"] for c in state.claims}, {q["claim_id"] for q in state.quarantines}
+    retired, stamped = {t["claim_id"] for t in state.tombstones}, {}
+    for record in records:
+        _require(isinstance(record, Mapping), "invalid_state", "a quarantine record must be a mapping")
+        record = {"quarantined_at_epoch": state.epoch_id, **record}
+        _check(record, "quarantine", _QUARANTINE)
+        claim_id = record["claim_id"]
+        _require(record["quarantined_at_epoch"] == state.epoch_id, "invalid_state", "quarantine epoch is not current")
+        _require(claim_id not in retired, "claim_retired", claim_id)
+        _require(claim_id in live, "unknown_claim", claim_id)
+        _require(claim_id not in held, "already_quarantined", claim_id)
+        _require(claim_id not in stamped, "duplicate_quarantine", claim_id)
+        stamped[claim_id] = {**record, "trigger_bbox": list(record["trigger_bbox"])}
+    claims = [{**c, "status": "QUARANTINED"} if c["claim_id"] in stamped else c for c in state.claims]
+    quarantines = [*state.quarantines, *stamped.values()]
+    _check_quarantines(claims, quarantines, state.epoch_id)
+    state.claims, state.quarantines = claims, quarantines
+    return copy.deepcopy(list(stamped.values()))
+
+
+def recertify_quarantined_claim(state: WorkingState, corpus_root: str | Path, claim_id: str, *,
+                                raw_verified: bool = False) -> dict[str, Any]:
+    """Restore one quarantined claim to `VALID`; `state` is untouched when anything is rejected.
+
+    `raw_verified=True` is the caller's statement that the assertion was re-read against the raw sources. The
+    live corpus must still be the manifest's, and every cited span is reloaded and rehashed here."""
+    _require(raw_verified is True, "raw_verification_required", "re-read the raw sources first")
+    _validate(vars(state))
+    claim = next((c for c in state.claims if c["claim_id"] == claim_id and c["status"] == "QUARANTINED"), None)
+    _require(claim is not None, "not_quarantined", str(claim_id))
+    root = _corpus_root(corpus_root)
+    manifest = scan_corpus(root)
+    _require(manifest == state.corpus_manifest, "stale_manifest", "the corpus changed; run maintenance")
+    for source_id in dict.fromkeys(d["source_id"] for d in claim["evidence_deps"]):
+        regions = _load_regions(root, source_id, manifest[source_id])
+        for dep in claim["evidence_deps"]:
+            if dep["source_id"] != source_id:
+                continue
+            _require(_span_intact(dep, regions), "evidence_mismatch", source_id)
+            _require(dep["kind"] != "raw" or (dep["line_start"], dep["line_end"]) == _line_numbers(
+                regions[None], dep["byte_start"], dep["byte_end"]), "evidence_mismatch", f"{source_id} line numbers")
+    for guard in claim["scope_guards"]:  # an identical manifest leaves a term watch no changed file to search
+        _check_guard(guard, manifest)
+    restored = {**claim, "status": "VALID"}
+    state.claims = [restored if c is claim else c for c in state.claims]
+    state.quarantines = [q for q in state.quarantines if q["claim_id"] != claim_id]
+    return restored
+
+
 # --- maintenance ---
 
+def _span_intact(dep: Mapping[str, Any], regions: Mapping[str | None, bytes]) -> bool:
+    """Whether the cited span lies inside its region and still has its recorded hash."""
+    start, end, digest = (dep[k] for k in (("byte_start", "byte_end", "span_sha256") if dep["kind"] == "raw"
+                                           else ("utf8_start", "utf8_end", "derived_span_sha256")))
+    region = regions.get(dep.get("locator"), b"")
+    return start < end <= len(region) and _sha256(region[start:end]) == digest
+
+
 class _Delta:
-    """Old-to-new manifest diff; each changed file is read and extracted at most once per call."""
+    """Old-to-new manifest diff over changed files.
+
+    Regions and texts share one `MAX_DELTA_CACHE_BYTES` budget, least recently used out first. A file that was
+    evicted, or is too large to keep, is read and checked against the manifest again."""
 
     def __init__(self, root: Path, old: dict[str, dict[str, Any]], new: dict[str, dict[str, Any]]):
         self.root, self.old, self.new = root, old, new
@@ -479,34 +583,55 @@ class _Delta:
             or old[s].get("extractor_spec_sha256") != new[s].get("extractor_spec_sha256"))
         self._regions: dict[str, dict[str | None, bytes]] = {}
         self._texts: dict[str, str | None] = {}
+        self._sizes: OrderedDict[tuple[str, str], int] = OrderedDict()  # (cache name, source_id), oldest first
+        self.cached_bytes = 0
+
+    def _keep(self, name: str, source_id: str, value: Any, size: int) -> Any:
+        """Cache `value` under the shared budget when it fits, and return it either way."""
+        if size <= MAX_DELTA_CACHE_BYTES:
+            while self.cached_bytes + size > MAX_DELTA_CACHE_BYTES:
+                (oldest, key), freed = self._sizes.popitem(last=False)
+                del getattr(self, oldest)[key]
+                self.cached_bytes -= freed
+            getattr(self, name)[source_id] = value
+            self._sizes[name, source_id] = size
+            self.cached_bytes += size
+        return value
 
     def regions(self, source_id: str) -> dict[str | None, bytes]:
-        """Current regions of a changed file; empty when its container cannot be extracted."""
-        if source_id not in self._regions:
-            try:
-                self._regions[source_id] = _load_regions(self.root, source_id, self.new[source_id])
-            except WorkingStateError as exc:
-                if exc.reason != "extraction_failed":
-                    raise  # the file changed again after the scan: abort, state untouched
-                self._regions[source_id] = {}
-        return self._regions[source_id]
+        """Current regions of a changed file; empty when its container cannot be extracted.
+
+        Raises `source_oversized` for a file over the read cap."""
+        if source_id in self._regions:
+            self._sizes.move_to_end(("_regions", source_id))
+            return self._regions[source_id]
+        try:
+            regions = _load_regions(self.root, source_id, self.new[source_id])
+        except WorkingStateError as exc:
+            if exc.reason != "extraction_failed":
+                raise  # oversized, or changed again after the scan: the latter aborts, state untouched
+            regions = {}
+        return self._keep("_regions", source_id, regions, sum(map(len, regions.values())))
 
     def text(self, source_id: str) -> str | None:
-        """Normalized text of a changed file; None when it cannot be verified: a raw file that is
-        oversized, binary, or not valid UTF-8, or a container without text."""
-        if source_id not in self._texts:
-            entry, text = self.new[source_id], None
-            if entry["kind"] == "derived" or entry["byte_len"] <= MAX_RAW_READ_BYTES:
-                data = b"\n".join(self.regions(source_id).values())
-                if entry["kind"] == "derived":
-                    text = _norm(data.decode("utf-8", "replace")) or None
-                elif b"\x00" not in data and not data.startswith(_BINARY_MAGIC):
-                    try:
-                        text = _norm(data.decode("utf-8"))
-                    except UnicodeDecodeError:
-                        pass  # another encoding or damage: a watched term could be hidden
-            self._texts[source_id] = text
-        return self._texts[source_id]
+        """Normalized text of a changed file; None when it cannot be verified: a file that is
+        oversized, a raw file that is binary or not valid UTF-8, or a container without text."""
+        if source_id in self._texts:
+            self._sizes.move_to_end(("_texts", source_id))
+            return self._texts[source_id]
+        text = None
+        try:
+            data = b"\n".join(self.regions(source_id).values())
+            if self.new[source_id]["kind"] == "derived":
+                text = _norm(data.decode("utf-8", "replace")) or None
+            elif b"\x00" not in data and not data.startswith(_BINARY_MAGIC):
+                text = _norm(data.decode("utf-8"))
+        except UnicodeDecodeError:
+            pass  # another encoding or damage: a watched term could be hidden
+        except WorkingStateError as exc:
+            if exc.reason != "source_oversized":
+                raise
+        return self._keep("_texts", source_id, text, sys.getsizeof(text))
 
     def evidence_reason(self, dep: Mapping[str, Any]) -> dict[str, Any] | None:
         source_id = dep["source_id"]
@@ -517,11 +642,12 @@ class _Delta:
         elif dep["file_sha256"] == self.new[source_id]["file_sha256"]:
             return None  # unchanged bytes and extractor: nothing is read
         else:
-            start, end, digest = (("byte_start", "byte_end", "span_sha256") if dep["kind"] == "raw"
-                                  else ("utf8_start", "utf8_end", "derived_span_sha256"))
-            region = self.regions(source_id).get(dep.get("locator"), b"")
-            intact = _sha256(region[dep[start]:dep[end]]) == dep[digest]
-            code = "sibling_file_edit" if intact else "span_modified"
+            try:
+                code = "sibling_file_edit" if _span_intact(dep, self.regions(source_id)) else "span_modified"
+            except WorkingStateError as exc:
+                if exc.reason != "source_oversized":
+                    raise
+                code = exc.reason
         return {"code": code, "source_id": source_id}
 
     def guard_reasons(self, guard: Mapping[str, Any], cited: set[str]) -> list[dict[str, Any]]:
@@ -535,22 +661,29 @@ class _Delta:
                     for code, sources in changes.items() if sources]
         watched = {"term_watch_addition": self.added,
                    "term_watch_modification": [s for s in self.modified if s not in cited]}
-        reasons = []
-        for term in guard["terms"]:
-            pattern = _term_pattern(term)
-            for code, sources in watched.items():
-                hits = [s for s in sources if pattern.search(self.text(s) or "")]
-                if hits:
-                    reasons.append({"code": code, "term": term, "affected_sources": hits})
-        unreadable = sorted(s for sources in watched.values() for s in sources if self.text(s) is None)
+        patterns = {term: _term_pattern(term) for term in guard["terms"]}
+        hits: dict[tuple[str, str], list[str]] = {(term, code): [] for term in patterns for code in watched}
+        unreadable = []
+        for code, sources in watched.items():
+            for source_id in sources:  # one text at a time, for all terms: an evicted file is not re-read per term
+                text = self.text(source_id)
+                if text is None:
+                    unreadable.append(source_id)
+                    continue
+                for term, pattern in patterns.items():
+                    if pattern.search(text):
+                        hits[term, code].append(source_id)
+        reasons = [{"code": code, "term": term, "affected_sources": found}
+                   for (term, code), found in hits.items() if found]
         if unreadable:
-            reasons.append({"code": "term_watch_unverifiable", "affected_sources": unreadable})
+            reasons.append({"code": "term_watch_unverifiable", "affected_sources": sorted(unreadable)})
         return reasons
 
 
 def maintain_working_state(state: WorkingState, corpus_root: str | Path) -> list[dict[str, Any]]:
     """Re-verify every claim against the live corpus, in place; returns the new tombstones.
 
+    A surviving quarantined claim stays quarantined, record unchanged; a retired one loses its record.
     All-or-nothing: an error leaves `state` untouched. An unchanged corpus is a no-op, so the epoch
     and `last_delta` keep describing the last real transition."""
     _validate(vars(state))
@@ -578,6 +711,8 @@ def maintain_working_state(state: WorkingState, corpus_root: str | Path) -> list
     state.epoch_id, state.corpus_manifest = epoch, manifest
     state.corpus_root_fingerprint = corpus_fingerprint(manifest)
     state.claims, state.tombstones = claims, state.tombstones + retired
+    live = {c["claim_id"] for c in claims}
+    state.quarantines = [q for q in state.quarantines if q["claim_id"] in live]
     return retired
 
 
@@ -585,6 +720,10 @@ def maintain_working_state(state: WorkingState, corpus_root: str | Path) -> list
 
 def _is_int(v: Any) -> bool:
     return type(v) is int and v >= 0
+
+
+def _is_number(v: Any) -> bool:
+    return type(v) in (int, float) and abs(v) <= sys.float_info.max  # never a bool, NaN, or infinity
 
 
 def _is_str(v: Any) -> bool:
@@ -621,7 +760,7 @@ def _is_dict(v: Any) -> bool:
 # Exact field sets: a missing or extra key (such as an assertion on a tombstone) is a rejection.
 _STATE = {"schema": _one_of(SCHEMA_VERSION), "state_id": _matches(_UUID4), "epoch_id": _is_int,
           "corpus_root_fingerprint": _matches(_HEX64), "corpus_manifest": _is_dict, "last_delta": _is_dict,
-          "claims": _list_of(_is_dict), "tombstones": _list_of(_is_dict)}
+          "claims": _list_of(_is_dict), "tombstones": _list_of(_is_dict), "quarantines": _list_of(_is_dict)}
 _DELTA = {"from_epoch": _is_int, "to_epoch": _is_int, **dict.fromkeys(_DELTA_LISTS, _list_of(_is_source))}
 _RAW_ENTRY = {"kind": _one_of("raw"), "file_sha256": _matches(_HEX64), "byte_len": _is_int}
 _DERIVED_ENTRY = {**_RAW_ENTRY, "kind": _one_of("derived"), "extractor_spec_sha256": _matches(_HEX64)}
@@ -633,11 +772,14 @@ _DERIVED_DEP = {"kind": _one_of("derived"), "source_id": _is_source, "file_sha25
 _TERM_GUARD = {"kind": _one_of("term_watch"), "terms": _list_of(_is_str, 1)}
 _PATH_GUARD = {"kind": _one_of("path_glob"), "pattern": _is_source, "watch_mode": _one_of("membership", "content"),
                "members_sha256": _matches(_HEX64), "member_count": _is_int}
-_CLAIM = {"claim_id": _is_str, "topic": _is_str, "assertion": _is_str, "status": _one_of("VALID"),
+_CLAIM = {"claim_id": _is_str, "topic": _is_str, "assertion": _is_str, "status": _one_of("VALID", "QUARANTINED"),
           "certified_epoch": _is_int, "verified_epoch": _is_int, "closed_world": _one_of(True, False),
           "evidence_deps": _list_of(_is_dict, 1), "scope_guards": _list_of(_is_dict)}
 _TOMBSTONE = {"claim_id": _is_str, "topic": _is_str, "status": _one_of("INVALIDATED"), "retired_at_epoch": _is_int,
               "invalidation_reasons": _list_of(_is_dict, 1), "prior_evidence_sources": _list_of(_is_source, 1)}
+_QUARANTINE = {"claim_id": _is_str, "guard_kind": _is_str, "trigger_source_id": _is_source,
+               "trigger_bbox": lambda v: _list_of(_is_int)(v) and len(v) == 4, "score": _is_number,
+               "threshold": _is_number, "action": _one_of("QUARANTINE_EXIT_TO_RAW"), "quarantined_at_epoch": _is_int}
 _REASON = {"code": _is_str, "source_id": _is_source, "pattern": _is_str, "term": _is_str,
            "affected_sources": _list_of(_is_source, 1)}
 
@@ -646,6 +788,30 @@ def _check(obj: Any, what: str, fields: Mapping[str, Callable[[Any], bool]]) -> 
     _require(isinstance(obj, dict) and obj.keys() == fields.keys(), "invalid_state", f"{what} has unexpected fields")
     for name, valid in fields.items():
         _require(valid(obj[name]), "invalid_state", f"bad {what} field {name}")
+
+
+def _check_guard(guard: Any, manifest: Mapping[str, Mapping[str, Any]]) -> None:
+    """Exact fields, and for a `path_glob` the membership recomputed from `manifest`."""
+    term = guard.get("kind") == "term_watch"
+    _check(guard, "scope guard", _TERM_GUARD if term else _PATH_GUARD)
+    if term:
+        return
+    current = _path_guard(guard["pattern"], guard["watch_mode"], manifest)
+    _require(guard == current or (guard["watch_mode"] == "content" and guard == {
+        **current, "members_sha256": _legacy_content_members_sha256(guard, manifest)}),
+             "invalid_state", "path_glob membership does not match the manifest")
+
+
+def _check_quarantines(claims: Sequence[Mapping[str, Any]], quarantines: Sequence[Any], epoch: int) -> None:
+    """Exactly one well-formed, publishable record per quarantined claim, and none for any other claim."""
+    for quarantine in quarantines:
+        _check(quarantine, "quarantine", _QUARANTINE)
+        _require(quarantine["quarantined_at_epoch"] <= epoch, "invalid_state", "quarantine epoch")
+    held = [q["claim_id"] for q in quarantines]
+    _require(len(held) == len(set(held)) and set(held) == {
+        c["claim_id"] for c in claims if c["status"] == "QUARANTINED"}, "invalid_state",
+             "quarantines do not match the quarantined claims")
+    _check_published(quarantines, claims)
 
 
 def _validate(doc: Any) -> None:
@@ -671,14 +837,7 @@ def _validate(doc: Any) -> None:
             _require(not raw or (dep["byte_end"] <= entry["byte_len"] and 1 <= dep["line_start"] <= dep["line_end"]),
                      "invalid_state", "evidence span is out of bounds")
         for guard in claim["scope_guards"]:
-            term = guard.get("kind") == "term_watch"
-            _check(guard, "scope guard", _TERM_GUARD if term else _PATH_GUARD)
-            if term:
-                continue
-            current = _path_guard(guard["pattern"], guard["watch_mode"], manifest)
-            _require(guard == current or (guard["watch_mode"] == "content" and guard == {
-                **current, "members_sha256": _legacy_content_members_sha256(guard, manifest)}),
-                     "invalid_state", "path_glob membership does not match the manifest")
+            _check_guard(guard, manifest)
     for tomb in doc["tombstones"]:
         _check(tomb, "tombstone", _TOMBSTONE)
         _require(1 <= tomb["retired_at_epoch"] <= epoch, "invalid_state", "tombstone epoch")
@@ -687,6 +846,7 @@ def _validate(doc: Any) -> None:
             _require(("source_id" in reason) != ("affected_sources" in reason), "invalid_state", "reason sources")
     ids = [c["claim_id"] for c in (*doc["claims"], *doc["tombstones"])]
     _require(len(ids) == len(set(ids)), "claim_id_reused", "duplicate claim_id")
+    _check_quarantines(doc["claims"], doc["quarantines"], epoch)
 
 
 def save_working_state(state: WorkingState, path: str | Path) -> None:
@@ -734,6 +894,8 @@ def load_working_state(path: str | Path) -> WorkingState:
         raise
     except (ValueError, RecursionError) as exc:
         raise WorkingStateError("invalid_json", type(exc).__name__) from exc
+    if isinstance(doc, dict):
+        doc.setdefault("quarantines", [])  # snapshots written before quarantines were persisted
     _validate(doc)
     for claim in doc["claims"]:
         for guard in claim["scope_guards"]:
@@ -749,18 +911,33 @@ def _listed(sources: Sequence[str]) -> str:
     return ", ".join(sources[:MAX_LISTED_SOURCES]) + (f" (+{more} more)" if more > 0 else "") or "none"
 
 
+def _citations(claim: Mapping[str, Any]) -> list[str]:
+    lines = []
+    for dep in claim["evidence_deps"]:
+        where = f"L{dep['line_start']}-L{dep['line_end']}" if dep["kind"] == "raw" else dep["locator"]
+        lines.append(f"  - source: {dep['source_id']} {where} (file sha256 {dep['file_sha256'][:12]})")
+    return lines
+
+
 def render_working_state_briefing(state: WorkingState) -> str:
-    """Deterministic Markdown for a fresh reader: live claims with citations, then what was retired."""
-    delta = state.last_delta
+    """Deterministic Markdown for a fresh reader: valid claims with citations, then what is quarantined and
+    what was retired, both without their assertions."""
+    delta, valid = state.last_delta, [c for c in state.claims if c["status"] == "VALID"]
     out = [f"# Working state (epoch {state.epoch_id}, {len(state.corpus_manifest)} files)", "",
            f"## Last change (epoch {delta['from_epoch']} -> {delta['to_epoch']})",
            *(f"- {name}: {_listed(delta[name])}" for name in _DELTA_LISTS), "",
-           f"## VALID claims ({len(state.claims)}), evidence unchanged as of epoch {state.epoch_id}"]
-    for claim in state.claims:
+           f"## VALID claims ({len(valid)}), evidence unchanged as of epoch {state.epoch_id}"]
+    for claim in valid:
         out.append(f"- [{claim['claim_id']}] {_one_line(claim['topic'])}: {_one_line(claim['assertion'])}")
-        for dep in claim["evidence_deps"]:
-            where = f"L{dep['line_start']}-L{dep['line_end']}" if dep["kind"] == "raw" else dep["locator"]
-            out.append(f"  - source: {dep['source_id']} {where} (file sha256 {dep['file_sha256'][:12]})")
+        out += _citations(claim)
+    out += ["", f"## QUARANTINED claims ({len(state.quarantines)}), re-verify from raw sources before use"]
+    claims = {c["claim_id"]: c for c in state.claims}
+    for held in state.quarantines:
+        claim = claims[held["claim_id"]]
+        out.append(f"- [{claim['claim_id']}] {_one_line(claim['topic'])} (quarantined at epoch "
+                   f"{held['quarantined_at_epoch']}; guard_kind: {_one_line(held['guard_kind'])}; "
+                   f"trigger_source_id: {held['trigger_source_id']})")
+        out += _citations(claim)
     out += ["", f"## INVALIDATED claims ({len(state.tombstones)}), re-derive from the live sources before use"]
     for tomb in state.tombstones:
         out.append(f"- [{tomb['claim_id']}] {_one_line(tomb['topic'])} (retired at epoch {tomb['retired_at_epoch']})")

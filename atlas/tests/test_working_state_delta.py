@@ -34,13 +34,13 @@ def test_transition_publishes_in_order_and_every_forgery_fails_closed(tmp_path, 
     good, after = wsd.main(cli) or wsd.main(cli) or wsd.verify_working_state_delta(out), ws.load_working_state(path)
     npz = tmp_path / f"d.v1.{wsd.generation_id(after)[:16]}.{good['tensors_npz']['file_sha256'][:12]}.npz"
     assert after.epoch_id == 1 and b"SENTINEL" not in out.read_bytes() and log == [(npz, old), (out, old)]
-    assert capsys.readouterr().out.count("UNCHANGED") == 1  # the second run: external outputs never churn the corpus
+    assert capsys.readouterr().out.count("UNCHANGED") == 1 and after.quarantines == [HELD | {"quarantined_at_epoch": 1}]
     (a, u), build = before.claims, ft.partial(wsd.build_working_state_delta, after, after.tombstones, num_slots=32,
                                               prior_state=before, delta_path=out, slot_binding_refs=good[REFS])
-    _ = [error(build, prior_state=p).match("parent_gen") for p in (*(dc.replace(before, claims=c) for c in ([u],
-        [a, u | {"topic": ""}], [a | {"topic": ""}, u])), dc.replace(after, epoch_id=0, claims=[a, u], tombstones=[]))]
-    error(build, slot_binding_refs=[good[REFS][0] | {"source_sha256": "0" * 64}]).match("unbound_or_stale")
-    _ = error(build, replay_boundary=5).match("invalid_replay"), error(build, reserved_paths=[npz]).match("path_coll")
+    _ = [error(build, **{k: v}).match(why) for why, k, v in (("path_coll", "reserved_paths", [npz]), ("quarantine_mis",
+        QUAR, []), ("invalid_rep", "replay_boundary", 5), ("unbound", REFS, [good[REFS][0] | {"source_sha256": "0" *
+        64}]), *(("parent_gen", "prior_state", dc.replace(p, claims=c, epoch_id=0, tombstones=[], quarantines=[])) for
+        p, *c in ((after, a, u), (before, u), (before, a, u | HELD), (before, a | {"topic": 0}, u))))]
     assert build(num_slots=64)["tensors_npz"]["relpath"] != npz.name and wsd.verify_working_state_delta(out) == good
     _ = null.write_bytes(old), wsd.main([*cli, "--state", str(null), "--emit-d", f"{out}2", "--emit-n", f"{npz}2"])
     _ = build(npz_out_path=f"{npz}2"), error(build, npz_out_path=f"{npz}2", num_slots=64).match("npz_exists_different")

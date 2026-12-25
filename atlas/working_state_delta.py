@@ -5,6 +5,8 @@ Masks and `replay_boundary` are always derived from `slot_binding_refs`, never a
 Publication order is npz, then JSON, then (CLI only) the working state, each fsynced before the next begins. The
 default npz name carries the generation and the npz digest, so neither a new delta nor a retry of the same one with
 other slots replaces an npz that a published JSON still names.
+Quarantines are read from the state, which persists them; a caller can only confirm them. Their records appear here
+without `quarantined_at_epoch`, which only the state keeps.
 `generation_id` covers claim text a delta must not carry, so a standalone delta seals it but cannot recompute it."""
 
 import argparse
@@ -22,8 +24,10 @@ import numpy as np
 
 from .extract import canonical_json
 from .working_state import (_DELTA_LISTS, _HEX64, _REASON, _TOMBSTONE, _UUID4, WorkingState, WorkingStateError, _check,
-                            _Delta, _is_dict, _is_int, _is_source, _is_str, _list_of, _matches, _one_of, _require,
-                            _sha256, corpus_fingerprint, load_working_state, maintain_working_state, save_working_state)
+                            _check_published, _check_quarantines, _Delta, _is_dict, _is_int, _is_source, _is_str,
+                            _list_of, _matches, _no_duplicate_keys, _one_of, _require, _sha256, corpus_fingerprint,
+                            load_working_state, maintain_working_state, quarantine_claims, save_working_state)
+from .working_state import _QUARANTINE as _STATE_QUARANTINE
 
 SCHEMA = "lsr.working_state_delta.v1"
 _MASKS = ("protected_mask_bool", "tombstone_mask_bool")
@@ -32,10 +36,6 @@ _is_digest = _matches(_HEX64)
 
 def _is_span(v: Any) -> bool:
     return isinstance(v, list) and len(v) == 2 and all(map(_is_int, v)) and v[0] < v[1]
-
-
-def _is_number(v: Any) -> bool:
-    return type(v) in (int, float)  # canonical JSON has already rejected NaN and infinities
 
 
 def _or_null(check: Callable[[Any], bool]) -> Callable[[Any], bool]:
@@ -54,9 +54,7 @@ _DOC = {"schema": _one_of(SCHEMA), "state_id": _matches(_UUID4), "from_epoch": _
         "quarantined_claim_ids": _list_of(_is_dict), "slot_binding_refs": _list_of(_is_dict),
         "replay_boundary": _or_null(_is_dict), "tensors_npz": _or_null(_is_dict), "custody": _is_dict}
 _CHANGED = dict.fromkeys(_DELTA_LISTS, _unique(_is_source))
-_QUARANTINE = {"claim_id": _is_str, "guard_kind": _is_str, "trigger_source_id": _is_source,
-               "trigger_bbox": lambda v: _list_of(_is_int)(v) and len(v) == 4, "score": _is_number,
-               "threshold": _is_number, "action": _one_of("QUARANTINE_EXIT_TO_RAW")}
+_QUARANTINE = {k: v for k, v in _STATE_QUARANTINE.items() if k != "quarantined_at_epoch"}
 _TENSORS = {"relpath": _is_str, "file_sha256": _is_digest, "arrays": _is_dict}
 _BINDING = {"claim_id": _is_str, "binding_status": _one_of("TOMBSTONED"), "source_id": _is_source,
             "source_sha256": _is_digest, "model_digest": _or_null(_is_digest), "layer_indices": _unique(_is_int, 1),
@@ -65,9 +63,23 @@ _BINDING = {"claim_id": _is_str, "binding_status": _one_of("TOMBSTONED"), "sourc
 
 
 def generation_id(state: WorkingState) -> str:
-    """Identity of the full state content: any claim or tombstone change yields a new generation."""
+    """Identity of the full state content: any claim, tombstone or quarantine change yields a new generation.
+
+    Without quarantines the hash is the one published before they were persisted, so old lineages still link."""
+    held = [state.quarantines] if state.quarantines else []
     return _sha256(canonical_json([state.state_id, state.epoch_id, state.corpus_root_fingerprint, state.claims,
-                                   state.tombstones]))
+                                   state.tombstones, *held]))
+
+
+def _delta_quarantines(state: WorkingState) -> list[dict[str, Any]]:
+    """The state's quarantine records as a delta carries them."""
+    return [{k: v for k, v in q.items() if k != "quarantined_at_epoch"} for q in state.quarantines]
+
+
+def _not_persisted(state: WorkingState, records: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Records the state does not already hold identically; bytes are compared because `1 == 1.0 == True`."""
+    held = set(map(canonical_json, _delta_quarantines(state)))
+    return [r for r in records if canonical_json(r) not in held]
 
 
 def _check_parent(prior: WorkingState, state: WorkingState, retired: Sequence[Mapping[str, Any]]) -> None:
@@ -80,8 +92,16 @@ def _check_parent(prior: WorkingState, state: WorkingState, retired: Sequence[Ma
     dead = {t["claim_id"] for t in retired}
     same(sorted(c["claim_id"] for c in prior.claims), sorted([*(c["claim_id"] for c in state.claims), *dead]),
          "prior claims are not exactly the surviving and retired ones")
-    same([{**c, "verified_epoch": state.epoch_id} for c in prior.claims if c["claim_id"] not in dead], state.claims,
-         "a surviving claim differs from its prior record")  # maintenance rewrites nothing but `verified_epoch`
+    for each in (prior, state):
+        same(sorted(c["claim_id"] for c in each.claims if c["status"] == "QUARANTINED"),
+             sorted(q["claim_id"] for q in each.quarantines), "quarantines do not match the quarantined claims")
+    kept = [q for q in prior.quarantines if q["claim_id"] not in dead]
+    same(kept, state.quarantines[:len(kept)], "a surviving quarantine was released or rewritten")
+    fresh = {q["claim_id"]: q["quarantined_at_epoch"] for q in state.quarantines[len(kept):]}
+    same([*fresh.values()], [state.epoch_id] * len(fresh), "a new quarantine is not from this epoch")
+    same([{**c, "verified_epoch": state.epoch_id, **({"status": "QUARANTINED"} if c["claim_id"] in fresh else {})}
+          for c in prior.claims if c["claim_id"] not in dead], state.claims,
+         "a surviving claim differs from its prior record")  # nothing but `verified_epoch` and a new quarantine
     held = {c["claim_id"]: [c["topic"], sorted({d["source_id"] for d in c["evidence_deps"]})] for c in prior.claims}
     same([held[t["claim_id"]] for t in retired], [[t["topic"], t["prior_evidence_sources"]] for t in retired],
          "a tombstone differs from its prior claim")
@@ -248,7 +268,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 def build_working_state_delta(
         state: WorkingState, retired: Sequence[Mapping[str, Any]], *, prior_state: WorkingState | None = None,
-        parent_generation_id: str | None = None, quarantined_claim_ids: Sequence[Mapping[str, Any]] = (),
+        parent_generation_id: str | None = None, quarantined_claim_ids: Sequence[Mapping[str, Any]] | None = None,
         slot_binding_refs: Sequence[Mapping[str, Any]] = (), replay_boundary: int | None = None,
         num_slots: int | None = None, npz_relpath: str | None = None, npz_out_path: str | Path | None = None,
         delta_path: str | Path | None = None, reserved_paths: Sequence[str | Path] = ()) -> dict[str, Any]:
@@ -258,6 +278,8 @@ def build_working_state_delta(
     and manifest lead to exactly this transition; so is a different `parent_generation_id`, or a binding whose
     `source_sha256` is not that source's hash in the prior manifest. Without it the caller's values are recorded but
     cannot be checked.
+    `quarantined_claim_ids` is an optional cross-check: None takes the records from `state`, and any other value,
+    `[]` included, is rejected unless it is a list of exact records that equals them in order.
     `replay_boundary` is an optional cross-check: the earliest affected slot, rejected unless it is the derived one.
     `delta_path` is where the caller will write the JSON. With bindings and no `npz_out_path`, the masks go beside it
     as `<json stem>.<generation_id[:16]>.<npz sha256[:12]>.npz`. The npz is durable on return, so the JSON always
@@ -265,7 +287,16 @@ def build_working_state_delta(
     `reserved_paths` are files the npz must never replace, whether its name is given or derived."""
     _check_tombstones(retired)
     _require(list(retired) == [t for t in state.tombstones if t["retired_at_epoch"] == state.epoch_id], "bad_retired")
+    _check_quarantines(state.claims, state.quarantines, state.epoch_id)
+    quarantined = _delta_quarantines(state)
+    if quarantined_claim_ids is not None:
+        _require(isinstance(quarantined_claim_ids, (list, tuple)), "quarantine_mismatch", "expected a list of records")
+        for quarantine in quarantined_claim_ids:  # before comparing: canonical JSON writes a tuple like a list
+            _check(quarantine, "quarantine", _QUARANTINE)
+        _require(canonical_json(quarantined_claim_ids) == canonical_json(quarantined), "quarantine_mismatch",
+                 "must equal the quarantines persisted in the state")
     if prior_state is not None:
+        _check_published(state.quarantines, prior_state.claims)  # a claim retired just now must not leak either
         parent = generation_id(prior_state)
         _require(parent_generation_id in (None, parent), "parent_generation_mismatch")
         _check_parent(prior_state, state, retired)
@@ -303,7 +334,7 @@ def build_working_state_delta(
            "changed_source_ids": {name: state.last_delta[name] for name in _DELTA_LISTS},
            "invalidated_claim_ids": [t["claim_id"] for t in retired], "replay_boundary": replay,
            "surviving_claim_ids": [c["claim_id"] for c in state.claims], "tensors_npz": tensors,
-           "quarantined_claim_ids": list(quarantined_claim_ids), "slot_binding_refs": refs}
+           "quarantined_claim_ids": quarantined, "slot_binding_refs": refs}
     doc = json.loads(canonical_json({**doc, "custody": _custody(doc)}))
     _verify(doc, out.parent, raw)
     if tensors is not None:
@@ -323,8 +354,10 @@ def write_working_state_delta(delta: Mapping[str, Any], out_path: str | Path) ->
 def verify_working_state_delta(path: str | Path) -> dict[str, Any]:
     raw = Path(path).read_bytes()
     try:
-        doc = json.loads(raw)
+        doc = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
         canonical = canonical_json(doc) + b"\n"
+    except WorkingStateError:
+        raise
     except (ValueError, RecursionError) as exc:
         raise WorkingStateError("invalid_encoding", type(exc).__name__) from exc
     _require(raw == canonical, "invalid_encoding", "not canonical UTF-8 JSON (LF, no BOM)")
@@ -334,10 +367,14 @@ def verify_working_state_delta(path: str | Path) -> dict[str, Any]:
 
 def _load_bindings(path: Path) -> dict[str, Any]:
     """`{num_slots, slot_binding_refs, quarantined_claim_ids}`; a null or mistyped value never means "no bindings"."""
-    spec = json.loads(path.read_bytes())
+    spec = json.loads(path.read_bytes(), object_pairs_hook=_no_duplicate_keys)
     _require(isinstance(spec, dict) and _is_int(spec.get("num_slots"))
              and _list_of(_is_dict)(spec.get("slot_binding_refs")), "invalid_bindings",
              "expected an object with an integer num_slots and a list of slot_binding_refs objects")
+    quarantines = spec.setdefault("quarantined_claim_ids", [])
+    _require(isinstance(quarantines, list), "invalid_bindings", "quarantined_claim_ids must be a list of records")
+    for quarantine in quarantines:
+        _check(quarantine, "quarantine", _QUARANTINE)
     return spec
 
 
@@ -348,8 +385,7 @@ def _bind(spec: Mapping[str, Any], retired: Sequence[Mapping[str, Any]]) -> dict
     _require({r["claim_id"] for r in refs} == dead, "unbound_or_stale_tombstone")
     given, kept = ({s for r in rows for s in r["protected_slot_indices"]} for rows in (spec["slot_binding_refs"], refs))
     _require(not refs or given == kept, "protected_slot_dropped", "repeat it on a retired claim's binding")
-    return {"slot_binding_refs": refs, "quarantined_claim_ids": spec.get("quarantined_claim_ids", []),
-            "num_slots": spec["num_slots"]}
+    return {"slot_binding_refs": refs, "num_slots": spec["num_slots"]}
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -372,9 +408,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         _require(args.slot_bindings or not args.emit_npz, "bad_masks", "--emit-npz needs --slot-bindings")
         prior = copy.deepcopy(state)  # maintenance updates `state` in place
         retired = maintain_working_state(state, args.corpus)
+        fresh = _not_persisted(state, spec["quarantined_claim_ids"]) if spec is not None else []
         if state.epoch_id == prior.epoch_id:
+            _require(not fresh, "quarantine_on_unchanged_epoch", "no transition can carry a new or changed quarantine")
             return print("UNCHANGED: no delta written")
         bound = _bind(spec, retired) if spec is not None else {}
+        quarantine_claims(state, fresh)  # rejects a retired or unknown claim, and other metadata for a held one
         npz = args.emit_npz if bound.get("slot_binding_refs") else None  # nothing retired: no slot to mask
         doc = build_working_state_delta(state, retired, prior_state=prior, npz_out_path=npz, delta_path=args.emit_delta,
                                         reserved_paths=reserved, **bound)
