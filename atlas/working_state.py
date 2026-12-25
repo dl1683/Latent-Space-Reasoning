@@ -239,7 +239,7 @@ _ASSIGNED = re.compile(
     r"|(?P<bare>[^\s,;\"'`&|=]{0,64}))")  # capped: a value may itself contain `password:`
 _PLACEHOLDER = re.compile(r"\$?\{[^{}]*\}|<[^<>]*>|\$[A-Z_][A-Z0-9_]*|%(?:\(\w*\))?s")
 _PLACEHOLDER_WORDS = frozenset((
-    "str", "string", "bytes", "bytearray", "int", "any", "optional", "union", "secretstr", "none", "null",
+    "str", "string", "bytes", "bytearray", "int", "any", "optional", "union", "secretstr", "secretbytes", "none", "null",
     "nil", "true", "false", "required", "redacted", "secure"))
 _CODE_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 _CODE_NAME_PART = re.compile(r"[A-Za-z]*[0-9]{0,4}")
@@ -262,10 +262,11 @@ def _is_placeholder(value: str) -> bool:
     return bool(words) and _PLACEHOLDER_WORDS.issuperset(words)
 
 
-def _is_secret_value(text: str, pos: int) -> bool:
+def _is_secret_value(text: str, pos: int, *, plain_scalar: bool = False) -> bool:
     """Whether the value assigned at `pos` is a literal secret, not a type, placeholder, or reference.
 
-    Any quoted literal counts. An unquoted one needs a digit or symbol: `swordfish` could be a name."""
+    Any quoted literal counts. Unquoted values need a credential marker, unless a simple six-to-64-character
+    YAML-style scalar follows a sensitive colon, where an all-letter password such as `swordfish` is still literal."""
     m = _ASSIGNED.match(text, pos)
     value = next(v for v in m.group("dq", "sq", "bare") if v is not None)
     if _is_placeholder(value):
@@ -280,6 +281,8 @@ def _is_secret_value(text: str, pos: int) -> bool:
             return False  # a call or an index
         if not rest and ("_" in name or "." in name) and all(map(_CODE_NAME_PART.fullmatch, re.split("[._]", name))):
             return False  # a compound name such as `user_pw2` or `self.password`
+    if plain_scalar and re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{5,63}", value) and not _NUMERIC_OR_SCHEME.fullmatch(value):
+        return True  # a YAML-style bare scalar under a sensitive key is a literal, not a code reference
     return len(value) >= 6 and not _NUMERIC_OR_SCHEME.fullmatch(value) and bool(_SECRET_CHARS.search(value))
 
 
@@ -300,7 +303,8 @@ def _contains_credential_secret(text: str) -> bool:
     text = text.replace('\\"', '"')  # JSON-escaped quotes
     for m in _ASSIGNMENT.finditer(text):
         default = _ANNOTATED_DEFAULT.match(text, m.end()) if m["delim"] == ":" else None
-        if _is_secret_value(text, m.end()) or (default and _is_secret_value(text, default.end())):
+        if (_is_secret_value(text, m.end(), plain_scalar=m["delim"] == ":")
+                or (default and _is_secret_value(text, default.end()))):
             return True
     return any(_has_card_number(m[0]) for m in _DIGIT_RUN.finditer(text))
 
