@@ -2927,9 +2927,6 @@ class AtlasSnapshot:
         self.__dict__["_line_hash_store"] = value
         self.__dict__["_line_hashes_file"] = None
 
-    def _line_hashes_loaded(self) -> bool:
-        return self.__dict__.get("_line_hash_store") is not None
-
     def _materialize_line_hashes(self) -> dict[str, tuple[bytes, ...]]:
         """Decode the pinned sidecar; a sidecar already pruned (past the grace window) leaves
         no fingerprints, so later edits honestly report delta_status="unknown"."""
@@ -3025,16 +3022,6 @@ class AtlasSnapshot:
         if not self._is_q8:
             return self._Zb[uid]
         return dequantize_unit_int8(self._Zb[uid], self._Zb_inv[uid])
-
-    def _recompute_live_x_sum(self, active_ids: np.ndarray) -> np.ndarray:
-        """float64 sum of the canonical raw rows of `active_ids` (validated, bounded chunks)."""
-        if not self._is_q8:
-            return _sum_rows_f64(self._X, active_ids)
-        total = np.zeros(self.dim, dtype=np.float64)
-        ids = np.asarray(active_ids, dtype=np.int64)
-        for a in range(0, ids.shape[0], _DECODE_CHUNK_ROWS):
-            total += np.sum(self._decode_x_rows(ids[a : a + _DECODE_CHUNK_ROWS]), axis=0, dtype=np.float64)
-        return total
 
     def _ensure_raw_q8_validated(self) -> None:
         """Once per lazily loaded FORMAT_V4 instance, before any write path (maintain / whitening /
@@ -3617,13 +3604,6 @@ class AtlasSnapshot:
         c = (self.data_version, n, ids, Z, id_to_pos)
         self._zcache = c
         return (*c, None)
-
-    def _ensure_z_matrix(self) -> tuple[np.ndarray, np.ndarray]:
-        """(active_ids, Z_active); INT8 storage returns an FP32 compatibility decode (materialized)."""
-        c = self._z_views_full()
-        if c[5] is not None:
-            return c[2], dequantize_unit_int8(c[3], c[5])
-        return c[2], c[3]
 
     def active_frozenset(self) -> frozenset[int]:
         """Compatibility only: materializes a fresh frozenset of active unit ids on every call (no
@@ -5225,16 +5205,6 @@ class AtlasSnapshot:
         if census_changed:
             self.provenance_schema = 1
         return census_changed
-
-    def _rotate_epoch_locked(
-        self, *, bump_version: bool = True, rebuild_graph: bool = True
-    ) -> None:
-        """Rotate this snapshot's epoch transactionally: ANY failure, however late (e.g. the graph's own
-        serving-view admission), leaves it exactly as it was. Callers that already work on a discardable
-        candidate use `_rotate_epoch_in_place`, which needs no second fork."""
-        candidate = self._fork_mutable()
-        candidate._rotate_epoch_in_place(bump_version=bump_version, rebuild_graph=rebuild_graph)
-        self._adopt_mutable(candidate)
 
     def _count_active_and_moment_blocks(self) -> tuple[int, int]:
         """(active rows, moment forest blocks of `_block_path_for` over them: root + parents + leaves), counted

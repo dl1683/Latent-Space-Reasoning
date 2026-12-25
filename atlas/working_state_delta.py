@@ -22,8 +22,8 @@ import numpy as np
 
 from .extract import canonical_json
 from .working_state import (_DELTA_LISTS, _HEX64, _REASON, _TOMBSTONE, _UUID4, WorkingState, WorkingStateError, _check,
-                            _is_dict, _is_int, _is_source, _is_str, _list_of, _matches, _one_of, _require, _sha256,
-                            load_working_state, maintain_working_state, save_working_state)
+                            _Delta, _is_dict, _is_int, _is_source, _is_str, _list_of, _matches, _one_of, _require,
+                            _sha256, corpus_fingerprint, load_working_state, maintain_working_state, save_working_state)
 
 SCHEMA = "lsr.working_state_delta.v1"
 _MASKS = ("protected_mask_bool", "tombstone_mask_bool")
@@ -68,6 +68,28 @@ def generation_id(state: WorkingState) -> str:
     """Identity of the full state content: any claim or tombstone change yields a new generation."""
     return _sha256(canonical_json([state.state_id, state.epoch_id, state.corpus_root_fingerprint, state.claims,
                                    state.tombstones]))
+
+
+def _check_parent(prior: WorkingState, state: WorkingState, retired: Sequence[Mapping[str, Any]]) -> None:
+    """Reject a `prior` that maintenance could not have turned into `state`, e.g. a copy taken before a commit."""
+    def same(ours: Any, theirs: Any, what: str) -> None:
+        _require(canonical_json(ours) == canonical_json(theirs), "parent_generation_mismatch", what)
+
+    same([prior.state_id, prior.epoch_id, [*prior.tombstones, *retired]],
+         [state.state_id, state.epoch_id - 1, state.tombstones], "not the preceding epoch of this state")
+    dead = {t["claim_id"] for t in retired}
+    same(sorted(c["claim_id"] for c in prior.claims), sorted([*(c["claim_id"] for c in state.claims), *dead]),
+         "prior claims are not exactly the surviving and retired ones")
+    same([{**c, "verified_epoch": state.epoch_id} for c in prior.claims if c["claim_id"] not in dead], state.claims,
+         "a surviving claim differs from its prior record")  # maintenance rewrites nothing but `verified_epoch`
+    held = {c["claim_id"]: [c["topic"], sorted({d["source_id"] for d in c["evidence_deps"]})] for c in prior.claims}
+    same([held[t["claim_id"]] for t in retired], [[t["topic"], t["prior_evidence_sources"]] for t in retired],
+         "a tombstone differs from its prior claim")
+    for each in (prior, state):  # `generation_id` covers the fingerprint, not the manifest itself
+        same(each.corpus_root_fingerprint, corpus_fingerprint(each.corpus_manifest), "manifest is not the sealed one")
+    moved = _Delta(Path(), prior.corpus_manifest, state.corpus_manifest)  # a pure manifest diff: no file is read
+    same({name: getattr(moved, name) for name in _DELTA_LISTS}, {name: state.last_delta[name] for name in _DELTA_LISTS},
+         "changed sources are not the manifest difference")
 
 
 def _has_assertion(value: Any) -> bool:
@@ -232,23 +254,24 @@ def build_working_state_delta(
         delta_path: str | Path | None = None, reserved_paths: Sequence[str | Path] = ()) -> dict[str, Any]:
     """Payload for the transition that produced `state`; `retired` is what maintenance returned for it.
 
-    `prior_state` is a copy taken before maintenance. With it the parent is computed, and a different
-    `parent_generation_id` is rejected, as is a binding whose `source_sha256` is not that source's hash in the prior
-    manifest; without it the caller's values are recorded but cannot be checked.
+    `prior_state` is a copy taken before maintenance. With it the parent is computed, and rejected unless its claims
+    and manifest lead to exactly this transition; so is a different `parent_generation_id`, or a binding whose
+    `source_sha256` is not that source's hash in the prior manifest. Without it the caller's values are recorded but
+    cannot be checked.
     `replay_boundary` is an optional cross-check: the earliest affected slot, rejected unless it is the derived one.
     `delta_path` is where the caller will write the JSON. With bindings and no `npz_out_path`, the masks go beside it
     as `<json stem>.<generation_id[:16]>.<npz sha256[:12]>.npz`. The npz is durable on return, so the JSON always
-    follows it. `reserved_paths` are files the npz must never replace, whether its name is given or derived."""
+    follows it. A given `npz_out_path` that already holds other bytes is rejected: a published JSON may name it.
+    `reserved_paths` are files the npz must never replace, whether its name is given or derived."""
     _check_tombstones(retired)
     _require(list(retired) == [t for t in state.tombstones if t["retired_at_epoch"] == state.epoch_id], "bad_retired")
     if prior_state is not None:
         parent = generation_id(prior_state)
-        _require((prior_state.state_id, prior_state.epoch_id, [*prior_state.tombstones, *retired])
-                 == (state.state_id, state.epoch_id - 1, state.tombstones)
-                 and parent_generation_id in (None, parent), "parent_generation_mismatch")
+        _require(parent_generation_id in (None, parent), "parent_generation_mismatch")
+        _check_parent(prior_state, state, retired)
         parent_generation_id = parent
     refs, generation = json.loads(canonical_json(list(slot_binding_refs))), generation_id(state)
-    raw = tensors = None
+    raw, tensors, explicit = None, None, npz_out_path is not None
     replay = _replay_boundary(refs)  # validates each binding before any slot is read from it
     if prior_state is not None:
         known = {source_id: entry["file_sha256"] for source_id, entry in prior_state.corpus_manifest.items()}
@@ -284,6 +307,7 @@ def build_working_state_delta(
     doc = json.loads(canonical_json({**doc, "custody": _custody(doc)}))
     _verify(doc, out.parent, raw)
     if tensors is not None:
+        _require(not explicit or not out.exists() or out.read_bytes() == raw, "npz_exists_different_bytes", out.name)
         _atomic_write(out, raw)  # only after the whole document verified
     return doc
 
