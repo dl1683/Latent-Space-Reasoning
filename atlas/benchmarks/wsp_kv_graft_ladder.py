@@ -1,6 +1,6 @@
-"""Astra WSP Technique #1: Layer-Specific GQA KV Memory Graft Ladder on Qwen3-4B.
+"""WSP Technique #1: Layer-Specific GQA KV Memory Graft Ladder on Qwen3-4B.
 
-Tests the exact falsification ladder from astra_wsp_plan.md using STRICT pairwise
+Tests the exact falsification ladder from the WSP plan using STRICT pairwise
 full-sequence answer flips (BOTH m_A > 0 AND m_B < 0, plus unrestricted generation!):
   - Rung 1: Raw-text oracle (upper bound)
   - Rung 2: Compact Teacher-KV Memory Graft (2 or 4 anchor KV positions per unit,

@@ -2,7 +2,7 @@
 redaction, immutable caller sources, and the `maintain --fast-cpu` / `orient --tail-lift` CLI matrices.
 CPU-only, hermetic: a tiny 384-wide sum-pooled ONNX export (every token moves the vector, `[PAD]` adds
 nothing) stands in for BGE; variants stand in for exports whose vectors depend on the batch (a mean-pooled
-one with a nonzero `[PAD]` row, as dynamic INT8 quantization does; Astra's `If(B > 2)` counterexample), a
+one with a nonzero `[PAD]` row, as dynamic INT8 quantization does; the independent-review `If(B > 2)` counterexample), a
 non-deterministic one and a corrupt file. ONNX reuse is `singleton_bs1` only. Redaction expectations come
 from an independent oracle over the unrefactored `chunk.redact_source_bytes_v3` primitive."""
 import os
@@ -334,7 +334,7 @@ class OnnxReuseTests(_Case):
 
 
 class AbaTransactionTests(_Case):
-    """Astra P1 #1b: a concurrent `1 -> 16 -> 1` `set_batch_size` flip while encoding leaves the fingerprint
+    """Independent review P1 #1b: a concurrent `1 -> 16 -> 1` `set_batch_size` flip while encoding leaves the fingerprint
     identical before and after, yet the vectors were encoded at 16; the runtime generation aborts it."""
 
     SOURCES = OnnxReuseTests.SOURCES

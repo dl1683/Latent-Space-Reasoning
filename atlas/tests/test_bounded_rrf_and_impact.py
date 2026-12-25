@@ -1,4 +1,4 @@
-"""Minimum practical verification for Deliverable B (including all Astra Tier-1 R1 regressions):
+"""Minimum practical verification for Deliverable B (including all independent-review Tier-1 R1 regressions):
   1. Opt-in `fusion_mode="bounded_rrf"` (frozen Phase 2A.0 `A5_plain` reference vectors + scalar oracle,
      P1-01 subclass compatibility, P1-02 CLI/MCP/engine fail-closed guards, P1-03 frozen vectors)
   2. Minimal Impact Orientation API (`opened` complete-receipt custody, P1-04 universal suppression/refill
@@ -51,7 +51,7 @@ from atlas.wave1c import (
     validate_source_delta_record,
 )
 
-# The cross-repo golden fixture lives beside this repository (`<projects>/_agent_bridge/...`); set
+# The cross-repo contract's golden fixture lives in a sibling directory beside this repository; set
 # ATLAS_WAVE1C_GOLDEN_DIR to point elsewhere. Tests that need it skip only when it is absent.
 GOLDEN_DIR = Path(os.environ.get("ATLAS_WAVE1C_GOLDEN_DIR") or (
     Path(__file__).resolve().parents[3] / "_agent_bridge" / "wave1c_source_delta" / "golden_fixture"))
@@ -1176,7 +1176,7 @@ class TestImpactApiOpenedAndFollow(unittest.TestCase):
                 )
 
         # P1-08: follow_id mapping / Pointer with mismatched epoch_id, data_version, OR extra pointer fields
-        # (Astra R2 counterexamples: unit_id=-999/999, source_version=False/"wrong", line_start="x") fail closed!
+        # (independent review R2 counterexamples: unit_id=-999/999, source_version=False/"wrong", line_start="x") fail closed!
         for bad_follow in (
             {**good_dict, "epoch_id": 9999},
             {**good_dict, "data_version": 9999},
@@ -1778,12 +1778,12 @@ class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):
         ext["artifacts"][0]["source_origin"] = "post_edit_source"
         self.assertEqual(validate_source_delta_record(ext)["artifacts"][0]["source_origin"], "post_edit_source")
 
-        # P1-10: Exact Astra counterexamples & strict validation rejections
+        # P1-10: Exact independent-review counterexamples & strict validation rejections
         bad_mutations = [
             lambda r: r["exact_triggers"][0].pop("extractor_version"),
             lambda r: r["exact_triggers"][0].__setitem__("extractor_version", "   "),
             lambda r: r["artifacts"][0].__setitem__("text_sha256", "0" * 64),
-            lambda r: r["delta_ops"][0].__setitem__("byte_range", [999, 1019]),  # Astra P1-10 counterexample!
+            lambda r: r["delta_ops"][0].__setitem__("byte_range", [999, 1019]),  # independent review P1-10 counterexample!
             lambda r: r["delta_ops"][0].__setitem__("byte_range", [5, 2]),
             lambda r: r["delta_ops"][0].__setitem__("old_text", ""),  # replace with empty old_text
             lambda r: r["exact_triggers"][0].__setitem__("candidate_span_refs", None),  # explicit null!
@@ -1803,7 +1803,7 @@ class TestWave1cAdapterArm4IsolationAndJudge(unittest.TestCase):
             with self.subTest(mutation=idx), self.assertRaises(ValueError):
                 validate_source_delta_record(broken)
 
-        # P1-10 R2: Strict deletion validation (Astra counterexamples A & B + post-edit pre_edit_texts contract)
+        # P1-10 R2: Strict deletion validation (independent-review counterexamples A & B + post-edit pre_edit_texts contract)
         del_overlong = copy.deepcopy(rec)
         del_overlong["delta_ops"][0].update(
             op="delete", mutation_kind="delete", old_text="word " * 200, new_text="",

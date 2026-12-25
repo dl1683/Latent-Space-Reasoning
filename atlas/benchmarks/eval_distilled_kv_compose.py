@@ -780,7 +780,7 @@ def prefill(reader: GatedLatentReader, prefix: Sequence[int], rt: Any, tag: str,
     return kv, cache
 
 
-# --------------------------------------------------------------------------- CUDA SDPA preflight (Astra P1-1)
+# --------------------------------------------------------------------------- CUDA SDPA preflight (independent review P1-1)
 
 
 def _sdpa_ctx(backend: str | Sequence[str] | None) -> Any:
@@ -971,7 +971,7 @@ def parity_passed(items: Sequence[Mapping[str, Any]], tol: float) -> bool:
                                and it["greedy_token_match_rate"] == 1.0 for it in items)
 
 
-# --------------------------------------------------------------------------- teacher + distillation (Astra P1-2)
+# --------------------------------------------------------------------------- teacher + distillation (independent review P1-2)
 
 
 @torch.no_grad()

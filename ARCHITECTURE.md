@@ -1,5 +1,9 @@
 # Latent Atlas — Architecture
 
+> **Status:** [`DESIGN.md`](DESIGN.md) and [`LESSONS.md`](LESSONS.md) are the current normative architecture and empirical
+> records; where this document differs from them on direction or findings, they take precedence. This document remains the
+> reference for shipped behavior and custody rules as of the commit pinned below, and its older sections are kept as history.
+
 Latent Atlas gives agent harnesses persistent, local perception of a changing corpus. It maintains a latent snapshot,
 returns verified source pointers, and leaves evidence selection and source reading to the calling agent. This document
 explains the system from first principles: what is shipped, what has been measured but not shipped, what has failed,

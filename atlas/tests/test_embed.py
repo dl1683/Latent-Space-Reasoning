@@ -450,7 +450,7 @@ class CloseReloadTests(_TmpCase):
         enc.close()
 
 
-class CodexAuditRegressionTests(_TmpCase):
+class AuditRegressionTests(_TmpCase):
     def test_list_valued_pooling_mode_rejected_even_with_lasttoken_bool(self) -> None:
         s = self.snap(
             "bad_list_mode",
@@ -584,7 +584,7 @@ print(json.dumps({
 
 
 class OnnxCpuEncoderTests(_TmpCase):
-    """Astra P1: the ONNX CPU backend is torch-free, order-exact, CPU-only and thread-capped."""
+    """Independent review P1: the ONNX CPU backend is torch-free, order-exact, CPU-only and thread-capped."""
 
     WORDS = ("[PAD]", "[UNK]", "alpha", "beta", "gamma", "delta", "epsilon", "zeta")
 
@@ -671,7 +671,7 @@ class OnnxCpuEncoderTests(_TmpCase):
             with self.assertRaises(ValueError):
                 validate_encoder_for_snapshot(ref.model_id, 256, onnx_enc, for_write=for_write)
 
-    # ---- Codex SOL review of Commit 3a: in-process batching, session, custody and TOCTOU ----
+    # ---- Independent review of Commit 3a: in-process batching, session, custody and TOCTOU ----
 
     def _encoder(self, onnx_path: Path, tok_path: Path, **kw):
         from atlas.embed import OnnxCpuEncoder
@@ -1614,7 +1614,7 @@ class OnnxReuseFingerprintTests(_TmpCase):
 
     def _graph_model(self, kind: str) -> tuple[Path, Path]:
         """Sum-pooled 8-wide export over the tiny vocabulary (`[PAD]` row zero), varied by `kind`:
-        `if_b_gt_2`: Astra's counterexample, `If(B > 2)` adds a bias row (exact at B <= 2, moved at B >= 3);
+        `if_b_gt_2`: independent-review counterexample, `If(B > 2)` adds a bias row (exact at B <= 2, moved at B >= 3);
         `mean_pad`: mean pooling with a nonzero `[PAD]` row (padding inside a batch moves a vector);
         `random`: unseeded RandomNormalLike noise on the output (non-deterministic even alone);
         `zero`: an all-zero embedding (degenerate vectors)."""
@@ -1749,7 +1749,7 @@ class OnnxReuseFingerprintTests(_TmpCase):
             self.assertEqual(_onnx_fingerprint_fields(enc)["reuse_mode"], "singleton_bs1")
 
     def test_if_batch_gt_two_counterexample_reuses_only_at_batch_size_one(self) -> None:
-        """Astra P1 #1a: a finite B=1/B=2 probe would pass this graph; only `batch_size == 1` is safe."""
+        """Independent review P1 #1a: a finite B=1/B=2 probe would pass this graph; only `batch_size == 1` is safe."""
         path, tok_path = self._graph_model("if_b_gt_2")
         texts = ["alpha", "beta gamma", "delta epsilon zeta", "gamma"]
         enc = self._encoder(path, tok_path)
@@ -1854,7 +1854,7 @@ class OnnxReuseFingerprintTests(_TmpCase):
         self.assertEqual(_encoder_tx_state(enc, lambda e: "injected"), ("injected", 3))  # caller's fingerprint fn
 
     def test_singleton_probe_requires_distinct_encoded_ids(self) -> None:
-        """Astra P1 #1a: "Alpha" and "alpha" are distinct vocabulary strings, yet a lowercasing normalizer
+        """Independent review P1 #1a: "Alpha" and "alpha" are distinct vocabulary strings, yet a lowercasing normalizer
         encodes both as `[2]`; two identical probes certify nothing, so reuse stays off."""
         import onnx
         from onnx import TensorProto, helper, numpy_helper

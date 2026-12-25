@@ -260,7 +260,7 @@ def _symmetric_ridge_core(
 
 @dataclass(frozen=True)
 class WspContrastiveMetric:
-    """Whitened, preservation-constrained closed-form directed routing metric (Astra WSP #2).
+    """Whitened, preservation-constrained closed-form directed routing metric (WSP #2).
 
     Given raw vectors z_i, z_j:
       1. Shrinkage whitening: W0 = ((1-a)*Cov + a*(tr/d)*I)^{-1/2} (eigenvalue-floored)
