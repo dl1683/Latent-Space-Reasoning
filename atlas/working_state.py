@@ -1,0 +1,629 @@
+"""Persistent, custody-bound, change-sensitive working state over a file corpus.
+
+A `WorkingState` holds certified claims. Each claim is bound to exact evidence spans
+(`evidence_deps`) and to watched regions of the corpus (`scope_guards`). `maintain_working_state`
+diffs the live corpus against the stored manifest and retires every claim whose evidence or scope
+changed. A retired claim becomes a tombstone that names what changed and where to look, but never
+carries the stale assertion, and its `claim_id` can never be reused.
+
+Custody rules:
+- Offsets are always resolved here from line numbers, quotes, or locators; a caller never supplies them.
+- Anything that cannot be verified fails closed: commits raise `WorkingStateError`, maintenance
+  invalidates. Any edit to a cited file retires the claim, even when the cited span is intact.
+- Quotes match across LF and CRLF, but offsets and hashes always name the exact stored bytes.
+- `term_watch` reads added files, and modified files the claim does not cite. Old text is not kept, so
+  a modified file that already contained the term also retires the claim. A changed container that
+  yields no text, or a raw file over `MAX_RAW_READ_BYTES`, retires its watchers; image-only pages
+  inside an otherwise readable PDF are not seen (no OCR).
+"""
+from __future__ import annotations
+
+import codecs
+import hashlib
+import json
+import os
+import re
+import time
+import uuid
+from bisect import bisect_right
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from functools import lru_cache
+from glob import escape as glob_escape
+from itertools import accumulate
+from pathlib import Path, PureWindowsPath
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from .chunk import (
+    PROTECTED_EVAL_DIRS,
+    _is_link_or_junction,
+    _is_secret_file_name,
+    container_kind,
+    is_secret_path_v3,
+    redact_text_v3,
+    reject_protected_eval_path,
+)
+from .extract import (
+    ContainerExtractionError,
+    canonical_json,
+    docx_extractor_spec,
+    extract_docx,
+    extract_pdf,
+    parse_locator,
+    pdf_extractor_spec,
+    spec_sha256,
+)
+
+SCHEMA_VERSION = "atlas.working_state.v1"
+STATE_FILENAME = "working_state.v1.json"  # never scanned as corpus content
+# Version control, this package's own store, and generated tool caches.
+DEFAULT_EXCLUDE_DIRS = (".git", "__pycache__", ".atlas", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+MAX_RAW_READ_BYTES = 32 * 1024 * 1024  # largest raw file `term_watch` reads; matches the container cap
+MAX_LISTED_SOURCES = 20  # per rendered list; the remainder is counted, never silently dropped
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_CLAIM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_DELTA_LISTS = ("added", "modified", "removed")
+
+
+class WorkingStateError(ValueError):
+    """Fail-closed rejection; `reason` is a stable machine-readable code."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+@dataclass
+class WorkingState:
+    state_id: str
+    epoch_id: int
+    corpus_root_fingerprint: str
+    corpus_manifest: dict[str, dict[str, Any]]
+    last_delta: dict[str, Any]
+    claims: list[dict[str, Any]]
+    tombstones: list[dict[str, Any]]
+    schema: str = SCHEMA_VERSION
+
+
+def _require(ok: Any, reason: str, detail: str = "") -> None:
+    if not ok:
+        raise WorkingStateError(reason, detail)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _norm(text: str) -> str:
+    """Case- and line-wrap-insensitive view used for term matching."""
+    return _one_line(text).casefold()
+
+
+# --- corpus scan ---
+
+def _is_secret_source(source_id: str) -> bool:
+    """Credential-shaped path components, or credential file names such as `.env` and `*.pem`."""
+    return is_secret_path_v3(source_id) or any(_is_secret_file_name(p) for p in source_id.split("/"))
+
+
+def _check_source_id(source_id: Any, what: str = "source_id") -> str:
+    """Require a canonical, relative, traversal-free, non-secret POSIX path (or path pattern)."""
+    _require(isinstance(source_id, str) and source_id, "invalid_source_id", f"{what} must be a non-empty string")
+    _require("\\" not in source_id and source_id.isprintable() and not PureWindowsPath(source_id).anchor
+             and not PureWindowsPath(source_id).drive
+             and all(p not in ("", ".", "..") for p in source_id.split("/")),
+             "invalid_source_id", f"{what} is not a canonical relative POSIX path")
+    _require(not _is_secret_source(source_id), "secret_source", f"{what} names a credential path")
+    return source_id
+
+
+def _is_transient_name(name: str) -> bool:
+    low = name.lower()
+    return (low.endswith(".pyc") or low.startswith(("~$", ".~", ".#")) or low == STATE_FILENAME
+            or (low.startswith(".") and low.endswith((".tmp", ".swp", ".swo", ".lock"))))
+
+
+def _corpus_root(corpus_root: str | Path) -> Path:
+    reject_protected_eval_path(corpus_root, "corpus root")
+    root = Path(corpus_root)
+    _require(root.is_dir(), "invalid_corpus_root", "corpus root is not a directory")
+    return root
+
+
+def scan_corpus(corpus_root: str | Path, *, exclude_dirs: Iterable[str] = DEFAULT_EXCLUDE_DIRS
+                ) -> dict[str, dict[str, Any]]:
+    """Deterministic manifest of every admissible file: raw-byte hashes only, no text extraction.
+
+    Links, credential paths, and protected evaluator directories are never followed or listed."""
+    root = _corpus_root(corpus_root)
+    excluded = {d.lower() for d in exclude_dirs} | PROTECTED_EVAL_DIRS
+    specs: dict[str, str] = {}  # each extractor spec is computed at most once, and only if needed
+
+    def fail(exc: OSError) -> None:
+        raise exc  # an unreadable directory must never look like a withdrawal
+
+    manifest: dict[str, dict[str, Any]] = {}
+    for base, dirs, files in os.walk(root, onerror=fail):
+        dirs[:] = [d for d in dirs if d.lower() not in excluded and not _is_link_or_junction(os.path.join(base, d))]
+        for name in files:
+            path = Path(base, name)
+            source_id = path.relative_to(root).as_posix()
+            if _is_transient_name(name) or _is_secret_source(source_id) or _is_link_or_junction(path):
+                continue
+            _check_source_id(source_id)
+            with open(path, "rb") as fh:
+                digest = hashlib.file_digest(fh, "sha256").hexdigest()
+                size = fh.tell()
+            container = container_kind(source_id)
+            entry = {"kind": "derived" if container else "raw", "file_sha256": digest, "byte_len": size}
+            if container:
+                if container not in specs:
+                    spec = pdf_extractor_spec() if container == "pdf" else docx_extractor_spec()
+                    specs[container] = spec_sha256(spec)
+                entry["extractor_spec_sha256"] = specs[container]
+            manifest[source_id] = entry
+    return dict(sorted(manifest.items()))
+
+
+def corpus_fingerprint(manifest: Mapping[str, Mapping[str, Any]]) -> str:
+    return _sha256(canonical_json([[s, manifest[s]["file_sha256"]] for s in sorted(manifest)]))
+
+
+def create_working_state(corpus_root: str | Path) -> WorkingState:
+    """Empty epoch-0 state bound to the live corpus."""
+    manifest = scan_corpus(corpus_root)
+    delta = {"from_epoch": 0, "to_epoch": 0, "added": [], "modified": [], "removed": []}
+    return WorkingState(str(uuid.uuid4()), 0, corpus_fingerprint(manifest), manifest, delta, [], [])
+
+
+def _load_regions(root: Path, source_id: str, entry: Mapping[str, Any]) -> dict[str | None, bytes]:
+    """`{None: raw bytes}` for a raw file, `{locator: text bytes}` for a container.
+
+    The bytes must be exactly those named by the manifest entry."""
+    try:
+        raw = (root / source_id).read_bytes()
+    except OSError as exc:
+        raise WorkingStateError("stale_manifest", f"{source_id} is not readable; run maintenance") from exc
+    _require(_sha256(raw) == entry["file_sha256"], "stale_manifest", f"{source_id} changed; run maintenance")
+    container = container_kind(source_id)
+    if container is None:
+        return {None: raw}
+    try:
+        extracted = (extract_pdf if container == "pdf" else extract_docx)(raw)
+    except ContainerExtractionError as exc:
+        raise WorkingStateError("extraction_failed", f"{source_id}: {exc.reason}") from exc
+    _require(extracted.extractor_spec_sha256 == entry["extractor_spec_sha256"], "stale_manifest",
+             f"extractor for {source_id} changed; run maintenance")
+    return {s.locator: s.utf8_bytes for s in extracted.segments}
+
+
+# --- claim commit ---
+
+def _clean_text(text: Any, what: str) -> str:
+    _require(isinstance(text, str) and text.strip(), "empty_text", f"{what} must be a non-empty string")
+    text = text.strip()
+    _require(not any(0xD800 <= ord(c) <= 0xDFFF for c in text), "invalid_text", f"{what} is not valid Unicode")
+    _require(redact_text_v3(text) == text, "secret_text", f"{what} contains credential-like text")
+    return text
+
+
+def _find_unique(region: bytes, quote: bytes, where: str) -> tuple[int, int]:
+    """Exact `region` offsets of the only match, treating CRLF and LF as equal on both sides."""
+    lines, quote = region.split(b"\r\n"), quote.replace(b"\r\n", b"\n")
+    text = b"\n".join(lines)
+    start = text.find(quote)
+    _require(start >= 0, "quote_not_found", where)
+    _require(text.find(quote, start + 1) < 0, "quote_ambiguous", where)
+    # Offsets in `text` just past each former CRLF; every one at or before an offset restores one byte.
+    breaks = list(accumulate(len(line) + 1 for line in lines[:-1]))
+    end = start + len(quote)
+    return start + bisect_right(breaks, start), end + bisect_right(breaks, end)
+
+
+def _line_span(raw: bytes, first: Any, last: Any) -> tuple[int, int]:
+    """Byte span of 1-indexed inclusive lines, without the final line terminator."""
+    lines = raw.split(b"\n")
+    if not lines[-1]:
+        lines.pop()
+    _require(type(first) is int and type(last) is int and 1 <= first <= last <= len(lines),
+             "invalid_line_range", f"file has {len(lines)} lines")
+    start = sum(len(line) + 1 for line in lines[:first - 1])
+    end = start + sum(len(line) + 1 for line in lines[first - 1:last]) - 1
+    return start, end - 1 if end > start and raw[end - 1:end] == b"\r" else end
+
+
+def _resolve_evidence(state: WorkingState, root: Path, spec: Any) -> dict[str, Any]:
+    """Resolve one caller spec to an exact, hashed span of the live file named by the manifest."""
+    _require(isinstance(spec, Mapping), "invalid_evidence", "evidence spec must be a mapping")
+    source_id = _check_source_id(spec.get("source_id"))
+    entry = state.corpus_manifest.get(source_id)
+    _require(entry is not None, "unknown_source", f"{source_id} is not in the manifest; run maintenance")
+    keys, quote = set(spec) - {"source_id"}, spec.get("exact_quote")
+    if "exact_quote" in keys:
+        _require(isinstance(quote, str) and quote.strip(), "invalid_evidence", "exact_quote must be non-empty")
+        quote = quote.encode("utf-8", "surrogatepass")
+    common = {"kind": entry["kind"], "source_id": source_id, "file_sha256": entry["file_sha256"]}
+
+    if entry["kind"] == "derived":
+        _require(keys == {"locator", "exact_quote"}, "invalid_evidence", "containers need locator and exact_quote")
+        locator = spec["locator"]
+        _require(_is_locator(locator), "invalid_locator", "expected pdf:page=N or docx:para=N")
+        region = _load_regions(root, source_id, entry).get(locator)
+        _require(region is not None, "invalid_locator", f"{source_id} has no text at {locator}")
+        start, end = _find_unique(region, quote, f"{source_id} {locator}")
+        return {**common, "extractor_spec_sha256": entry["extractor_spec_sha256"], "locator": locator,
+                "utf8_start": start, "utf8_end": end, "derived_span_sha256": _sha256(region[start:end])}
+
+    _require(keys in ({"line_start", "line_end"}, {"exact_quote"}, {"line_start", "line_end", "exact_quote"}),
+             "invalid_evidence", "raw files need line_start and line_end, exact_quote, or both")
+    raw = _load_regions(root, source_id, entry)[None]
+    start, end = _line_span(raw, spec["line_start"], spec["line_end"]) if "line_start" in keys else (0, len(raw))
+    if quote is not None:  # the quote is the tighter span; any line range only bounds the search
+        first, last = _find_unique(raw[start:end], quote, source_id)
+        start, end = start + first, start + last
+    _require(raw[start:end].strip(), "empty_span", source_id)
+    return {**common, "line_start": raw.count(b"\n", 0, start) + 1, "line_end": raw.count(b"\n", 0, end - 1) + 1,
+            "byte_start": start, "byte_end": end, "span_sha256": _sha256(raw[start:end])}
+
+
+def _glob_match(pattern: Sequence[str], parts: Sequence[str]) -> bool:
+    """Case-sensitive on every platform; `*` stays inside one path segment, `**` spans any number."""
+    if not pattern:
+        return not parts
+    if pattern[0] == "**":
+        return any(_glob_match(pattern[1:], parts[i:]) for i in range(len(parts) + 1))
+    return bool(parts) and fnmatchcase(parts[0], pattern[0]) and _glob_match(pattern[1:], parts[1:])
+
+
+@lru_cache(maxsize=1 << 16)
+def _in_glob(pattern: str, source_id: str) -> bool:
+    return _glob_match(pattern.split("/"), source_id.split("/"))
+
+
+def _glob_members(guard: Mapping[str, Any], manifest: Mapping[str, Mapping[str, Any]]) -> dict[str, str | None]:
+    """Watched `{source_id: file_sha256}`; the hash is None in membership mode, where edits are ignored."""
+    pattern, content = guard["pattern"], guard["watch_mode"] == "content"
+    return {s: manifest[s]["file_sha256"] if content else None
+            for s in sorted(manifest) if _in_glob(pattern, s)}
+
+
+def _members_sha256(members: Mapping[str, str | None]) -> str:
+    return _sha256(canonical_json([[s, h] if h else [s] for s, h in sorted(members.items())]))
+
+
+def _path_guard(pattern: str, watch_mode: str, manifest: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    guard = {"kind": "path_glob", "pattern": pattern, "watch_mode": watch_mode}
+    members = _glob_members(guard, manifest)
+    return {**guard, "members_sha256": _members_sha256(members), "member_count": len(members)}
+
+
+def _resolve_guard(spec: Any, manifest: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    _require(isinstance(spec, Mapping), "invalid_guard", "scope guard must be a mapping")
+    if spec.get("kind") == "path_glob" and set(spec) <= {"kind", "pattern", "watch_mode"}:
+        mode = spec.get("watch_mode", "membership")
+        _require(mode in ("membership", "content"), "invalid_guard", "unknown watch_mode")
+        return _path_guard(_check_source_id(spec.get("pattern"), "pattern"), mode, manifest)
+    _require(spec.get("kind") == "term_watch" and set(spec) == {"kind", "terms"}, "invalid_guard",
+             "expected path_glob or term_watch")
+    terms = spec["terms"]
+    _require(isinstance(terms, (list, tuple)) and terms, "invalid_guard", "terms must be a non-empty list")
+    return {"kind": "term_watch", "terms": list(dict.fromkeys(_clean_text(t, "term") for t in terms))}
+
+
+def commit_claim(state: WorkingState, corpus_root: str | Path, *, topic: str, assertion: str,
+                 evidence_specs: Sequence[Mapping[str, Any]], scope_guards: Sequence[Mapping[str, Any]] = (),
+                 closed_world: bool = False, claim_id: str | None = None) -> dict[str, Any]:
+    """Verify and append one claim; `state` is untouched when anything is rejected.
+
+    `topic`, `claim_id`, and watched terms outlive the claim in its tombstone, so none of them may
+    contain the assertion."""
+    root = _corpus_root(corpus_root)
+    topic, assertion = _clean_text(topic, "topic"), _clean_text(assertion, "assertion")
+    if claim_id is not None:
+        _require(isinstance(claim_id, str) and _CLAIM_ID.fullmatch(claim_id), "invalid_claim_id")
+        _clean_text(claim_id, "claim_id")
+        _require(all(c["claim_id"] != claim_id for c in (*state.claims, *state.tombstones)),
+                 "claim_id_reused", claim_id)
+    _require(isinstance(evidence_specs, (list, tuple)) and evidence_specs, "invalid_evidence",
+             "at least one evidence spec is required")
+    deps = [_resolve_evidence(state, root, spec) for spec in evidence_specs]
+    guards = [_resolve_guard(spec, state.corpus_manifest) for spec in scope_guards]
+    if closed_world and all(g["kind"] != "path_glob" for g in guards):
+        parents = dict.fromkeys(d["source_id"].rpartition("/")[0] for d in deps)
+        guards += [_path_guard(f"{glob_escape(p)}/*" if p else "*", "membership", state.corpus_manifest)
+                   for p in parents]
+    kept = [topic, claim_id or "", *(t for g in guards for t in g.get("terms", ()))]
+    _require(all(_norm(assertion) not in _norm(text) for text in kept), "assertion_leak",
+             "topic, claim_id, and terms must not contain the assertion")
+    claim = {"claim_id": claim_id or f"claim-{uuid.uuid4()}", "topic": topic, "assertion": assertion,
+             "status": "VALID", "certified_epoch": state.epoch_id, "verified_epoch": state.epoch_id,
+             "closed_world": bool(closed_world), "evidence_deps": deps, "scope_guards": guards}
+    state.claims.append(claim)
+    return claim
+
+
+# --- maintenance ---
+
+class _Delta:
+    """Old-to-new manifest diff; each changed file is read and extracted at most once per call."""
+
+    def __init__(self, root: Path, old: dict[str, dict[str, Any]], new: dict[str, dict[str, Any]]):
+        self.root, self.old, self.new = root, old, new
+        self.added = sorted(new.keys() - old.keys())
+        self.removed = sorted(old.keys() - new.keys())
+        self.modified = sorted(s for s in old.keys() & new.keys() if old[s]["file_sha256"] != new[s]["file_sha256"])
+        self._regions: dict[str, dict[str | None, bytes]] = {}
+        self._texts: dict[str, str | None] = {}
+
+    def regions(self, source_id: str) -> dict[str | None, bytes]:
+        """Current regions of a changed file; empty when its container cannot be extracted."""
+        if source_id not in self._regions:
+            try:
+                self._regions[source_id] = _load_regions(self.root, source_id, self.new[source_id])
+            except WorkingStateError as exc:
+                if exc.reason != "extraction_failed":
+                    raise  # the file changed again after the scan: abort, state untouched
+                self._regions[source_id] = {}
+        return self._regions[source_id]
+
+    def text(self, source_id: str) -> str | None:
+        """Normalized text of a changed file; None for an oversized raw file or a container without text."""
+        if source_id not in self._texts:
+            entry, text = self.new[source_id], None
+            if entry["kind"] == "derived" or entry["byte_len"] <= MAX_RAW_READ_BYTES:
+                text = _norm(b"\n".join(self.regions(source_id).values()).decode("utf-8", "replace"))
+            self._texts[source_id] = None if not text and entry["kind"] == "derived" else text
+        return self._texts[source_id]
+
+    def evidence_reason(self, dep: Mapping[str, Any]) -> dict[str, Any] | None:
+        source_id = dep["source_id"]
+        if source_id not in self.new:
+            code = "source_withdrawn"
+        elif dep.get("extractor_spec_sha256") != self.new[source_id].get("extractor_spec_sha256"):
+            code = "extractor_spec_changed"
+        elif dep["file_sha256"] == self.new[source_id]["file_sha256"]:
+            return None  # unchanged bytes and extractor: nothing is read
+        else:
+            start, end, digest = (("byte_start", "byte_end", "span_sha256") if dep["kind"] == "raw"
+                                  else ("utf8_start", "utf8_end", "derived_span_sha256"))
+            region = self.regions(source_id).get(dep.get("locator"), b"")
+            intact = _sha256(region[dep[start]:dep[end]]) == dep[digest]
+            code = "sibling_file_edit" if intact else "span_modified"
+        return {"code": code, "source_id": source_id}
+
+    def guard_reasons(self, guard: Mapping[str, Any], cited: set[str]) -> list[dict[str, Any]]:
+        """`cited` sources are skipped by `term_watch`: any edit to them already retires the claim."""
+        if guard["kind"] == "path_glob":
+            old, new = _glob_members(guard, self.old), _glob_members(guard, self.new)
+            changes = {"scope_addition": sorted(new.keys() - old.keys()),
+                       "scope_removal": sorted(old.keys() - new.keys()),
+                       "scope_content_modified": sorted(s for s in old.keys() & new.keys() if old[s] != new[s])}
+            return [{"code": code, "pattern": guard["pattern"], "affected_sources": sources}
+                    for code, sources in changes.items() if sources]
+        watched = {"term_watch_addition": self.added,
+                   "term_watch_modification": [s for s in self.modified if s not in cited]}
+        reasons = []
+        for term in guard["terms"]:
+            for code, sources in watched.items():
+                hits = [s for s in sources if _norm(term) in (self.text(s) or "")]
+                if hits:
+                    reasons.append({"code": code, "term": term, "affected_sources": hits})
+        unreadable = sorted(s for sources in watched.values() for s in sources if self.text(s) is None)
+        if unreadable:
+            reasons.append({"code": "term_watch_unverifiable", "affected_sources": unreadable})
+        return reasons
+
+
+def maintain_working_state(state: WorkingState, corpus_root: str | Path) -> list[dict[str, Any]]:
+    """Re-verify every claim against the live corpus, in place; returns the new tombstones.
+
+    All-or-nothing: an error leaves `state` untouched. An unchanged corpus is a no-op, so the epoch
+    and `last_delta` keep describing the last real transition."""
+    _validate(vars(state))
+    root = _corpus_root(corpus_root)
+    manifest = scan_corpus(root)
+    if manifest == state.corpus_manifest:
+        return []
+    delta, epoch = _Delta(root, state.corpus_manifest, manifest), state.epoch_id + 1
+    claims, retired = [], []
+    for claim in state.claims:
+        reasons = [r for r in map(delta.evidence_reason, claim["evidence_deps"]) if r]
+        cited = {d["source_id"] for d in claim["evidence_deps"]}
+        for guard in claim["scope_guards"]:
+            reasons += delta.guard_reasons(guard, cited)
+        if not reasons:
+            claims.append({**claim, "verified_epoch": epoch})
+            continue
+        retired.append({  # built field by field so the assertion cannot be carried over
+            "claim_id": claim["claim_id"], "topic": claim["topic"], "status": "INVALIDATED",
+            "retired_at_epoch": epoch,
+            "invalidation_reasons": [r for i, r in enumerate(reasons) if r not in reasons[:i]],
+            "prior_evidence_sources": sorted(cited)})
+    state.last_delta = {"from_epoch": state.epoch_id, "to_epoch": epoch,
+                        **{name: getattr(delta, name) for name in _DELTA_LISTS}}
+    state.epoch_id, state.corpus_manifest = epoch, manifest
+    state.corpus_root_fingerprint = corpus_fingerprint(manifest)
+    state.claims, state.tombstones = claims, state.tombstones + retired
+    return retired
+
+
+# --- persistence ---
+
+def _is_int(v: Any) -> bool:
+    return type(v) is int and v >= 0
+
+
+def _is_str(v: Any) -> bool:
+    return isinstance(v, str) and bool(v)
+
+
+def _matches(pattern: re.Pattern[str]) -> Callable[[Any], bool]:
+    return lambda v: isinstance(v, str) and pattern.fullmatch(v) is not None
+
+
+def _is_source(v: Any) -> bool:
+    return bool(_check_source_id(v))
+
+
+def _is_locator(v: Any) -> bool:
+    try:
+        return bool(parse_locator(v))
+    except ValueError:
+        return False
+
+
+def _list_of(check: Callable[[Any], bool], minimum: int = 0) -> Callable[[Any], bool]:
+    return lambda v: isinstance(v, list) and len(v) >= minimum and all(map(check, v))
+
+
+def _one_of(*allowed: Any) -> Callable[[Any], bool]:
+    return lambda v: any(v is a or (isinstance(v, str) and v == a) for a in allowed)
+
+
+def _is_dict(v: Any) -> bool:
+    return isinstance(v, dict)
+
+
+# Exact field sets: a missing or extra key (such as an assertion on a tombstone) is a rejection.
+_STATE = {"schema": _one_of(SCHEMA_VERSION), "state_id": _matches(_UUID4), "epoch_id": _is_int,
+          "corpus_root_fingerprint": _matches(_HEX64), "corpus_manifest": _is_dict, "last_delta": _is_dict,
+          "claims": _list_of(_is_dict), "tombstones": _list_of(_is_dict)}
+_DELTA = {"from_epoch": _is_int, "to_epoch": _is_int, **dict.fromkeys(_DELTA_LISTS, _list_of(_is_source))}
+_RAW_ENTRY = {"kind": _one_of("raw"), "file_sha256": _matches(_HEX64), "byte_len": _is_int}
+_DERIVED_ENTRY = {**_RAW_ENTRY, "kind": _one_of("derived"), "extractor_spec_sha256": _matches(_HEX64)}
+_RAW_DEP = {"kind": _one_of("raw"), "source_id": _is_source, "file_sha256": _matches(_HEX64), "line_start": _is_int,
+            "line_end": _is_int, "byte_start": _is_int, "byte_end": _is_int, "span_sha256": _matches(_HEX64)}
+_DERIVED_DEP = {"kind": _one_of("derived"), "source_id": _is_source, "file_sha256": _matches(_HEX64),
+                "extractor_spec_sha256": _matches(_HEX64), "locator": _is_locator, "utf8_start": _is_int,
+                "utf8_end": _is_int, "derived_span_sha256": _matches(_HEX64)}
+_TERM_GUARD = {"kind": _one_of("term_watch"), "terms": _list_of(_is_str, 1)}
+_PATH_GUARD = {"kind": _one_of("path_glob"), "pattern": _is_source, "watch_mode": _one_of("membership", "content"),
+               "members_sha256": _matches(_HEX64), "member_count": _is_int}
+_CLAIM = {"claim_id": _is_str, "topic": _is_str, "assertion": _is_str, "status": _one_of("VALID"),
+          "certified_epoch": _is_int, "verified_epoch": _is_int, "closed_world": _one_of(True, False),
+          "evidence_deps": _list_of(_is_dict, 1), "scope_guards": _list_of(_is_dict)}
+_TOMBSTONE = {"claim_id": _is_str, "topic": _is_str, "status": _one_of("INVALIDATED"), "retired_at_epoch": _is_int,
+              "invalidation_reasons": _list_of(_is_dict, 1), "prior_evidence_sources": _list_of(_is_source, 1)}
+_REASON = {"code": _is_str, "source_id": _is_source, "pattern": _is_str, "term": _is_str,
+           "affected_sources": _list_of(_is_source, 1)}
+
+
+def _check(obj: Any, what: str, fields: Mapping[str, Callable[[Any], bool]]) -> None:
+    _require(isinstance(obj, dict) and obj.keys() == fields.keys(), "invalid_state", f"{what} has unexpected fields")
+    for name, valid in fields.items():
+        _require(valid(obj[name]), "invalid_state", f"bad {what} field {name}")
+
+
+def _validate(doc: Any) -> None:
+    """Full structural check plus every cross-reference that maintenance relies on."""
+    _check(doc, "state", _STATE)
+    epoch, manifest, delta = doc["epoch_id"], doc["corpus_manifest"], doc["last_delta"]
+    for source_id, entry in manifest.items():
+        _check(entry, "manifest entry", _DERIVED_ENTRY if container_kind(_check_source_id(source_id)) else _RAW_ENTRY)
+    _require(doc["corpus_root_fingerprint"] == corpus_fingerprint(manifest), "fingerprint_mismatch")
+    _check(delta, "last_delta", _DELTA)
+    _require((delta["from_epoch"], delta["to_epoch"]) == (max(epoch - 1, 0), epoch), "invalid_state", "delta epochs")
+    for claim in doc["claims"]:
+        _check(claim, "claim", _CLAIM)
+        _require(claim["certified_epoch"] <= claim["verified_epoch"] == epoch, "invalid_state", "claim epochs")
+        for dep in claim["evidence_deps"]:
+            raw = dep.get("kind") == "raw"
+            _check(dep, "evidence", _RAW_DEP if raw else _DERIVED_DEP)
+            entry = manifest.get(dep["source_id"], {})
+            _require(all(dep.get(k) == entry.get(k) for k in ("kind", "file_sha256", "extractor_spec_sha256")),
+                     "invalid_state", "evidence is not bound to the manifest")
+            _require(dep["byte_start"] < dep["byte_end"] if raw else dep["utf8_start"] < dep["utf8_end"],
+                     "invalid_state", "empty evidence span")
+            _require(not raw or (dep["byte_end"] <= entry["byte_len"] and 1 <= dep["line_start"] <= dep["line_end"]),
+                     "invalid_state", "evidence span is out of bounds")
+        for guard in claim["scope_guards"]:
+            term = guard.get("kind") == "term_watch"
+            _check(guard, "scope guard", _TERM_GUARD if term else _PATH_GUARD)
+            _require(term or guard == _path_guard(guard["pattern"], guard["watch_mode"], manifest),
+                     "invalid_state", "path_glob membership does not match the manifest")
+    for tomb in doc["tombstones"]:
+        _check(tomb, "tombstone", _TOMBSTONE)
+        _require(1 <= tomb["retired_at_epoch"] <= epoch, "invalid_state", "tombstone epoch")
+        for reason in tomb["invalidation_reasons"]:
+            _check(reason, "reason", {k: v for k, v in _REASON.items() if k == "code" or k in reason})
+            _require(("source_id" in reason) != ("affected_sources" in reason), "invalid_state", "reason sources")
+    ids = [c["claim_id"] for c in (*doc["claims"], *doc["tombstones"])]
+    _require(len(ids) == len(set(ids)), "claim_id_reused", "duplicate claim_id")
+
+
+def save_working_state(state: WorkingState, path: str | Path) -> None:
+    """Validate, then atomically publish canonical UTF-8 JSON (LF, no BOM)."""
+    _validate(vars(state))
+    data, path = canonical_json(vars(state)) + b"\n", Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(20):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:  # transient sharing violation: a concurrent reader holds `path`
+                if attempt == 19:
+                    raise
+                time.sleep(0.02)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    _require(len(dict(pairs)) == len(pairs), "duplicate_key")
+    return dict(pairs)
+
+
+def load_working_state(path: str | Path) -> WorkingState:
+    raw = Path(path).read_bytes()
+    _require(not raw.startswith(codecs.BOM_UTF8) and b"\r" not in raw, "invalid_encoding", "expected LF, no BOM")
+    try:
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except WorkingStateError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise WorkingStateError("invalid_json", type(exc).__name__) from exc
+    _validate(doc)
+    return WorkingState(**doc)
+
+
+# --- briefing ---
+
+def _listed(sources: Sequence[str]) -> str:
+    more = len(sources) - MAX_LISTED_SOURCES
+    return ", ".join(sources[:MAX_LISTED_SOURCES]) + (f" (+{more} more)" if more > 0 else "") or "none"
+
+
+def render_working_state_briefing(state: WorkingState) -> str:
+    """Deterministic Markdown for a fresh reader: live claims with citations, then what was retired."""
+    delta = state.last_delta
+    out = [f"# Working state (epoch {state.epoch_id}, {len(state.corpus_manifest)} files)", "",
+           f"## Last change (epoch {delta['from_epoch']} -> {delta['to_epoch']})",
+           *(f"- {name}: {_listed(delta[name])}" for name in _DELTA_LISTS), "",
+           f"## VALID claims ({len(state.claims)}), evidence unchanged as of epoch {state.epoch_id}"]
+    for claim in state.claims:
+        out.append(f"- [{claim['claim_id']}] {_one_line(claim['topic'])}: {_one_line(claim['assertion'])}")
+        for dep in claim["evidence_deps"]:
+            where = f"L{dep['line_start']}-L{dep['line_end']}" if dep["kind"] == "raw" else dep["locator"]
+            out.append(f"  - source: {dep['source_id']} {where} (file sha256 {dep['file_sha256'][:12]})")
+    out += ["", f"## INVALIDATED claims ({len(state.tombstones)}), re-derive from the live sources before use"]
+    for tomb in state.tombstones:
+        out.append(f"- [{tomb['claim_id']}] {_one_line(tomb['topic'])} (retired at epoch {tomb['retired_at_epoch']})")
+        for reason in tomb["invalidation_reasons"]:
+            label = "".join(f" {k}: {_one_line(reason[k])};" for k in ("pattern", "term") if k in reason)
+            affected = reason.get("affected_sources") or [reason["source_id"]]
+            out.append(f"  - {reason['code']};{label} affected_sources: {_listed(affected)}")
+        out.append(f"  - prior_evidence_sources: {_listed(tomb['prior_evidence_sources'])}")
+    return "\n".join(out) + "\n"

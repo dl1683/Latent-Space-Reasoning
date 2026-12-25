@@ -6509,7 +6509,7 @@ class V4aCommit2Round2Tests(unittest.TestCase):
 
     _TL = V4aCommit2Round1Tests._TL
     _ARMS = V4aCommit2Round1Tests._ARMS
-    # Credential values in the shapes Codex probed: v3-secret-shaped (`ab3d4ef6ghij`), mixed-class
+    # Credential values in the shapes independent review probed: v3-secret-shaped (`ab3d4ef6ghij`), mixed-class
     # words the v3 term rules do NOT flag (`zq9plumtree`, `hunter2secretpw`), and a plain word.
     _VALUES = ("zq9plumtree", "ab3d4ef6ghij", "hunter2secretpw", "orchardvalue")
 
@@ -7179,7 +7179,7 @@ def _pointer_rows(res) -> list[tuple[str, int, int, float]]:
 
 
 class Commit3aEncoderCustodyTests(unittest.TestCase):
-    """Astra P0: no entry point attaches (read) or writes with an encoder that did not build the snapshot."""
+    """Independent review P0: no entry point attaches (read) or writes with an encoder that did not build the snapshot."""
 
     def _saved(self, d: Path, seed: int) -> Atlas:
         atlas = Atlas(encoder=HashingEncoder(dim=64, seed=seed))
@@ -7227,7 +7227,7 @@ def _no_encoder():
 
 
 class Commit3aDenseFreeBm25Tests(unittest.TestCase):
-    """Astra P1: `load_dense=False` never opens raw_x / z_epoch / sub-span columns (load AND refresh)."""
+    """Independent review P1: `load_dense=False` never opens raw_x / z_epoch / sub-span columns (load AND refresh)."""
 
     def test_bm25_only_load_orient_and_refresh_never_open_dense_columns(self) -> None:
         from atlas.mcp_orient import OrientServer
@@ -7284,7 +7284,7 @@ class Commit3aDenseFreeBm25Tests(unittest.TestCase):
 
 
 class Commit3aZeroCopyMmapPinTests(unittest.TestCase):
-    """Astra P1: all-active mmap pins are zero-copy; pins own their generation across save/refresh."""
+    """Independent review P1: all-active mmap pins are zero-copy; pins own their generation across save/refresh."""
 
     QUERIES = ("ledger beta_1", "vault tk_2_1 marker", "telemetry subsystem mk_3")
 

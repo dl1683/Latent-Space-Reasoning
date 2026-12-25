@@ -1,4 +1,4 @@
-"""CLI entrypoint for the Latent Atlas — usable directly by Antigravity, Claude Code, Codex, or any harness.
+"""CLI entrypoint for the Latent Atlas — usable directly by any agent harness.
 
 Commands:
   python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|qwen|harrier|auto] [--deep --kv-model <snap>]
