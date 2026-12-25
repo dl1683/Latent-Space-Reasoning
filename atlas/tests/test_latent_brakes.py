@@ -1,5 +1,6 @@
 """Load-bearing invariants of `atlas.latent_brakes`: tiny tensors, CPU only, no model."""
-import contextlib
+import contextlib, decimal
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -44,5 +45,6 @@ def test_gate_reaches_all_four_states_and_non_finite_values_never_answer():
         return lb.decide_support_gate({*low}, {*high}, verified_pointers=pointers, **flags).state.name
     assert (gate(), gate("ab", "ab")) == ("ANSWER_LATENT", "VERIFY_CONFLICT")
     for bad in (*({"margin": m} for m in (INF, torch.tensor(INF), -INF, NAN, 0.05)), {"tombstones": [1]}, {"quarantined": [1]},
-                {"cover_complete": False}, {"high": "ab"}, {"low": [INF], "high": [INF]}):
+                {"cover_complete": False}, {"high": "ab"}, *({"low": [x], "high": [x]} for x in (
+                    INF, np.float32(INF), np.float64(NAN), decimal.Decimal("NaN"), 1j * INF, torch.tensor(NAN)))):
         assert (gate(**bad), gate(**bad, pointers=["p"])) == ("REFUSE_UNRESOLVED", "EXIT_TO_RAW_POINTERS")

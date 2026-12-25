@@ -1,8 +1,7 @@
 """Load-bearing checks for `atlas.working_state_delta`: the goldens, then one real transition and forgeries of it."""
-import functools, os, pytest
-from pathlib import Path
+import functools, os, pathlib as pl, pytest
 from atlas import working_state as ws, working_state_delta as wsd
-GOLDEN = Path(__file__).resolve().parents[3] / "_agent_bridge/contracts/lsr_working_state_delta_v1/golden_fixture"
+GOLDEN = pl.Path(__file__).resolve().parents[3] / "_agent_bridge/contracts/lsr_working_state_delta_v1/golden_fixture"
 HELD = {"claim_id": "c-u", "guard_kind": "g", "trigger_source_id": "a.md", "trigger_bbox": [0, 0, 1, 1],
         "score": 0.4, "threshold": 0.3, "action": "QUARANTINE_EXIT_TO_RAW"}
 MOVED, LIVE, QUAR, REFS = "changed_source_ids", "surviving_claim_ids", "quarantined_claim_ids", "slot_binding_refs"
@@ -17,7 +16,7 @@ FORGERIES = [  # (expected reason, forged value, path to it); each is resealed, 
 @pytest.mark.skipif(not GOLDEN.is_dir(), reason="the shared contract folder is not on this machine")
 def test_published_goldens_verify():
     assert [wsd.verify_working_state_delta(p)["to_epoch"] for p in GOLDEN.glob("*.json")] == [1, 1]
-def test_transition_publishes_in_order_and_every_forgery_fails_closed(tmp_path, monkeypatch):
+def test_transition_publishes_in_order_and_every_forgery_fails_closed(tmp_path, monkeypatch, capsys):
     path, bind, out, null, root = (tmp_path / n for n in ("s.json", "b.json", "d.v1.json", "null.json", "corpus"))
     log, write, error = [], wsd._atomic_write, functools.partial(pytest.raises, ws.WorkingStateError)
     _ = root.mkdir(), null.write_text("null"), [(root / f"{name}.md").write_text("Limit is 5.") for name in "au"]
@@ -33,14 +32,15 @@ def test_transition_publishes_in_order_and_every_forgery_fails_closed(tmp_path, 
     alias = [rf"\\?\{out}", dot := f"{out}."] * (os.name == "nt")  # `out` is not on disk yet, so only spelling can tell
     for flag, bad in zip(["--slot", *["--emit-d"] * 2, *["--emit-n"] * 5], (null, path, bind, path, out, bind, *alias)):
         error(wsd.main, [*cli, flag, str(bad)]).match({null: "invalid_b", dot: "ambiguous"}.get(bad, "path_collision"))
-    good, after = wsd.main(cli) or wsd.verify_working_state_delta(out), ws.load_working_state(path)
+    _ = [error(wsd.main, [*cli, f, str(root / "x")]).match("output_inside") for f in ("--st", "--emit-d", "--emit-n")]
+    good, after = wsd.main(cli) or wsd.main(cli) or wsd.verify_working_state_delta(out), ws.load_working_state(path)
     npz = tmp_path / f"d.v1.{wsd.generation_id(after)[:16]}.{good['tensors_npz']['file_sha256'][:12]}.npz"
     assert after.epoch_id == 1 and b"SENTINEL" not in out.read_bytes() and log == [(npz, old), (out, old)]
+    assert capsys.readouterr().out.count("UNCHANGED") == 1  # the second run: external outputs never churn the corpus
     build = functools.partial(wsd.build_working_state_delta, after, after.tombstones, prior_state=before, num_slots=32,
                               delta_path=out, slot_binding_refs=good[REFS])
-    error(build, replay_boundary=5).match("invalid_replay")
     error(build, slot_binding_refs=[good[REFS][0] | {"source_sha256": "0" * 64}]).match("unbound_or_stale")
-    error(build, reserved_paths=[npz]).match("path_collision")  # a derived name is guarded too
+    _ = error(build, replay_boundary=5).match("invalid_replay"), error(build, reserved_paths=[npz]).match("path_coll")
     assert build(num_slots=64)["tensors_npz"]["relpath"] != npz.name and wsd.verify_working_state_delta(out) == good
     _ = null.write_bytes(old), wsd.main([*cli, "--state", str(null), "--emit-d", f"{out}2", "--emit-n", f"{npz}2"])
     error(wsd._verify, {**good, "state_id": "x"}, tmp_path).match("payload_sha256")

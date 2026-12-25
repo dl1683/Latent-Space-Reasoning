@@ -186,6 +186,18 @@ def _path_collision(paths: Sequence[str | Path]) -> bool:
                for (a, p), (b, q) in itertools.combinations(keyed, 2))
 
 
+def _is_inside(path: Path, folder: Path) -> bool:
+    """Whether `path` is `folder` or lies in it. Its parent counts too: a write replaces a link, never its target."""
+    root = _canonical_path_key(folder)
+    for key in map(_canonical_path_key, (path, path.parent)):
+        try:
+            if os.path.commonpath((root, key)) == root:
+                return True
+        except ValueError:  # different drives
+            pass
+    return False
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     """Readers see the old file or the new one, never a partial one; the new one is durable on return."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -328,6 +340,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         reserved = [p for p in (args.state, args.emit_delta, args.slot_bindings) if p]  # the npz replaces none
         _require(not _path_collision([p for p in (*reserved, args.emit_npz) if p]), "path_collision",
                  "state, delta, bindings and npz must be four files")
+        outputs = [p for p in (args.state, args.emit_delta, args.emit_npz) if p]  # a derived npz sits by the delta
+        _require(not any(_is_inside(p, args.corpus) for p in outputs), "output_inside_corpus",
+                 "the next scan would read it as a source")
         spec = _load_bindings(args.slot_bindings) if args.slot_bindings else None
         state = load_working_state(args.state)
         _require(args.slot_bindings or not args.emit_npz, "bad_masks", "--emit-npz needs --slot-bindings")

@@ -7,8 +7,9 @@ from collections.abc import Collection, Hashable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum
-from numbers import Real
+from numbers import Complex, Rational, Real
 
 import torch
 from torch import Tensor
@@ -187,14 +188,27 @@ class SupportGateDecision:
     pointers: tuple[Hashable, ...] = ()
 
 
+def _is_nonfinite_candidate(c: Hashable) -> bool:
+    """Whether a label is a NaN or infinite number of any scalar type; a tensor must hold exactly one finite value."""
+    if isinstance(c, Tensor):
+        return c.numel() != 1 or not _finite(c)
+    if isinstance(c, Decimal):
+        return not c.is_finite()
+    if isinstance(c, Rational):  # bool, int, Fraction: always finite, and a huge one would overflow float()
+        return False
+    if isinstance(c, Real):  # float and every NumPy floating scalar
+        return not math.isfinite(float(c))
+    return isinstance(c, Complex) and not (math.isfinite(float(c.real)) and math.isfinite(float(c.imag)))
+
+
 def decide_support_gate(lower_candidates: Collection[Hashable], upper_candidates: Collection[Hashable], *,
                         margin: float, min_margin: float, cover_complete: bool, tombstones: Collection[Hashable],
                         quarantined: Collection[Hashable],
                         verified_pointers: Sequence[Hashable] = ()) -> SupportGateDecision:
     """Decide from witnessed outcomes L (`lower`), possible outcomes U (`upper`) and active custody flags.
     First match wins: (1) tombstone or quarantine -> exit or refuse; (2) |L| >= 2 -> conflict, even on an incomplete
-    cover; (3) complete cover, L == U, |L| == 1, finite margin >= min_margin -> answer; (4) exit or refuse. Exits need
-    verified pointers, deduplicated in caller order; the caller vouches that each is admissible."""
+    cover; (3) complete cover, L == U, |L| == 1, finite margin >= min_margin, no non-finite label -> answer; (4) exit
+    or refuse. Exits need verified pointers, deduplicated in caller order; the caller vouches each is admissible."""
     if any(isinstance(c, (str, bytes)) for c in (lower_candidates, upper_candidates, verified_pointers)):
         raise TypeError("candidates and pointers must be collections, not a bare string")
     if not 0.0 <= min_margin < math.inf:
@@ -204,7 +218,7 @@ def decide_support_gate(lower_candidates: Collection[Hashable], upper_candidates
         if len(low) >= 2:
             return SupportGateDecision(SupportGateState.VERIFY_CONFLICT, tuple(sorted(low, key=repr)), ptrs)
         if cover_complete is True and low == high and len(low) == 1 and margin >= min_margin \
-                and math.isfinite(margin) and not any(isinstance(c, float) and not math.isfinite(c) for c in low):
+                and math.isfinite(margin) and not any(map(_is_nonfinite_candidate, low)):
             return SupportGateDecision(SupportGateState.ANSWER_LATENT, tuple(low), ptrs)
     return SupportGateDecision(SupportGateState.EXIT_TO_RAW_POINTERS if ptrs else SupportGateState.REFUSE_UNRESOLVED,
                                pointers=ptrs)
