@@ -62,7 +62,7 @@ related pull request. Issues are public: remove private file names, questions an
   ```bash
   python -m pip install pytest
   python -m atlas.selftest
-  python -m pytest atlas/tests/test_mcp_orient.py -q
+  python -m pytest atlas/tests -q
   ```
 
 - **Never commit** local scratch data, generated indexes, model weights, credentials or private corpora. Stage files
