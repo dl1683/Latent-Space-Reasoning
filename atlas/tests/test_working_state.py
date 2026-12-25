@@ -206,6 +206,86 @@ def test_commit_rejections_leave_state_untouched(corpus, reason, change):
     assert state == before
 
 
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N"
+
+
+@pytest.mark.parametrize("text", [
+    "sk_live_abcdef1234567890", "pk_live_abcdef1234567890", "rk_live_abcdef1234567890", "sk_test_abcdef1234567890",
+    "uses sk-abcdefghij", "sk-proj-Ab12Cd34Ef56", "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    "github_pat_11ABCDEFG0abcdefghij", "AKIAIOSFODNN7EXAMPLE", "xoxb-123456789012-abcdef",
+    "AIzaSyA1234567890abcdefghijklmnopqrstuv", "Authorization: Bearer abcdef0123456789", f"session {JWT} expired",
+    "https://user:pass@host", "postgres://admin:s3cret@db.internal:5432/x",
+    "-----BEGIN PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----\nMIIE",
+    'api_key="supersecret123"', 'password="hunter2"', "client_secret: s3cr3tVal!", "password: hunter2",
+    "DB_PASSWORD=hunter2", 'password: str = "hunter2"', 'password: str | None = "hunter2"', "passwd='swordfish'",
+    '{"password": "correct horse"}', '{\\"password\\": \\"hunter2\\"}', 'cfg["secret_key"] = "abcdef"',
+    'secret = b"abcdef"', "auth_token=9f8a7b6c5d4e", "access_token := 'abcdef'", "api_key=tok_9f8a7b6c5d4e3f2a",
+    "`password`: `hunter2`", "password: p@ssword", "secret:\n  'abcdef'", "?api_key=abc123def456&page=2",
+    "password=user_pw, api_key='abcdef'",
+    "4111111111111111", "card 4111 1111 1111 1111.", "5500-0000-0000-0004", "3782 822463 10005", "378282246310005",
+    "4222222222222", "2025 4111 1111 1111 1111",
+    # Punctuation alone is a password, not a placeholder.
+    'password="!@#$%^&*"', 'password="!!!"', "https://u:!!!@example.invalid",
+    'secret_token="fixture123"', 'api_key_primary="fixture123"', '{"password-old": "fixture123"}',
+    "auth_token_v2=fixture123",
+    "4111 1111\n1111 1111", "4111 1111\r\n1111 1111", "4111-1111-\n1111-1111",
+])
+def test_credentials_are_rejected(corpus, text):
+    assert ws._contains_credential_secret(text)
+    state = ws.create_working_state(corpus)
+    for field in ({"assertion": text}, {"topic": text}, {"scope_guards": [{"kind": "term_watch", "terms": [text]}]}):
+        rejects("secret_text", commit, state, corpus, **field)
+    assert state.claims == []
+
+
+def test_ordinary_code_and_financial_text_is_accepted(corpus):
+    texts = [
+        "HTTPTransport", "SyncHTTPTransport", "AsyncHTTPTransport", "SSLContext", "CRLF", "HTTPSProxy",
+        "def __init__(self, username: str | bytes, password: str | bytes)", "password: str", "password:str|None",
+        "password: Optional[str] = None", 'password: "str | bytes"', "password: SecretStr = Field(min_length=12)",
+        'secretary="fixture123"', 'passwords="fixture123"', "secret_token: str", "api_key_primary=None",
+        "password_hash=hash_pw(raw)", 'password="   "', "2022\n2023\n2024\n2025", "4111 1111\n1111 1112",
+        "password=None", 'password=""', "password=False", "password=auth_info[2]", "password=user_pw",
+        "password=user_pw2)", "password=self._auth.password2", "password=b64decode(raw)", 'if password == "-":',
+        "password=os.environ['DB_PW1']", "`password`: `str | bytes`", "password=<your-password-1>",
+        "password=${DB_PW1}", 'password="{pw1}"', "password: at least 12 characters", "password: 8-64 characters",
+        "password: sha256 digest",
+        "secret_key: required", "The secret, password and api_key fields", "api_key_loader", "sk_test_utils",
+        "sk_learn", "Bearer token", "HTTPBearer", "https://host:8080/a@b", "https://user:[secure]@host",
+        "https://{user}:{pw}@host",
+        "0001561550-25-000025", "2025-02-20_0001561550-25-000025.pdf",
+        "0001561550-25-000021",  # accession numbers stay valid even when their digits pass the Luhn check
+        "2025-02-20T10:11:12.123456789Z", "20250220101112", "1700000000000", "1700000000000000000",
+        "Revenue was 4,111,111,111,111,111", "0.4111111111111111", "4111111111111112", "2022 2023 2024 2025",
+        hashlib.sha256(b"x").hexdigest(), "123e4567-e89b-42d3-a456-426614174000",
+    ]
+    assert ws._luhn_ok("000156155025000021")
+    assert [t for t in texts if ws._contains_credential_secret(t)] == []
+    state = ws.create_working_state(corpus)
+    for i, text in enumerate(texts):
+        commit(state, corpus, f"a{i}", assertion=text)
+        commit(state, corpus, f"t{i}", topic=text, scope_guards=[{"kind": "term_watch", "terms": [text]}])
+    assert len(state.claims) == 2 * len(texts)
+
+
+@pytest.mark.parametrize("unit", [
+    "password=", 'password="', "password: a", "password ", "secret\n", "1 ", "4111 ", "4111-", "1", "a", "_", "://",
+    "://a:", "a:", "eyJ", "eyJaaaaaaaa.", "aaaaaaaa.eyJaaaaaaaa-", "sk-", "bearer ", "-----BEGIN ", '\\"',
+    "password: {", "password:", "secret:a", "api_key:x.", "secret_", "secret-", "api_key_a", "1\n", "4111\n", "1\r\n",
+])
+def test_credential_check_is_linear_on_hostile_text(unit):
+    def best(size):
+        text, timings = unit * (size // len(unit)), []
+        for _ in range(3):
+            start = time.perf_counter()
+            ws._contains_credential_secret(text)
+            timings.append(time.perf_counter() - start)
+        return min(timings)
+
+    # 8x the text costs about 8x when linear and 64x when quadratic; the floor absorbs timer noise.
+    assert best(160_000) < max(0.25, 32 * best(20_000))
+
+
 def test_stale_manifest_must_be_maintained_before_commit(corpus):
     state = ws.create_working_state(corpus)
     write(corpus, LIM, LIMITS.replace(b"= 3\n", b"= 4\n", 1))
@@ -285,7 +365,7 @@ def test_full_change_cycle(corpus, tmp_path, override, data):
     write(corpus, "auth/override.md", b"Contractor access differs.\n")
     retired = step({"dir": ["scope_addition"]}, added=["auth/override.md"])
     assert retired[0]["invalidation_reasons"] == [
-        {"code": "scope_addition", "pattern": "auth/*", "affected_sources": ["auth/override.md"]}]
+        {"code": "scope_addition", "pattern": "auth/**", "affected_sources": ["auth/override.md"]}]
     # S3b: add a watched term elsewhere, split across a line break and in another case.
     write(corpus, override, data)
     retired = step({"term": ["term_watch_addition"]}, added=[override])
@@ -366,6 +446,114 @@ def test_oversized_raw_files_are_unverifiable_and_never_read(corpus, monkeypatch
         {"code": "term_watch_unverifiable", "affected_sources": ["memos/over-cap.md", "notes/scratch.md"]}])]
 
 
+WATCH = [{"kind": "term_watch", "terms": ["embargo"]}]
+
+
+def xlsx(text):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/sharedStrings.xml", f"<sst><si><t>{text}</t></si></sst>" * 20)
+    return buf.getvalue()
+
+
+# No NUL and no known magic, so only strict decoding can catch these.
+NOT_UTF8 = {
+    "utf16le": "\u7981\u8fd0".encode("utf-16-le"), "utf16be": "\u7981\u8fd0".encode("utf-16-be"),
+    "utf16le-bom": b"\xff\xfe" + "\u0417\u0430\u043f\u0440\u0435\u0442".encode("utf-16-le"),
+    "utf16be-bom": b"\xfe\xff" + "\u0417\u0430\u043f\u0440\u0435\u0442".encode("utf-16-be"),
+    "invalid": b"\x80\xff\xfe text", "truncated": b"plain text \xe2\x82", "latin1": "D\u00e9lai".encode("latin-1"),
+}
+
+
+def test_undecodable_samples_reach_the_decoder():
+    assert [k for k, data in NOT_UTF8.items() if b"\x00" in data or data.startswith(ws._BINARY_MAGIC)] == []
+
+
+@pytest.mark.parametrize("target", ["memos/new.bin", "notes/scratch.md"], ids=["added", "modified"])
+@pytest.mark.parametrize("data", [
+    xlsx("embargo"), b"plain text then \x00", "embargo".encode("utf-16"),
+    # Magic alone is enough: none of these contains a NUL byte.
+    b"PK\x03\x04 text", b"\x89PNG\r\n\x1a\n text", b"\xff\xd8\xff text", b"%PDF- text", b"\x1f\x8b text", b"OggS text",
+    *NOT_UTF8.values(),
+], ids=["xlsx", "nul", "utf16", "zip", "png", "jpeg", "pdf", "gzip", "ogg", *NOT_UTF8])
+def test_binary_raw_files_are_unverifiable(corpus, target, data):
+    state = ws.create_working_state(corpus)
+    commit(state, corpus, "watch", scope_guards=WATCH)
+    commit(state, corpus, "unwatched")
+    write(corpus, target, data)
+    retired = ws.maintain_working_state(state, corpus)
+    assert [(t["claim_id"], t["invalidation_reasons"]) for t in retired] == [
+        ("watch", [{"code": "term_watch_unverifiable", "affected_sources": [target]}])]
+
+
+def test_added_workbook_is_unverifiable_and_empty_text_is_not(corpus):
+    state = ws.create_working_state(corpus)
+    commit(state, corpus, "watch", scope_guards=WATCH)
+    write(corpus, "memos/empty.md", b"")
+    write(corpus, "memos/accents.md", "Délai prévu – 60 €.".encode())
+    assert ws.maintain_working_state(state, corpus) == []
+    write(corpus, "memos/book.xlsx", xlsx("embargo"))
+    assert codes(ws.maintain_working_state(state, corpus)) == {"watch": ["term_watch_unverifiable"]}
+
+
+def test_extractor_change_on_an_uncited_container_is_a_modification(corpus, monkeypatch):
+    real_spec = ws.pdf_extractor_spec()
+    with monkeypatch.context() as older:  # the manifest was written by an earlier extractor
+        older.setattr(ws, "pdf_extractor_spec", lambda: {**real_spec, "policy_version": 0})
+        state = ws.create_working_state(corpus)
+    commit(state, corpus, "hit", scope_guards=[{"kind": "term_watch", "terms": ["90 days"]}])
+    commit(state, corpus, "miss", scope_guards=WATCH)
+    retired = ws.maintain_working_state(state, corpus)
+    assert state.last_delta == {"from_epoch": 0, "to_epoch": 1, "added": [], "modified": [PDF], "removed": []}
+    assert [(t["claim_id"], t["invalidation_reasons"]) for t in retired] == [
+        ("hit", [{"code": "term_watch_modification", "term": "90 days", "affected_sources": [PDF]}])]
+
+
+def test_extractor_change_retires_content_watchers_of_an_uncited_container(corpus, monkeypatch):
+    write(corpus, "policy/notes.md", b"Retention notes.\n")
+    real_spec = ws.pdf_extractor_spec()
+    with monkeypatch.context() as older:  # the manifest was written by an earlier extractor
+        older.setattr(ws, "pdf_extractor_spec", lambda: {**real_spec, "policy_version": 0})
+        state = ws.create_working_state(corpus)
+    before = state.corpus_manifest[PDF]
+    cited = [{"source_id": "policy/notes.md", "line_start": 1, "line_end": 1}]
+    glob = {"kind": "path_glob", "pattern": "policy/*"}
+    commit(state, corpus, "closed", cited, closed_world=True)
+    commit(state, corpus, "content", cited, scope_guards=[{**glob, "watch_mode": "content"}])
+    commit(state, corpus, "members", cited, scope_guards=[{**glob, "watch_mode": "membership"}])
+    commit(state, corpus, "open", cited)
+    retired = ws.maintain_working_state(state, corpus)
+    after = state.corpus_manifest[PDF]
+    assert before["file_sha256"] == after["file_sha256"]
+    assert before["extractor_spec_sha256"] != after["extractor_spec_sha256"]
+    assert state.last_delta["modified"] == [PDF]
+    assert [(t["claim_id"], t["invalidation_reasons"]) for t in retired] == [
+        (claim_id, [{"code": "scope_content_modified", "pattern": pattern, "affected_sources": [PDF]}])
+        for claim_id, pattern in (("closed", "policy/**"), ("content", "policy/*"))]
+    assert [c["claim_id"] for c in state.claims] == ["members", "open"]
+
+
+@pytest.mark.parametrize("change,code", [
+    ("src/sub/override.py", "scope_addition"), ("src/override.py", "scope_addition"),
+    ("src/sibling.py", "scope_content_modified"), ("src/deep/er/old.py", "scope_content_modified"),
+])
+def test_closed_world_covers_subdirectories_and_sibling_edits(corpus, change, code):
+    for name in ("main.py", "sibling.py", "deep/er/old.py"):
+        write(corpus, f"src/{name}", b"LIMIT = 1\n")
+    state = ws.create_working_state(corpus)
+    cited = [{"source_id": "src/main.py", "line_start": 1, "line_end": 1}]
+    claim = commit(state, corpus, "closed", cited, closed_world=True)
+    assert [(g["pattern"], g["watch_mode"], g["member_count"]) for g in claim["scope_guards"]] == [
+        ("src/**", "content", 3)]
+    commit(state, corpus, "open", cited)
+    write(corpus, "srcs/other.py", b"LIMIT = 3\n")  # outside the directory, despite the shared prefix
+    assert ws.maintain_working_state(state, corpus) == []
+    write(corpus, change, b"LIMIT = 2\n")
+    retired = ws.maintain_working_state(state, corpus)
+    assert [(t["claim_id"], t["invalidation_reasons"]) for t in retired] == [
+        ("closed", [{"code": code, "pattern": "src/**", "affected_sources": [change]}])]
+
+
 def test_path_glob_modes_and_scope(corpus):
     write(corpus, "app/[id]/page.md", b"Route.\n")
     write(corpus, "root.md", b"Root file.\n")
@@ -373,11 +561,11 @@ def test_path_glob_modes_and_scope(corpus):
     glob = lambda pattern, mode="membership": [{"kind": "path_glob", "pattern": pattern, "watch_mode": mode}]
     route = commit(state, corpus, "bracket-dir", [{"source_id": "app/[id]/page.md", "exact_quote": "Route"}],
                    closed_world=True)
-    top = commit(state, corpus, "root-dir", [{"source_id": "root.md", "exact_quote": "Root"}], closed_world=True)
     commit(state, corpus, "members", scope_guards=glob("region/**"))
     commit(state, corpus, "contents", scope_guards=glob("region/**", "content"))
     explicit = commit(state, corpus, "explicit", scope_guards=glob("legal/*"), closed_world=True)
-    assert [g["member_count"] for g in (*route["scope_guards"], *top["scope_guards"])] == [1, 1]
+    assert [(g["pattern"], g["watch_mode"], g["member_count"]) for g in route["scope_guards"]] == [
+        ("app/[[]id]/**", "content", 1)]
     assert [g["pattern"] for g in explicit["scope_guards"]] == ["legal/*"]
 
     write(corpus, "region/base.md", b"Primary region is Bergen.\n")
@@ -388,8 +576,15 @@ def test_path_glob_modes_and_scope(corpus):
     assert codes(ws.maintain_working_state(state, corpus)) == {"explicit": ["scope_removal"]}
     write(corpus, "app/[id]/extra.md", b"More.\n")
     assert codes(ws.maintain_working_state(state, corpus)) == {"bracket-dir": ["scope_addition"]}
-    write(corpus, "root2.md", b"More.\n")
-    assert codes(ws.maintain_working_state(state, corpus)) == {"root-dir": ["scope_addition"]}
+    # Evidence at the corpus root closes over the whole corpus.
+    root_file = [{"source_id": "root.md", "exact_quote": "Root"}]
+    for claim_id, change in (("root-add", "deep/new.md"), ("root-edit", "notes/scratch.md")):
+        top = commit(state, corpus, claim_id, root_file, closed_world=True)
+        assert [(g["pattern"], g["watch_mode"], g["member_count"]) for g in top["scope_guards"]] == [
+            ("**", "content", len(state.corpus_manifest))]
+        write(corpus, change, b"More.\n")
+        code = "scope_addition" if claim_id == "root-add" else "scope_content_modified"
+        assert codes(ws.maintain_working_state(state, corpus)) == {claim_id: [code]}
 
 
 def test_containers_are_extracted_only_when_changed_and_unreadable_ones_fail_closed(corpus, monkeypatch):
@@ -503,6 +698,75 @@ def test_loader_rejects_tampered_documents(corpus, tmp_path, reason, tamper):
     tamper(doc)
     path.write_text(json.dumps(doc), "utf-8", newline="\n")
     rejects(reason, ws.load_working_state, path)
+
+
+def legacy_members_sha256(manifest, folder):
+    """Independent copy of the original fingerprint: `[source_id, file_sha256]` pairs only."""
+    pairs = [[s, manifest[s]["file_sha256"]] for s in sorted(manifest) if s.startswith(folder)]
+    return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
+
+
+def legacy_document(corpus, path):
+    """Save a state, then rewrite its `content` guard as originally persisted; the claim cites no container."""
+    write(corpus, "policy/notes.md", b"Retention notes.\n")
+    write(corpus, "policy/terms.docx", docx("The notice period is 60 days."))
+    state = ws.create_working_state(corpus)
+    glob = {"kind": "path_glob", "pattern": "policy/*"}
+    commit(state, corpus, "watch", [{"source_id": "policy/notes.md", "line_start": 1, "line_end": 1}],
+           scope_guards=[{**glob, "watch_mode": "content"}, {**glob, "watch_mode": "membership"}])
+    ws.save_working_state(state, path)
+    doc = json.loads(path.read_bytes())
+    guard = doc["claims"][0]["scope_guards"][0]
+    legacy, current = legacy_members_sha256(doc["corpus_manifest"], "policy/"), guard["members_sha256"]
+    assert legacy != current and guard["member_count"] == 3
+    guard["members_sha256"] = legacy
+    path.write_text(json.dumps(doc), "utf-8", newline="\n")
+    return doc, legacy, current
+
+
+@pytest.mark.parametrize("kind,source_id", [("pdf", PDF), ("docx", "policy/terms.docx")])
+@pytest.mark.parametrize("via_loader", [True, False])
+def test_legacy_content_guard_stays_valid_and_still_retires(corpus, tmp_path, monkeypatch, kind, source_id, via_loader):
+    path = tmp_path / "state.json"
+    doc, legacy, current = legacy_document(corpus, path)
+    if via_loader:
+        state = ws.load_working_state(path)
+        assert state.claims[0]["scope_guards"][0]["members_sha256"] == current
+        ws.save_working_state(state, path)
+        assert json.loads(path.read_bytes())["claims"][0]["scope_guards"][0]["members_sha256"] == current
+        state = ws.load_working_state(path)
+    else:
+        state = ws.WorkingState(**doc)
+        before = copy.deepcopy(doc)
+        ws._validate(doc)
+        assert doc == before  # validation never rewrites the fingerprint
+    assert ws.maintain_working_state(state, corpus) == []
+    write(corpus, "notes/later.md", b"Outside the glob.\n")
+    assert ws.maintain_working_state(state, corpus) == []  # the claim survives a real transition
+    assert state.epoch_id == 1
+    assert state.claims[0]["scope_guards"][0]["members_sha256"] == (current if via_loader else legacy)
+
+    name = f"{kind}_extractor_spec"
+    newer = {**getattr(ws, name)(), "policy_version": 999}
+    monkeypatch.setattr(ws, name, lambda: newer)
+    retired = ws.maintain_working_state(state, corpus)
+    assert [(t["claim_id"], t["invalidation_reasons"]) for t in retired] == [
+        ("watch", [{"code": "scope_content_modified", "pattern": "policy/*", "affected_sources": [source_id]}])]
+
+
+@pytest.mark.parametrize("index,field,value", [
+    (0, "members_sha256", "a" * 64),  # neither the current nor the legacy fingerprint
+    (0, "members_sha256", "malformed"),
+    (0, "member_count", 7),  # a legacy fingerprint does not excuse a wrong count
+    (1, "members_sha256", None),  # the legacy fingerprint, on a membership guard
+])
+def test_legacy_fingerprint_does_not_loosen_guard_checks(corpus, tmp_path, index, field, value):
+    path = tmp_path / "state.json"
+    doc, legacy, _ = legacy_document(corpus, path)
+    doc["claims"][0]["scope_guards"][index][field] = value or legacy
+    path.write_text(json.dumps(doc), "utf-8", newline="\n")
+    rejects("invalid_state", ws.load_working_state, path)
+    rejects("invalid_state", ws.maintain_working_state, ws.WorkingState(**doc), corpus)
 
 
 @pytest.mark.parametrize("reason,edit", [

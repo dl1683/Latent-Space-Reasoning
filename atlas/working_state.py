@@ -13,8 +13,12 @@ Custody rules:
 - Quotes match across LF and CRLF, but offsets and hashes always name the exact stored bytes.
 - `term_watch` reads added files, and modified files the claim does not cite. Old text is not kept, so
   a modified file that already contained the term also retires the claim. A changed container that
-  yields no text, or a raw file over `MAX_RAW_READ_BYTES`, retires its watchers; image-only pages
-  inside an otherwise readable PDF are not seen (no OCR).
+  yields no text, or a raw file that is binary, not valid UTF-8, or over `MAX_RAW_READ_BYTES`, retires
+  its watchers; image-only pages inside an otherwise readable PDF are not seen (no OCR).
+- A container whose extractor spec changed counts as modified, even when its bytes did not.
+- `closed_world=True` auto-guards are recursive `**` `content` watches. A claim persisted with an earlier,
+  narrow `/*` `membership` auto-guard keeps only that coverage: re-certify it, never carry it forward as
+  recursive content coverage.
 """
 from __future__ import annotations
 
@@ -38,9 +42,9 @@ from .chunk import (
     PROTECTED_EVAL_DIRS,
     _is_link_or_junction,
     _is_secret_file_name,
+    _luhn_ok,
     container_kind,
     is_secret_path_v3,
-    redact_text_v3,
     reject_protected_eval_path,
 )
 from .extract import (
@@ -59,6 +63,7 @@ STATE_FILENAME = "working_state.v1.json"  # never scanned as corpus content
 # Version control, this package's own store, and generated tool caches.
 DEFAULT_EXCLUDE_DIRS = (".git", "__pycache__", ".atlas", ".pytest_cache", ".mypy_cache", ".ruff_cache")
 MAX_RAW_READ_BYTES = 32 * 1024 * 1024  # largest raw file `term_watch` reads; matches the container cap
+_BINARY_MAGIC = (b"PK\x03\x04", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"%PDF-", b"\x1f\x8b", b"OggS")
 MAX_LISTED_SOURCES = 20  # per rendered list; the remainder is counted, never silently dropped
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -211,13 +216,102 @@ def _load_regions(root: Path, source_id: str, entry: Mapping[str, Any]) -> dict[
     return {s.locator: s.utf8_bytes for s in extracted.segments}
 
 
+# --- credential detection ---
+# Precise by design: a false match blocks a legitimate claim. Every loop below is bounded, possessive,
+# or cannot restart inside the text it scanned, so the checks stay linear on hostile input.
+
+_CREDENTIAL = re.compile(
+    r"(?<![A-Za-z0-9])(?:[spr]k_live_[A-Za-z0-9]|[spr]k_test_[A-Za-z0-9]{10}|sk-[A-Za-z0-9_-]{10}"
+    r"|gh[opsur]_[A-Za-z0-9]{10}|github_pat_[A-Za-z0-9_]{10}|A[KS]IA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{6}"
+    r"|AIza[0-9A-Za-z_-]{20}|(?i:bearer)[ \t]++[A-Za-z0-9._~+/=-]{16})"
+    r"|[A-Za-z0-9_-]{8}\.eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8}"  # JWT, anchored on its second segment
+    r"|-----BEGIN[A-Z0-9 ]{0,64}PRIVATE KEY")
+_URL_PASSWORD = re.compile(r"://[^\s/?#:@\"']*+:([^\s/?#@\"']++)@")
+
+# `key = value`, `key: value`, `key := value`, `"key": value`, `cfg["key"] = value`; never `==`.
+# A key may carry a suffix (`api_key_primary`), but only after `_` or `-`, so `secretary` is not a key.
+_ASSIGNMENT = re.compile(
+    r"(?<![A-Za-z0-9])(?:api[_-]?key|client[_-]?secret|secret(?:[_-]?(?:access[_-]?)?key)?|passw(?:or)?d"
+    r"|(?:access|auth)[_-]?token)(?:[_-][A-Za-z0-9_-]{1,48}+)?[\"'`]?\]?[ \t]*+(?P<delim>:=?|=>?)(?!=)", re.IGNORECASE)
+_ANNOTATED_DEFAULT = re.compile(r"[^=:,;()!<>\n\"'`]{1,64}=(?!=)")  # ` str | None =` after `password:`
+_ASSIGNED = re.compile(
+    r"(?:\s*+(?=[\"'])|[ \t]*+)`?(?:[rbufRBUF]{0,2}(?:\"(?:\"\")?(?P<dq>[^\"\n]*)|'(?:'')?(?P<sq>[^'\n]*))"
+    r"|(?P<bare>[^\s,;\"'`&|=]{0,64}))")  # capped: a value may itself contain `password:`
+_PLACEHOLDER = re.compile(r"\$?\{[^{}]*\}|<[^<>]*>|\$[A-Z_][A-Z0-9_]*|%(?:\(\w*\))?s")
+_PLACEHOLDER_WORDS = frozenset((
+    "str", "string", "bytes", "bytearray", "int", "any", "optional", "union", "secretstr", "none", "null",
+    "nil", "true", "false", "required", "redacted", "secure"))
+_CODE_PATH = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+_CODE_NAME_PART = re.compile(r"[A-Za-z]*[0-9]{0,4}")
+_NUMERIC_OR_SCHEME = re.compile(  # dates, ranges, dashed IDs; sized types and hash names
+    r"[0-9]+(?:[-./:][0-9]+)+|(?:u?int|float|bytes|sha|base|oauth)-?[0-9]{1,3}|argon2(?:id|i|d)?|pbkdf2", re.IGNORECASE)
+_SECRET_CHARS = re.compile(r"[0-9]|[A-Za-z][@#$!^][A-Za-z]")
+
+_DIGIT_RUN = re.compile(r"(?<![A-Za-z0-9])(?<![0-9]\.)[0-9]++(?:[ \t\r\n-]{1,3}[0-9]++)*+")
+_CARD_NUMBER = re.compile(  # issuer prefixes with their issued lengths
+    r"4(?:[0-9]{12}|[0-9]{15}|[0-9]{18})|5[0-9]{15}|2[2-7][0-9]{14}|3[47][0-9]{13}|3[0689][0-9]{12}|35[0-9]{14}"
+    r"|6[0-9]{15,18}")
+_CARD_GROUPS = ((4, 4, 4, 4), (4, 6, 5), (4, 6, 4), (4, 4, 4, 4, 3))
+
+
+def _is_placeholder(value: str) -> bool:
+    """Blank, a template slot, or only type and placeholder words; punctuation alone is a real value."""
+    if not value.strip() or _PLACEHOLDER.fullmatch(value):
+        return True
+    words = [w for w in re.split(r"\W+", value.lower()) if w]
+    return bool(words) and _PLACEHOLDER_WORDS.issuperset(words)
+
+
+def _is_secret_value(text: str, pos: int) -> bool:
+    """Whether the value assigned at `pos` is a literal secret, not a type, placeholder, or reference.
+
+    Any quoted literal counts. An unquoted one needs a digit or symbol: `swordfish` could be a name."""
+    m = _ASSIGNED.match(text, pos)
+    value = next(v for v in m.group("dq", "sq", "bare") if v is not None)
+    if _is_placeholder(value):
+        return False
+    if m["bare"] is None:
+        return True
+    value = value.lstrip("([{*<>~").rstrip(")]}*>~.:?!")
+    path = _CODE_PATH.match(value)
+    if path:
+        name, rest = path[0], value[path.end():]
+        if rest.startswith(("(", "[")):
+            return False  # a call or an index
+        if not rest and ("_" in name or "." in name) and all(map(_CODE_NAME_PART.fullmatch, re.split("[._]", name))):
+            return False  # a compound name such as `user_pw2` or `self.password`
+    return len(value) >= 6 and not _NUMERIC_OR_SCHEME.fullmatch(value) and bool(_SECRET_CHARS.search(value))
+
+
+def _has_card_number(run: str) -> bool:
+    groups = re.split(r"[ \t\r\n-]+", run)
+    sizes = tuple(map(len, groups))
+    for i, group in enumerate(groups):
+        for number in (group, *("".join(groups[i:i + len(g)]) for g in _CARD_GROUPS if sizes[i:i + len(g)] == g)):
+            if _CARD_NUMBER.fullmatch(number) and _luhn_ok(number):
+                return True
+    return False
+
+
+def _contains_credential_secret(text: str) -> bool:
+    """Known credential shapes, URL passwords, literal secret assignments, and payment card numbers."""
+    if _CREDENTIAL.search(text) or any(not _is_placeholder(m[1]) for m in _URL_PASSWORD.finditer(text)):
+        return True
+    text = text.replace('\\"', '"')  # JSON-escaped quotes
+    for m in _ASSIGNMENT.finditer(text):
+        default = _ANNOTATED_DEFAULT.match(text, m.end()) if m["delim"] == ":" else None
+        if _is_secret_value(text, m.end()) or (default and _is_secret_value(text, default.end())):
+            return True
+    return any(_has_card_number(m[0]) for m in _DIGIT_RUN.finditer(text))
+
+
 # --- claim commit ---
 
 def _clean_text(text: Any, what: str) -> str:
     _require(isinstance(text, str) and text.strip(), "empty_text", f"{what} must be a non-empty string")
     text = text.strip()
     _require(not any(0xD800 <= ord(c) <= 0xDFFF for c in text), "invalid_text", f"{what} is not valid Unicode")
-    _require(redact_text_v3(text) == text, "secret_text", f"{what} contains credential-like text")
+    _require(not _contains_credential_secret(text), "secret_text", f"{what} contains credential-like text")
     return text
 
 
@@ -295,14 +389,24 @@ def _in_glob(pattern: str, source_id: str) -> bool:
 
 
 def _glob_members(guard: Mapping[str, Any], manifest: Mapping[str, Mapping[str, Any]]) -> dict[str, str | None]:
-    """Watched `{source_id: file_sha256}`; the hash is None in membership mode, where edits are ignored."""
+    """Watched `{source_id: fingerprint}`: the file hash, plus the extractor spec hash for a container.
+
+    The fingerprint is None in membership mode, where edits are ignored."""
+    def fingerprint(entry: Mapping[str, Any]) -> str:
+        spec = entry.get("extractor_spec_sha256")
+        return f"{entry['file_sha256']}:{spec}" if spec else entry["file_sha256"]
+
     pattern, content = guard["pattern"], guard["watch_mode"] == "content"
-    return {s: manifest[s]["file_sha256"] if content else None
-            for s in sorted(manifest) if _in_glob(pattern, s)}
+    return {s: fingerprint(manifest[s]) if content else None for s in sorted(manifest) if _in_glob(pattern, s)}
 
 
 def _members_sha256(members: Mapping[str, str | None]) -> str:
     return _sha256(canonical_json([[s, h] if h else [s] for s, h in sorted(members.items())]))
+
+
+def _legacy_content_members_sha256(guard: Mapping[str, Any], manifest: Mapping[str, Mapping[str, Any]]) -> str:
+    """`members_sha256` as first written for `content` guards: file hashes only, no extractor specs."""
+    return _members_sha256({s: manifest[s]["file_sha256"] for s in manifest if _in_glob(guard["pattern"], s)})
 
 
 def _path_guard(pattern: str, watch_mode: str, manifest: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
@@ -329,8 +433,9 @@ def commit_claim(state: WorkingState, corpus_root: str | Path, *, topic: str, as
                  closed_world: bool = False, claim_id: str | None = None) -> dict[str, Any]:
     """Verify and append one claim; `state` is untouched when anything is rejected.
 
-    `topic`, `claim_id`, and watched terms outlive the claim in its tombstone, so none of them may
-    contain the assertion."""
+    `closed_world` without an explicit `path_glob` watches every file at or below each evidence
+    directory, edits included. `topic`, `claim_id`, and watched terms outlive the claim in its
+    tombstone, so none of them may contain the assertion."""
     root = _corpus_root(corpus_root)
     topic, assertion = _clean_text(topic, "topic"), _clean_text(assertion, "assertion")
     if claim_id is not None:
@@ -344,7 +449,7 @@ def commit_claim(state: WorkingState, corpus_root: str | Path, *, topic: str, as
     guards = [_resolve_guard(spec, state.corpus_manifest) for spec in scope_guards]
     if closed_world and all(g["kind"] != "path_glob" for g in guards):
         parents = dict.fromkeys(d["source_id"].rpartition("/")[0] for d in deps)
-        guards += [_path_guard(f"{glob_escape(p)}/*" if p else "*", "membership", state.corpus_manifest)
+        guards += [_path_guard(f"{glob_escape(p)}/**" if p else "**", "content", state.corpus_manifest)
                    for p in parents]
     kept = [topic, claim_id or "", *(t for g in guards for t in g.get("terms", ()))]
     _require(all(_norm(assertion) not in _norm(text) for text in kept), "assertion_leak",
@@ -365,7 +470,9 @@ class _Delta:
         self.root, self.old, self.new = root, old, new
         self.added = sorted(new.keys() - old.keys())
         self.removed = sorted(old.keys() - new.keys())
-        self.modified = sorted(s for s in old.keys() & new.keys() if old[s]["file_sha256"] != new[s]["file_sha256"])
+        self.modified = sorted(
+            s for s in old.keys() & new.keys() if old[s]["file_sha256"] != new[s]["file_sha256"]
+            or old[s].get("extractor_spec_sha256") != new[s].get("extractor_spec_sha256"))
         self._regions: dict[str, dict[str | None, bytes]] = {}
         self._texts: dict[str, str | None] = {}
 
@@ -381,12 +488,20 @@ class _Delta:
         return self._regions[source_id]
 
     def text(self, source_id: str) -> str | None:
-        """Normalized text of a changed file; None for an oversized raw file or a container without text."""
+        """Normalized text of a changed file; None when it cannot be verified: a raw file that is
+        oversized, binary, or not valid UTF-8, or a container without text."""
         if source_id not in self._texts:
             entry, text = self.new[source_id], None
             if entry["kind"] == "derived" or entry["byte_len"] <= MAX_RAW_READ_BYTES:
-                text = _norm(b"\n".join(self.regions(source_id).values()).decode("utf-8", "replace"))
-            self._texts[source_id] = None if not text and entry["kind"] == "derived" else text
+                data = b"\n".join(self.regions(source_id).values())
+                if entry["kind"] == "derived":
+                    text = _norm(data.decode("utf-8", "replace")) or None
+                elif b"\x00" not in data and not data.startswith(_BINARY_MAGIC):
+                    try:
+                        text = _norm(data.decode("utf-8"))
+                    except UnicodeDecodeError:
+                        pass  # another encoding or damage: a watched term could be hidden
+            self._texts[source_id] = text
         return self._texts[source_id]
 
     def evidence_reason(self, dep: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -554,7 +669,11 @@ def _validate(doc: Any) -> None:
         for guard in claim["scope_guards"]:
             term = guard.get("kind") == "term_watch"
             _check(guard, "scope guard", _TERM_GUARD if term else _PATH_GUARD)
-            _require(term or guard == _path_guard(guard["pattern"], guard["watch_mode"], manifest),
+            if term:
+                continue
+            current = _path_guard(guard["pattern"], guard["watch_mode"], manifest)
+            _require(guard == current or (guard["watch_mode"] == "content" and guard == {
+                **current, "members_sha256": _legacy_content_members_sha256(guard, manifest)}),
                      "invalid_state", "path_glob membership does not match the manifest")
     for tomb in doc["tombstones"]:
         _check(tomb, "tombstone", _TOMBSTONE)
@@ -596,6 +715,7 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_working_state(path: str | Path) -> WorkingState:
+    """Strictly validated state; a legacy `content` guard fingerprint is upgraded to the current form."""
     raw = Path(path).read_bytes()
     _require(not raw.startswith(codecs.BOM_UTF8) and b"\r" not in raw, "invalid_encoding", "expected LF, no BOM")
     try:
@@ -605,6 +725,10 @@ def load_working_state(path: str | Path) -> WorkingState:
     except (ValueError, RecursionError) as exc:
         raise WorkingStateError("invalid_json", type(exc).__name__) from exc
     _validate(doc)
+    for claim in doc["claims"]:
+        for guard in claim["scope_guards"]:
+            if guard["kind"] == "path_glob":  # already verified; only a legacy fingerprint changes here
+                guard["members_sha256"] = _members_sha256(_glob_members(guard, doc["corpus_manifest"]))
     return WorkingState(**doc)
 
 
