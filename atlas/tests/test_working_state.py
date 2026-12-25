@@ -251,7 +251,8 @@ def test_ordinary_code_and_financial_text_is_accepted(corpus):
         "password=${DB_PW1}", 'password="{pw1}"', "password: at least 12 characters", "password: 8-64 characters",
         "password: sha256 digest",
         "secret_key: required", "The secret, password and api_key fields", "api_key_loader", "sk_test_utils",
-        "sk_learn", "Bearer token", "HTTPBearer", "https://host:8080/a@b", "https://user:[secure]@host",
+        "sk_learn", "sk_live_x", "sk_live_test", "sk_live_utils", "Bearer token", "HTTPBearer",
+        "https://host:8080/a@b", "https://user:[secure]@host",
         "https://{user}:{pw}@host",
         "0001561550-25-000025", "2025-02-20_0001561550-25-000025.pdf",
         "0001561550-25-000021",  # accession numbers stay valid even when their digits pass the Luhn check

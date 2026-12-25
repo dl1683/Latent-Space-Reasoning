@@ -221,7 +221,7 @@ def _load_regions(root: Path, source_id: str, entry: Mapping[str, Any]) -> dict[
 # or cannot restart inside the text it scanned, so the checks stay linear on hostile input.
 
 _CREDENTIAL = re.compile(
-    r"(?<![A-Za-z0-9])(?:[spr]k_live_[A-Za-z0-9]|[spr]k_test_[A-Za-z0-9]{10}|sk-[A-Za-z0-9_-]{10}"
+    r"(?<![A-Za-z0-9])(?:[spr]k_live_[A-Za-z0-9]{10,}+|[spr]k_test_[A-Za-z0-9]{10}|sk-[A-Za-z0-9_-]{10}"
     r"|gh[opsur]_[A-Za-z0-9]{10}|github_pat_[A-Za-z0-9_]{10}|A[KS]IA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{6}"
     r"|AIza[0-9A-Za-z_-]{20}|(?i:bearer)[ \t]++[A-Za-z0-9._~+/=-]{16})"
     r"|[A-Za-z0-9_-]{8}\.eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8}"  # JWT, anchored on its second segment
