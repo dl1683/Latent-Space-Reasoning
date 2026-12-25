@@ -95,12 +95,6 @@ from .snapshot import (
     is_withheld_path,
     validate_manifest_format_and_tokenizer,
 )
-from .wave1c import (
-    build_delta_impact_query,
-    validate_arm4_isolated_record,
-    validate_delta_binding,
-    validate_source_delta_record,
-)
 
 _DEEP_FIELDS = ("latent_clue", "hop2_added", "deep_meta")
 _HEX64 = frozenset("0123456789abcdef")
@@ -1445,9 +1439,6 @@ class _EnginePinState:
     _n_observed_safe: int = 0
     _top_safe_folders: tuple[tuple[str, int], ...] = ()
     _carto_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
-    # Lazy `wave1c.pin_state_digest` cache; `init=False`, so a `dataclasses.replace()` copy never
-    # inherits a stale digest.
-    _pin_digest_cache: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def receipt_generation_id(self) -> str:
@@ -8963,9 +8954,6 @@ class Atlas:
         dense_weight: float | None = None,
         opened: Sequence[Any] = (),
         follow_id: Any = None,
-        delta_record: Mapping[str, Any] | None = None,
-        delta_binding: Mapping[str, Any] | None = None,
-        arm4_isolated: bool = False,
         dense_transport: bool = False,
         lazy_anchors: bool = False,
         lazy_anchor_degree: int = 16,
@@ -9096,40 +9084,12 @@ class Atlas:
         opened_receipts = _parse_opened_receipts(opened)
         if follow_id is not None and not opened_receipts:
             raise ValueError("follow_id requires at least one verified receipt in opened")
-        if arm4_isolated and (opened_receipts or follow_id is not None):
-            raise ValueError("arm4_isolated=True forbids opened/follow_id to prevent trigger-derived leakage")
-        verified_binding: dict[str, Any] | None = None
-        if delta_record is not None:
-            if delta_binding is None:
-                raise ValueError(
-                    "orient(delta_record=...) requires an independently trusted delta_binding "
-                    "(use make_delta_binding() to bind snapshot, commits, and serving pin) (fail-closed)"
-                )
-            verified_binding = validate_delta_binding(delta_binding, self.head().payload)
-            bind_kw = dict(
-                expected_snapshot_id=verified_binding["corpus_snapshot_id"],
-                expected_commit_before=verified_binding["source_commit_before"],
-                expected_commit_after=verified_binding["source_commit_after"],
-            )
-            if arm4_isolated:
-                validate_arm4_isolated_record(delta_record, **bind_kw)
-            else:
-                validate_source_delta_record(delta_record, **bind_kw)
-            effective_query = build_delta_impact_query(
-                delta_record, query, arm4_isolated=arm4_isolated, **bind_kw,
-            ) or query
-        else:
-            if delta_binding is not None:
-                raise ValueError("delta_binding requires delta_record")
-            if arm4_isolated:
-                raise ValueError("arm4_isolated=True requires delta_record")
-            effective_query = query
         intent_subs = tuple(dict.fromkeys(sq for raw in (subqueries or ()) if (sq := str(raw).strip())))[:6]
-        explicit_subs = bool(intent_subs)  # before normalization vs `effective_query`
+        explicit_subs = bool(intent_subs)  # before normalization vs `query`
         subs: list[str] = []
         for sq in subqueries or ():
             sq = str(sq).strip()
-            if sq and sq != effective_query and sq not in subs:
+            if sq and sq != query and sq not in subs:
                 subs.append(sq)
         subs = subs[:6]
         bounded_rrf = fusion_mode == "bounded_rrf"
@@ -9190,16 +9150,16 @@ class Atlas:
         k_eff = max(k * 4, 40) if fuse else k
         if bounded_rrf:
             bounded_clauses = subs if explicit_subs else (
-                _split_auto_facets(effective_query) or _split_natural_subqueries(effective_query)
+                _split_auto_facets(query) or _split_natural_subqueries(query)
             )
-            bounded_texts = [effective_query, *dict.fromkeys(t for t in bounded_clauses if t != effective_query)]
+            bounded_texts = [query, *dict.fromkeys(t for t in bounded_clauses if t != query)]
             auto = []
             inferred_facets = [] if explicit_subs else bounded_texts[1:]
         else:
             bounded_texts = []
-            auto = _split_auto_facets(effective_query) if evidence and not explicit_subs else []  # explicit subqueries win
+            auto = _split_auto_facets(query) if evidence and not explicit_subs else []  # explicit subqueries win
             inferred_facets = (
-                _split_natural_subqueries(effective_query)
+                _split_natural_subqueries(query)
                 if tail_lift and not explicit_subs and not auto
                 else []
             )
@@ -9216,14 +9176,14 @@ class Atlas:
             # ONE encode; row 0 is always the WHOLE query (the residual anchor), never only an auto-split clause
             all_vecs = np.asarray(
                 self.encoder.encode_queries(
-                    [effective_query, *auto] if auto else [effective_query, *subs, *inferred_facets]
+                    [query, *auto] if auto else [query, *subs, *inferred_facets]
                 ),
                 dtype=np.float32,
             )
             q_raw = all_vecs[0]
             vecs = all_vecs[1:] if auto else all_vecs
         else:
-            q_raw = self.encoder.encode_queries([effective_query])[0]
+            q_raw = self.encoder.encode_queries([query])[0]
         initial_encode_ms = 0.0 if dense_blind else (time.perf_counter() - encode_t0) * 1000.0
         rank_score_sinks: dict[int, np.ndarray] = {}
         lazy_sink: dict[int, _LazyQueryPass] | None = {} if lazy_anchors else None
@@ -9235,7 +9195,7 @@ class Atlas:
                 drop_warn_threshold=drop_warn_threshold, center_multivec=center_multivec,
             )
             callback = lambda pin: self._evidence_once(  # noqa: E731
-                effective_query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
+                query, subs, vecs, pin.payload, k=k, hybrid_bm25=hybrid_bm25,
                 folder_diversity=folder_diversity, max_per_source=max_per_source,
                 residual=not dense_blind, orient_kw=orient_kw, edge_ledger=ledger,
                 facets=bounded_texts if bounded_rrf else (auto or None),
@@ -9260,7 +9220,7 @@ class Atlas:
 
             def _deep_base(st: _EnginePinState, excl: set[int] | None, _elig: np.ndarray) -> OrientationResult:
                 return self._orient_deep_once(
-                    effective_query,
+                    query,
                     q_raw,
                     st,
                     k=k_eff,
@@ -9285,7 +9245,7 @@ class Atlas:
         elif sig_2hop:
             def _sig_2hop_base(st: _EnginePinState, excl: set[int] | None, _elig: np.ndarray) -> OrientationResult:
                 return self._orient_sig_2hop_once(
-                    effective_query,
+                    query,
                     q_raw,
                     st,
                     k=k_eff,
@@ -9308,7 +9268,7 @@ class Atlas:
         else:
             def _plain_base(st: _EnginePinState, excl: set[int] | None, elig: np.ndarray) -> OrientationResult:
                 return self._orient_once(
-                    effective_query,
+                    query,
                     q_raw,
                     st,
                     k=k_eff,
@@ -9333,21 +9293,13 @@ class Atlas:
             base_fn = _plain_base
         if not evidence:
             callback = lambda pin: self._non_evidence_route(  # noqa: E731
-                pin.payload, base_fn, query=effective_query, q_raw=q_raw, opened_receipts=opened_receipts,
+                pin.payload, base_fn, query=query, q_raw=q_raw, opened_receipts=opened_receipts,
                 follow_id=follow_id, fuse=fuse, k=k, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
                 max_per_source=max_per_source, rank_score_sink=rank_score_sinks, dense_blind=dense_blind,
                 intent_query=query, intent_subqueries=intent_subs,
                 graph_enabled=steps > 0 and not deep and not sig_2hop, edge_ledger=ledger,
                 lazy_sink=lazy_sink, lazy_degree=lazy_anchor_degree, max_bridges=k if max_bridges is None else max_bridges,
             )
-        if verified_binding is not None:
-            inner_bound = callback
-
-            def _pin_bound(pin: Pin[_EnginePinState]) -> OrientationResult:
-                validate_delta_binding(verified_binding, pin.payload)
-                return inner_bound(pin)
-
-            callback = _pin_bound
         attempt = callback
         extra_encode_ms = 0.0
         total_route_ms = 0.0
@@ -9400,7 +9352,7 @@ class Atlas:
         )
         if not evidence:
             result = self._with_pin_facts(
-                effective_query, result, read.pin.payload, k,
+                query, result, read.pin.payload, k,
                 pretrunc_scores=rank_score_sinks.get(id(read.pin.payload)),
             )
         if not result.active_folder_counts:
@@ -9408,12 +9360,12 @@ class Atlas:
             result = replace(result, active_folder_counts=read.pin.payload._top_safe_folders)
         result = _pointer_provenance(
             read.pin.payload, result, self._bm25_for(read.pin.payload),
-            query_text=" ".join([effective_query, *subs]), lexical_only=dense_blind,
+            query_text=" ".join([query, *subs]), lexical_only=dense_blind,
         )
         if tail_lift:
             result = _bridge_facts(
                 read.pin.payload, self._bm25_for(read.pin.payload), result,
-                query_text=" ".join([effective_query, *subs]),
+                query_text=" ".join([query, *subs]),
             )
         return _coverage_honest(
             self._finalize_result(result, session_id=session_id, pin_version=read.pin.version)

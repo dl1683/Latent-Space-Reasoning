@@ -614,7 +614,7 @@ Section 7.3's retired dead ends.
 The current branch ships **dual-lane literal-preserving tokenization (v2/v3)**, **redacted line provenance (`line_hash_version = 2`)**,
 **folder counts, sibling hints, interleaved set-cover selection**, **opt-in `FORMAT_V4` dual-channel INT8 dense storage with an
 embedded ONNX residual CPU kernel**, **content-addressed `maintain()` unit-vector reuse**, and an **opt-in packed INT8 pre-RoPE
-KV reader** (`atlas/kv_reader.py`, `atlas/gated_reader.py`). The items below distinguish remaining proposals and open research:
+KV reader** (`atlas/kv_reader.py`). The items below distinguish remaining proposals and open research:
 
 1. **Dual-lane tokenization [Shipped].** Byte-exact secret scrubbing runs *before* chunking. Then two lanes operate
    over the scrubbed content: **Lane N**, Unicode-normalized words, and **Lane L**, an active-only salted-hash literal
@@ -629,7 +629,7 @@ KV reader** (`atlas/kv_reader.py`, `atlas/gated_reader.py`). The items below dis
 4. **Contextual late-chunked multi-vector MaxSim [Research]:** retain fine, token-level similarity structure instead of
    forcing every passage distinction through one final-layer cosine vector.
 5. **Model-native latent reader integration [Shipped opt-in primitives / Research training]:** the branch includes an opt-in
-   packed INT8 pre-RoPE KV store and gated reader (`atlas/kv_reader.py`, `atlas/gated_reader.py`, `atlas/native_generate.py`),
+   packed INT8 pre-RoPE KV store and native generation (`atlas/kv_reader.py`, `atlas/native_generate.py`),
    while trained end-to-end native latent reading remains active research (see [`LESSONS.md`](LESSONS.md)).
 
 Weight-space programming remains useful for analytically solved adapters and grafts, but any candidate must pass both
@@ -691,12 +691,10 @@ Recommended CLI and MCP serving flags are in [`README.md`](README.md).
 | `atlas/engine.py` | Generation pinning, fusion (`rrf`, `tail_lift`, `bounded_rrf`), evidence-set selection, residual and 2-hop probing, `hot_bands`, result schema |
 | `atlas/core_read_session.py` | Production generation-pinned exact-pointer range verification and read-budget tracking (`CoreReadSession`) |
 | `atlas/moments.py` | Epoch-pinned additive kernel routing moments |
-| `atlas/wave1c.py` | Source-delta validation, isolated edit queries and provenance separation |
 | `atlas/transport.py` | Bounded sparse 2-hop transport operator |
 | `atlas/custody.py` | Custody invariants shared across build, maintain, and serve |
 | `atlas/gpu_guard.py` | Hardware thermal/RAM supervision and exclusive GPU lock utilities |
 | `atlas/mcp_orient.py` | MCP server, warm TCP daemon, stdlib proxy, lean wire format, run receipts |
-| `atlas/shell.py` | Interactive local terminal shell and optional local NF4/Ollama chat over verified reads |
-| `atlas/kv_reader.py`, `atlas/prerope_backend.py`, `atlas/gated_reader.py`, `atlas/native_generate.py`, `atlas/wsp.py` | Opt-in packed-INT8 pre-RoPE KV bank, PreRoPE backend, gated latent reader, native generation, and weight-space utilities (research path) |
+| `atlas/kv_reader.py`, `atlas/native_generate.py` | Opt-in packed-INT8 pre-RoPE KV bank and native generation (research path) |
 | `atlas/__main__.py`, `atlas/cli.py` | Standard CLI (`python -m atlas`) and dogfood CLI (`python -m atlas.cli`) |
-| `atlas/tests/` | Unit, custody, provenance, quantization, KV, and MCP tests |
+| `atlas/tests/` | Custody, correctness, quantization and working-state guards |

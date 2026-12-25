@@ -942,7 +942,7 @@ def _make_kv_reader(model_dir: Path) -> NativeKvReader:
     """Load the local Qwen3 KV reader in the validated chat-sink format, pinned to CPU.
 
     The CLI never auto-selects CUDA: its reader outlives any single guarded burst, so it cannot sit
-    under the GPU lease / thermal guard. Guarded CUDA lives only in `prerope_backend` (`_burst`)."""
+    under the GPU lease / thermal guard."""
     return NativeKvReader(model_dir, device="cpu", sink_prefix=CHAT_SINK_PREFIX)
 
 

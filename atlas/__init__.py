@@ -22,12 +22,6 @@ from .snapshot import (
     Pointer,
     default_edge_scorer,
 )
-from .wsp import (
-    WspBridgeOperator,
-    WspContrastiveMetric,
-    WspLinearProjector,
-    WspWeightPatch,
-)
 
 __all__ = [
     "Atlas",
@@ -45,10 +39,6 @@ __all__ = [
     "StaleCoreGeneration",
     "Pointer",
     "RawUnit",
-    "WspBridgeOperator",
-    "WspContrastiveMetric",
-    "WspLinearProjector",
-    "WspWeightPatch",
     "chunk_bytes",
     "default_edge_scorer",
     "discover_default_bge_snapshot",

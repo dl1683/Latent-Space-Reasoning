@@ -62,7 +62,7 @@ CODEC = "packed-int8-prerope-kv-v2"
 MANIFEST_FORMAT = "atlas-kv-bank-manifest-v1"
 HEAD_FORMAT = "atlas-kv-bank-head-v1"
 
-# Validated Qwen3 no-think chat format (see benchmarks/wsp_retrieval_head_pilot.py launch gates):
+# Validated Qwen3 no-think chat format:
 # sink + "- unit\n"... + hop_clue_suffix(query) == apply_chat_template(..., enable_thinking=False).
 CHAT_SINK_PREFIX = "<|im_start|>user\n"
 CHAT_QUERY_TAIL = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -2579,8 +2579,8 @@ class NativeKvReader:
         emitting the token (inclusive stop, e.g. newline tokens); stop IDs are never emitted.
         `cache_len` (physical cache length) is only needed when it differs from the RoPE
         position `base_len`, e.g. for a compacted bank that keeps its original positions.
-        `forward` replaces the decoder trunk call (default `self.model.model`), e.g. a gated
-        reader's `trunk_forward`. `trace`, when given, receives `stop_id`, `stop_kind`
+        `forward` replaces the decoder trunk call (default `self.model.model`).
+        `trace`, when given, receives `stop_id`, `stop_kind`
         ("stop_id" | "stop_after" | None), `stop_pos` (0-based decision index), `decisions`
         (greedy decisions consumed, stop id included) and `decode_forwards`.
         """

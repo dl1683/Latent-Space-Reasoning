@@ -3,25 +3,15 @@
 This is an inference seam, not a trained latent reasoner. The optional feedback
 and pause steps are experimental controls. The caller owns snapshot/revocation
 custody for the entire call and must not publish a stale response.
-
-With `gated=` (a `GatedLatentReader` wrapping `reader.model`), every forward pass
-(prefill, latent steps, decode) runs through `gated.trunk_forward(memory=...)`, so the
-gates, custody validation and K/V-binding checks are never bypassed.
 """
 from __future__ import annotations
 
-import functools
 from collections.abc import Callable
 from typing import Any
 
 
-def _query_forward(reader, bank, ids, forward, *, pos_base, latent_steps, update, transition, checkpoint_fn=None,
-                   _pointer_checks=None):
-    """Private prefix fork shared by readout and generation. Caller validates limits and memory.
-
-    Only pointer fitting supplies _pointer_checks. It must combine the device
-    flags with the score check before accepting any loss or running backward.
-    """
+def _query_forward(reader, bank, ids, forward, *, pos_base, latent_steps, update, transition, checkpoint_fn=None):
+    """Private prefix fork for generation. Caller validates limits and memory."""
     import torch
 
     mem_len = 0 if bank is None else int(bank[2])
@@ -57,13 +47,7 @@ def _query_forward(reader, bank, ids, forward, *, pos_base, latent_steps, update
             if tuple(emb.shape) != exp_shape or emb.device != exp_device or emb.dtype != exp_dtype:
                 raise ValueError(f"transition output {tuple(emb.shape)} {emb.dtype} on {emb.device} must match "
                                  f"h {exp_shape} {exp_dtype} on {exp_device}")
-            valid = torch.isfinite(emb).all()
-            if _pointer_checks is not None:
-                # Never feed an invalid embedding to the donor while waiting
-                # for the pointer objective's existing host synchronization.
-                _pointer_checks.append(valid)
-                emb = torch.where(valid, emb, 0.)
-            elif not bool(valid.item()):
+            if not bool(torch.isfinite(emb).all().item()):
                 raise ValueError("transition output must be finite")
         out = forward(
             inputs_embeds=emb,
@@ -92,11 +76,8 @@ def generate_from_bank(
     checkpoint_fn: Any | None = None,
     stop_at_newline: bool = False,
     position_offset: int | None = None,
-    gated: Any | None = None,
-    memory: Any | None = None,
     transition: Callable[[Any], Any] | None = None,
     return_decision_ids: bool = False,
-    _value_readout: tuple[Any, int] | None = None,
 ) -> dict[str, Any]:
     """Use an already composed bank (or None), with no source lookup or options.
 
@@ -109,9 +90,6 @@ def generate_from_bank(
     only the text before the newline (short-answer mode).
     `position_offset` sets the RoPE position of the first prompt token independently of the
     physical cache length (a compacted bank keeps its original positions); default mem_len.
-    `gated` / `memory`: generate through a `GatedLatentReader` (which must wrap `reader.model`)
-    under `memory` (a `LatentMemoryInput`, prepared once, a `PreparedMemoryCache`, or None);
-    `memory` without `gated` is rejected.
     `transition`: optional learned latent transition T (feedback only): each latent step feeds T(h) instead
     of h, validated fail closed (tensor of h's exact shape, device and dtype, all finite; one host sync per
     step). None keeps the identity feedback with no added sync. `transition_mode` reports
@@ -125,22 +103,11 @@ def generate_from_bank(
     including any computed past the stop inside the final decode chunk).
     For private parity checks only, return_decision_ids includes the consumed
     token IDs through the first stop, excluding any speculative excess work.
-    A resident session can supply its pinned value index and candidate count
-    to read pointers from the two feedback or pause positions before decoding.
-    In offline G-off controls memory=None is allowed; the value index is still
-    the same corpus-derived object. This is not a corpus-free baseline.
     """
     import torch
 
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be nonempty")
-    if _value_readout is not None:
-        index, count = _value_readout
-        valid_update = ((update == "feedback" and transition is not None)
-                        or (update == "pause" and transition is None))
-        if (gated is None or latent_steps != 2 or not valid_update
-                or type(count) is not int or count < 1):
-            raise ValueError("pointer readout requires gated reader and two learned feedback or pause steps")
     if not isinstance(max_new_tokens, int) or not 1 <= max_new_tokens <= 512:
         raise ValueError("max_new_tokens must be in [1, 512]")
     if not isinstance(latent_steps, int) or not 0 <= latent_steps <= 16:
@@ -166,20 +133,6 @@ def generate_from_bank(
     if pos_base < mem_len:
         raise ValueError("position_offset must be >= memory length")
     forward = reader.model.model
-    if gated is None:
-        if memory is not None:
-            raise ValueError("memory requires gated=GatedLatentReader (refusing to ignore it)")
-        grad_ctx: Any = torch.inference_mode()
-    else:
-        from atlas.gated_reader import GatedLatentReader, LatentMemoryInput
-
-        if not isinstance(gated, GatedLatentReader):
-            raise TypeError("gated must be a GatedLatentReader")
-        if gated.base_model is not reader.model:
-            raise ValueError("gated reader must wrap reader.model (the same donor weights)")
-        # no_grad, not inference_mode: the gated reader memoizes memory K/V across calls, and those
-        # must not be inference tensors.
-        grad_ctx = torch.no_grad()
     ids = reader.tokenizer(prompt, add_special_tokens=bank is None, return_tensors="pt")["input_ids"].to(reader.device)
     q_len = int(ids.shape[1])
     if q_len == 0:
@@ -187,21 +140,10 @@ def generate_from_bank(
     if hasattr(reader, "_check_seq_limit"):
         reader._check_seq_limit(pos_base + q_len + latent_steps + max_new_tokens)
 
-    with grad_ctx:
-        if gated is not None:
-            if isinstance(memory, LatentMemoryInput):
-                # Prepared under no_grad: an immutable snapshot, validated and projected once for every step.
-                memory = gated.prepare_memory(memory)
-            forward = functools.partial(gated.trunk_forward, memory=memory)
+    with torch.inference_mode():
         out, cache_len, pos_end = _query_forward(
             reader, bank, ids, forward, pos_base=pos_base, latent_steps=latent_steps,
             update=update, transition=transition, checkpoint_fn=checkpoint_fn)
-        if _value_readout is not None:
-            from time import perf_counter
-
-            start = perf_counter()
-            pointers, scores = index.score(out.past_key_values, reader.n_layers, cache_len, count)
-            readout_ms = (perf_counter() - start) * 1000
         first = reader.model.lm_head(out.last_hidden_state[0, -1:]).argmax(dim=-1).view(1, 1)
         decode_args = (out.past_key_values, first, pos_end, max_new_tokens, decode_chunk,
                        checkpoint_fn, "native_free_decode")
@@ -209,8 +151,6 @@ def generate_from_bank(
         decode_kw: dict[str, Any] = {} if cache_len == pos_end else {"cache_len": cache_len}
         if stop_at_newline:
             decode_kw["stop_after_ids"] = reader.newline_token_ids
-        if gated is not None:
-            decode_kw["forward"] = forward
         trace: dict[str, Any] = {}
         emitted = reader._greedy_decode(*decode_args, **decode_kw, trace=trace)
         text = reader.tokenizer.decode(emitted, skip_special_tokens=True)
@@ -235,9 +175,6 @@ def generate_from_bank(
         "total_decisions_incl_eos": trace.get("decisions"),
         "forward_passes": None if decode_forwards is None else 1 + latent_steps + int(decode_forwards),
     }
-    if _value_readout is not None:
-        result.update(pointers=pointers, pointer_scores=scores, readout_ms=readout_ms,
-                      indexed_spans=len(index.pointers))
     if return_decision_ids:
         decisions = tuple(emitted)
         if stop_kind == "stop_id":

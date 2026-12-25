@@ -17,7 +17,7 @@ Today, fresh coding and research agent sessions start cold: rediscovering folder
 - **Persistent local index & incremental sync:** Parser-free chunking, centered dense vectors, sparse lexical signatures, and immutable generation manifests (`epoch_id`, `data_version`) with atomic publication and content-addressed unit-vector reuse (`c73aaa13`, ambient precision guard in `atlas/embed.py`).
 - **Evidence-conditioned orientation:** Ordinary RRF, `bounded_rrf` (`c=8, coord=0.0`), verified `opened` receipt suppression, `follow_id` lead retention, and `CoreReadSession` exact-range verification bound to one generation.
 - **Raw and derived custody:** Tagged raw byte-range pointers and derived PDF/DOCX container pointers (with PyMuPDF extraction and extractor-spec pinning), plus logical source withdrawal excluding retired sources from accepted generations.
-- **Serving surfaces:** Standard CLI (`python -m atlas`), dogfood CLI (`python -m atlas.cli`), lean MCP server (`python -m atlas.mcp_orient`), and interactive local shell (`python -m atlas.shell`).
+- **Serving surfaces:** Standard CLI (`python -m atlas`), dogfood CLI (`python -m atlas.cli`), and lean MCP server (`python -m atlas.mcp_orient`).
 
 ## Current empirical boundary
 
@@ -70,7 +70,6 @@ python -m atlas maintain <index> --withdraw <relative-source-path>
 | Bounded RRF + receipts | `python -m atlas.cli orient "question" --index INDEX --bounded-rrf --opened-json RECEIPTS.json --follow-id index:0 --json` |
 | ONNX CPU build/update | `python -m atlas.cli maintain CORPUS --index INDEX --onnx-model MODEL.onnx --fast-cpu` |
 | Lean MCP server | `python -m atlas.mcp_orient --index INDEX --bounded-rrf --lean-mcp` |
-| Interactive shell | `python -m atlas.shell --index INDEX --corpus CORPUS` |
 
 Key grammar notes: (1) `python -m atlas` uses `--encoder hash` and fusion modes `rrf` / `tail_lift`; `python -m atlas.cli` uses `--encoder hashing` and `--bounded-rrf`; MCP accepts both encoder aliases. (2) Fresh dogfood indexes default to 1 subspan and no moments; existing indexes inherit persisted manifest settings. (3) Set `CUDA_VISIBLE_DEVICES=-1` (not empty string) to force CPU on Windows, and pass `--onnx-model` on every `orient`/`maintain` call for ONNX snapshots.
 

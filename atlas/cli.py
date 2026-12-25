@@ -28,7 +28,6 @@ from .__main__ import (
     check_tier1_fence, coverage_summary, default_build_dim, emit_coverage_warnings, manifest_dense_storage,
     open_expected_bank, resolve_container_policy, scan_options, verify_snapshot_encoder,
 )
-from .__main__ import _linked_kv_dir  # noqa: F401  (used by `atlas.shell` through this module)
 from .chunk import _IGNORE_DIRS, IgnorePolicyError, container_kind, scan_directory_sources, sha256_bytes, unique_sources
 from .embed import (
     HARRIER_NATIVE_DIM, ONNX_MAX_BATCH, Encoder, OnnxCpuEncoder, discover_default_bge_snapshot,
