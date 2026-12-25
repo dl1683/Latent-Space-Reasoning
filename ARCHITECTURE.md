@@ -10,7 +10,8 @@ explains the system from first principles: what is shipped, what has been measur
 and which research directions remain open.
 
 Status tags distinguish those claims explicitly. **[Shipped]** describes implemented behavior on branch `research-review`
-through `99d9131e` (2026-12-17). Receipts pinned to `e4653aa9` or `833e6a0b` are historical checkpoints.
+through `99d9131e` (2026-12-17; later shipped additions, including the standalone `atlas/working_state.py` custody and
+selective-invalidation core, are tracked in `DESIGN.md` and `LESSONS.md`). Receipts pinned to `e4653aa9` or `833e6a0b` are historical checkpoints.
 The shipped branch supports tokenizer-versioned columnar snapshots (`latent-atlas-v2`/`v3`/`v4`), dual-lane
 literal-preserving tokenization (v2/v3), redacted line provenance (`line_hash_version = 2`), optional `FORMAT_V4` INT8 dense
 storage with an embedded ONNX residual CPU kernel, container extraction (PDF/DOCX derived spans with extractor-spec pinning),
