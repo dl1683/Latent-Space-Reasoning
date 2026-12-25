@@ -719,7 +719,13 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_working_state(path: str | Path) -> WorkingState:
-    """Strictly validated state; a legacy `content` guard fingerprint is upgraded to the current form."""
+    """Structurally validate one persisted snapshot; upgrade legacy `content` guard fingerprints.
+
+    Evidence references bind to the saved manifest. This loader does not scan the live corpus or
+    re-extract unchanged PDF/DOCX containers, so loading is not proof of current corpus freshness or
+    of derived-span integrity in an untrusted state file. Call ``maintain_working_state`` before using
+    the snapshot against the live corpus, and treat the saved state file as trusted local history.
+    """
     raw = Path(path).read_bytes()
     _require(not raw.startswith(codecs.BOM_UTF8) and b"\r" not in raw, "invalid_encoding", "expected LF, no BOM")
     try:
