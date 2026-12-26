@@ -37,8 +37,12 @@ NEXT_STEP = {
 AGENT_HINT = """\
 Tip: add these lines to CLAUDE.md or AGENTS.md so that your agent uses Atlas well:
   1. Call `atlas_map` before a broad grep or glob; `atlas_map(view="conflicts")` lists what was superseded or redlined.
-  2. Previews are cut short: call `atlas_open(ptr_id=...)` before you cite or answer.
-  3. After edits call `atlas_changes(since=<gen_cursor of an earlier reply>)`; record findings with `atlas_trace`."""
+  2. Previews are cut short: before you cite or answer, read code and text files with your own Read, PDF and DOCX (or anything, if you have no file reader) with `atlas_open(ptr_id=...)`, and images and charts with `render=True` added.
+  3. After edits call `atlas_changes(since=<gen_cursor of an earlier reply>)`; record findings with `atlas_trace` (`kind="confirmed"` requires opening the sources with `atlas_open` first)."""
+OPENCODE_TIP = """\
+  Tip: OpenCode's ripgrep also searches the index in `.atlas/`, whatever .gitignore says, and can fail on it. Keep the index
+  outside the folder: `atlas connect --harness opencode --index PATH`."""
+OPENCODE_NAMES = "  Note: OpenCode puts the server's name before each tool: `atlas_atlas_map`, `atlas_atlas_open` and so on."
 # Where `uvx`, `uv run --with` and `pipx run` keep environments that a cache cleanup deletes.
 _EPHEMERAL = re.compile(r"/(?:archive|environments|builds)-v\d+/|/pipx/(?:pipx/)?\.?cache/|/\.?caches?/pipx/", re.I)
 LOCK_TIMEOUT_S = 5.0
@@ -49,13 +53,15 @@ class ConnectRefused(Exception):
     """The settings file was left untouched; the message says why."""
 
 
-def server_command(root: Path, python: str | None = None) -> list[str]:
+def server_command(root: Path, python: str | None = None, index: Path | None = None) -> list[str]:
     """Run this interpreter by full path, so the agent needs neither PATH nor an activated venv. `-P` keeps a
-    folder named `atlas` in the project from being imported in place of the installed package."""
+    folder named `atlas` in the project from being imported in place of the installed package. `index`: where the index is
+    kept, if not in `.atlas/`."""
     executable = python or sys.executable
     if not executable:
         raise ConnectRefused("cannot tell which Python is running; pass --python PATH")
-    return [executable, "-B", "-P", "-m", "atlas.entrypoint", "mcp", str(root)]
+    where = [] if index is None else ["--index", str(index)]
+    return [executable, "-B", "-P", "-m", "atlas.entrypoint", "mcp", *where, str(root)]
 
 
 def is_ephemeral(python: str) -> bool:
@@ -244,10 +250,10 @@ def connect(root: Path, harness: str, command: list[str]) -> str:
                              f"virus scanner) has it open; close that program and run the command again ({exc})") from exc
 
 
-def index_not_ignored(root: Path) -> bool:
-    """True when `root` is in a git repository that would let `.atlas/` be committed."""
+def index_not_ignored(root: Path, name: str = ".atlas/") -> bool:
+    """True when `root` is in a git repository that would let the index folder `name` in it be committed."""
     try:
-        done = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", ".atlas/"], stdin=subprocess.DEVNULL,
+        done = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", name], stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -270,13 +276,18 @@ def cmd_connect(argv: list[str]) -> int:
     parser.add_argument("--harness", choices=("auto", *HARNESSES), default="auto",
                         help="auto: every agent with settings in the folder, or Claude Code if there are none")
     parser.add_argument("--python", metavar="PATH", help="Python that has Atlas installed (default: this one)")
+    parser.add_argument("--index", metavar="PATH", help="where the index is kept (default: DIR/.atlas); for OpenCode, outside DIR")
     parser.add_argument("--force", action="store_true", help="connect even a Python in a temporary uvx or pipx cache")
     args = parser.parse_args(argv)
     root = Path(args.dir).resolve()
     if not root.is_dir():
         parser.error(f"not a folder: {args.dir}")
+    index = Path(args.index).resolve() if args.index else None
+    if index and root.is_relative_to(index):  # the server refuses to start with it
+        parser.error("--index must not be the folder itself or contain it")
+    inside = index is None or index.is_relative_to(root)
     try:
-        command = server_command(root, args.python)
+        command = server_command(root, args.python, index)
     except ConnectRefused as exc:
         parser.error(str(exc))
     if is_ephemeral(command[0]):  # said before anything is written, so that nobody is left with settings that will break
@@ -295,12 +306,15 @@ def cmd_connect(argv: list[str]) -> int:
             failed = True
             print(f"{LABELS[harness]}: {path} was not changed: {exc}.\n  To connect by hand, add this to it:\n\n"
                   f"{snippet(harness, command)}", file=sys.stderr)
+        if harness == "opencode":
+            print(*[OPENCODE_TIP] * inside, OPENCODE_NAMES, sep="\n", file=sys.stderr)
     if not failed:
         print(AGENT_HINT)
     if not can_start(root, command):
         print(f"Warning: {command[0]} cannot import Atlas from this folder, so the agent will not be able to start "
               "it. Install Atlas into that Python.", file=sys.stderr)
-    if index_not_ignored(root):
-        print("Warning: git does not ignore .atlas/ here. Add `.atlas/` to .gitignore so the index is not committed.",
+    name = f"{index.relative_to(root).as_posix()}/" if index and inside else ".atlas/"
+    if inside and index_not_ignored(root, name):
+        print(f"Warning: git does not ignore {name} here. Add `{name}` to .gitignore so the index is not committed.",
               file=sys.stderr)
     return int(failed)

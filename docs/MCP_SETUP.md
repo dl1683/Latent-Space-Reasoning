@@ -2,7 +2,7 @@
 
 Living Atlas gives your MCP client four tools for navigating a changing local folder: `atlas_map`, `atlas_open`, `atlas_changes`, and `atlas_trace`. Claude Code, OpenCode, Codex, Cursor, and other stdio MCP clients use the same server.
 
-V2a indexes text, code, PDFs, and DOCX files on a local CPU. It does not require PyTorch. Visual/media MCP integration and scope-coherent opening are not shipped in V2a; see [Current limits](#current-limits).
+V2b indexes text, code, PDFs, and DOCX files on a local CPU, opens the whole function, section, or page around a passage, and shows PDF pages and images. It does not require PyTorch. See [Current limits](#current-limits).
 
 ## Privacy
 
@@ -34,6 +34,10 @@ py -3.11 -m venv .venv
 .venv\Scripts\python.exe -m pip install -e .
 ```
 
+Run `atlas selftest` to check the installation end to end on a small temporary folder. It reads none of your files.
+
+Optional extras: `pip install -e ".[vision]"` adds text recognition for images and scanned pages. `".[vision,audio]"` also reads text in video keyframes.
+
 Use the same Python environment for every later command. If `atlas` is not on `PATH`, use its full path, such as `.venv/bin/atlas` or `.venv\Scripts\atlas.exe`.
 
 ## 2. Start the living index
@@ -57,7 +61,7 @@ atlas start /path/to/your/folder
 atlas start /path/to/your/folder --no-containers
 ```
 
-`--no-containers` excludes PDF and DOCX extraction. Images, audio, and video are not searchable through V2a MCP.
+`--no-containers` excludes PDF and DOCX extraction. `--index PATH` keeps the index somewhere other than `.atlas/`; pass the same path to `start`, `status`, `stop`, and `connect`.
 
 ## 3. Connect your MCP client
 
@@ -90,6 +94,28 @@ A per-target file lock serializes cooperating Atlas writers across the read, mer
 
 The generated entry contains the full Python and folder paths. It is machine-specific, so do not commit it blindly to a shared repository.
 
+### OpenCode: keep the index outside the folder
+
+OpenCode's built-in search runs ripgrep over hidden and ignored files, so it also scans `.atlas/` and can fail on the index's long lines. `.gitignore` does not prevent this. Use an index path outside the folder:
+
+```bash
+atlas start . --index /outside/path
+atlas connect --harness opencode --index /outside/path
+```
+
+If you already ran `atlas .` here, move the index instead of deleting it. It holds your notes, conflict trails, change history, and the record of which files were withheld as secret, and a rebuild does not bring those back. The destination must not exist yet:
+
+```bash
+atlas stop .
+mv .atlas /path/to/external-index
+atlas start . --index /path/to/external-index
+atlas connect --harness opencode --index /path/to/external-index
+```
+
+Remove the old `atlas` entry from the OpenCode settings before `atlas connect`. Give each folder its own index path.
+
+OpenCode puts the server name before each tool name, so its agent sees `atlas_atlas_map`, `atlas_atlas_open`, `atlas_atlas_changes`, and `atlas_atlas_trace`. Use those names in OpenCode project instructions.
+
 ## 4. The actual server command
 
 `atlas connect` configures this stdio server for you:
@@ -100,7 +126,7 @@ atlas mcp /path/to/your/folder
 
 The lightweight proxy finds or starts the folder's daemon. Closing an agent ends only that agent's proxy connection; it does not stop the daemon.
 
-**V2a does not have a separate `atlas serve` command.** Use `atlas mcp` for manual MCP configuration and `atlas start` for daemon lifecycle management.
+**There is no separate `atlas serve` command.** Use `atlas mcp` for manual MCP configuration and `atlas start` for daemon lifecycle management.
 
 ### Manual client setup
 
@@ -117,7 +143,7 @@ claude mcp get atlas
 
 ```bash
 cd /path/to/your/folder
-opencode mcp add atlas -- "$HOME/Latent-Space-Reasoning/.venv/bin/python" -B -P -m atlas.entrypoint mcp "/path/to/your/folder"
+opencode mcp add atlas -- "$HOME/Latent-Space-Reasoning/.venv/bin/python" -B -P -m atlas.entrypoint mcp --index "/outside/path" "/path/to/your/folder"
 opencode mcp list
 ```
 
@@ -150,7 +176,8 @@ For any other stdio MCP client, configure the same Python command and arguments.
 | Tool | Typical call | What it returns |
 |---|---|---|
 | `atlas_map` | `atlas_map(query="refresh token handling")` | Ranked pointers, compact previews, and a `gen_cursor`. |
-| `atlas_open` | `atlas_open(ptr_id="...")` | The verified exact passage behind a current pointer. |
+| `atlas_open` | `atlas_open(ptr_id="...")` | Verified exact text: by default (`scope="auto"`) the whole Python function or class, prose section, PDF page, or DOCX paragraph; with `scope="unit"` only the indexed passage. |
+| `atlas_open` | `atlas_open(ptr_id="...", render=True)` | A picture of a PDF page or a PNG, JPEG, or WebP image. |
 | `atlas_changes` | `atlas_changes(since="<earlier gen_cursor>")` | Added, modified, and removed sources with available locators. |
 | `atlas_trace` | `atlas_trace(kind="note", pointers=[...], summary="...")` | A generation-bound finding for later sessions. |
 
@@ -159,13 +186,16 @@ Other useful calls:
 - `atlas_map()` returns a corpus overview.
 - `atlas_map(view="conflicts")` lists witnessed tensions and clearly labeled candidates.
 - `atlas_map(view="notes")` lists agent-authored notes. Notes are not evidence until their sources are opened.
+- `atlas_map(query="...", modality="image")` searches one kind of file. What was recognized in images, sound, video, and PDF pages is listed under `media` and is untrusted until you look at it.
+- An opened PDF page includes `page_nav` with the page count and the pointers of the pages before and after it. Page numbers count from 0.
+- `atlas_open(ptr_id="...", verify_semantic=True)` returns a PDF page's notes and links, checked against the file.
 - `atlas_trace(kind="confirmed" | "dead_end" | "note" | "conflict", ...)` records different findings. A conflict trace is a candidate, not an adjudicated contradiction.
 
-Always call `atlas_open` before citing a preview or relying on a conflict lead. Stale generations and changed sources return an error and a retry hint rather than silently serving new bytes under an old pointer.
+Previews are cut short, so read the source before citing one or relying on a conflict lead. Agents with a local `Read` tool should use it for code and text files, and use `atlas_open` for PDFs, DOCX files, and images. Without a file reader, use `atlas_open` for everything. `atlas_trace` records findings; `kind="confirmed"` requires opening each source with `atlas_open` in the same session first, while the other kinds do not. Stale generations and changed sources return an error and a retry hint rather than silently serving new bytes under an old pointer.
 
 A useful project instruction is:
 
-> Call `atlas_map` before broad search. Call `atlas_open` on each pointer before citing it. After edits, call `atlas_changes` with an earlier `gen_cursor`. Use `atlas_trace` for verified findings. A returned chunk is not necessarily the whole function or section; read more when its scope is incomplete.
+> Call `atlas_map` before broad search; if you already know the exact symbol or path, search for it directly. Previews are cut short: before citing, read code and text files with your local `Read`, and PDFs, DOCX files, and images (or anything, without a file reader) with `atlas_open`. If its `scope.complete` is false, read further. After edits, call `atlas_changes` with an earlier `gen_cursor`. Record findings with `atlas_trace`; `kind="confirmed"` requires opening the sources with `atlas_open` first.
 
 ## 6. Local encoder selection
 
@@ -190,9 +220,9 @@ Optional NLI enrichment likewise uses a locally cached model in a short-lived CP
 
 ## Current limits
 
-- **Scope:** V2a `atlas_open` verifies one indexed unit. That unit can contain only part of a function or document section, and a downstream exception or carve-out can be outside it. Scope-coherent opening is active V2b work.
-- **Media:** V2a does not search or open image regions, scanned-page pixels, audio, or video through MCP. The visual/media sidecar is next.
-- **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Full paired real-user behavioral traces are actively running.
+- **Scope:** `scope="auto"` finds enclosing functions and classes only in Python. Other code returns the indexed passage. `scope.complete` and `continuation` say when something is left out, and a carve-out elsewhere in the document can still be outside the returned scope.
+- **Media:** Text in images and scanned pages is found only with the `vision` extra, and in video keyframes only with `vision` and `audio`. WAV files report when there is sound, without a transcript. Charts and pictures without readable text are found by file name only. Pixels not yet checked for credentials are withheld unless you pass `allow_uninspected_visual=True`.
+- **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Paired real-user evaluation on OpenCode and Claude Code is still running, so V2b makes no quality or cost claim yet.
 - **Platform coverage:** Project configuration supports all four named clients, but behavior and adoption must be evaluated separately in each client and model.
 
 ## 7. Run a fair comparison
@@ -224,6 +254,7 @@ You can share sanitized results in a [new issue](https://github.com/dl1683/Laten
 | `atlas_open` returns `verification_failed` | Do not cite that pointer. Re-run `atlas_map`; use the agent's ordinary file tools if the problem persists. |
 | `atlas_trace` returns `unverified` | Open every listed pointer in the same session, then submit the same trace again. |
 | `atlas connect` refuses to modify a file | Preserve the file and manually merge the printed entry. Close an editor that holds it on Windows. |
+| OpenCode search fails with `Ripgrep JSON record exceeded 65536 bytes` | It is scanning `.atlas/`. [Move the index outside the folder](#opencode-keep-the-index-outside-the-folder). |
 | A semantic index is read-only lexical | Restore its local ONNX model and tokenizer, or keep using the explicit lexical fallback. |
 
 ## Legacy compatibility

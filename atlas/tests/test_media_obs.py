@@ -169,7 +169,7 @@ def test_records_are_canonical_untrusted_and_redacted(world, tmp_path):
     spec = ('{"audio_params":{"flux_min":0.02,"hop":256,"n_fft":512,"ncc_min":0.26,"peak_ratio":0.85,"wiener_max":0.74},'
             '"max_dpi":150,"max_edge":2048,"max_input_pixels":16000000,"max_pixels":3000000,"max_png_bytes":737280,'
             f'"max_wav_bytes":67108864,"min_line_score":0.5,"ocr_backend":{backend},"pixel_coverage":"full_page",'
-            '"schema_ver":"media_obs.v2","secret_policy_ver":"v2b.1"}')
+            '"schema_ver":"media_obs.v2","secret_policy_ver":"v2b.2"}')
     assert store.policy_digest == hashlib.sha256(spec.encode()).hexdigest()
     note = {"kind": "annot", "content": "password=hunter2hunter2", "value_digest": "ab" * 32}
     obs_id = observe(store, census, text="Total 24/13.03.00/2024-2025 " + "x " * 2000 + "secret: s3cr3tvalue99", semantic_objects=[note])
@@ -236,11 +236,11 @@ def test_pixels_are_vouched_for_only_by_a_complete_clean_reading(world):
 @pytest.mark.parametrize("partial", [{"pixels_inspected": True}, {"full_page_inspected": True}, {"pixels_inspected": True,
     "full_page_inspected": False}, {"pixels_inspected": True, "full_page_inspected": 1}, {"ocr_status": "unavailable"}])
 def test_a_partial_reading_is_never_clean_but_its_secret_counts(world, partial):
-    _, census, store = world
+    files, census, store = world
     observe(store, census, metadata={**partial, "secret_hits": 0})
     verdict = store.pixel_inspection(census, "scan.pdf", "pdf:page=0")
     assert verdict is None
-    raw = scanned_pdf()
+    raw = files["scan.pdf"]  # the listed bytes: not every PyMuPDF makes the same file twice
     with pytest.raises(vo.VisualOpenError, match="visual_uninspected_pixels"):
         vo.render_pdf_page("scan.pdf", raw, 0, raw_sha256=census.sources["scan.pdf"].raw_sha256, inspection=verdict)
     observe(store, census, metadata={**partial, "secret_hits": 1})
@@ -249,7 +249,8 @@ def test_a_partial_reading_is_never_clean_but_its_secret_counts(world, partial):
 
 def test_a_new_policy_keeps_only_the_secrets_of_unchanged_files(world, tmp_path):
     files, census, _ = world
-    old = MediaObservationStore(GEN, policy_digest="0" * 64)  # as an earlier release or another recognizer saved it
+    before = {**mo.POLICY, "secret_policy_ver": "v2b.1"}  # as the previous release saved it
+    old = MediaObservationStore(GEN, policy_digest=hashlib.sha256(mo.canonical_json(before)).hexdigest())
     chart, scan = census.sources["img/chart.PNG"], census.sources["scan.pdf"]
     observe(old, census, page=0, metadata=DONE)
     observe(old, census, page=1, metadata={**DONE, "secret_hits": 1})
@@ -274,6 +275,9 @@ def test_a_new_policy_keeps_only_the_secrets_of_unchanged_files(world, tmp_path)
     with pytest.raises(vo.VisualOpenError, match="secret_refused"):  # consent does not reach a secret found earlier
         show(1)
 
+    fresh = MediaObservationStore(GEN)  # one that starts now holds nothing against the page
+    observe(fresh, census, page=1, metadata=DONE, text="Abenchmarkisonlyuseful")
+    assert fresh.pixel_inspection(census, "scan.pdf", "pdf:page=1") == "clean"
     observe(store, census, page=1, metadata=DONE)  # nor does a new reading that misses it, or a second restart
     store.save(tmp_path)
     store = MediaObservationStore.load(tmp_path, GEN)

@@ -19,7 +19,7 @@ Living index (stays up to date in the background):
                                 index a folder and keep the index current
   atlas status [DIR]            show the state of the folder's index
   atlas stop [DIR]              stop the background process
-  atlas connect [DIR] [--harness auto|claude|codex|opencode|cursor]
+  atlas connect [DIR] [--harness auto|claude|codex|opencode|cursor] [--index PATH]
                                 add Atlas to your agent's settings for this folder
   atlas mcp [DIR]               MCP server over stdio (your agent runs this)
   atlas daemon --dir DIR        run the background process in the foreground

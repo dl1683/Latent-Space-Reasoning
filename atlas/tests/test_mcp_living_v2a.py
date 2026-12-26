@@ -19,6 +19,7 @@ from atlas import _scope_open, daemon as daemon_module, embed, mcp_living, nli_w
 from atlas.daemon import Daemon
 from atlas.mcp_living import CHANGES_BUDGET, MAP_BUDGET, LivingSession, parse_place
 from atlas.mcp_orient import _reply_text
+from atlas.media_obs import MediaCensus, MediaObservationStore
 from atlas.traces import ChangeJournal, Generation, UnitRef, make_ptr_id
 
 PATIENCE_S = 40.0  # a loaded machine is slow, not wrong
@@ -666,6 +667,57 @@ def test_a_refusal_never_counts_as_use(books, monkeypatch):
     assert call(books, "atlas_open", ptr_id=first, scope="unit")[0]["verified"] and len(noted) == 1
 
 
+def test_the_second_passage_of_a_pdf_comes_from_another_page():
+    at = lambda sid, n, place=None: SimpleNamespace(source_id=sid, unit_id=n, **({} if place is None else {"locator": place}))
+    told = lambda *pointers: {sid: [p.unit_id for p in found] for sid, found in mcp_living._spread(pointers, 8).items()}
+    same, other = [at("a.pdf", n, "pdf:page=3") for n in (1, 2)], at("a.pdf", 3, "pdf:page=30")
+    assert told(*same) == {"a.pdf": [1]} and told(*same, other, at("a.pdf", 4, "pdf:page=5")) == {"a.pdf": [1, 3]}
+    assert told(*(at("b.docx", n, "docx:p=1") for n in (1, 2, 3)), at("c.md", 4), at("c.md", 5)) == {"b.docx": [1, 2], "c.md": [4, 5]}
+
+
+@pytest.mark.parametrize("files", [{"plan.md": "# Plan\n\nThe capacity of the plant limits every order.\n"}, {}])
+def test_one_word_of_a_name_tells_of_a_picture_only_when_no_text_matched(tmp_path, files):
+    put(tmp_path, files)
+    with running(tmp_path) as daemon:
+        b = until(lambda: daemon.bundle, "the folder is indexed")
+        census, store = MediaCensus(b.generation), MediaObservationStore(b.generation)
+        census.update(b.generation, {f"{name}.png": (hashlib.sha256(name.encode()).hexdigest(), 9) for name in ("capacity", "order-flow", "scan")})
+        store.add(census, census.sources["scan.png"], modality="image_ocr", locator="image", extractor_spec="t.v1", text_excerpt="Order backlog")
+        daemon.bundle = b._replace(media_census=census, media_obs=store)
+
+        def told(query, **more):
+            answer = call(daemon, "atlas_map", query=query, **more)[0]
+            return bool(answer.get("hits")), [f["source_id"] for f in answer.get("media", {"found": ()})["found"]]
+
+        text = bool(files)
+        assert told("capacity") == (text, [] if text else ["capacity.png"])
+        assert told("order") == (text, ["scan.png"] if text else ["scan.png", "order-flow.png"])  # what a picture says still counts
+        assert told("capacity", modality="image") == (False, ["capacity.png"])
+        assert told("order", modality="image") == (False, ["scan.png", "order-flow.png"])
+        assert told("")[1] == ["capacity.png", "order-flow.png", "scan.png"]
+
+
+def test_how_much_of_a_name_must_match_depends_on_the_words_found_in_text(tmp_path):
+    put(tmp_path, {"plan.md": "# Plan\n\nThe capacity of the plant limits every order, and the budget with it.\n"})
+    with running(tmp_path) as daemon:
+        b = until(lambda: daemon.bundle, "the folder is indexed")
+        census = MediaCensus(b.generation)
+        census.update(b.generation, {f"{name}.png": (hashlib.sha256(name.encode()).hexdigest(), 9)
+                                     for name in ("capacity", "order-flow", "zebra", "attention_spending_budget")})
+        daemon.bundle = b._replace(media_census=census, media_obs=MediaObservationStore(b.generation))  # none was read yet
+
+        def told(query):
+            answer = call(daemon, "atlas_map", query=query)[0]
+            assert answer["hits"] and "text_matched" not in answer  # search by meaning finds the text for any query
+            cues = [s.get("cue", "") for h in answer["hits"] for s in h["spans"]]
+            return any("matches:" in c for c in cues), [f["source_id"] for f in answer.get("media", {"found": ()})["found"]]
+
+        assert told("which order fits the plant") == told("capacity") == told("capacity capacity") == (True, [])
+        assert told("zebra") == (False, ["zebra.png"])
+        assert told("attention spending budget") == (True, ["attention_spending_budget.png"])
+        assert told("zebra " + " ".join(f"unheard{n}of" for n in range(8))) == (False, ["zebra.png"])  # more than are listed as not found
+
+
 def test_media_that_was_not_read_is_not_reported_as_absent(daemon):
     b = daemon.bundle
     daemon.bundle = b._replace(coverage={**b.coverage, "media_not_indexed": {"image": 2}})
@@ -884,10 +936,11 @@ def test_what_has_no_scope_says_why_and_is_the_passage(monkeypatch):
     assert resolve(b"def f():\n    return '" + b"x" * _scope_open.MAX_LINE_BYTES + b"'\n", 0, 5)[3:] == (False, "size_limit")
     assert resolve(b"def f():\n    return 1\n" + b"#\n" * (_scope_open.MAX_PY_BYTES // 2), 0, 5)[3:] == (False, "size_limit")
     assert resolve(b"def f():\n    return [" + b"1," * _scope_open.MAX_TOKENS + b"]\n", 0, 5)[3:] == (False, "size_limit")
-    monkeypatch.setattr(_scope_open, "MAX_TOKENS", 10**9)
-    many = b"def f():\n" + b"    a = 1; b = 2; c = 3\n" * 9000
-    began = time.perf_counter()
-    assert resolve(many, 0, 5)[3:] == (False, "timeout") and time.perf_counter() - began < 1
+    with monkeypatch.context() as patch:
+        patch.setattr(_scope_open, "MAX_SCOPE_WORK_S", -1.0)  # already over, however fast the machine is
+        patch.setattr(_scope_open, "MAX_TOKENS", 10**9)
+        many, began = b"def f():\n" + b"    a = 1; b = 2; c = 3\n" * 9000, time.perf_counter()
+        assert resolve(many, 0, 5) == ("unit", 0, 5, False, "timeout") and time.perf_counter() - began < 1.0
     fenced = b"# One\n\ntext\n\n```\n# not a heading\n\nmore\n```\n\nend\n\n# Two\n"
     at = fenced.index(b"more")
     assert fenced[slice(*resolve(fenced, at, at + 4, "prose")[1:3])] == fenced[:fenced.index(b"# Two")]

@@ -14,6 +14,7 @@ import pytest
 import atlas
 from atlas import connect, entrypoint
 from atlas._filelock import FileLockTimeout, exclusive_file_lock
+from atlas.mcp_living import parse_place
 
 REPO = Path(__file__).resolve().parents[2]
 HEAVY = ("numpy", "scipy", "torch", "onnxruntime", "atlas.engine")
@@ -374,6 +375,33 @@ def test_a_python_that_a_cache_cleanup_deletes_is_connected_only_by_force(tmp_pa
     assert entrypoint.main(["connect", str(tmp_path), "--python", python, "--force"]) == 0
     assert not ephemeral or "uv tool install" in told[0]  # the warning came before the file was written
     assert json.loads((tmp_path / ".mcp.json").read_bytes())["mcpServers"]["atlas"]["command"] == python
+
+
+def test_an_index_kept_elsewhere_is_in_the_settings_and_needs_no_gitignore(tmp_path, capsys):
+    root, outside = tmp_path / "project", tmp_path / "indexes" / "project"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    run = lambda harness, index: entrypoint.main(["connect", str(root), "--harness", harness, "--index", str(index)])
+    assert run("opencode", tmp_path / "indexes" / "x" / ".." / "project") == 0
+    err = capsys.readouterr().err
+    assert ".gitignore" not in err and "ripgrep" not in err and "atlas_atlas_map" in err
+    command = json.loads((root / "opencode.json").read_bytes())["mcp"]["servers"]["atlas"]["command"]
+    assert command == [sys.executable, "-B", "-P", "-m", "atlas.entrypoint", "mcp", "--index", str(outside.resolve()), str(root.resolve())]
+    assert parse_place("mcp", command[6:], options=True)[0] == (root.resolve(), outside.resolve())  # as the server reads it
+    assert run("claude", root / "cache" / "atlas") == 0
+    assert "`cache/atlas/` to .gitignore" in capsys.readouterr().err  # inside the folder it could still be committed
+    for index in (root, tmp_path):  # the server would not start
+        with pytest.raises(SystemExit):
+            run("cursor", index)
+    assert not (root / ".cursor").exists()
+
+
+def test_opencode_is_told_that_it_searches_an_index_in_the_folder(tmp_path, capsys):
+    (tmp_path / "opencode.json").write_text("{}", encoding="utf-8")
+    assert run_connect(tmp_path) == 0  # also when it was detected, not named
+    err = capsys.readouterr().err
+    assert "ripgrep" in err and "--index PATH" in err and "atlas_atlas_map" in err
+    assert run_connect(tmp_path, "claude") == 0 and "ripgrep" not in capsys.readouterr().err
 
 
 def test_warns_only_when_git_would_commit_the_index(tmp_path, capsys):

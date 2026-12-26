@@ -480,8 +480,8 @@ def test_a_map_rechecks_an_empty_media_result_when_media_appears(root, monkeypat
         first, find, looked = read_all(daemon), mcp_living._media, []
         assert not first.media_census.sources
 
-        def meanwhile(bundle, args):
-            found = find(bundle, args)
+        def meanwhile(bundle, args, **more):
+            found = find(bundle, args, **more)
             looked.append(found)
             if len(looked) == 1:
                 assert found is None or not found["found"]
@@ -500,8 +500,8 @@ def test_a_map_never_tells_of_media_that_changed_while_it_was_made(root, monkeyp
     with running(root) as daemon:
         first, find, told = read_all(daemon), mcp_living._media, []
 
-        def meanwhile(bundle, args):
-            told.append(find(bundle, args))
+        def meanwhile(bundle, args, **more):
+            told.append(find(bundle, args, **more))
             if len(told) == 1:
                 put(root, {"chart.png": picture("white")})
                 until(lambda: daemon.bundle.media_census.media_rev > bundle.media_census.media_rev, "the edit is listed")
@@ -512,13 +512,14 @@ def test_a_map_never_tells_of_media_that_changed_while_it_was_made(root, monkeyp
             answer = ask(daemon, "atlas_map", query="quarterly revenue chart refund")
         assert "Quarterly revenue" in json.dumps(told[0]) and "Quarterly revenue" not in json.dumps(answer) and len(told) == 2
         assert daemon.bundle.generation == first.generation  # the cursor alone would not have told
-        assert answer["media"]["media_rev"] == daemon.bundle.media_census.media_rev and {h["source_id"] for h in answer["hits"]} == set(SHOP)
+        # Until it is read again only its name matches, in one word: too little beside text that matches `refund`.
+        assert not answer.get("media", {}).get("found") and {h["source_id"] for h in answer["hits"]} == set(SHOP)
 
-        def always(bundle, args):
+        def always(bundle, args, **more):
             census = copy.copy(bundle.media_census)
             census.media_rev += 1
             daemon.bundle = daemon.bundle._replace(media_census=census)
-            return find(bundle, args)
+            return find(bundle, args, **more)
 
         read_all(daemon)
         monkeypatch.setattr(mcp_living, "_media", always)

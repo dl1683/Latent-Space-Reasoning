@@ -41,7 +41,7 @@ def inspection_policy(backend: tuple[str, str] | None) -> dict[str, Any]:
     return {"schema_ver": "media_obs.v2", "max_dpi": 150, "max_edge": 2048, "max_pixels": 3000000,
             "max_input_pixels": 16000000, "max_png_bytes": 737280, "max_wav_bytes": 67108864,
             "audio_params": {"n_fft": 512, "hop": 256, "wiener_max": 0.74, "ncc_min": 0.26, "flux_min": 0.02,
-                             "peak_ratio": 0.85}, "secret_policy_ver": "v2b.1", "pixel_coverage": "full_page",
+                             "peak_ratio": 0.85}, "secret_policy_ver": "v2b.2", "pixel_coverage": "full_page",
             "min_line_score": MIN_LINE_SCORE, "ocr_backend": list(backend) if backend else None}
 
 

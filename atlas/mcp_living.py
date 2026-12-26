@@ -554,14 +554,16 @@ def _dispute(bundle: Any, e: Mapping[str, Any]) -> dict[str, Any]:
 
 def _spread(pointers: Sequence[Any], k: int) -> dict[str, list[Any]]:
     """The passages of up to `k` files, both in the order they were ranked: the best one of each, and of the leading files the
-    second best too. More from a few files would leave no room for the others."""
+    second best too, of a PDF only from another page. More from a few files would leave no room for the others."""
     files: dict[str, list[Any]] = {}
     for p in pointers:
         if (mine := files.get(p.source_id)) is None:
             if len(files) < k:
                 files[p.source_id] = [p]
         elif len(mine) < 2 and p.source_id in itertools.islice(files, LEADING_FILES):
-            mine.append(p)
+            place = getattr(p, "locator", "")  # a passage of a plain file has none
+            if not (place.startswith("pdf:page=") and any(getattr(m, "locator", "") == place for m in mine)):
+                mine.append(p)
     return files
 
 
@@ -601,7 +603,8 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     for sid, relations in _relations(bundle, list(groups), args["query"]).items():
         groups[sid].update(relations)
     lost = {"terms_found_nowhere": short(found.zero_hit_terms)[:6]} if found.zero_hit_terms else {}
-    out: dict[str, Any] = {"hits": list(groups.values()), **lost}
+    # `text_matched` is for `atlas_map` alone. Search by meaning finds something for any query, so passages alone say nothing.
+    out: dict[str, Any] = {"hits": list(groups.values()), "text_matched": any(matched.get(p.unit_id) for ps in files.values() for p in ps), **lost}
     out["hint"] = ("Previews are cut short. Code/text: Read source_id (whole if lines <= 300, else around :Lstart-Lend). PDF/DOCX, or "
                    "no file reader: atlas_open(ptr_id=...).") if groups else (
         "Nothing matched. Try other words, or call atlas_map without a query for an overview.")
@@ -759,9 +762,10 @@ def _media_text(record: Mapping[str, Any]) -> str:
     return text if len(text) <= MEDIA_CHARS else text[:MEDIA_CHARS - 1] + "\u2026"
 
 
-def _media(bundle: Any, args: Mapping[str, Any]) -> dict[str, Any] | None:
-    """What was recognized in images, sound, video and PDF pages that matches the query, then such files whose name does; the
-    files themselves without a query. None when there is nothing to tell."""
+def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False) -> dict[str, Any] | None:
+    """What was recognized in images, sound, video and PDF pages that matches the query, then such files whose name does: with
+    two of its words when a search of everything found text with any of them. The files themselves without a query. None when
+    there is nothing to tell."""
     from .chunk import tokenize_generic
 
     census, store, kind = bundle.media_census, bundle.media_obs, args["modality"]
@@ -785,8 +789,8 @@ def _media(bundle: Any, args: Mapping[str, Any]) -> dict[str, Any] | None:
         for r in store.search(query, census, k=50):
             if asked(source := census.sources[r["source_id"]]):
                 tell(source, r["locator"], _media_text(r), r["modality"])
-        terms = tokenize_generic(query)
-        named = [s for s in sources if s.modality != "pdf" and any(t in s.source_id.lower() for t in terms)]
+        terms, need = list(dict.fromkeys(tokenize_generic(query))), 2 if kind == "all" and matched_text_hits else 1
+        named = [s for s in sources if s.modality != "pdf" and sum(t in s.source_id.lower() for t in terms) >= need]
     else:
         named = [s for s in sources if s.modality != "pdf"]
     told = {sid for sid, _ in found}
@@ -798,10 +802,10 @@ def _media(bundle: Any, args: Mapping[str, Any]) -> dict[str, Any] | None:
     return {"media_rev": census.media_rev, "files": dict(files), "trust_tier": "derived_untrusted", "found": list(found.values())}
 
 
-def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any) -> None:
+def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any, matched_text_hits: bool) -> None:
     """Tell of media with the room that is left. The rest of the reply is final by then, so nothing makes way for it."""
     try:
-        told = _media(bundle, args)
+        told = _media(bundle, args, matched_text_hits=matched_text_hits)
     except Exception as exc:  # noqa: BLE001 - what is found in text is answered either way
         print(f"atlas: media could not be told: {type(exc).__name__}", file=sys.stderr)
         return
@@ -861,6 +865,7 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         notes = _recorded(bundle, args)
         body = {"totals": {"notes": len(notes)}, "notes": notes[:args["k"]],
                 "hint": "Notes are what agents wrote, not evidence; open their pointers with atlas_open(ptr_id=...)."}
+    text_matched = body.pop("text_matched", False)
     payload = {**header, **body}
     if _excess(payload, MAP_BUDGET, rid) > 0:
         payload["truncated"] = True
@@ -869,7 +874,7 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
                 break
     for _ in range(MEDIA_LOOKS if view == "search" else 0):
         answer = dict(payload)
-        _add_media(answer, bundle, args, rid)
+        _add_media(answer, bundle, args, rid, text_matched)
         now = _require_current(daemon, bundle)
         if args["modality"] in ("text", "code") or _media_rev(now) == _media_rev(bundle):
             return answer  # an eligible empty answer is retried too: media may have appeared meanwhile

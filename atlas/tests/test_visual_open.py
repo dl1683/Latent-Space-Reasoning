@@ -5,13 +5,14 @@ import os
 import random
 import re
 import struct
+import time
 
 import fitz
 import pytest
 from PIL import Image
 
 from atlas import media_obs, visual_open as vo
-from atlas.chunk import _luhn_ok, redact_source_bytes_v3
+from atlas.chunk import _luhn_ok
 
 CITATION = "24/13.03.00/2024-2025"
 LINES = f"Reserve requirements\nCircular {CITATION} applies.\nSee No.{CITATION}, on 5000x3000pt sheets."
@@ -166,16 +167,40 @@ def test_benign_citations_render_and_near_secrets_do_not():
     assert found.pixels == "text_scanned" and Image.open(io.BytesIO(found.png)).size == (found.width, found.height)
     card = next(f"4111/11.11.11/1111-111{d}" for d in range(10) if _luhn_ok(f"41111111111111111{d}"))
     tail = next(f"1111 111{d}" for d in range(10) if _luhn_ok(f"202420251111111{d}"))
-    for text in ("password=5000x3000pt", f"secret: {CITATION}", f"token={CITATION}", f"token: No.{CITATION}", f"key={CITATION}",
+    for text in ("password=5000x3000pt", f"secret: {CITATION}", f"token={CITATION}", f"token: No.{CITATION}", "key=5000x3000pt", f"key={CITATION}",
                  f"api_key:\n  {CITATION}", f"token:\nNo.{CITATION}", f"Password\n{CITATION}", f"Authorization: Bearer {CITATION}",
-                 f"accessKey: {CITATION}", f"{CITATION}/99", f"a{CITATION}", f"x-{CITATION}", f"{CITATION}\u20131",
-                 "-----BEGIN PRIVATE KEY-----\nMIIBVQ\n5000x3000pt\n-----END PRIVATE KEY-----",
-                 card, f"{CITATION}\n{tail}"):  # a card number in a citation's shape, and one that starts in a citation
-        spans = vo.secret_spans(text.encode())
-        assert spans == redact_source_bytes_v3(text.encode())[1] != (), text
-    for text in ("4111 1111 1111 1111", "10.1016/j.cell.2024.01.001 token=abcd1234efgh5678"):  # no further exceptions
-        assert vo.secret_spans(text.encode()) == redact_source_bytes_v3(text.encode())[1] != (), text
-    assert vo.secret_spans(LINES.encode()) == () == vo.secret_spans(f"({CITATION}).".encode())
+                 f"accessKey: {CITATION}", "secret:\n\n  s3cr3tvalue99", "password:\r\n  'hunter2hunter2'", "DB_PASSWORD=hunter2hunter2",
+                 "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "-----BEGIN PRIVATE KEY-----\nMIIBVQ\n5000x3000pt\n-----END PRIVATE KEY-----",
+                 card, "4111 1111 1111 1111", "4111 1111/1111 1111", "4111-1111\n1111 1111", "3782 822463\n10005"):
+        safe, hits = vo.redact_visual_text(f"Se\u00e7\u00e3o\n{text}")
+        assert hits and vo.secret_spans(text.encode()) and not re.search("[0-9]|MII|ghp", safe) and safe.startswith("Se\u00e7\u00e3o\n"), text
+        refused("secret_refused", page_of, pdf(text), allow_uninspected_visual=True)
+    for text, secret in ((f"{CITATION}\n{tail}", f"2024-2025\n{tail}"),  # a card number that starts in a citation
+                         ("10.1016/j.cell.2024.01.001 token=abcd1234efgh5678", "token=abcd1234efgh5678")):
+        assert vo.secret_spans(text.encode()) == ((text.index(secret), len(text)),)
+        refused("secret_refused", page_of, pdf(text), allow_uninspected_visual=True)
+
+
+def test_ordinary_text_is_no_secret():
+    for text in (LINES, f"({CITATION}).", f"{CITATION}/99", f"a{CITATION}", f"x-{CITATION}", f"{CITATION}\u20131",
+                 "Modeltheagents,incentives,bottlenecks,andfeedbackloopsbeforemodelingthemarket",  # words read without spaces
+                 "Abenchmarkisonlyuseful\nuntil the budget runs out", "Contract 47QTCA24D004L, SIN 511210STLOC",
+                 "Key: growth\nKey: 2024-2025", "The secret:\nnonlinearity of the benchmark", "Every token:\na budget of 4096",
+                 "Token\n2024-2025", "Password\nrequired", "max_tokens: 128000000", "primary_key: customer_id_2024", "key = [expand(k0), expand(k1)]", "api_key:\n  <YOUR_KEY_2024>",
+                 "2021 2022\n2023 2024", "1000\n2000\n3000\n4000", "4111\n\n1111\n\n1111\n\n1111", "4111 1111 1111 1112", "4.111111111111111", "10.0.0.1/255.255.255.0"):
+        assert vo.secret_spans(text.encode()) == () and vo.redact_visual_text(text) == (text, 0), text
+
+
+def test_a_search_for_secrets_that_fails_shows_nothing(monkeypatch):
+    monkeypatch.setattr("atlas.chunk._path_compact_pan_v3", lambda text: 1 / 0)
+    assert vo.secret_spans(b"No. 1/2/3") == ((0, 9),) and vo.redact_visual_text("No. 1/2/3") == (" " * 9, 1) and vo.secret_spans(b"") == ()
+
+
+def test_searching_hostile_text_for_secrets_takes_linear_time():
+    for part in ("key=", "password=", "password\n", "api_key-", "1111\n", "1.1/", "1-"):
+        start = time.perf_counter()
+        vo.secret_spans((part * 200_000)[:400_000].encode())
+        assert time.perf_counter() - start < 20, part  # quadratic would take minutes
 
 
 def test_a_page_with_a_secret_is_refused_even_on_request():
@@ -190,6 +215,8 @@ def test_a_page_with_a_secret_is_refused_even_on_request():
     for page in (0, 1):
         refused("secret_refused", page_of, across, page, scan=scan)
     assert page_of(across, 2, scan=scan)
+    for first, second in (("4111 1111", "1111 1111"), ("3782 822463", "10005")):  # so does a card number
+        assert vo.scan_pdf_text(pdf(first, second, "End")).secret_pages == {0, 1}
     for name in (".env", "conf/.env", "id_rsa", "password=x.png"):
         refused("secret_refused", vo.render_image, name, io.BytesIO(picture()), 9, raw_sha256="0" * 64,
                 allow_uninspected_visual=True, inspection="clean", full_page_inspected=True)

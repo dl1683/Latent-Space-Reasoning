@@ -58,45 +58,37 @@ def visual_slot() -> Iterator[None]:
 
 
 # ---------------------------------------------------------------------- secrets
-# The two shapes the credential scanner mistakes for card numbers or random tokens.
-_BENIGN = re.compile(rb"\d{1,4}/\d{1,3}\.\d{1,3}\.\d{1,3}/\d{4}-\d{4}|\d{1,5}x\d{1,5}pt")
-# A token stands alone: whitespace or an opening mark before it, or a citation prefix that ends in `No.`.
-_OPENS = re.compile(rb"(?:\A|\s)[(\[\"']?(?:(?:[A-Z][A-Za-z]{0,11}\.){0,8}No\.)?\Z")
-_CLOSES = re.compile(rb"[)\]\"',;.:]{0,2}(?:\s|\Z)")
-# A credential label earlier on the token's line with `=` or `:`, or directly before it, also across lines.
-_LABELLED = re.compile(
-    rb"(?:secret|passw(?:or)?d|passphrase|passcode|pwd|token|credential|bearer|(?:api|access|private|signing|auth)[_-]?key"
-    rb"|(?<![a-z])key)(?:s|[_-][\w-]{0,64})?(?:[\"']?\s{0,64}[=:][^\n]*|\W{0,256})\Z", re.IGNORECASE)
-_CONTEXT_BYTES = 512
-
-
-def _stands_alone(raw: bytes, start: int, end: int) -> bool:
-    from .chunk import _path_compact_pan_v3
-
-    token, before = raw[start:end], raw[max(0, start - _CONTEXT_BYTES):start]
-    opening = _OPENS.search(before)
-    return bool(opening and _BENIGN.fullmatch(token) and _CLOSES.match(raw[end:end + 3])
-                and not _LABELLED.search(before) and not _LABELLED.search(before[:opening.start()])
-                and not _path_compact_pan_v3(re.sub(rb"\D", b"", token).decode()))  # not a valid card number
+# What a page or picture shows and `_open_guard`, which reads files line by line, does not look for. A value has a digit
+# and no spaces, so that a legend (`Key: growth`) or a sentence that breaks after `token:` is no credential.
+_KEY = rb"(?:(?:api|secret|access|private|signing|auth)[_-]?key|passw(?:or)?d|passphrase|passcode|pwd)"
+_VALUE = rb"(?!<|\$\{|https?://)(?=[^\s\"',;0-9]{0,256}[0-9])[^\s\"',;]"
+_SHOWN_CREDENTIAL = re.compile(
+    rb"(?<![A-Za-z0-9])(?:" + _KEY + rb"(?:[_-][\w-]{0,64})?|secret|credential|token)[\"']?[ \t]{0,64}[=:]\s{0,64}[\"']?" + _VALUE + rb"{8,}"
+    rb"|^[ \t]{0,64}" + _KEY + rb"[ \t]{0,64}\r?\n\s{0,64}" + _VALUE + rb"{8,}[ \t]*\r?$"  # each on a line of its own
+    rb"|(?<![\w-])key[\"']?[ \t]{0,64}[=:][ \t]{0,64}[\"']?(?!\S{0,64}[(\[{])" + _VALUE + rb"{10,}"
+    rb"|-----END [A-Z ]{0,64}PRIVATE KEY-----", re.IGNORECASE | re.MULTILINE)
+_MIXED_NUMBER = re.compile(rb"(?<![\w/.-])[0-9]+(?:[/.-][0-9]+){2,18}(?![\w/-])")
+_GAP = rb"(?:[ \t/.-]{1,3}|[ \t]*\r?\n(?:[ \t]*\r?\n)?[ \t]*)"  # a line break, or the blank line that joins two pages
+_GROUPED_CARD = re.compile(rb"(?<![\w.])(?=([0-9]{4}(?:(?:" + _GAP + rb"[0-9]{4}){3}|" + _GAP + rb"[0-9]{6}" + _GAP + rb"[0-9]{5})(?!\w)))")
 
 
 def secret_spans(raw: bytes) -> tuple[tuple[int, int], ...]:
-    """Byte ranges of `raw`, one whole logical document, that must not be shown.
+    """Byte ranges of `raw`, one whole logical document, that must not be shown: what `_open_guard` finds, a labelled
+    credential whose value is on the next line or page, the end of a private key whose first line was misread, and a card
+    number with mixed separators or one line or page break in it. A search that fails gives all of `raw`."""
+    from . import _open_guard, chunk
 
-    These are the ranges the index redacts, minus benign citation numbers and page sizes. One is let through only if
-    it stands alone and, replaced by a plain word, changes no other finding: it was then flagged for its own shape
-    and is no part of an assignment, a key block or a longer number."""
-    from .chunk import redact_source_bytes_v3
-
-    flagged = redact_source_bytes_v3(raw)[1]
-    benign = {span for span in flagged if _stands_alone(raw, *span)}
-    if benign:
-        plain = bytearray(raw)
-        for a, b in benign:
-            plain[a:b] = b"o" * (b - a)
-        if set(redact_source_bytes_v3(bytes(plain))[1]) != set(flagged) - benign:
-            return flagged
-    return tuple(span for span in flagged if span not in benign)
+    try:
+        spans = [*_open_guard.scan_secret_byte_intervals(raw), *(m.span() for m in _SHOWN_CREDENTIAL.finditer(raw))]
+        card = lambda text: chunk._path_compact_pan_v3(re.sub(rb"\D", b"", text).decode())
+        spans += [m.span() for m in _MIXED_NUMBER.finditer(raw) if card(m[0])]
+        for m in _GROUPED_CARD.finditer(raw):
+            breaks, groups = len(re.findall(rb"\r?\n(?:[ \t]*\r?\n)?", m[1])), re.findall("[0-9]+", m[1].decode())
+            if breaks == 1 and chunk._has_luhn_card_v3(groups) or not breaks and card(m[1]):
+                spans.append(m.span(1))
+        return _open_guard._coalesce(spans)
+    except Exception:  # noqa: BLE001 - what was not searched to its end is not shown
+        return ((0, len(raw)),) if raw else ()
 
 
 def redact_visual_text(text: str) -> tuple[str, int]:

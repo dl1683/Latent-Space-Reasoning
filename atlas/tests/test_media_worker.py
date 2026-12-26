@@ -323,11 +323,11 @@ def test_secrets_are_blanked_in_notes_links_and_tables(tmp_path, no_extras):
     assert any(CITATION in o.get("content", "") for o in links["semantic_objects"]) and CITATION in table["text_excerpt"]
 
 
-def test_benign_shapes_are_let_through_only_when_they_stand_alone():
-    for text in (f"Circular {CITATION}, dated", "page 5000x3000pt wide", CITATION):
+def test_benign_shapes_are_let_through_unless_they_are_labelled():
+    for text in (f"Circular {CITATION}, dated", "page 5000x3000pt wide", CITATION, f"x{CITATION}"):
         assert media_worker.redact_together([text]) == [(text, 0)]
     for text in (f"password={CITATION}", f"secret: {CITATION}", f"token={CITATION}", f"Bearer {CITATION}", "key=5000x3000pt",
-                 f"x{CITATION}", "4111 1111 1111 1111"):
+                 "4111 1111 1111 1111"):
         [(safe, hits)] = media_worker.redact_together([text])
         assert hits and CITATION not in safe and "5000x3000pt" not in safe and "4111" not in safe
     joined = media_worker.redact_together(["password:", SECRET, "and\u202ethen"])  # split over two pages or lines
