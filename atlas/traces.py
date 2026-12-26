@@ -20,9 +20,12 @@ from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
 MAX_UNITS, MAX_EDGES, MAX_DEGREE, MAX_CONFLICTS, MAX_NOTES, MAX_EVENT_IDS = 8192, 4096, 8, 256, 128, 1024
 MAX_EVENT_UNITS, MAX_SUMMARY_CHARS, MAX_TRANSITIONS, MAX_SIDECAR_BYTES = 20, 300, 64, 5 * 1024 * 1024 - 1
+MAX_VERIFIED_OPENS = 512  # sources one session is remembered to have opened
+MAX_BUFFERED_SESSIONS, MAX_LOCATORS = 64, 64  # locators or pointer ids of one changed source; more say "unknown"
 ALPHA_FAST, ALPHA_SLOW = 0.2, 0.02
 UNIT_ALPHAS = (ALPHA_FAST, ALPHA_SLOW, ALPHA_FAST)  # access_fast, access_slow, inhibit_fast
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_PTR_ID = re.compile(r"p_[0-9a-f]{12}_(0|[1-9][0-9]*)")
 _CURSOR = re.compile(r"([0-9a-f]{1,64}):(0|[1-9][0-9]*):(0|[1-9][0-9]*):([0-9a-f]{16})")
 
 
@@ -172,6 +175,10 @@ class TraceStore(_Sidecar):
         self.coaccess_edges: dict[str, list[Any]] = {}  # "a\0b" -> [value, tick]
         self.conflict_trails, self.agent_notes = [], []
         self._events: deque[str] = deque(maxlen=MAX_EVENT_IDS)
+        # Session -> the sources of this generation it opened, oldest first. Never saved. A flush empties the first; the
+        # second is what a confirmation is checked against, and lasts as long as the generation.
+        self._opened: dict[str, dict[str, None]] = {}
+        self._verified: dict[str, dict[str, None]] = {}
 
     def advance(self, ticks: int = 1) -> None:
         """Let every signal evaporate by `ticks` samples without a hit."""
@@ -200,9 +207,12 @@ class TraceStore(_Sidecar):
                         (*self._now(self.units, tuple(key)), *self._now(self.churn, key[0]))))
 
     def record(self, kind: str, units: Sequence[UnitRef], *, event_id: str, gen_cursor: str,
-               summary: str = "") -> dict[str, Any]:
+               summary: str = "", session: str = "", verified_opens: Iterable[str] | None = None) -> dict[str, Any]:
         """Apply one event of the active generation and return its receipt; a repeated `event_id` is a no-op.
         `access` and `confirmed` raise the access channels, and `confirmed` also links the units' sources.
+        A confirmation counts only for sources that `session` opened in this generation (`buffer_coaccess`), or that the
+        caller vouches for in `verified_opens`. If any was not, the receipt says `unverified` and names it in `unopened`,
+        nothing is reinforced, and the same event may be sent again once it was opened.
         `dead_end` raises inhibition. `note` and `conflict` store the summary; every conflict is a CANDIDATE.
         Any refusal is a ValueError with a machine-readable `reason`."""
         from .snapshot import is_withheld_path
@@ -227,12 +237,16 @@ class TraceStore(_Sidecar):
             known = identities.setdefault(ref.source_id, self.sources.get(ref.source_id, identity))
             _require(known == identity, "source_identity_mismatch")
         receipt = {"status": "duplicate", "kind": kind, "gen_cursor": gen_cursor, "record_id": None}
+        if kind == "confirmed":
+            opened = self.verified_opens(session) if verified_opens is None else frozenset(verified_opens)
+            if unopened := sorted(identities.keys() - opened):
+                return {**receipt, "status": "unverified", "unopened": unopened, "logical_tick": self.logical_tick}
         event = hashlib.sha256(event_id.encode("utf-8", "surrogatepass")).hexdigest()[:32]  # never the caller's text
         if event not in self._events:
             self._events.append(event)
             self.advance()
             self.sources.update(identities)
-            receipt["status"], edges = "recorded", self.coaccess_edges
+            receipt["status"] = "recorded"
             if kind in ("note", "conflict"):
                 table, cap, tag = ((self.agent_notes, MAX_NOTES, {"label": "agent_note"}) if kind == "note" else
                                    (self.conflict_trails, MAX_CONFLICTS, {"channel": "CANDIDATE"}))
@@ -246,13 +260,61 @@ class TraceStore(_Sidecar):
                     self._hit(self.units, key, gains)
                 self._evict(self.units, MAX_UNITS)
             if kind == "confirmed":
-                for a, b in combinations(sorted(identities), 2):
-                    self._hit(edges, f"{a}\0{b}")
-                for sid in sorted(identities):
-                    self._evict(edges, MAX_DEGREE, [k for k in edges if sid in k.split("\0")])
-                self._evict(edges, MAX_EDGES)
+                self._link(combinations(sorted(identities), 2))
             self._drop_unreferenced()
         return {**receipt, "logical_tick": self.logical_tick}
+
+    def _link(self, pairs: Iterable[tuple[str, str]]) -> None:
+        """Raise the edge of each sorted pair of sources once, then bring the table back under its caps."""
+        edges, near = self.coaccess_edges, {}
+        for a, b in pairs:
+            self._hit(edges, f"{a}\0{b}")
+            near[a], near[b] = [], []
+        for key in edges:
+            for sid in key.split("\0"):
+                if sid in near:
+                    near[sid].append(key)
+        for sid in sorted(near):
+            self._evict(edges, MAX_DEGREE, [k for k in near[sid] if k in edges])
+        self._evict(edges, MAX_EDGES)
+
+    def buffer_coaccess(self, gen: Generation, source_id: str, *, session: str = "") -> bool:
+        """Remember, in memory only, that `session` opened this source. Call it for a verified `atlas_open` and never for
+        a map result: being shown is not being used. False, and nothing is kept, when `gen` is not the active generation."""
+        from .snapshot import is_withheld_path
+
+        if gen != self.generation or not source_id or "\0" in source_id or is_withheld_path(source_id):
+            return False
+        for table, most in ((self._opened, MAX_EVENT_UNITS), (self._verified, MAX_VERIFIED_OPENS)):
+            opened = table.pop(session, {})
+            opened.pop(source_id, None)
+            table[session] = opened
+            opened[source_id] = None  # most recent last, in both dicts
+            for held, cap in ((opened, most), (table, MAX_BUFFERED_SESSIONS)):
+                if len(held) > cap:
+                    del held[next(iter(held))]
+        return True
+
+    def verified_opens(self, session: str = "") -> frozenset[str]:
+        """The sources `session` opened in the active generation, as far as they are remembered."""
+        return frozenset(self._verified.get(session, ()))
+
+    def flush_coaccess(self, gen: Generation, active_sources: Mapping[str, Mapping[str, Any]]) -> int:
+        """Empty the buffer into the coaccess edges and return how many pairs were raised. `active_sources` is the source
+        census of `gen`. Pairs form within one session, count once per flush, and need both sources active; everything
+        buffered under another generation is discarded."""
+        opened, self._opened = self._opened, {}
+        if gen != self.generation:
+            return 0
+        pairs = sorted({pair for sids in opened.values() for pair in combinations(sorted(active_sources.keys() & sids), 2)})
+        if pairs:
+            self.advance()
+            for sid in {s for pair in pairs for s in pair}:
+                e = active_sources[sid]
+                self.sources[sid] = [e["content_sha256"], e.get("extractor_spec_sha256", ""), e["occurrence_id"]]
+            self._link(pairs)
+            self._drop_unreferenced()
+        return len(pairs)
 
     def _drop_unreferenced(self) -> None:
         held = {k[0] for k in self.units} | {s for k in self.coaccess_edges for s in k.split("\0")}
@@ -275,6 +337,8 @@ class TraceStore(_Sidecar):
         reset = ("lineage" if generation.lineage != old.lineage else "policy" if policy != self.policy_digest
                  else "history" if generation[1:3] < old[1:3] else None)
         self.generation, self.policy_digest = generation, policy
+        if generation != old:
+            self._opened, self._verified = {}, {}
         if reset:
             self._clear()
         else:
@@ -329,9 +393,34 @@ class TraceStore(_Sidecar):
         self._drop_unreferenced()
 
 
+_STEP_DETAILS = ("changed_locators", "retired_ptr_ids", "current_ptr_ids")
+
+
+def _known_items(given: Any, what: str) -> list[Any] | str:
+    """A caller's locators or pointer ids for one source, or "unknown": a list too long to keep is not cut short."""
+    if given is None or given == "unknown":
+        return "unknown"
+    _require(not isinstance(given, str), "invalid_" + what)
+    items = [list(i) if isinstance(i, tuple) else i for i in given]
+    for i in items:
+        _require(_PTR_ID.fullmatch(i) if what != "changed_locators" and isinstance(i, str) else
+                 what == "changed_locators" and (isinstance(i, str) and 0 < len(i) <= MAX_SUMMARY_CHARS or isinstance(i, list)
+                                                 and len(i) == 2 and all(map(_count, i)) and i[0] <= i[1]), "invalid_" + what)
+    return [i for n, i in enumerate(items) if i not in items[:n]] if len(items) <= MAX_LOCATORS else "unknown"
+
+
+def _own_locators(modified: Iterable[Mapping[str, Any]], given: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [{"source_id": s, "locators": _known_items(given[s], "changed_locators") if s in given else copy.copy(
+        m["changed_line_intervals"])} for m in modified for s in [m["source_id"]]]
+
+
 class ChangeJournal(_Sidecar):
     """The last `MAX_TRANSITIONS` committed steps, each in the coordinates of the generation it produced.
-    Where generations were committed unseen, a `gap` entry replaces everything before it: no query crosses it."""
+    Where generations were committed unseen, or a step was too large to save, a `gap` entry replaces everything before
+    it: no query crosses it.
+
+    Every step a query returns says where each modified source changed (`changed_locators`: line ranges `[first, last]` or
+    locators such as `pdf:page=3`) and which pointer ids it retired and made current. Each is "unknown" unless known."""
     FILENAME, SCHEMA, _SAVED = "journal.v1.json", "atlas.journal.v1", ("transitions",)
 
     def __init__(self, generation: Generation):
@@ -344,11 +433,15 @@ class ChangeJournal(_Sidecar):
         self.generation = to
 
     def record_transition(self, to: Generation, before: Mapping[str, Any], after: Mapping[str, Any],
-                          affected: Mapping[str, Any] | None = None) -> None:
+                          affected: Mapping[str, Any] | None = None, *, changed_locators: Mapping[str, Any] | None = None,
+                          retired_ptr_ids: Mapping[str, Any] | None = None,
+                          current_ptr_ids: Mapping[str, Any] | None = None) -> None:
         """Append the step from the journal's generation (source census `before`) to `to` (census `after`), with the
         record ids a `TraceStore.on_corpus_delta` report says it dropped.
         One commit raises `data_version` by exactly one. A larger jump, a new lineage or an older generation means
-        that commits were missed, and is recorded as a gap."""
+        that commits were missed, and is recorded as a gap.
+        The last three map a source to what the caller knows of it. Without `changed_locators` the exact line intervals
+        of the census are used. A source that did not change is ignored."""
         from .snapshot import census_delta
 
         was = self.generation
@@ -360,7 +453,13 @@ class ChangeJournal(_Sidecar):
         if to.lineage != was.lineage or not (successor or rewritten):
             return self.record_gap(to)
         lost = {k: v for k, v in (affected or {}).items() if k != "reset" and v}
-        step = {"from_cursor": was.cursor, "to_cursor": to.cursor, **delta, **lost}
+        changed = [m["source_id"] for m in delta["modified"]]
+        details = {"changed_locators": _own_locators(delta["modified"], changed_locators or {})}
+        for name, given, sids in (("retired_ptr_ids", retired_ptr_ids, sorted([*changed, *delta["removed"]])),
+                                  ("current_ptr_ids", current_ptr_ids, sorted([*changed, *delta["added"]]))):
+            details[name] = "unknown" if given is None else [
+                {"source_id": s, "ptr_ids": _known_items(given.get(s), name)} for s in sids]
+        step = {"from_cursor": was.cursor, "to_cursor": to.cursor, **delta, **lost, **details}
         kept = [*self.transitions, step]
         self.transitions, self.generation = kept[-MAX_TRANSITIONS:], to
 
@@ -377,6 +476,10 @@ class ChangeJournal(_Sidecar):
         steps, seen = copy.deepcopy(known[first:]) if found else [], {}
         name = lambda item: item["source_id"] if isinstance(item, dict) else item
         keep = lambda sid: not wanted or "." in wanted or any(sid == p or sid.startswith(p + "/") for p in wanted)
+        for step in steps:  # one saved before these were recorded still says what its intervals do
+            for kind, default in zip(_STEP_DETAILS, (_own_locators(step["modified"], {}), "unknown", "unknown")):
+                held = step.setdefault(kind, default)
+                step[kind] = held if held == "unknown" else [item for item in held if keep(name(item))]
         for step, kind in product(steps, ("added", "modified", "removed")):
             step[kind] = [item for item in step[kind] if keep(name(item))]
             for item in step[kind]:
@@ -398,4 +501,9 @@ class ChangeJournal(_Sidecar):
                 "summary": net if found else None}
 
     def _shed(self) -> None:
-        del self.transitions[:1]
+        if len(self.transitions) == 1 and self.transitions[0].keys() & set(_STEP_DETAILS):  # what changed outlives where
+            self.transitions = [{k: v for k, v in self.transitions[0].items() if k not in _STEP_DETAILS}]
+        elif len(self.transitions) == 1:  # even the bare step is too large: say that something is missing, not nothing
+            self.transitions = [{**{k: self.transitions[0][k] for k in ("from_cursor", "to_cursor")}, "gap": True}]
+        else:
+            del self.transitions[:1]

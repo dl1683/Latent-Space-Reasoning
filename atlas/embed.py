@@ -14,7 +14,9 @@ Supports:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -22,7 +24,7 @@ from pathlib import Path
 import re
 import sys
 import threading
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
@@ -1253,6 +1255,9 @@ class OnnxCpuEncoder:
         so.intra_op_num_threads = self._threads
         so.inter_op_num_threads = 1
         so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        # The arena would keep the largest batch's memory for the life of the session; results are identical.
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
         so.add_session_config_entry("session.intra_op.allow_spinning", "0")
         so.add_session_config_entry("session.inter_op.allow_spinning", "0")
         try:
@@ -1417,6 +1422,18 @@ def validate_bge_dim(dim: Any) -> int:
     return int(dim)
 
 
+def _bge_tokenizer_path(onnx_path: Path) -> Path:
+    """The model's own `tokenizer.json`, beside it or above its `onnx` folder, else the cached bge-small snapshot's
+    (it may not exist)."""
+    own = [onnx_path.parent / "tokenizer.json"]
+    if onnx_path.parent.name == "onnx":
+        own.append(onnx_path.parent.parent / "tokenizer.json")
+    if found := next((p for p in own if p.is_file()), None):
+        return found
+    snap = discover_default_bge_snapshot()
+    return own[0] if snap is None else snap / "tokenizer.json"
+
+
 def make_bge_onnx_encoder(
     onnx_path: str | Path,
     *,
@@ -1433,9 +1450,7 @@ def make_bge_onnx_encoder(
     threads = cap if threads is None else min(max(1, int(threads)), cap)
     onnx_p = Path(onnx_path)
     if tokenizer_path is None:
-        sibling = onnx_p.parent / "tokenizer.json"
-        snap = None if sibling.is_file() else discover_default_bge_snapshot()
-        tokenizer_path = sibling if snap is None else snap / "tokenizer.json"
+        tokenizer_path = _bge_tokenizer_path(onnx_p)
     return OnnxCpuEncoder(
         onnx_p,
         tokenizer_path,
@@ -1445,3 +1460,172 @@ def make_bge_onnx_encoder(
         batch_size=batch_size,
         threads=threads,
     )
+
+
+BGE_ONNX_ENV = "ATLAS_BGE_ONNX"  # path of a local bge_small_int8 export, instead of the places below
+BGE_ONNX_REPO = "models--Xenova--bge-small-en-v1.5"  # a published INT8 export, as the Hugging Face cache names it
+
+
+def _local_bge_onnx_paths() -> list[Path]:
+    """Where a local model may be, best first. A model named by the environment is never replaced by another."""
+    if named := os.environ.get(BGE_ONNX_ENV):
+        return [Path(named)]
+    home = Path(os.environ.get("HF_HOME") or Path.home() / ".cache/huggingface")
+    snapshots = Path(os.environ.get("HF_HUB_CACHE") or home / "hub") / BGE_ONNX_REPO / "snapshots"
+    return [Path.home() / ".cache/atlas/bge_small_int8/model.onnx",
+            *sorted(snapshots.glob("*/onnx/model_quantized.onnx"))]
+
+
+def _looks_like_bge_onnx(model: Path) -> bool:
+    try:
+        with model.open("rb") as fh:
+            if fh.read(1) != b"\x08":  # an ONNX file starts with its `ir_version` field; a Git LFS stub does not
+                return False
+    except OSError:
+        return False
+    tokenizer = _read_json_dict(_bge_tokenizer_path(model))
+    return tokenizer is not None and isinstance(tokenizer.get("model"), dict)
+
+
+def local_bge_onnx() -> Path | None:
+    """Where the local `bge_small_int8` model is, or None. Never downloads.
+
+    Looked for at `$ATLAS_BGE_ONNX`, else in `~/.cache/atlas/bge_small_int8/` and then the Hugging Face cache; its
+    tokenizer is found as in `make_bge_onnx_encoder`. Only the file headers are checked, which is enough to find the model
+    an existing index names by its digest. A fresh index uses `usable_local_bge_onnx`."""
+    return next(filter(_looks_like_bge_onnx, _local_bge_onnx_paths()), None) if _onnx_runtime_installed() else None
+
+
+_BGE_CHECKS: dict[tuple[Any, ...], str] = {}  # (path, mtime, size) of a model and its tokenizer -> why it is unusable, or ""
+_BGE_CHECK_LOCK = threading.Lock()
+
+
+def _why_unusable(model: Path) -> str:
+    """Load the model and its tokenizer on the CPU and encode one query: the reason that fails, or "". Done once for the
+    same files; whatever goes wrong here would otherwise go wrong while indexing."""
+    try:
+        files = model, _bge_tokenizer_path(model)
+        key = tuple(v for p in files for st in [p.stat()] for v in (str(p), st.st_mtime_ns, st.st_size))
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    with _BGE_CHECK_LOCK:
+        if key not in _BGE_CHECKS:
+            try:
+                encoder = make_bge_onnx_encoder(files[0], tokenizer_path=files[1], batch_size=1)
+                try:
+                    vector = encoder.encode_query("is this model usable")
+                finally:
+                    encoder.close()
+                why = "" if np.isfinite(vector).all() and np.linalg.norm(vector) > 0.5 else "it gives no usable vectors"
+            except MemoryError:
+                return "there is not enough memory to load it"  # perhaps there is next time
+            except Exception as exc:  # noqa: BLE001 - the model runtimes raise bare Exception subclasses
+                why = " ".join(f"{type(exc).__name__}: {exc}".split())[:300]
+            _BGE_CHECKS[key] = why
+        return _BGE_CHECKS[key]
+
+
+def usable_local_bge_onnx() -> tuple[Path | None, str]:
+    """`(model, "")` for the first local `bge_small_int8` model that loads and encodes, else `(None, reason)`."""
+    reason = "no local bge_small_int8 model"
+    for model in filter(_looks_like_bge_onnx, _local_bge_onnx_paths()) if _onnx_runtime_installed() else ():
+        if not (why := _why_unusable(model)):
+            return model, ""
+        reason = f"the local bge_small_int8 model {model} cannot be used: {why}"
+    return None, reason
+
+
+def has_local_bge_onnx() -> bool:
+    """Whether a fresh index would get the local model. No network. It loads the model the first time it sees the files."""
+    return usable_local_bge_onnx()[0] is not None
+
+
+def _onnx_runtime_installed() -> bool:
+    return all(importlib.util.find_spec(name) is not None for name in ("onnxruntime", "tokenizers"))
+
+
+@dataclass(frozen=True)
+class LivingEncoderSpec:
+    """Which encoder serves a living index.
+
+    `encoder_mode` is "hash", "onnx" (load `onnx_model` with `make_bge_onnx_encoder`) or "lexical": the index
+    needs an encoder that is not available, so it is served by word search only and must not be written."""
+
+    encoder_mode: str
+    dim: int
+    reason: str
+    encoder_id: str | None = None  # an existing index's exact recorded id; None for a fresh index
+    onnx_model: Path | None = None
+
+    @property
+    def read_only(self) -> bool:
+        return self.encoder_mode == "lexical"
+
+
+def make_living_onnx_encoder(spec: LivingEncoderSpec) -> OnnxCpuEncoder:
+    """The encoder of an "onnx" spec. It encodes one text at a time, for the first build too: only vectors made that
+    way can be reused, so an edit re-encodes just the passages that changed."""
+    assert spec.onnx_model is not None
+    return make_bge_onnx_encoder(spec.onnx_model, dim=spec.dim, batch_size=1)
+
+
+def resolve_living_encoder_spec(
+    existing_manifest_encoder: Mapping[str, Any] | None, explicit_spec: Mapping[str, Any] | None = None,
+) -> LivingEncoderSpec:
+    """Choose the encoder of a living index. Downloads nothing, and loads a model only to check, once, that one found for a
+    fresh index works.
+
+    `existing_manifest_encoder` is the index manifest (`encoder_id`, `dim`), or None for a fresh index.
+    `explicit_spec` holds the user's options: `encoder` ("hash" or "onnx") and `onnx_model` (a path).
+
+    Fresh index: the options win, and a named model that is missing is an error. Without options the local
+    `bge_small_int8` model is used when there is one that loads and encodes, else hashing; `reason` says why.
+    Existing index: it keeps its recorded encoder and width whatever the options say; they can only point at the
+    model it needs, or switch that model off. When the exact encoder is unavailable the result is read-only."""
+    options = explicit_spec or {}
+    wanted, named = options.get("encoder"), options.get("onnx_model")
+    if wanted is None and named:
+        wanted = "onnx"
+    if wanted not in (None, "hash", "onnx"):
+        raise ValueError(f"unknown encoder {wanted!r} (use hash or onnx)")
+    if existing_manifest_encoder is not None:
+        return _existing_encoder_spec(existing_manifest_encoder, wanted, named)
+    if wanted == "hash":
+        return LivingEncoderSpec("hash", 256, "chosen explicitly")
+    if wanted == "onnx":
+        model, why = (Path(named), "") if named else usable_local_bge_onnx()
+        if model is None or not model.is_file():
+            raise FileNotFoundError(f"the ONNX model asked for was not found: {model or why}")
+        return LivingEncoderSpec("onnx", BGE_NATIVE_DIM, "chosen explicitly", onnx_model=model)
+    model, why = usable_local_bge_onnx()
+    if model is None:
+        return LivingEncoderSpec("hash", 256, why)
+    return LivingEncoderSpec("onnx", BGE_NATIVE_DIM, "local bge_small_int8 model found", onnx_model=model)
+
+
+def _existing_encoder_spec(manifest: Mapping[str, Any], wanted: str | None, named: Any) -> LivingEncoderSpec:
+    encoder_id, dim = str(manifest.get("encoder_id") or ""), manifest.get("dim")
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
+        raise ValueError(f"the index manifest has no valid dim (got {dim!r})")
+
+    def lexical(reason: str) -> LivingEncoderSpec:
+        return LivingEncoderSpec("lexical", dim, reason, encoder_id)
+
+    kind = encoder_id.split(":")[0]
+    if kind == "hash-v1":
+        reason = "built without an ONNX model, so none is used" if wanted == "onnx" else "recorded in the index"
+        return LivingEncoderSpec("hash", dim, reason, encoder_id)
+    if kind != "onnx":
+        return lexical(f"this index needs its {kind!r} encoder, which is not loaded")
+    if wanted == "hash":
+        return lexical("this index needs its ONNX model, which was switched off")
+    model = Path(named) if named else local_bge_onnx()
+    if model is None or not _onnx_runtime_installed():
+        return lexical("this index needs its ONNX model or runtime, which was not found")
+    try:  # the id covers the model and tokenizer bytes; computing it hashes files but loads no model
+        found_id = make_bge_onnx_encoder(model, dim=dim).model_id
+    except (OSError, ValueError) as exc:
+        return lexical(f"this index needs its ONNX model, which could not be read: {exc}")
+    if found_id != encoder_id:
+        return lexical(f"this index was built with a different ONNX model or tokenizer than {model}")
+    return LivingEncoderSpec("onnx", dim, "recorded in the index", encoder_id, model)

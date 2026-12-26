@@ -3,6 +3,7 @@ import copy
 import hashlib
 import io
 import json
+import sys
 import zipfile
 
 import fitz
@@ -180,6 +181,55 @@ def test_unreadable_files_fail_closed_for_term_watches(corpus, target):
         assert [t["invalidation_reasons"] for t in ws.maintain_working_state(state, corpus)] == [
             [{"code": "term_watch_unverifiable", "affected_sources": [target]}]]
         (corpus / target).unlink() if original is None else write(corpus, target, original)
+
+
+def test_reads_and_cache_stay_under_their_caps(tmp_path, monkeypatch):
+    for name in "abc":
+        write(tmp_path, name, b"x\nCap: 5.\n")  # 10 bytes
+    manifest = ws.create_working_state(tmp_path).corpus_manifest
+    region, text = 10, sys.getsizeof("x cap: 5.")
+
+    def cached(delta):
+        """What the cache holds, oldest first, after checking its byte count against the values themselves."""
+        assert delta.cached_bytes == sum(delta._sizes.values()) <= ws.MAX_DELTA_CACHE_BYTES
+        assert delta.cached_bytes == (sum(len(r[None]) for r in delta._regions.values())
+                                      + sum(map(sys.getsizeof, delta._texts.values())))
+        assert set(delta._sizes) == {(kind, s) for kind in ("_regions", "_texts") for s in getattr(delta, kind)}
+        return [kind[1] + s for kind, s in delta._sizes]
+
+    # Room for two texts and two regions. Regions and texts push each other out, least recently used first.
+    monkeypatch.setattr(ws, "MAX_DELTA_CACHE_BYTES", 2 * (region + text))
+    delta = ws._Delta(tmp_path, {}, manifest)
+    assert delta.text("a") == delta.text("b") == "x cap: 5."
+    assert cached(delta) == ["ra", "ta", "rb", "tb"] and delta.cached_bytes == ws.MAX_DELTA_CACHE_BYTES
+    delta.regions("a")  # used again, so `ta` is now the oldest
+    delta.regions("c")
+    assert cached(delta) == ["rb", "tb", "ra", "rc"]
+    delta.text("a")  # made from the region `ra`, which counts as using it; dropping `rb` frees just enough
+    assert cached(delta) == ["tb", "rc", "ra", "ta"] and delta.cached_bytes == ws.MAX_DELTA_CACHE_BYTES
+
+    # A value larger than the whole budget is returned, not kept, and pushes nothing out.
+    monkeypatch.setattr(ws, "MAX_DELTA_CACHE_BYTES", text - 1)
+    delta = ws._Delta(tmp_path, {}, manifest)
+    assert delta.text("a") == "x cap: 5." and cached(delta) == ["ra"]
+
+    # A file that grows after its size was checked is read to one byte past the cap, then refused.
+    monkeypatch.setattr(ws, "MAX_RAW_READ_BYTES", 64)
+    sizes = []
+
+    class Grown(io.BytesIO):
+        def read(self, size=-1):
+            sizes.append(size)
+            return super().read(size)
+
+    monkeypatch.setattr(ws, "open", lambda *_: Grown(b"y" * 1000), raising=False)
+    rejects("source_oversized", ws._load_regions, tmp_path, "a", manifest["a"])
+    assert sizes == [65]
+    # A size already known to be over the cap, from the manifest or the disk, is refused without reading.
+    rejects("source_oversized", ws._load_regions, tmp_path, "a", {**manifest["a"], "byte_len": 65})
+    write(tmp_path, "b", b"y" * 65)
+    rejects("source_oversized", ws._load_regions, tmp_path, "b", manifest["b"])
+    assert sizes == [65]
 
 
 def pin_pdf_extractor(monkeypatch, policy_version):

@@ -8,9 +8,13 @@ import sys
 
 _PROC_MEMINFO = "/proc/meminfo"
 _IS_DARWIN = sys.platform == "darwin"
-# Host-RAM thresholds (GiB). `pace` is the default admission ceiling.
+# Host-RAM thresholds (GiB) of a shared 64 GiB workstation. `pace` caps the RAM in use on every host up to that size.
 WORKSTATION_RAM_GIB = {"max": 56.0, "pace": 52.0, "resume": 50.0}
-HOST_RAM_RESERVE_BYTES = 2 * 2**30  # physical RAM every admitted host allocation must leave free
+WORKSTATION_MAX_TOTAL_BYTES = 68 * 2**30  # a larger host has only the reserve, unless it is given a ceiling
+HOST_RAM_RESERVE_BYTES = 2 * 2**30  # physical RAM an allocation must leave free; smaller hosts keep a share instead
+MIN_RAM_RESERVE_BYTES = 3 * 2**28  # 0.75 GiB
+MAX_HOST_RAM_ENV = "ATLAS_MAX_HOST_RAM_GIB"  # the cap on the RAM in use on the whole host, instead of the default one
+RAM_RESERVE_ENVS = ("ATLAS_RAM_RESERVE_GIB", "LSR_CPU_RAM_FLOOR_GIB")  # free RAM to keep; the first one set wins
 
 
 class _MEMORYSTATUSEX(ctypes.Structure):
@@ -66,24 +70,52 @@ def _host_ram_available_gib() -> float:
     return _host_ram_bytes()[1] / 2**30
 
 
+def _gib(value: object, what: str) -> float:
+    """A limit given by a caller or the environment; one that cannot be read is refused, never ignored."""
+    try:
+        gib = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        gib = math.nan
+    if not 0 < gib < math.inf:
+        raise ValueError(f"{what} must be a finite positive GiB value")
+    return gib
+
+
+def host_ram_reserve_bytes(total: int) -> int:
+    """Free RAM to keep on a host with `total` bytes: what the environment says (`RAM_RESERVE_ENVS`), else an eighth of
+    it, but at least 0.75 GiB and at most 2 GiB."""
+    for name in RAM_RESERVE_ENVS:
+        if given := os.environ.get(name):
+            return int(_gib(given, f"host RAM reserve ({name})") * 2**30)
+    return min(HOST_RAM_RESERVE_BYTES, max(MIN_RAM_RESERVE_BYTES, total // 8))
+
+
+def host_ram_ceiling_gib(total: int, ceiling_gib: float | None = None) -> float | None:
+    """The most RAM that may be in use on a host with `total` bytes: `ceiling_gib`, else `ATLAS_MAX_HOST_RAM_GIB`, else
+    52 GiB up to workstation size. None on a larger host, where only the reserve applies."""
+    given = ceiling_gib if ceiling_gib is not None else os.environ.get(MAX_HOST_RAM_ENV) or None
+    if given is not None:
+        return _gib(given, f"host RAM ceiling (ceiling_gib or {MAX_HOST_RAM_ENV})")
+    return WORKSTATION_RAM_GIB["pace"] if total <= WORKSTATION_MAX_TOTAL_BYTES else None
+
+
 def admit_host_ram_allocation(nbytes: int, label: str, *, ceiling_gib: float | None = None) -> None:
-    """Refuse a host allocation that would cross the RAM ceiling, or leave less than `HOST_RAM_RESERVE_BYTES` of
-    physical RAM available (on any host size, whatever `ceiling_gib`).
+    """Refuse a host allocation that would leave less than `host_ram_reserve_bytes` of physical RAM available, or
+    bring the RAM in use up to `host_ram_ceiling_gib`.
 
     `used` is sampled at the call site, so resident generations and caches are included. This is an allocation
     admission check, not a guarantee against unrelated concurrent growth.
     """
     if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
         raise ValueError("host allocation size must be a non-negative integer byte count")
-    ceiling = WORKSTATION_RAM_GIB["pace"] if ceiling_gib is None else float(ceiling_gib)
-    if not math.isfinite(ceiling) or ceiling <= 0:
-        raise ValueError("host RAM ceiling must be a finite positive GiB value")
-    projected = _host_ram_used_gib() + nbytes / 2**30
-    if not projected < ceiling:
+    total, available = _host_ram_bytes()
+    ceiling = host_ram_ceiling_gib(total, ceiling_gib)
+    projected = (total - available + nbytes) / 2**30
+    if ceiling is not None and not projected < ceiling:
         raise RuntimeError(f"projected host RAM {projected:.2f} GiB >= {ceiling:.2f} GiB before {label}; refusing")
     if nbytes == 0:
         return
-    free_after = _host_ram_available_gib() * 2**30 - nbytes
-    if not free_after >= HOST_RAM_RESERVE_BYTES:  # NaN refuses too
+    free_after, reserve = available - nbytes, host_ram_reserve_bytes(total)
+    if free_after < reserve:
         raise RuntimeError(f"projected free host RAM {free_after / 2**30:.2f} GiB < "
-                           f"{HOST_RAM_RESERVE_BYTES / 2**30:.2f} GiB reserve before {label}; refusing (fail-closed)")
+                           f"{reserve / 2**30:.2f} GiB reserve before {label}; refusing (fail-closed)")

@@ -3,9 +3,15 @@
 Only files inside the project folder are written. An entry that already matches is left alone. A
 different `atlas` entry, or a file that cannot be rewritten without losing something, is refused:
 the file stays as it was and the snippet to paste is printed instead.
+
+Concurrent runs take turns through a small lock file in the user's own cache folder, so none is left in the project.
+Programs that do not know about it are noticed by comparing the file just before it is replaced. On Windows a
+program that opened the settings without sharing delete access can still block the replacement: that is retried
+for about a second, then refused.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -18,6 +24,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ._filelock import FileLockTimeout, exclusive_file_lock
+
 HARNESSES = ("claude", "codex", "opencode", "cursor")
 LABELS = {"claude": "Claude Code", "codex": "Codex CLI", "opencode": "OpenCode", "cursor": "Cursor"}
 NEXT_STEP = {
@@ -26,6 +34,15 @@ NEXT_STEP = {
     "opencode": "run `opencode mcp list` in this folder to check it",
     "cursor": "switch atlas on in Cursor's MCP settings if it is off",
 }
+AGENT_HINT = """\
+Tip: add these lines to CLAUDE.md or AGENTS.md so that your agent uses Atlas well:
+  1. Call `atlas_map` before a broad grep or glob; `atlas_map(view="conflicts")` lists what was superseded or redlined.
+  2. Previews are cut short: call `atlas_open(ptr_id=...)` before you cite or answer.
+  3. After edits call `atlas_changes(since=<gen_cursor of an earlier reply>)`; record findings with `atlas_trace`."""
+# Where `uvx`, `uv run --with` and `pipx run` keep environments that a cache cleanup deletes.
+_EPHEMERAL = re.compile(r"/(?:archive|environments|builds)-v\d+/|/pipx/(?:pipx/)?\.?cache/|/\.?caches?/pipx/", re.I)
+LOCK_TIMEOUT_S = 5.0
+_WINDOWS = os.name == "nt"
 
 
 class ConnectRefused(Exception):
@@ -39,6 +56,11 @@ def server_command(root: Path, python: str | None = None) -> list[str]:
     if not executable:
         raise ConnectRefused("cannot tell which Python is running; pass --python PATH")
     return [executable, "-B", "-P", "-m", "atlas.entrypoint", "mcp", str(root)]
+
+
+def is_ephemeral(python: str) -> bool:
+    """True for an interpreter in the cache of a run-once tool: settings that name it break when the cache is cleaned."""
+    return _EPHEMERAL.search(python.replace("\\", "/")) is not None
 
 
 def config_path(root: Path, harness: str) -> Path:
@@ -57,7 +79,7 @@ def detect(root: Path) -> list[str]:
 
 def _entry(harness: str, command: list[str]) -> dict[str, Any]:
     if harness == "opencode":
-        return {"type": "local", "command": command, "enabled": True}
+        return {"type": "local", "command": command}
     return {"command": command[0], "args": command[1:]}
 
 
@@ -66,7 +88,8 @@ def snippet(harness: str, command: list[str]) -> str:
     if harness == "codex":  # a JSON string or list of strings is also valid TOML
         return "[mcp_servers.atlas]\n" + "".join(
             f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in entry.items())
-    return json.dumps({"mcp" if harness == "opencode" else "mcpServers": {"atlas": entry}},
+    servers = {"atlas": entry}
+    return json.dumps({"mcp": {"servers": servers}} if harness == "opencode" else {"mcpServers": servers},
                       indent=2, ensure_ascii=False) + "\n"
 
 
@@ -104,11 +127,14 @@ def _merge_json(raw: bytes | None, harness: str, command: list[str]) -> bytes | 
         raise ConnectRefused("its top level is not a JSON object")
     entry = _entry(harness, command)
     servers = _child(config, "mcp" if harness == "opencode" else "mcpServers")
-    grouped = servers.get("servers") if harness == "opencode" else None
-    if isinstance(grouped, dict) and "type" not in grouped and "atlas" not in servers:
-        # OpenCode 2 groups servers under `mcp.servers` and has no `enabled` key; do not mix the two layouts.
-        servers = grouped
-        del entry["enabled"]
+    if harness == "opencode":
+        # OpenCode 2 groups servers under `mcp.servers`. Before, they stood in `mcp` itself, each with an `enabled` key.
+        # A file that already has some keeps its layout; the two are never mixed.
+        grouped = servers.get("servers", {} if not servers else None)
+        if isinstance(grouped, dict) and "type" not in grouped and "atlas" not in servers:
+            servers = _child(servers, "servers")
+        else:
+            entry["enabled"] = True
     if _already_there(servers, entry):
         return None
     servers["atlas"] = entry
@@ -151,7 +177,6 @@ def _read(path: Path) -> bytes | None:
 
 
 def _write_atomic(path: Path, data: bytes, before: bytes | None) -> None:
-    path.parent.mkdir(exist_ok=True)
     temp, created = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp"), False
     try:
         with open(temp, "xb") as fh:
@@ -162,13 +187,13 @@ def _write_atomic(path: Path, data: bytes, before: bytes | None) -> None:
         if before is not None:
             shutil.copymode(path, temp)
         for attempts_left in reversed(range(50)):
-            if _read(path) != before:
-                raise ConnectRefused("it changed while Atlas was updating it; run the command again")
             try:
+                if _read(path) != before:
+                    raise ConnectRefused("it changed while Atlas was updating it; run the command again")
                 os.replace(temp, path)
                 break
             except PermissionError:  # Windows refuses while an editor or virus scanner has the file open
-                if os.name != "nt" or not attempts_left:
+                if not _WINDOWS or not attempts_left:
                     raise
                 time.sleep(0.02)
     finally:
@@ -176,17 +201,47 @@ def _write_atomic(path: Path, data: bytes, before: bytes | None) -> None:
             temp.unlink(missing_ok=True)
 
 
+def lock_path(path: Path) -> Path:
+    """The lock of one settings file, the same however the file is spelled. It is never deleted."""
+    folder = Path(os.environ.get("ATLAS_LOCK_DIR") or Path.home() / ".cache" / "atlas" / "locks")
+    return folder / f"{hashlib.sha256(os.path.normcase(os.path.realpath(path)).encode()).hexdigest()[:24]}.lock"
+
+
+def _refuse_links(path: Path) -> None:
+    if any(p.is_symlink() for p in (path, path.parent)) or path.resolve() != path:
+        raise ConnectRefused("it is a link to another location")  # `resolve` also finds junctions
+
+
 def connect(root: Path, harness: str, command: list[str]) -> str:
     """Wire one agent. Returns "connected" or "already connected"; raises ConnectRefused."""
-    path = config_path(root.resolve(), harness)  # `root` may be relative, a link, or a short 8.3 Windows name
-    if path.is_symlink() or path.parent.is_symlink() or path.resolve() != path:  # the last one finds junctions
-        raise ConnectRefused("it is a link to another location")
-    before = _read(path)
-    after = (_merge_toml if harness == "codex" else _merge_json)(before, harness, command)
-    if after is None:
-        return "already connected"
-    _write_atomic(path, after, before)
-    return "connected"
+    root = root.resolve()  # `root` may be relative, a link, or a short 8.3 Windows name
+    path = config_path(root, harness)
+    _refuse_links(path)  # before anything is created through a link
+    path.parent.mkdir(exist_ok=True)
+    lock = lock_path(path)
+    try:
+        lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConnectRefused(f"the lock folder {lock.parent} cannot be created; set ATLAS_LOCK_DIR to one that can ({exc})") from exc
+    try:
+        with exclusive_file_lock(lock, LOCK_TIMEOUT_S):
+            _refuse_links(path)  # again: it may have changed during the wait
+            if config_path(root, harness) != path:
+                raise ConnectRefused("another settings file appeared beside it; run the command again")
+            before = _read(path)
+            after = (_merge_toml if harness == "codex" else _merge_json)(before, harness, command)
+            if after is None:
+                return "already connected"
+            _write_atomic(path, after, before)
+            return "connected"
+    except FileLockTimeout as exc:
+        raise ConnectRefused(f"another `atlas connect` was still updating it after {LOCK_TIMEOUT_S:g} s; "
+                             "run the command again") from exc
+    except PermissionError as exc:
+        if not _WINDOWS:
+            raise
+        raise ConnectRefused("Windows denied access: it is read-only, or another program (an editor, sync tool or "
+                             f"virus scanner) has it open; close that program and run the command again ({exc})") from exc
 
 
 def index_not_ignored(root: Path) -> bool:
@@ -215,6 +270,7 @@ def cmd_connect(argv: list[str]) -> int:
     parser.add_argument("--harness", choices=("auto", *HARNESSES), default="auto",
                         help="auto: every agent with settings in the folder, or Claude Code if there are none")
     parser.add_argument("--python", metavar="PATH", help="Python that has Atlas installed (default: this one)")
+    parser.add_argument("--force", action="store_true", help="connect even a Python in a temporary uvx or pipx cache")
     args = parser.parse_args(argv)
     root = Path(args.dir).resolve()
     if not root.is_dir():
@@ -223,6 +279,13 @@ def cmd_connect(argv: list[str]) -> int:
         command = server_command(root, args.python)
     except ConnectRefused as exc:
         parser.error(str(exc))
+    if is_ephemeral(command[0]):  # said before anything is written, so that nobody is left with settings that will break
+        print(f"{'Warning' if args.force else 'Nothing was changed'}: {command[0]} is in a temporary uvx or pipx cache, so this "
+              "connection would break when the cache is cleaned. Install Atlas for good with `uv tool install latent-atlas` or "
+              "`pipx install latent-atlas` and run `atlas connect` again" + ("." if args.force else ", or pass --force to connect "
+              "it all the same."), file=sys.stderr)
+        if not args.force:
+            return 1
     failed = False
     for harness in (detect(root) or ["claude"]) if args.harness == "auto" else [args.harness]:
         path = config_path(root, harness)
@@ -232,6 +295,8 @@ def cmd_connect(argv: list[str]) -> int:
             failed = True
             print(f"{LABELS[harness]}: {path} was not changed: {exc}.\n  To connect by hand, add this to it:\n\n"
                   f"{snippet(harness, command)}", file=sys.stderr)
+    if not failed:
+        print(AGENT_HINT)
     if not can_start(root, command):
         print(f"Warning: {command[0]} cannot import Atlas from this folder, so the agent will not be able to start "
               "it. Install Atlas into that Python.", file=sys.stderr)

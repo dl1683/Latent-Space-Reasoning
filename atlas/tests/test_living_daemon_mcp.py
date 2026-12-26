@@ -184,7 +184,7 @@ def test_an_agent_completes_the_whole_mcp_conversation(shop):
     assert overview["files"] == 3 and overview["landmarks"][0]["locator"].startswith("README.md:")
     found = agent.map("how long do refunds take")
     assert {h["source_id"] for h in found["hits"][:2]} == {"README.md", "docs/policy.txt"}
-    assert "five days" not in json.dumps(found) and "The office" not in json.dumps(found)  # cues, never prose
+    assert all(len(s.get("preview", "")) <= 108 for h in found["hits"] for s in h["spans"])  # bounded previews, never whole passages
 
     opened = agent("atlas_open", pointer=agent.pointer("docs/policy.txt", "office closes"))
     assert opened["text"] == SHOP["docs/policy.txt"] and opened["verified"]
@@ -321,7 +321,7 @@ def test_a_changed_file_is_never_quoted_even_before_the_watcher_sees_it(shop):
     pointer, before = agent.pointer("docs/policy.txt", "office closes"), agent.map()["gen_cursor"]
     same_size_rewrite(shop / "docs/policy.txt", SHOP["docs/policy.txt"].replace("seven", "eight"))
     refused = agent("atlas_open", pointer=pointer)
-    assert (refused["error"], refused["reason"], refused["hint"]) == ("stale_source", "changed", "refresh_pending")
+    assert (refused["error"], refused["reason"]) == ("stale_source", "changed") and "retry atlas_map" in refused["hint"]
     assert "eight" not in json.dumps(refused)
     agent.next_generation(before)  # opening it was enough to have it read again
     assert "eight days" in agent("atlas_open", pointer=agent.pointer("docs/policy.txt", "office closes"))["text"]
@@ -531,7 +531,7 @@ def test_no_answer_is_released_while_an_index_saved_by_another_process_is_being_
         old = indexed(daemon)
         monkeypatch.setattr(Daemon, "_sync", held)
         try:
-            Atlas.load(shop / ".atlas", HashingEncoder(dim=256)).maintain(
+            Atlas.load(shop / ".atlas", daemon.encoder).maintain(
                 add_or_edit_sources=[("docs/policy.txt", b"Not in the folder.\n")], persist_dir=shop / ".atlas")
             until(lambda: reached.is_set() and daemon.current_bundle(0) is None, "the other index is being checked")
             assert daemon.bundle.cursor == old.cursor  # nothing newer is published yet: the cursor alone looks current

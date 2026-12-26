@@ -1,9 +1,11 @@
 """The `atlas` command, `atlas connect`, and the standard-library-only startup they rely on."""
 
 import json
+import os
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 from pathlib import Path
 
@@ -11,9 +13,18 @@ import pytest
 
 import atlas
 from atlas import connect, entrypoint
+from atlas._filelock import FileLockTimeout, exclusive_file_lock
 
 REPO = Path(__file__).resolve().parents[2]
 HEAVY = ("numpy", "scipy", "torch", "onnxruntime", "atlas.engine")
+
+
+@pytest.fixture(autouse=True)
+def lock_dir(tmp_path_factory, monkeypatch):
+    """The locks of one test: outside its project folder, and outside the user's real cache."""
+    folder = tmp_path_factory.mktemp("cache") / "locks"
+    monkeypatch.setenv("ATLAS_LOCK_DIR", str(folder))
+    return folder
 
 
 def run_python(code: str) -> str:
@@ -26,13 +37,18 @@ def server_entry(root: Path) -> dict:
     return {"command": sys.executable, "args": ["-B", "-P", "-m", "atlas.entrypoint", "mcp", str(root.resolve())]}
 
 
+def files(root: Path) -> set[str]:
+    """Everything in the folder."""
+    return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+
+
 def run_connect(root: Path, harness: str = "auto") -> int:
     return entrypoint.main(["connect", str(root), "--harness", harness])
 
 
 # --- startup ---------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("module", ["atlas", "atlas.entrypoint", "atlas.connect"])
+@pytest.mark.parametrize("module", ["atlas", "atlas.entrypoint", "atlas.connect", "atlas._filelock"])
 def test_startup_modules_import_only_the_standard_library(module):
     assert run_python(f"import sys, {module}; print([m for m in {HEAVY} if m in sys.modules])") == "[]"
 
@@ -99,7 +115,7 @@ def test_claude_is_the_default_and_a_second_run_changes_nothing(tmp_path, capsys
     assert run_connect(tmp_path) == 0
     assert "already connected" in capsys.readouterr().out
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
-    assert [p.name for p in tmp_path.iterdir()] == [".mcp.json"]  # no temporary files left
+    assert files(tmp_path) == {".mcp.json"}  # no temporary files left
 
 
 def test_cursor_keeps_other_servers_and_settings(tmp_path):
@@ -118,15 +134,17 @@ def test_opencode_entry_in_both_config_layouts(tmp_path):
     path = tmp_path / "opencode.json"
     command = [sys.executable, *server_entry(tmp_path)["args"]]
     assert run_connect(tmp_path, "opencode") == 0
-    assert json.loads(path.read_bytes()) == {
-        "mcp": {"atlas": {"type": "local", "command": command, "enabled": True}}}
-    # OpenCode 2 groups servers under `mcp.servers`
-    other = {"type": "local", "command": ["other"]}
-    path.write_text(json.dumps({"mcp": {"servers": {"other": other}}}), encoding="utf-8")
-    for _ in range(2):
-        assert run_connect(tmp_path, "opencode") == 0
-        assert json.loads(path.read_bytes()) == {
-            "mcp": {"servers": {"other": other, "atlas": {"type": "local", "command": command}}}}
+    # OpenCode 2 groups servers under `mcp.servers`: what a new file gets, exactly as `opencode mcp add` writes it
+    entry, other = {"type": "local", "command": command}, {"type": "local", "command": ["other"]}
+    assert json.loads(path.read_bytes()) == {"mcp": {"servers": {"atlas": entry}}}
+    old = {**other, "enabled": True}  # a file in the older layout keeps it
+    for before, after in (({"mcp": {"servers": {"other": other}}}, {"mcp": {"servers": {"other": other, "atlas": entry}}}),
+                          ({"mcp": {"other": old}}, {"mcp": {"other": old, "atlas": {**entry, "enabled": True}}}),
+                          ({"model": "x"}, {"model": "x", "mcp": {"servers": {"atlas": entry}}})):
+        path.write_text(json.dumps(before), encoding="utf-8")
+        for _ in range(2):
+            assert run_connect(tmp_path, "opencode") == 0
+            assert json.loads(path.read_bytes()) == after
 
 
 @pytest.mark.parametrize("harness, name, content", [
@@ -148,7 +166,7 @@ def test_conflicting_or_unsafe_files_are_left_untouched(tmp_path, capsys, harnes
     path.write_bytes(content.encode())
     assert run_connect(tmp_path, harness) == 1
     assert path.read_bytes() == content.encode()
-    assert [p for p in tmp_path.rglob("*") if p.is_file()] == [path]
+    assert files(tmp_path) == {name}
     err = capsys.readouterr().err
     assert "was not changed" in err and "atlas.entrypoint" in err  # says why and prints what to paste
 
@@ -189,7 +207,7 @@ def test_auto_connects_every_agent_found_and_reports_a_refusal(tmp_path, capsys)
 def test_the_printed_snippets_are_valid_settings(tmp_path):
     command = connect.server_command(tmp_path, python='C:\\Program Files\\Py "3"\\python.exe')
     assert tomllib.loads(connect.snippet("codex", command))["mcp_servers"]["atlas"]["command"] == command[0]
-    assert json.loads(connect.snippet("opencode", command))["mcp"]["atlas"]["command"] == command
+    assert json.loads(connect.snippet("opencode", command))["mcp"]["servers"]["atlas"]["command"] == command
 
 
 def test_relative_and_linked_folders_connect_but_linked_settings_do_not(tmp_path, monkeypatch):
@@ -221,12 +239,141 @@ def test_a_settings_file_that_is_briefly_open_is_still_updated(tmp_path):
         assert connect.connect(tmp_path, "claude", connect.server_command(tmp_path)) == "connected"
     finally:
         closer.join()
-    assert [p.name for p in tmp_path.iterdir()] == [".mcp.json"]
+    assert files(tmp_path) == {".mcp.json"}
+
+
+# --- several commands at once ----------------------------------------------------------------
+
+def python_process(code: str, *args: object) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", code, *map(str, args)], cwd=REPO, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+
+def test_the_lock_is_one_file_per_settings_file_in_the_users_cache(tmp_path, monkeypatch, lock_dir):
+    path = tmp_path / ".mcp.json"
+    lock = connect.lock_path(path)
+    assert lock.parent == lock_dir and lock == connect.lock_path(tmp_path / "x" / ".." / ".mcp.json")
+    assert lock != connect.lock_path(tmp_path / "opencode.json")
+    assert run_connect(tmp_path) == 0 and list(lock_dir.iterdir()) == [lock]
+    monkeypatch.delenv("ATLAS_LOCK_DIR")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    assert connect.lock_path(path) == tmp_path / "home/.cache/atlas/locks" / lock.name
+
+
+def hold_lock(path: Path) -> subprocess.Popen:
+    """Another process that has the lock on `path` until it is killed."""
+    holder = python_process("import sys, time; from atlas._filelock import exclusive_file_lock\n"
+                            "with exclusive_file_lock(sys.argv[1]): print('held', flush=True); time.sleep(60)", path)
+    assert holder.stdout.readline() == "held\n"
+    return holder
+
+
+def connect_at_once(root: Path, *pythons: str) -> list[tuple[int, str, str]]:
+    """Real `atlas connect` commands, all waiting for the lock before any may proceed."""
+    code = ("import sys; from atlas import connect; real = connect.exclusive_file_lock; connect.LOCK_TIMEOUT_S = 60\n"
+            "def announced(*a): print('waiting', flush=True); return real(*a)\n"
+            "connect.exclusive_file_lock = announced\n"
+            "sys.exit(connect.cmd_connect([sys.argv[1], '--harness', 'claude', '--python', sys.argv[2]]))")
+    lock = connect.lock_path(root / ".mcp.json")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_file_lock(lock):
+        running = [python_process(code, root, python) for python in pythons]
+        assert [p.stdout.readline() for p in running] == ["waiting\n"] * len(running)
+        assert not (root / ".mcp.json").exists()
+    return [(p.returncode, out, err) for p in running for out, err in [p.communicate(timeout=60)]]
+
+
+def test_identical_concurrent_commands_write_once_and_all_succeed(tmp_path):
+    done = connect_at_once(tmp_path, *[sys.executable] * 4)
+    assert [code for code, _, _ in done] == [0] * 4, done
+    assert sorted("already connected" in out for _, out, _ in done) == [False, True, True, True]
+    assert json.loads((tmp_path / ".mcp.json").read_bytes()) == {"mcpServers": {"atlas": server_entry(tmp_path)}}
+    assert files(tmp_path) == {".mcp.json"}
+
+
+def test_conflicting_concurrent_commands_keep_one_and_refuse_the_other(tmp_path):
+    pythons = [sys.executable + "-one", sys.executable + "-two"]
+    done = connect_at_once(tmp_path, *pythons)
+    assert sorted(code for code, _, _ in done) == [0, 1]
+    winner = [code for code, _, _ in done].index(0)
+    assert "different 'atlas' entry" in done[1 - winner][2]
+    assert json.loads((tmp_path / ".mcp.json").read_bytes())["mcpServers"]["atlas"]["command"] == pythons[winner]
+
+
+def test_a_lock_blocks_while_its_holder_lives_and_not_after_a_crash(tmp_path, monkeypatch, capsys):
+    path = tmp_path / ".mcp.json"
+    path.write_bytes(b"{}")
+    lock = connect.lock_path(path)
+    lock.parent.mkdir(parents=True)
+    holder = hold_lock(lock)
+    try:
+        monkeypatch.setattr(connect, "LOCK_TIMEOUT_S", 0.1)
+        assert run_connect(tmp_path, "claude") == 1
+        assert "another `atlas connect`" in capsys.readouterr().err and path.read_bytes() == b"{}"
+        started = time.monotonic()
+        with pytest.raises(FileLockTimeout), exclusive_file_lock(lock, timeout_s=0.2):
+            pass
+        assert 0.2 <= time.monotonic() - started < 5
+    finally:
+        holder.kill()
+        holder.communicate()
+    assert lock.exists()  # left behind, as after a crash
+    monkeypatch.setattr(connect, "LOCK_TIMEOUT_S", 5.0)
+    assert run_connect(tmp_path, "claude") == 0
+
+
+@pytest.mark.parametrize("failures", [3, 1000], ids=["brief", "persistent"])
+def test_a_windows_sharing_violation_is_retried_then_refused(tmp_path, monkeypatch, capsys, failures):
+    path, real, calls = tmp_path / ".mcp.json", os.replace, []
+    path.write_bytes(b"{}")
+
+    def replace(source, target):
+        calls.append(target)
+        if len(calls) <= failures:
+            raise PermissionError(13, "The process cannot access the file")
+        real(source, target)
+
+    monkeypatch.setattr(connect, "_WINDOWS", True)
+    monkeypatch.setattr(connect.os, "replace", replace)
+    monkeypatch.setattr(connect.time, "sleep", lambda _: None)
+    assert run_connect(tmp_path, "claude") == (failures > 3)
+    if failures == 3:
+        assert len(calls) == 4 and "atlas" in json.loads(path.read_bytes())["mcpServers"]
+    else:
+        assert len(calls) == 50 and path.read_bytes() == b"{}"
+        assert "close that program" in capsys.readouterr().err
+    assert files(tmp_path) == {".mcp.json"}
 
 
 def test_python_override_is_used(tmp_path):
     assert entrypoint.main(["connect", str(tmp_path), "--python", sys.executable + "-other"]) == 0
     assert json.loads((tmp_path / ".mcp.json").read_bytes())["mcpServers"]["atlas"]["command"].endswith("-other")
+
+
+def test_a_connection_ends_with_what_to_tell_the_agent_unless_it_was_refused(tmp_path, capsys):
+    assert run_connect(tmp_path) == 0
+    out, err = capsys.readouterr()
+    assert connect.AGENT_HINT in out and "AGENTS.md" in out and "uvx" not in err
+    assert connect.AGENT_HINT.count("\n") == 3 and all(f"atlas_{t}" in out for t in ("map", "open", "changes", "trace"))
+    (tmp_path / ".mcp.json").write_text("[]", encoding="utf-8")
+    assert run_connect(tmp_path) == 1
+    assert "AGENTS.md" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("python, ephemeral", [
+    ("/home/a/.cache/uv/archive-v0/x1Y/bin/python", True), ("C:\\Users\\a\\AppData\\Local\\uv\\cache\\archive-v0\\x\\Scripts\\python.exe", True),
+    ("/home/a/.cache/pipx/0f3/bin/python", True), ("/home/a/.local/share/uv/tools/latent-atlas/bin/python", False),
+    ("/home/a/.local/share/pipx/venvs/latent-atlas/bin/python", False), ("/work/shop/.venv/bin/python", False),
+])
+def test_a_python_that_a_cache_cleanup_deletes_is_connected_only_by_force(tmp_path, capsys, monkeypatch, python, ephemeral):
+    assert entrypoint.main(["connect", str(tmp_path), "--python", python]) == int(ephemeral)
+    refused = capsys.readouterr().err
+    assert ("uv tool install" in refused and "--force" in refused) == ephemeral == (files(tmp_path) == set())
+    write, told = connect._write_atomic, []
+    monkeypatch.setattr(connect, "_write_atomic", lambda *a: told.append(capsys.readouterr().err) or write(*a))
+    assert entrypoint.main(["connect", str(tmp_path), "--python", python, "--force"]) == 0
+    assert not ephemeral or "uv tool install" in told[0]  # the warning came before the file was written
+    assert json.loads((tmp_path / ".mcp.json").read_bytes())["mcpServers"]["atlas"]["command"] == python
 
 
 def test_warns_only_when_git_would_commit_the_index(tmp_path, capsys):

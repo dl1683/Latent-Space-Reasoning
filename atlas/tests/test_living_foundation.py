@@ -284,7 +284,7 @@ class Index:
     def note(self, kind, *sids, event=None, summary=""):
         self.count = getattr(self, "count", 0) + 1
         return self.store.record(kind, [self.ref(s) for s in sids], event_id=event or f"e{self.count}",
-                                 gen_cursor=self.gen.cursor, summary=summary)
+                                 gen_cursor=self.gen.cursor, summary=summary, verified_opens=sids)
 
     def change(self, edits=(), withdraw=()):
         before = self.atlas.snapshot.source_census
@@ -370,7 +370,7 @@ def test_every_table_is_bounded_and_evicts_the_weakest_first(index, monkeypatch)
     ref = index.ref("a.md")
     unit = lambda sid, n=0: ref._replace(source_id=sid, unit_id=n)
     hit = lambda kind, *refs: index.store.record(kind, refs, event_id=f"h{index.store.logical_tick}",
-                                                 gen_cursor=index.gen.cursor, summary="s")
+                                                 gen_cursor=index.gen.cursor, summary="s", verified_opens=[r[0] for r in refs])
     for name, cap in (("MAX_UNITS", 3), ("MAX_EDGES", 5), ("MAX_DEGREE", 2), ("MAX_NOTES", 2), ("MAX_CONFLICTS", 2)):
         monkeypatch.setattr(traces, name, cap)
     for n in (0, 0, 1, 2, 3):
