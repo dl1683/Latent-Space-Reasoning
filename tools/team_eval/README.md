@@ -120,8 +120,11 @@ schtasks /Create /SC MINUTE /MO 10 /TN AtlasTeamEval /TR "`"$PY`" `"$TOOL`" cycl
   `~/.atlas-team-eval/logs/rounds.log`.
 - **Free models:** the free models are sometimes slow or unavailable. A session that stalls is retried once. A task is
   only counted when all three of its sessions finish on the same model.
+- **Daily limit:** OpenCode's free models have a daily request limit, so a few rounds a day is normal. When the limit
+  is reached, the script says so in `rounds.log`, tries again every hour, and carries on once the limit resets.
 - **Other models:** to use another OpenCode model, add `--model provider/model` to `cycle`. For example, OpenRouter's
-  free models work once you have run `opencode auth login` with an OpenRouter key.
+  free models work once you have run `opencode auth login` with an OpenRouter key. They allow 50 requests a day, or
+  1,000 a day once you have bought $10 of OpenRouter credit.
 - **Claude Code:** add `--agent claude --model sonnet` to use Claude Code instead. This uses your Claude account and
   costs money.
 - **Windows and Linux:** this has so far been tested only on macOS. Please say in your issue how it goes.
