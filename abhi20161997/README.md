@@ -1,0 +1,17 @@
+# Atlas eval logs · abhi20161997
+
+Each round runs tasks three ways in fresh copies of the same folder: without Atlas; with Atlas, not told to use it; with Atlas and the setup guide's instruction. Bug fixes (T01-T35) run in a snapshot at the real fix's parent commit; questions (Q001-Q200) ask about a repo copy. Files are labelled F1, F2, … per task; ★ = a file the real fix changed or the answer key cites. No paths, code, search terms, questions or answers are shown. Hourly updates: https://github.com/dl1683/Latent-Space-Reasoning/issues/16
+
+## Totals per Atlas version
+
+Cells read without / with / told; medians per session.
+
+| Atlas | agent | tasks finished | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
+|---|---|---|---|---|---|---|---|
+| `fb5855a` | Claude Code | 1 bug fixes, 1 questions | 2 of 2 | 2 of 2 | 18 / 19 / 14 | 6.5 / 7.5 / 5 | $0.75 / $0.60 / $0.53 |
+
+## Rounds
+
+| when (IST) | Atlas | agent and model | tasks finished | log |
+|---|---|---|---|---|
+| 27 Dec 00:31 | `fb5855a` | Claude Code, claude-opus-5-6 | T01, Q195 | [log](fb5855a/20261227-0031-claude.md) |
