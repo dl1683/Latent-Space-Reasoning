@@ -1,115 +1,119 @@
-# Latent Space Reasoning — Free-Flowing Latent Atlas
+# Latent Atlas
 
-**Give your AI agent a map of everything you have, so it doesn't have to start blind.**
+**A persistent, local map of a changing folder for any MCP-compatible agent.**
 
-Today, fresh coding and research agent sessions start cold: rediscovering folder structure, grepping blindly, and re-reading unchanged files across tasks. Latent Atlas keeps a **persistent, local map of your whole changing corpus**, and every pointer it returns carries a SHA-256 hash of the exact source bytes. It plugs into Claude Code, Codex CLI, Cursor, OpenCode, or any other stdio MCP client. **[Connect your agent →](docs/MCP_SETUP.md)**
+Latent Atlas helps Claude Code, OpenCode, Codex, Cursor, and other stdio MCP clients navigate code, text, PDFs, and DOCX files without rediscovering the whole corpus in every session. It maintains the index in the background, returns generation-pinned evidence pointers, verifies passages before serving them, and records changes, witnessed tensions, and agent findings.
 
-- **`maintain()` keeps the map current** as files are added, edited, or withdrawn, reusing work for unchanged content.
-- **`orient()` answers "where should I look?"** from the saved map, with zero raw file reads. Your agent then opens and verifies the exact source spans with its own tools.
-- **Atlas itself makes zero cloud calls** to index or orient. Your agent's own model provider still sees whatever the agent sends it.
+**Current release: Living Atlas V2a at `40c68cbb`.** V2a is a CPU-bounded text/code/document release. It is multimodal-ready in its custody and sidecar design, but visual/media MCP integration is not shipped yet. See [Honest status](#honest-status) before treating it as an economic or multimodal win.
 
-**Where this is going.** One mission only: build a **consumer-hardware, multimodal, self-maintaining, self-evolving Latent Atlas MCP** that runs on everyday laptops and PCs (no large local LLM or workstation GPU required) and works out-of-the-box with Claude Code, OpenCode, Codex, Cursor, or any MCP client. The map should stay awake in the background, repair itself as files change, consolidate cross-source structure and decaying usage/conflict traces automatically, handle text/code/PDFs/images/audio/video natively, and make agents measurably better and cheaper on navigation, change awareness, and contradiction checking.
+[Install and connect](docs/MCP_SETUP.md) · [Architecture](ARCHITECTURE.md) · [Design](DESIGN.md) · [Measured results](atlas/benchmarks/RESULTS.md)
 
-**Where it is today.** Persistent local indexing, incremental sync, evidence custody, a lean stdio/warm MCP server (`atlas/mcp_orient.py`), and a custody-bound working-state core (`atlas/working_state.py`) are shipped. Earlier live benchmarks honestly exposed where static pointer-only search (`Stage-1C`, `R59`) and standalone symbolic invalidation (`Stage W2-Live`: `68` sessions, `$4.20`, where plain rolling notes + citations + file diff matched `W_t` at `8/8` and slightly beat it at `$0.1882` vs `$0.1920`) hit their ceilings on pre-extracted searchable text. Standalone `8B+` local-model / GPU KV-cache research is explicitly retired/out of scope. Active development is focused 100% on the **consumer-hardware multimodal self-maintaining Latent Atlas MCP** — combining always-awake quiet-time consolidation, typed decaying stigmergic traces (evidence, corroboration, conflict, recency), native consumer multimodal indexing, and cross-harness evaluation across Claude Code, OpenCode, and Codex. The wins, ties, and losses so far are [below](#current-empirical-boundary), and [testing it on your own work](CONTRIBUTING.md) helps settle them.
+## The one mission
 
-## Current capability
+Build a **consumer-hardware, multimodal-ready, self-maintaining Latent Atlas MCP** that:
 
-- **Persistent local index & incremental sync:** Parser-free chunking, centered dense vectors, sparse lexical signatures, and immutable generation manifests (`epoch_id`, `data_version`) with atomic publication and content-addressed unit-vector reuse (`c73aaa13`, ambient precision guard in `atlas/embed.py`).
-- **Evidence-conditioned orientation:** Ordinary RRF, `bounded_rrf` (`c=8, coord=0.0`), verified `opened` receipt suppression, `follow_id` lead retention, and `CoreReadSession` exact-range verification bound to one generation.
-- **Raw and derived custody:** Tagged raw byte-range pointers and derived PDF/DOCX container pointers (with PyMuPDF extraction and extractor-spec pinning), plus logical source withdrawal excluding retired sources from accepted generations.
-- **Serving surfaces:** Standard CLI (`python -m atlas`), dogfood CLI (`python -m atlas.cli`), and lean MCP server (`python -m atlas.mcp_orient`).
+- runs on an ordinary laptop CPU with modest RAM and **does not require PyTorch**;
+- works with any MCP client, including Claude Code, OpenCode, Codex, and Cursor;
+- keeps a persistent map current as files are added, edited, or removed;
+- preserves exact evidence custody with source, span, SHA-256, and generation identities;
+- maintains bounded traces and surfaces witnessed contradictions, supersessions, and changes; and
+- earns any claim of better answers or lower cost through paired tests on real agent workflows.
 
-## Current empirical boundary
+Atlas itself makes no cloud model calls. A hosted agent's provider still receives whatever that agent sends it, including queries and opened evidence.
 
-| Area | Verified Result | Source |
-|---|---|---|
-| Anchored coding (12 tasks, with identifiers) | `bounded_rrf` raised `H_recall@8` `0.264 -> 0.542` and complete sets `0/12 -> 4/12` | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
-| Identifier-free coding (12 tasks, 33M `bge-small`) | All 15 frozen scoring arms scored **0/12** complete sets (`H_recall@8 <= 0.083`) | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
-| G4 scripted multi-hop prose (8 opens) | Zero-overlap recall: Atlas `24.5%` vs iterative hybrid `25.2%` (`-0.7 pp`, 95% CI `[-5.9, +4.3]`), `2.11x` hybrid wall time | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
-| 8B replay selection & compression (720 Qs) | Bounded fusion + heading links, unrestricted complete sets: `359 -> 491 -> 561 / 720`; at matched caps: `359 -> 467 -> 526`, tying matched-cap hybrid at `526/720`; `104/106` matched disagreements already had complete pools; fixed directory + `block4` reached `585/720` in `15.70 MB` + manifest | [embedding_engine_fusion.md](atlas/benchmarks/embedding_engine_fusion.md), [portable_subspace.md](atlas/benchmarks/portable_subspace.md) |
-| Incremental maintenance & churn | G4 recall matched rebuild (`171/248` vs `170/248` complete); separate synthetic post-grace collection reclaimed `480.9 MB` but left `2,304` retired rows in the current generation. Synthetic maintain + collection was `4.82x` its fresh-build comparator, not G4-comparable | [EXPERIMENTS.md](experiments/EXPERIMENTS.md) |
-| Native reader & isolated KV shortcuts | R16 rank-1 edit failed transfer (`89/192` across all arms); R25 (`80783cde197b`, official verdict **`MIXED_OR_UNRESOLVED`**) measured order contrast `kappa = +9.06` > content `mu = +4.77`, prompting engineering retirement of all tested full-depth isolated and fixed-reference KV shortcuts | [LESSONS.md](LESSONS.md), [DESIGN.md](DESIGN.md) |
-| R58 & R59 Stage 1, compact 4-pointer orientation (`Mini Dog` `66` filings & `firm-knowledge/dms` `9,288` files, `147,132` windows) | R58 (`Mini Dog`, `8` families): built in `1.70 s` lexical / `3.62 s` SVD, `0/8` useful in all arms, failed `>20%` spend/wall gates. R59 (`firm-knowledge/dms`, `10` families × `3` arms = `30/30` admitted sessions, `findings=[]`): **`RETIRE_STANDALONE_COMPACT_ORIENTATION`** — blind search led (`6/10` useful, `36/51` subq, `$5.90`), while compact lexical (`5/10`, `29/51`, `+31.49%` USD/useful) and compact SVD (`5/10`, `35/51`, `+26.32%` USD/useful) failed both economic lanes (`0/40` direct-before-search pointer opens; `0/40` zero-overlap pointers) | [LESSONS.md](LESSONS.md), [DESIGN.md](DESIGN.md) |
-| R60–R63C offline `$0` CPU persistence, causal graph ablation, Stage-0 lazy-vs-persistent benchmark & preserved-agreement falsification (`firm-knowledge/dms`, `MuSiQue G4` `248` tasks / `21,100` paragraphs, `24` dev code tasks) | R60B (`KILL_STAGE0B`, `541df2bf...`) banked `-58.29%` grouped wire compression (`+48.5%` evidence windows at `depth_30`, `11.385 s` splice) and retired heuristic IDF prose splitting. R61 (`5d2bc2a6...`) retired closed-set ridge (`L2`) and surfaced `dense_transport=True` (`d827fb33`). R62 Track 2 (`331f7f79...`, `593.6 s`, `0` faults/leaks, `INVALID_OR_INCONCLUSIVE` on requiring `9/9`) passed `7/8` gates with `4/9` causal reroutings vs `0/9` for every control. **R63A (`9ffdd74d...`, `SIMPLIFY_1HOP_FULL`):** proved 3-step diffusion actively hurt (`27x` more edges). **R63B `$0` selection check (`01b047cd...`, `HOLD` solely on Code `dev24` recall):** isolated top-3 anchor expansion (`A_i`) as the main MuSiQue driver (`L1_1hop_full_global` `C@20=93/248`, `W@20=12/66`, two-state `MR=4/9`, `1/24` Code; `L1_anchor_expand_global` `C@20=101/248`, `11.7x` fewer edges, `0/24` Code). **R63B Stage-0 (`0f8050e4...`, `0` faults, `5/5` deterministic gates + `24/24` reader verdict `8fe8ba86...`, `SUSPEND_PERSISTENT_GRAPH`):** exact query-time lazy row reconstruction dominated persistent dense-kNN storage across **all `9/9` tariffs** (`L1_anchor_expand_global`: `3,451 s -> 2,473–2,487 s`, `23–58 ms/search`, `0.18 MB` cache, crossover `16,402–47,976` searches; only `0.143%` of generation-rows read), suspending `$90.50` persistent-graph live spend. **R63C Stage-1B (`6aa3505d...`, `164.1 s`, `0` faults, `KILL_PRESERVED_AGREEMENT`):** zero-parameter preserved dual-list agreement (`L ∩ D`) retained `28/28` @12 and `30/30` @20 `B2` Code credits unchanged (`0` lost/substituted) and beat `B2` on Code @20 (`72/288` vs `69/288`) and on MuSiQue (`+11 C@12`, `+16 C@20`, `+4/+4 W`, beating shuffled `86 vs 70`, `7 vs 3`), yet `\|C\|` (`mean 9.47`, `>=12` on `84/248`) crowded out half of 3-anchor MuSiQue gains (`66<71`, `86<93`, `W@20 7<10`, `MR 1<3, 2<4`); offline static-ranker tuning is now frozen | [LESSONS.md](LESSONS.md), [DESIGN.md](DESIGN.md) |
-| Stage-1C live MCP test (flat BGE index, opt-in lazy bridges) | **Speed and custody passed:** warm p50 `42.8 ms` (`httpx`), `47.3 ms` (`enterprise_docs`, a `14`-file PDF/TXT subset, `231` units), `73.1 ms` (`pytest`); `16/16` checks on all 3 corpora; replies `<= 2,048 B`. **Usefulness did not (`KILL_ZERO_BRIDGE_ADOPTION`):** over `12/12` valid sessions (`$2.94`, `0` faults), all arms were `4/4` correct, but vanilla search cost `$0.898` / `76.0 s` vs `$1.018` / `92.6 s` (flat hybrid) and `$1.024` / `81.5 s` (lazy bridges), before index builds. The agent ignored the map on `3/4` task families and opened `0` of `2` delivered bridges. One session per cell. Two earlier attempts halted as `INVALID_INSTRUMENT` (`3/12` and `8/12` valid) and are excluded. Pointer-only qualification is retired | [LESSONS.md](LESSONS.md), [DESIGN.md](DESIGN.md) |
-| Stage W0-Part B live cross-session working-state gate (`atlas.working_state.v1`, `34/34` valid sessions, `$8.39`, `0` faults, `2026-12-25`) | **Official precommitted verdict: `NO_DECISION`** (`0/4` KILL, `10/13` ADVANCE) across `httpx` (`125` files) and `doc_library_pdfs` (`16` compressed PDFs) under `S1` edit / `S2` withdrawal / `S3` additive override + `6` unrelated distractor mutations per state and symmetric PDF tools. Every arm scored `6/6` useful, `0/6` stale, `24/24` unrelated preserved, `12/12` compositional OK. **`W_t` beat every baseline:** `$0.1651/useful` (`0.589x` / `-41.1%` vs `B` `$0.2804`; **`0.511x` / `-48.9%`** on `httpx`, `0.767x` on `doc_library_pdfs`; **`-15.4%`** vs `W_file_diff` `$0.1951`; `-30.1%` vs `W_no_inval` `$0.2362`; `-51.8%` vs `T` `$0.3427`; `-16.4%` vs modeled `T_prefix90_floor` `$0.1974`), amortized **`0.736x B`** (`$0.2649` vs `$0.3599`, PASS `<=0.75x`), wall `16.82 s` (`0.718x B`), explicit agent read calls `3.00` (`-61.7%` vs `7.83`; PDF search calls `14` vs `22` and `maintain()` hashing also read underlying files), `6/6` exact selective invalidation (`0` over-retirements, `0` old-value leaks; offline `W_span_only` missed `2/2` `S3` overrides). Missed 3 strict ADVANCE bars: overall marginal `0.589x > 0.50x`, `doc_library_pdfs` `0.767x >= 0.70x` (fixed per-session prompt floor on tiny `16`-PDF sessions), and wall `0.718x > 0.60x` | [LESSONS.md](LESSONS.md), [DESIGN.md](DESIGN.md) |
-| Stage W2-Live support-migration showdown (`68/68` valid `claude-opus-5-6` sessions on frozen `panel_v1`: `671`-file `pytest` + `64`-PDF `pdf_library`, `$4.20`, `0` faults, `2026-12-25`) | **Official precommitted verdict: `KILL`** (`w_t_lifecycle_not_cheaper_than_equal_challenger`; `0` faults, `0` stale `W_t` assertions, `0` bad surviving support). Grounded previous-epoch citations + plain diff beat vanilla reset (`B`: `7/8`, `$0.2444` lifecycle USD/complete, `59.76 s`, `55` reads, `66` searches) and bare answer cache (`W_answer_cache`: `8/8`, `$0.2204`, `52.83 s`, `66` reads, `63` searches). However, plain rolling answers+notes+file-hash citations+diff (**`W_rolling_diff`**: `8/8`, **`$0.1882`** lifecycle / `$0.1055` marginal, **`45.28 s`**, `37` reads, `31` searches, zero automatic invalidation) matched **`W_t`** (`8/8`, `$0.1920` lifecycle [`1.020x` `W_rolling_diff`, `-21.4%` vs `B`, `-12.9%` vs `W_answer_cache`] / `$0.1093` marginal, `45.65 s`, `39` reads, `34` searches) on accuracy and beat `W_t` in both corpus families and all `4/4` LOPO folds; agent-chosen `term_watch` also caused `2/4` unnecessary `S2` `migrate_B` retirements (`t02`, `t03`), while physical PDF opens (`542`, `179.9 MB`, `43.8–44.7 s`) were identical across all four arms. Further symbolic-wrapper optimization is retired; active next gate is **Stage W3** (`8B+` persistent attention-state survival) | [LESSONS.md](LESSONS.md) |
+## What V2a ships today
 
-## Quick start (CPU-only, deterministic hash backend)
+- **Persistent indexing and incremental maintenance.** Parser-free chunks, lexical signatures, centered dense vectors, immutable generation manifests, and content-addressed reuse for unchanged units.
+- **Local CPU encoders.** Deterministic hashing by default when no local semantic model is available, or a locally cached `bge_small_int8` ONNX model. Fresh indexing never downloads a model silently.
+- **Text, code, PDF, and DOCX support.** Raw text spans and extractor-pinned container passages use the same custody model.
+- **Background watching and quiet-time work.** One daemon per folder publishes new generations and coordinates bounded maintenance.
+- **Witnessed tensions.** Explicit references and supersessions, Word Track Changes, and unambiguous Python deprecation/call witnesses are separated from inferred candidates.
+- **Optional local NLI enrichment.** A short-lived CPU subprocess scores candidates with a locally cached DeBERTa INT8 model; candidates stay labeled separately, and agents must open the supporting evidence before relying on them.
+- **Bounded traces and change history.** Verified opens can leave confirmations, dead ends, notes, and conflict candidates for later sessions.
 
-Requires Python 3.11+. Core lexical hashing requires NumPy and SciPy; optional features install separately:
+### The four-tool Living MCP
 
-```bash
-git clone https://github.com/dl1683/Latent-Space-Reasoning.git
-cd Latent-Space-Reasoning
-git checkout research-review
-python -m pip install numpy scipy
-# Optional semantic encoder:   python -m pip install torch transformers safetensors
-# Optional ONNX CPU encoder:   python -m pip install onnxruntime tokenizers
-# Optional PDF extraction:     python -m pip install pymupdf
-# Optional local NF4 chat:     python -m pip install bitsandbytes accelerate
-```
-
-Build, orient, edit-sync, and withdraw outside the corpus directory:
-
-```bash
-python -m atlas build <corpus> --out <index> --encoder hash
-python -m atlas orient <index> "Which sources discuss token refresh?" --k 8 --json
-python -m atlas maintain <index> --sync <corpus>
-python -m atlas maintain <index> --withdraw <relative-source-path>
-```
-
-## CLI, ONNX, MCP, and Python harness
-
-| Operation | Command |
+| Tool | Purpose |
 |---|---|
-| Standard build | `python -m atlas build CORPUS --out INDEX --encoder hash` |
-| Standard orientation | `python -m atlas orient INDEX "question" --k 8 --json` |
-| Standard sync | `python -m atlas maintain INDEX --sync CORPUS` |
-| Explicit withdrawal | `python -m atlas maintain INDEX --withdraw relative/path.txt` |
-| Dogfood build/update | `python -m atlas.cli maintain CORPUS --index INDEX --encoder hashing` |
-| Bounded RRF + receipts | `python -m atlas.cli orient "question" --index INDEX --bounded-rrf --opened-json RECEIPTS.json --follow-id index:0 --json` |
-| ONNX CPU build/update | `python -m atlas.cli maintain CORPUS --index INDEX --onnx-model MODEL.onnx --fast-cpu` |
-| Lean MCP server | `python -m atlas.mcp_orient --index INDEX --bounded-rrf --lean-mcp` |
+| `atlas_map` | Search the current map, get an overview, or list notes and conflict leads. Returns compact pointers and previews. |
+| `atlas_open` | Return the exact passage behind a current pointer after checking its generation, file hash, and span. |
+| `atlas_changes` | List additions, edits, and removals since an earlier `gen_cursor`. |
+| `atlas_trace` | Record a confirmation, dead end, note, or possible conflict after opening the supporting pointers. |
 
-Key grammar notes: (1) `python -m atlas` uses `--encoder hash` and fusion modes `rrf` / `tail_lift`; `python -m atlas.cli` uses `--encoder hashing` and `--bounded-rrf`; MCP accepts both encoder aliases. (2) Fresh dogfood indexes default to 1 subspan; existing indexes inherit persisted manifest settings. (3) Set `CUDA_VISIBLE_DEVICES=-1` (not empty string) to force CPU on Windows, and pass `--onnx-model` on every `orient`/`maintain` call for ONNX snapshots.
+`atlas_open` verifies the bytes it returns. It does **not** prove that a single chunk is the complete function, clause, section, or argument. Scope-coherent opening is active follow-up work.
 
-Host-side Python verification with `CoreReadSession`:
+## Install and connect
 
-```python
-from pathlib import Path
-from atlas import Atlas, CoreReadSession, HashingEncoder
+Requires Python 3.11 or newer. From a source checkout:
 
-def fetch_range(source_id: str, source_version: str, start: int, end: int) -> bytes:
-    return (Path("<corpus>") / source_id).read_bytes()[start:end]  # raw pointers only; use derived readers for PDF/DOCX
-
-atlas = Atlas.load("<index>", HashingEncoder())
-result = atlas.orient("Which sources discuss token refresh?", k=8)
-if result.pointers:
-    session = CoreReadSession(atlas, result, fetch_range, calls=8, max_bytes=4096)
-    if session.read(result.pointers[0]) is not None:
-        result = session.orient_after_read("Which sources discuss token refresh?", k=8)
+```bash
+git clone --branch research-review https://github.com/dl1683/Latent-Space-Reasoning.git
+cd Latent-Space-Reasoning
+python -m pip install -e .
 ```
 
-`CoreReadSession.core_opened` receipts include both `snapshot_lineage_id` and
-`loaded_manifest_sha256` (empty when the pinned snapshot has no loaded manifest,
-such as a freshly built in-memory Atlas). Reusing one of these receipts against
-a different pinned snapshot is rejected even when `(epoch_id, data_version)` match.
-Legacy or manually supplied
-receipts without this binding remain accepted for compatibility and therefore do
-not carry this cross-snapshot protection.
+A virtual environment is recommended. The default installation includes NumPy, SciPy, ONNX Runtime, tokenizers, PyMuPDF, and Pillow, not PyTorch.
+
+Start the living index in the folder you want your agent to use:
+
+```bash
+cd /path/to/your/folder
+atlas .
+atlas connect
+atlas status
+```
+
+- `atlas .` creates `.atlas/` and starts the background daemon.
+- `atlas connect` adds the living server to supported project settings without replacing unrelated servers or settings.
+- `atlas mcp /path/to/your/folder` is the actual stdio server command for manual MCP configuration. V2a has no separate `atlas serve` command.
+- `atlas stop` stops the background daemon.
+
+`atlas connect` supports `--harness claude`, `opencode`, `codex`, or `cursor`. Concurrent cooperating Atlas writers are serialized with a file lock. Existing conflicting Atlas entries and files that cannot be rewritten safely are left untouched, with manual instructions printed.
+
+See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) for per-client setup, privacy boundaries, troubleshooting, and a paired evaluation protocol.
+
+## Measured V2a CPU receipts
+
+These are measurements recorded for commit `40c68cbb`, not promises for every corpus or machine.
+
+| Check | Recorded result |
+|---|---|
+| Fresh serving RSS on `httpx` | `48 MiB` with the hash encoder; `173 MiB` with local `bge_small_int8` ONNX |
+| ONNX CPU memory retention | Disabling the CPU BFC arena and memory-pattern retention cut RSS by about `85%` in the isolated comparison, with byte-identical embeddings |
+| Optional NLI isolation | `0.0234 MiB` daemon-parent residual RSS growth after four scoring cycles with cached DeBERTa INT8 |
+| CPU test suite | `469/469` tests passed in the pinned PyTorch-free verification run |
+| Behavioral parity | `20/20` ONNX and `20/20` hash parity checks against the preceding living-index implementation |
+| Working-state compatibility | `14/14` working-state and delta golden tests passed |
+
+These receipts establish engineering behavior: memory bounds, isolation, parity, and test health. They do not establish answer-quality or cost superiority.
+
+## Honest status
+
+### Working in V2a
+
+The four-tool living server, incremental local index, exact-span verification, change journal, bounded traces, witnessed tensions, optional subprocess NLI, and CPU resource guards are implemented and tested. Project configuration is available for Claude Code, OpenCode, Codex, and Cursor.
+
+### Actively tested and improved next
+
+1. **Paired real-user behavioral traces.** Abhijit's December 22–23 live evaluation covered 235 questions across 20 real codebases plus Enron. It reported a `67%` token reduction on deep-digging work, but not an accuracy win: Claude Opus stayed `179/200 -> 179/200`, Claude Sonnet moved `154/200 -> 145/200`, and Enron moved `30/30 -> 28/30` on phrasing mismatch. This earlier evaluation is a failure signal to learn from, not evidence that V2a is economically superior. Full paired real-user traces are actively running.
+2. **Scope-coherent `atlas_open`.** A verified single chunk can omit the rest of a function or a downstream document carve-out. V2b work aims to return or explicitly bound the enclosing scope and continuations without weakening byte custody.
+3. **Visual and media MCP integration.** The visual/media observation sidecar and region/time-aware opening are next. V2a does not yet search or open image regions, scanned-page pixels, audio, or video through MCP.
+4. **Phrasing mismatch and adoption.** Semantic retrieval, conflict leads, and traces must improve real answers under matched instructions and budgets, not merely reduce tool calls or tokens.
+
+No current claim should read “Atlas beats blind search” without a matched, grounded, full-lifecycle result on the exact workload.
 
 ## Evidence custody
 
-Pointers are a raw-or-derived tagged union tied to one immutable generation `(epoch_id, data_version)`. A pointer's SHA-256 verifies exact bytes when opened by the host; it does not prove the source is still current on disk. Logical withdrawal excludes retired sources from refreshed serving generations without guaranteeing immediate physical erasure of old rows or superseded generations. See [ARCHITECTURE.md](ARCHITECTURE.md) for the normative custody contract.
+Pointers belong to one immutable generation. `atlas_open` accepts only a current pointer, checks that the source is still admitted, and verifies the whole-file identity and exact span before releasing text. Stale generations and changed sources are refused rather than silently rebound. Logical withdrawal removes sources from accepted serving generations; it is not a claim of immediate physical erasure from every retained artifact.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the normative contract and [LESSONS.md](LESSONS.md) for failed mechanisms and their limits.
 
 ## Repository map
 
-- [GOAL.md](GOAL.md) — mission and end-goal capability acceptance gates.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — exact shipped implementation, CLI/MCP surfaces, and custody contract.
-- [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — step-by-step: attach the MCP server to Claude Code, Codex CLI, Cursor, or OpenCode, check that it works, and measure whether it gives you higher intelligence per dollar.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — contributor guide: new contributors are expected to load the full project state and run real MCP dogfooding tests.
-- [DESIGN.md](DESIGN.md) — active research architecture, economic boundaries, and decision gates.
-- [LESSONS.md](LESSONS.md) — durable empirical findings, falsified dead ends, and reopening conditions.
-- [experiments/EXPERIMENTS.md](experiments/EXPERIMENTS.md) & [experiments/ledger.jsonl](experiments/ledger.jsonl) — empirical experiment log and machine-readable ledger.
-- [atlas/benchmarks/RESULTS.md](atlas/benchmarks/RESULTS.md) — historical benchmark index and tracked receipts.
+- [GOAL.md](GOAL.md): mission and acceptance gates.
+- [ARCHITECTURE.md](ARCHITECTURE.md): exact shipped implementation and custody rules.
+- [DESIGN.md](DESIGN.md): active V2a design and the V2b boundary.
+- [docs/MCP_SETUP.md](docs/MCP_SETUP.md): installation and MCP client setup.
+- [LESSONS.md](LESSONS.md): empirical lessons and historical decisions.
+- [atlas/benchmarks/RESULTS.md](atlas/benchmarks/RESULTS.md): current receipts and clearly labeled historical results.
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to contribute useful real-world evidence.
