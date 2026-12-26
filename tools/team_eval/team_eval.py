@@ -62,13 +62,15 @@ FALLBACK_INSTRUCTION = ("Call `atlas_map` before broad search. Call `atlas_open`
                         "findings. A returned chunk is not necessarily the whole function or section; read more when "
                         "its scope is incomplete.")
 IGNORED_DIRS = {".git", ".claude", ".atlas", ".opencode"}
+FREE_LIMIT = "Free usage limit reached"  # OpenCode's reply once the free models' daily request limit is used up
 DEFAULTS = {"repo": "dl1683/Latent-Space-Reasoning", "issue": None, "tasks": None, "post": False,
-            "update_minutes": 55, "agent": "opencode", "tasks_per_round": 2, "claude_model": "sonnet",
+            "update_minutes": 55, "limit_backoff_minutes": 60, "agent": "opencode", "tasks_per_round": 2, "claude_model": "sonnet",
             "claude_budget_usd": "2", "arms": ["without", "with", "told"],
             "opencode_models": ["nemotron-3.5-lightning-free", "big-pickle", "deepseek-v4.1-flash-free",
                                 "mimo-v2.6-flash-free", "glm-5.3-flash-free", "hy4-flash-free", "longcat-2.5-free",
                                 "beam-free"]}
 KIND_TITLES = {"fix": "bug fix", "question": "question"}
+OS_NAME = {"Darwin": "macOS"}.get(platform.system(), platform.system())
 
 
 def now() -> dt.datetime:
@@ -293,27 +295,56 @@ def opencode_env(work: Path, conf: Path) -> dict:
             "OPENCODE_DISABLE_AUTOUPDATE": "1"}
 
 
-def health(model: str) -> bool:
-    d = HOME / "health" / re.sub(r"[^A-Za-z0-9.-]", "_", model)
+def free_models(cfg: dict) -> list[str]:
+    """The free OpenCode models on offer now (the list changes often): the configured order first, then new ones."""
+    try:
+        r = sh([opencode_bin(), "models", "opencode"], timeout=60)
+        listed = [x.strip().split("/", 1)[1] for x in r.stdout.splitlines() if x.strip().startswith("opencode/")
+                  and (x.strip().endswith("-free") or x.strip().endswith("big-pickle"))]
+    except subprocess.TimeoutExpired:
+        listed = []
+    if not listed:
+        return cfg["opencode_models"]
+    return [m for m in cfg["opencode_models"] if m in listed] + [m for m in listed if m not in cfg["opencode_models"]]
+
+
+def health(model: str) -> str:
+    """"ok", "limit" (the free models' daily request limit is used up) or "down"."""
+    d = HOME / "health"
     d.mkdir(parents=True, exist_ok=True)
     conf = d / "conf.json"
     conf.write_text(json.dumps({"$schema": "https://opencode.ai/config.json", "permission":
                                 {"bash": "deny", "webfetch": "deny", "edit": "deny", "external_directory": "deny"}}))
     try:
         r = subprocess.run([opencode_bin(), "run", "--dir", str(d), "-m", f"opencode/{model}", "--format", "json",
-                            "Reply with the single word: hi"], cwd=d, env=opencode_env(d, conf),
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
-    except subprocess.TimeoutExpired:
-        return False
-    return r.returncode == 0 and '"type":"text"' in r.stdout.replace(" ", "")
+                            "--print-logs", "--log-level", "ERROR", "Reply with the single word: hi"], cwd=d,
+                           env=opencode_env(d, conf), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=40)
+        out, err = r.stdout, r.stderr
+    except subprocess.TimeoutExpired as e:
+        dec = lambda b: b.decode(errors="replace") if isinstance(b, bytes) else (b or "")
+        out, err, r = dec(e.stdout), dec(e.stderr), None
+    if FREE_LIMIT in err:
+        return "limit"
+    return "ok" if r is not None and r.returncode == 0 and '"type":"text"' in out.replace(" ", "") else "down"
 
 
-def pick_model(cfg: dict) -> str | None:
-    models = cfg["opencode_models"]
-    with cf.ThreadPoolExecutor(len(models)) as pool:
-        ok = dict(zip(models, pool.map(health, models)))
-    log("free models answering: " + (", ".join(m for m in models if ok[m]) or "none"))
-    return next((f"opencode/{m}" for m in models if ok[m]), None)
+def pick_model(cfg: dict, state: dict) -> tuple[str | None, str]:
+    """The first free model that answers, trying the last one that worked first. One at a time, so the checks spend
+    few of the day's free requests. Returns (model, "ok"), or (None, "limit" or "down")."""
+    models = free_models(cfg)
+    last = state.get("last_model")
+    for m in ([last] if last in models else []) + [m for m in models if m != last]:
+        h = health(m)
+        if h == "ok":
+            log(f"free model answering: {m}")
+            state["last_model"] = m
+            return f"opencode/{m}", "ok"
+        if h == "limit":
+            log("OpenCode's free daily request limit is used up; rounds resume when it resets")
+            return None, "limit"
+    log("no free model answered; trying again next round")
+    return None, "down"
 
 
 def tree_diff(orig: Path, copied: list[str], work: Path) -> dict:
@@ -342,9 +373,10 @@ def tree_diff(orig: Path, copied: list[str], work: Path) -> dict:
 
 
 def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall: int):
-    """Stop the agent if its event stream stays silent for `stall` seconds (the free tier sometimes hangs) or it runs
-    past `limit`. Returns the exit code, "stalled" or "timeout"."""
+    """Stop the agent if its event stream stays silent for `stall` seconds (the free tier sometimes hangs), it runs
+    past `limit`, or OpenCode reports the free daily limit. Returns the exit code, "stalled", "timeout" or "limit"."""
     p = subprocess.Popen(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=env)
+    err = Path(str(out) + ".err")
     try:
         t0 = last = time.time()
         size = 0
@@ -353,6 +385,13 @@ def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall
             cur = out.stat().st_size if out.exists() else 0
             if cur != size:
                 size, last = cur, time.time()
+            if err.exists() and FREE_LIMIT in err.read_text(errors="replace"):
+                p.terminate()
+                try:
+                    p.wait(20)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                return "limit"
             if time.time() - last > stall or time.time() - t0 > limit:
                 p.terminate()
                 try:
@@ -416,7 +455,8 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
             conf_file = out.with_suffix(".opencode.json")
             conf_file.write_text(json.dumps(conf, indent=1))
             env = opencode_env(work, conf_file)
-            cmd = [opencode_bin(), "run", "--dir", str(work), "-m", model, "--format", "json", "--auto", prompt]
+            cmd = [opencode_bin(), "run", "--dir", str(work), "-m", model, "--format", "json", "--auto",
+                   "--print-logs", "--log-level", "ERROR", prompt]
             limit, stall = 900, 300
         else:
             exe = shutil.which("claude") or "claude"
@@ -473,7 +513,7 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
     nf = sum(1 for s in sums if s["kind"] == "fix")
     what = " and ".join(x for x in (plural(nf, "bug fix", "bug fixes") if nf else "",
                                     plural(n - nf, "question") if n - nf else "") if x) or "No tasks finished"
-    lines = [f"### Round · Atlas `{commit}` · {who} · {platform.system()} · {when:%d %b %H:%M}\n",
+    lines = [f"### Round · Atlas `{commit}` · {who} · {OS_NAME} · {when:%d %b %H:%M}\n",
              f"{what}, each run three ways in a fresh copy of the same folder: without Atlas; with Atlas, not told to "
              "use it; with Atlas and the setup guide's instruction. Cells read without / with / told. Atlas keeps its "
              "index outside the folder the agent works in.\n"]
@@ -508,7 +548,7 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
     if dropped:
         lines.append(f"- Left out: {plural(len(dropped), 'task')} where a session failed ({', '.join(dropped)}); a task "
                      "counts only when all three sessions finished on the same model.")
-    lines.append("\nFiles are labelled F1, F2, … per task; ★ = a file the task's answer or fix needs. No paths, code, "
+    lines.append("\nFiles are labelled F1, F2, … per task; ★ = a file the right answer or fix needs. No paths, code, "
                  "search terms, questions or answers are shown. Click a task for its step tables.\n")
     return "\n".join(lines) + "\n" + "\n".join(blocks)
 
@@ -556,7 +596,7 @@ def post_update(cfg: dict, state: dict) -> None:
     name = f"update-{now():%Y%m%d-%H%M}"
     draft = HOME / "posts" / f"{name}.md"
     draft.write_text(body, encoding="utf-8")
-    flagged = leakcheck.check(body, strip=model_strip(c["model"] for c, _ in parts) + [platform.system()])
+    flagged = leakcheck.check(body, strip=model_strip(c["model"] for c, _ in parts) + [OS_NAME])
     if flagged:
         (HOME / "posts" / f"{name}.flagged.txt").write_text("\n".join(flagged), encoding="utf-8")
         log(f"update comment: leak check flagged {len(flagged)} lines; not posting (see posts/{name}.flagged.txt)")
@@ -594,6 +634,12 @@ def cycle(a: argparse.Namespace) -> int:
     post = cfg["post"] if a.post is None else a.post
     tasks = load_tasks(cfg)
     state = load_state()
+    hit = state.get("free_limit_at")
+    if agent == "opencode" and not a.model and hit and \
+            now() - dt.datetime.fromisoformat(hit) < dt.timedelta(minutes=cfg["limit_backoff_minutes"]):
+        log(f"skipped: OpenCode's free daily limit was reached at {hit[11:16]}; trying again "
+            f"{cfg['limit_backoff_minutes']} min after that")
+        return 0
     when = now()
     try:
         commit, instr = update_atlas()
@@ -602,9 +648,11 @@ def cycle(a: argparse.Namespace) -> int:
         return 1
     model = a.model or (cfg["claude_model"] if agent == "claude" else None)
     if agent == "opencode" and not model:
-        model = pick_model(cfg)
+        model, why = pick_model(cfg, state)
         if not model:
-            log("no free model answered; try again later")
+            if why == "limit":
+                state["free_limit_at"] = now().isoformat(timespec="seconds")
+            save_state(state)
             return 0
     picked = pick_tasks(state, agent, a.tasks or cfg["tasks_per_round"], a.ids.split(",") if a.ids else None, tasks)
     round_id = f"{when:%Y%m%d-%H%M}-{agent}"
@@ -624,7 +672,7 @@ def cycle(a: argparse.Namespace) -> int:
                 meta = run_arm(tasks[pid], pid, arm, agent, model, run_dir, commit, instr, cfg, attempt)
                 log(f"{round_id}: {pid} {arm} attempt {attempt}: ok={meta['ok']} exit={meta.get('exit')} "
                     f"{meta.get('wall_secs', 0):.0f} s{' ' + meta['error'] if meta.get('error') else ''}")
-                if meta["ok"]:
+                if meta["ok"] or meta.get("exit") == "limit":
                     break
                 time.sleep(30)
             if not meta.get("ok"):
@@ -633,12 +681,16 @@ def cycle(a: argparse.Namespace) -> int:
         state["runs"].append({"round": round_id, "agent": agent, "model": model, "atlas": commit, "task": pid,
                               "complete": ok})
         (done if ok else dropped).append(pid)
+        if meta.get("exit") == "limit":
+            log(f"{round_id}: OpenCode's free daily request limit is used up; ending this round")
+            state["free_limit_at"] = now().isoformat(timespec="seconds")
+            break
     text, sums = render_runs(run_dir, agent, model, commit, arms, done, dropped, when, tasks)
     (HOME / "posts").mkdir(exist_ok=True)
     draft = HOME / "posts" / f"{round_id}.md"
     draft.write_text(text, encoding="utf-8")
     (run_dir / "summary.json").write_text(json.dumps(sums, indent=1))
-    flagged = leakcheck.check(text, strip=model_strip([model]) + [platform.system()])
+    flagged = leakcheck.check(text, strip=model_strip([model]) + [OS_NAME])
     if flagged:
         (HOME / "posts" / f"{round_id}.flagged.txt").write_text("\n".join(flagged), encoding="utf-8")
         log(f"{round_id}: leak check flagged {len(flagged)} lines; it will not be posted")
