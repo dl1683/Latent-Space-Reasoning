@@ -1,0 +1,707 @@
+"""Team eval: run your own Atlas comparison again and again, and post path-free behaviour logs to your GitHub issue.
+
+Each round:
+
+1. (macOS) skips unless the Mac is fully awake with the lid open and enough battery;
+2. pulls this checkout (`git pull --ff-only`) and reinstalls Atlas when the commit changed, so every round tests the
+   latest version;
+3. with OpenCode, picks the first free model that answers;
+4. runs a few of your tasks three ways, each in a fresh copy of the task's folder: without Atlas; with Atlas connected
+   but not mentioned; with Atlas and the setup guide's suggested instruction. Atlas runs as its documented daemon
+   with its index kept outside the copy, and the agent gets `atlas mcp` as its MCP server;
+5. writes a path-free log (files become F1, F2, ...; no paths, code, search terms, questions or answers), checks it
+   for leaks and saves it. When posting is on, it posts the rounds as one comment on your issue at most once per
+   `update_minutes`.
+
+Tasks (a JSON list in the tasks file, which never leaves your machine):
+  {"folder": "/path/to/repo", "question": "...", "files": ["src/answer.ts"]}       a question (read-only)
+  {"folder": "/path/to/snapshot", "report": "bug report ...", "files": ["src/bug.py"]}   a bug fix (may edit)
+"files" (optional) are the files a right answer or fix needs; logs mark them ★. Optional "difficulty"
+(easy/medium/hard) and "wording" (plain/code-terms) are shown in the log.
+
+usage (with the Python that has Atlas installed):
+  python tools/team_eval/team_eval.py setup --issue 123 --tasks ~/my-tasks.json [--post on|off]
+  python tools/team_eval/team_eval.py cycle [--agent opencode|claude] [--model M] [--ids Q01,T02] [--post|--no-post]
+  python tools/team_eval/team_eval.py status
+Everything it writes is under ~/.atlas-team-eval (override with ATLAS_TEAM_EVAL_HOME).
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import difflib
+import filecmp
+import itertools
+import json
+import os
+import platform
+import random
+import re
+import shutil
+import statistics as st
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import behavior  # noqa: E402
+import leakcheck  # noqa: E402
+
+TOOL_REPO = Path(__file__).resolve().parents[2]  # the checkout or clone this script lives in
+HOME = Path(os.environ.get("ATLAS_TEAM_EVAL_HOME", Path.home() / ".atlas-team-eval"))
+PY = sys.executable
+MAC, WINDOWS = sys.platform == "darwin", os.name == "nt"
+SUFFIX_FIX = ("\n\nFix this bug by editing the code in the current folder. You can read, search and edit files, but "
+              "you cannot run the code or its tests, and you don't need to add tests. When you are done, say in two or "
+              "three sentences what you changed and why.")
+SUFFIX_Q = "\n\nAnswer concisely and list the files that support your answer."
+FALLBACK_INSTRUCTION = ("Call `atlas_map` before broad search. Call `atlas_open` on each pointer before citing it. "
+                        "After edits, call `atlas_changes` with an earlier `gen_cursor`. Use `atlas_trace` for verified "
+                        "findings. A returned chunk is not necessarily the whole function or section; read more when "
+                        "its scope is incomplete.")
+IGNORED_DIRS = {".git", ".claude", ".atlas", ".opencode"}
+DEFAULTS = {"repo": "dl1683/Latent-Space-Reasoning", "issue": None, "tasks": None, "post": False,
+            "update_minutes": 55, "agent": "opencode", "tasks_per_round": 2, "claude_model": "sonnet",
+            "claude_budget_usd": "2", "arms": ["without", "with", "told"],
+            "opencode_models": ["nemotron-3.5-lightning-free", "big-pickle", "deepseek-v4.1-flash-free",
+                                "mimo-v2.6-flash-free", "glm-5.3-flash-free", "hy4-flash-free", "longcat-2.5-free",
+                                "beam-free"]}
+KIND_TITLES = {"fix": "bug fix", "question": "question"}
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now().astimezone()
+
+
+def log(msg: str) -> None:
+    line = f"{now():%Y-%m-%d %H:%M:%S} {msg}"
+    print(line, flush=True)
+    (HOME / "logs").mkdir(parents=True, exist_ok=True)
+    with open(HOME / "logs" / "rounds.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def config() -> dict:
+    p = HOME / "config.json"
+    return {**DEFAULTS, **(json.loads(p.read_text()) if p.exists() else {})}
+
+
+def save_config(cfg: dict) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
+    (HOME / "config.json").write_text(json.dumps({k: v for k, v in cfg.items() if DEFAULTS.get(k) != v or k in
+                                                  ("issue", "tasks", "post")}, indent=1))
+
+
+def load_state() -> dict:
+    p = HOME / "state.json"
+    return json.loads(p.read_text()) if p.exists() else {"cycles": [], "runs": []}
+
+
+def save_state(s: dict) -> None:
+    tmp = HOME / "state.json.tmp"
+    tmp.write_text(json.dumps(s, indent=1))
+    tmp.replace(HOME / "state.json")
+
+
+def sh(cmd: list, timeout: int = 600, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout, **kw)
+
+
+def lock_or_skip():
+    """One round at a time. Returns an open lock file, or None when another round holds it."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    f = open(HOME / ".round.lock", "a+")
+    try:
+        if WINDOWS:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def mac_can_sleep() -> str | None:
+    if not MAC:
+        return None
+    if "Graphics" not in sh(["pmset", "-g", "systemstate"]).stdout:
+        return "Mac asleep (dark wake)"
+    io = sh(["ioreg", "-r", "-k", "AppleClamshellState", "-d", "4"]).stdout
+    if '"AppleClamshellState" = Yes' in io and '"AppleClamshellCausesSleep" = No' not in io:
+        return "lid closed"
+    ps = sh(["pmset", "-g", "ps"]).stdout
+    m = re.search(r"(\d+)%", ps)
+    if "Battery Power" in ps and m and int(m.group(1)) < 20:
+        return f"battery {m.group(1)}%"
+    return None
+
+
+# ---------------------------------------------------------------- tasks
+
+def load_tasks(cfg: dict) -> dict[str, dict]:
+    """Public id -> task: questions are Q01, Q02, ... and bug fixes T01, T02, ... in file order."""
+    if not cfg.get("tasks"):
+        raise SystemExit("No tasks file yet. Run: team_eval.py setup --tasks /path/to/tasks.json --issue N")
+    items = json.loads(Path(cfg["tasks"]).expanduser().read_text())
+    out, nq, nf = {}, 0, 0
+    for t in items:
+        fix = "report" in t
+        if fix:
+            nf += 1
+            pid = f"T{nf:02d}"
+        else:
+            nq += 1
+            pid = f"Q{nq:02d}"
+        diff = t.get("difficulty") if t.get("difficulty") in ("easy", "medium", "hard") else "unrated"
+        wording = t.get("wording") if t.get("wording") in ("plain", "code-terms") else "unrated"
+        out[pid] = {"kind": "fix" if fix else "question", "orig": Path(t["folder"]).expanduser(),
+                    "star": [str(f).replace("\\", "/") for f in t.get("files") or []], "difficulty": diff,
+                    "wording": wording, "body": t["report"] if fix else t["question"]}
+    return out
+
+
+def pick_tasks(state: dict, agent: str, n: int, ids: list[str] | None, tasks: dict) -> list[str]:
+    """The least-run tasks for this agent, so every task gets its turn; ties follow a fixed shuffled order."""
+    if ids:
+        return [t for t in ids if t in tasks]
+    mine = [r for r in state["runs"] if r["agent"] == agent]
+    pool = sorted(tasks)
+    random.Random("tasks").shuffle(pool)
+    done = {t: sum(1 for r in mine if r["task"] == t and r["complete"]) for t in pool}
+    tried = {t: sum(1 for r in mine if r["task"] == t) for t in pool}
+    return sorted(pool, key=lambda t: (done[t], tried[t]))[:n]
+
+
+def folder_files(root: Path) -> list[str]:
+    """The files a session sees: a git checkout's tracked files (without build output or installed packages), or
+    every file of any other folder. Relative paths with forward slashes."""
+    if (root / ".git").exists():
+        r = sh(["git", "-C", root, "ls-files", "-z"], timeout=300)
+        if r.returncode == 0:
+            return [x for x in r.stdout.split("\0") if x and (root / x).is_file()]
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+        out += [os.path.relpath(Path(dirpath) / f, root).replace("\\", "/") for f in filenames]
+    return out
+
+
+def copy_folder(src: Path, dst: Path) -> list[str]:
+    """A fresh copy of the task's folder for one session; returns the files copied."""
+    files = folder_files(src)
+    if not (src / ".git").exists() and MAC and sh(["cp", "-c", "-p", "-R", src, dst]).returncode == 0:
+        return files  # APFS clone: instant, no extra space
+    for rel in files:
+        d = dst / rel
+        d.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src / rel, d)
+    dst.mkdir(parents=True, exist_ok=True)
+    return files
+
+
+# ---------------------------------------------------------------- Atlas
+
+def atlas(*args, timeout: int = 180) -> subprocess.CompletedProcess:
+    return sh([PY, "-m", "atlas.entrypoint", *args], timeout=timeout)
+
+
+def atlas_checkout() -> Path:
+    """The git checkout this Python's Atlas is installed from (the setup guide makes an editable install)."""
+    import importlib.util
+    spec = importlib.util.find_spec("atlas")
+    if not spec or not spec.origin:
+        raise SystemExit("Run this with the Python that has Atlas installed, "
+                         "for example ~/Latent-Space-Reasoning/.venv/bin/python")
+    root = Path(spec.origin).resolve().parents[1]
+    if not (root / ".git").exists():
+        raise SystemExit("This Python's Atlas is not installed from a git checkout; follow step 1 of the setup guide")
+    return root
+
+
+def update_atlas() -> tuple[str, str]:
+    checkout = atlas_checkout()
+    if TOOL_REPO != checkout and (TOOL_REPO / ".git").exists():  # a separate clone of this script: update it too
+        sh(["git", "-C", TOOL_REPO, "pull", "-q", "--ff-only"], timeout=300)
+    before = sh(["git", "-C", checkout, "rev-parse", "--short", "HEAD"]).stdout.strip()
+    r = sh(["git", "-C", checkout, "pull", "-q", "--ff-only"], timeout=300)
+    if r.returncode != 0:
+        log("git pull failed (local changes or another branch?); testing the commit already here")
+    commit = sh(["git", "-C", checkout, "rev-parse", "--short", "HEAD"]).stdout.strip()
+    marker = HOME / f".installed-{commit}"
+    if not marker.exists():
+        log(f"installing Atlas {commit} (was {before})")
+        r = sh([PY, "-m", "pip", "install", "-q", "-e", checkout], timeout=1200)
+        if r.returncode != 0:
+            raise RuntimeError("pip install of the latest commit failed")
+        for old in HOME.glob(".installed-*"):
+            old.unlink()
+        marker.touch()
+    guide = checkout / "docs" / "MCP_SETUP.md"
+    text = guide.read_text(errors="replace") if guide.exists() else ""
+    m = re.search(r"useful project instruction is:\s*\n\s*\n((?:> .*\n?)+)", text)
+    return commit, " ".join(x[2:].strip() for x in m.group(1).splitlines()) if m else FALLBACK_INSTRUCTION
+
+
+def index_dir(work: Path) -> Path:
+    """Kept outside the agent's folder: inside it (the default DIR/.atlas), OpenCode's search, which reads hidden
+    folders and ignores .gitignore, fails on the index files' long lines."""
+    return HOME / "indexes" / work.name
+
+
+def start_index(work: Path, timeout: int = 900) -> str | None:
+    idx = index_dir(work)
+    shutil.rmtree(idx, ignore_errors=True)
+    idx.parent.mkdir(parents=True, exist_ok=True)
+    if atlas("start", work, "--index", idx).returncode != 0:
+        return "atlas start failed"
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        out = atlas("status", work, "--index", idx, timeout=120).stdout
+        if re.search(r":\s*watching\b", out):
+            return None
+        if time.time() - t0 > 20 and re.search(r"\b(failed|stopped|not running)\b", out, re.I):
+            return "atlas status reported a failure"
+        time.sleep(3)
+    return f"index not ready after {timeout // 60} min"
+
+
+def stop_index(work: Path) -> None:
+    try:
+        if index_dir(work).exists():
+            atlas("stop", work, "--index", index_dir(work), timeout=120)
+    except subprocess.TimeoutExpired:
+        log(f"atlas stop timed out for {work.name}")
+    shutil.rmtree(index_dir(work), ignore_errors=True)
+
+
+# ---------------------------------------------------------------- agents
+
+def opencode_bin() -> str:
+    exe = shutil.which("opencode")
+    if not exe:
+        raise SystemExit("OpenCode is not installed or not on PATH: see tools/team_eval/README.md")
+    return exe
+
+
+def opencode_env(work: Path, conf: Path) -> dict:
+    return {**os.environ, "PWD": str(work), "OPENCODE_CONFIG": str(conf), "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1"}
+
+
+def health(model: str) -> bool:
+    d = HOME / "health" / re.sub(r"[^A-Za-z0-9.-]", "_", model)
+    d.mkdir(parents=True, exist_ok=True)
+    conf = d / "conf.json"
+    conf.write_text(json.dumps({"$schema": "https://opencode.ai/config.json", "permission":
+                                {"bash": "deny", "webfetch": "deny", "edit": "deny", "external_directory": "deny"}}))
+    try:
+        r = subprocess.run([opencode_bin(), "run", "--dir", str(d), "-m", f"opencode/{model}", "--format", "json",
+                            "Reply with the single word: hi"], cwd=d, env=opencode_env(d, conf),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0 and '"type":"text"' in r.stdout.replace(" ", "")
+
+
+def pick_model(cfg: dict) -> str | None:
+    models = cfg["opencode_models"]
+    with cf.ThreadPoolExecutor(len(models)) as pool:
+        ok = dict(zip(models, pool.map(health, models)))
+    log("free models answering: " + (", ".join(m for m in models if ok[m]) or "none"))
+    return next((f"opencode/{m}" for m in models if ok[m]), None)
+
+
+def tree_diff(orig: Path, copied: list[str], work: Path) -> dict:
+    """What the session changed, comparing its copy with the files it started from."""
+    a = {rel: orig / rel for rel in copied}
+    b = {}
+    for dirpath, dirnames, filenames in os.walk(work):
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+        for f in filenames:
+            b[os.path.relpath(Path(dirpath) / f, work).replace("\\", "/")] = Path(dirpath) / f
+    stats = {"modified": 0, "added": 0, "deleted": 0, "plus": 0, "minus": 0}
+    for rel in sorted(set(a) | set(b)):
+        pa, pb = a.get(rel), b.get(rel)
+        if pa and pb and filecmp.cmp(pa, pb, shallow=False):
+            continue
+        stats["modified" if pa and pb else "added" if pb else "deleted"] += 1
+        try:
+            ta = pa.read_text().splitlines() if pa else []
+            tb = pb.read_text().splitlines() if pb else []
+        except (UnicodeDecodeError, OSError):
+            continue
+        for line in difflib.unified_diff(ta, tb, lineterm=""):
+            stats["plus"] += line.startswith("+") and not line.startswith("+++")
+            stats["minus"] += line.startswith("-") and not line.startswith("---")
+    return stats
+
+
+def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall: int):
+    """Stop the agent if its event stream stays silent for `stall` seconds (the free tier sometimes hangs) or it runs
+    past `limit`. Returns the exit code, "stalled" or "timeout"."""
+    p = subprocess.Popen(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=env)
+    try:
+        t0 = last = time.time()
+        size = 0
+        while p.poll() is None:
+            time.sleep(5)
+            cur = out.stat().st_size if out.exists() else 0
+            if cur != size:
+                size, last = cur, time.time()
+            if time.time() - last > stall or time.time() - t0 > limit:
+                p.terminate()
+                try:
+                    p.wait(20)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                return "stalled" if time.time() - t0 <= limit else "timeout"
+        return p.returncode
+    finally:
+        if p.poll() is None:
+            p.kill()
+
+
+def claude_result(path: Path) -> dict | None:
+    res = None
+    for line in open(path, errors="replace", encoding="utf-8"):
+        if '"type":"result"' in line.replace(" ", ""):
+            try:
+                res = json.loads(line)
+            except json.JSONDecodeError:
+                pass
+    return res
+
+
+def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Path, commit: str, instr: str,
+            cfg: dict, attempt: int) -> dict:
+    orig, fix = task["orig"], task["kind"] == "fix"
+    work = HOME / "work" / f"{pid}-{arm}"
+    if work.exists():
+        stop_index(work)
+        shutil.rmtree(work, ignore_errors=True)
+    work.parent.mkdir(parents=True, exist_ok=True)
+    copied = copy_folder(orig, work)
+    out = run_dir / f"{pid}.{arm}.jsonl"
+    if out.exists():  # keep the failed attempt's events for debugging
+        out.rename(out.with_suffix(f".attempt{attempt - 1}.jsonl"))
+    meta = {"task": pid, "kind": task["kind"], "arm": arm, "agent": agent, "model": model, "atlas": commit,
+            "attempt": attempt}
+    servers = {}
+    try:
+        if arm != "without":
+            err = start_index(work)
+            if err:
+                meta.update(ok=False, error=err)
+                return meta
+            servers = {"atlas": {"command": PY, "args": ["-B", "-P", "-m", "atlas.entrypoint", "mcp", "--index",
+                                                         str(index_dir(work)), str(work)]}}
+        prompt = (instr + "\n\n" if arm == "told" else "") + task["body"] + (SUFFIX_FIX if fix else SUFFIX_Q)
+        env = None
+        if agent == "opencode":
+            # no sub-agents (their steps are invisible), web, skills, to-dos or shell; questions are read-only
+            off = ["task", "todowrite", "todoread", "websearch", "webfetch", "skill", "bash", "codesearch", "question"]
+            off += [] if fix else ["edit", "write", "patch"]
+            conf = {"$schema": "https://opencode.ai/config.json",
+                    "permission": {"bash": "deny", "webfetch": "deny", "edit": "allow" if fix else "deny",
+                                   "external_directory": "deny"},
+                    "tools": {t: False for t in off}}
+            if servers:
+                a = servers["atlas"]
+                conf["mcp"] = {"atlas": {"type": "local", "enabled": True, "command": [a["command"], *a["args"]]}}
+            conf_file = out.with_suffix(".opencode.json")
+            conf_file.write_text(json.dumps(conf, indent=1))
+            env = opencode_env(work, conf_file)
+            cmd = [opencode_bin(), "run", "--dir", str(work), "-m", model, "--format", "json", "--auto", prompt]
+            limit, stall = 900, 300
+        else:
+            exe = shutil.which("claude") or "claude"
+            cmd = [exe, "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
+                   "--restricted", "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": servers}),
+                   "--tools", "Read,Grep,Glob,Edit,Write" if fix else "Read,Grep,Glob",
+                   "--no-session-persistence", "--max-budget-usd", str(cfg["claude_budget_usd"])]
+            cmd += ["--permission-mode", "acceptEdits"] if fix else []
+            if servers:
+                cmd += ["--allowedTools", "mcp__atlas"]
+            limit, stall = 2400, 900
+        t0 = time.time()
+        with open(out, "w", encoding="utf-8") as fo, open(str(out) + ".err", "w", encoding="utf-8") as fe:
+            meta["exit"] = run_watched(cmd, work, env, fo, fe, out, limit, stall)
+        meta["wall_secs"] = round(time.time() - t0, 1)
+    finally:
+        if arm != "without":
+            stop_index(work)
+    meta["diff"] = tree_diff(orig, copied, work) if fix else {}
+    if agent == "opencode":
+        steps = sum('"type":"step_finish"' in l.replace(" ", "") for l in open(out, errors="replace", encoding="utf-8"))
+        meta["ok"] = meta["exit"] == 0 and steps > 0
+    else:
+        res = claude_result(out) or {}
+        meta["ok"] = bool(res) and res.get("subtype") in ("success", "error_max_budget_usd")
+    out.with_suffix(".meta.json").write_text(json.dumps(meta, indent=1))
+    shutil.rmtree(work, ignore_errors=True)
+    return meta
+
+
+# ---------------------------------------------------------------- logs
+
+def med(xs):
+    xs = [x for x in xs if x is not None]
+    return st.median(xs) if xs else None
+
+
+def fnum(x, money=False):
+    if x is None:
+        return "-"
+    if money:
+        return f"${x:.2f}"
+    return f"{x:,.0f}" if abs(x) >= 100 else f"{x:g}"
+
+
+def plural(n: int, word: str, many: str | None = None) -> str:
+    return f"{n} {word if n == 1 else many or word + 's'}"
+
+
+def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list[str], sums: list[dict],
+              dropped: list[str], when: dt.datetime) -> str:
+    who = f"OpenCode with {model.split('/', 1)[1]}" if agent == "opencode" else f"Claude Code with {model}"
+    n = len(sums)
+    nf = sum(1 for s in sums if s["kind"] == "fix")
+    what = " and ".join(x for x in (plural(nf, "bug fix", "bug fixes") if nf else "",
+                                    plural(n - nf, "question") if n - nf else "") if x) or "No tasks finished"
+    lines = [f"### Round · Atlas `{commit}` · {who} · {platform.system()} · {when:%d %b %H:%M}\n",
+             f"{what}, each run three ways in a fresh copy of the same folder: without Atlas; with Atlas, not told to "
+             "use it; with Atlas and the setup guide's instruction. Cells read without / with / told. Atlas keeps its "
+             "index outside the folder the agent works in.\n"]
+    if n:
+        money = agent == "claude"
+        lines.append("| task | type | tool calls | Grep, Glob and List calls | Atlas calls | first ★ step | ★ files | "
+                     + ("cold-start cost" if money else "tokens") + " |\n|---|---|---|---|---|---|---|---|")
+        for s in sums:
+            a = s["arms"]
+            cell = lambda f: " / ".join(f(a[x]) for x in arms)
+            star = ((lambda r: "edited" if r["edited_fix"] else "not edited") if s["kind"] == "fix" else
+                    (lambda r: f"opened {r['star_opened']} of {s['stars']}"))
+            lines.append(f"| {s['id']} | {KIND_TITLES[s['kind']]}, {s['lang'] or '?'}, {s['difficulty']}, "
+                         f"{s['wording']} | {cell(lambda r: str(r['calls']))} | {cell(lambda r: str(r['searches']))} "
+                         f"| {cell(lambda r: str(sum(r['atlas'].values())))} "
+                         f"| {cell(lambda r: str(r['first_fix_step'] or '-'))} | {cell(star)} "
+                         f"| {cell(lambda r: fnum(r['cost'], True) if money else fnum(r['tokens']))} |")
+        called = {x: sum(1 for s in sums if sum(s["arms"][x]["atlas"].values()) > 0) for x in arms if x != "without"}
+        tools = {x: {} for x in arms if x != "without"}
+        for s in sums:
+            for x in tools:
+                for k, v in s["arms"][x]["atlas"].items():
+                    tools[x][k] = tools[x].get(k, 0) + v
+        m = lambda key: " / ".join(fnum(med([s["arms"][x][key] for s in sums]), key == "cost") for x in arms)
+        lines.append("\nWhat stood out:\n")
+        lines.append(f"- Atlas called when not told to: {called.get('with', 0)} of {n} sessions "
+                     f"({behavior.fmt_atlas(tools.get('with', {}))}). With the guide's instruction: "
+                     f"{called.get('told', 0)} of {n} ({behavior.fmt_atlas(tools.get('told', {}))}).")
+        lines.append(f"- Median Grep, Glob and List calls per session: {m('searches')}. Median tool calls: {m('calls')}.")
+        lines.append(f"- Median step of the first ★ file opened: {m('first_fix_step')}.")
+        lines.append(f"- Median {'cold-start cost' if money else 'tokens'} per session: {m('cost' if money else 'tokens')}.")
+    if dropped:
+        lines.append(f"- Left out: {plural(len(dropped), 'task')} where a session failed ({', '.join(dropped)}); a task "
+                     "counts only when all three sessions finished on the same model.")
+    lines.append("\nFiles are labelled F1, F2, … per task; ★ = a file the task's answer or fix needs. No paths, code, "
+                 "search terms, questions or answers are shown. Click a task for its step tables.\n")
+    return "\n".join(lines) + "\n" + "\n".join(blocks)
+
+
+def render_runs(run_dir: Path, agent: str, model: str, commit: str, arms: list[str], pids: list[str],
+                dropped: list[str], when: dt.datetime, tasks: dict) -> tuple[str, list[dict]]:
+    blocks, sums = [], []
+    for pid in pids:
+        task = tasks[pid]
+        known = set(folder_files(task["orig"]))
+        label = behavior.Labels(set(task["star"]))
+        parsed, metas = {}, {}
+        for arm in arms:
+            work = HOME / "work" / f"{pid}-{arm}"
+            stream = run_dir / f"{pid}.{arm}.jsonl"
+            metas[arm] = json.loads((run_dir / f"{pid}.{arm}.meta.json").read_text())
+            parsed[arm] = (behavior.parse_opencode(stream, work, known, label) if agent == "opencode" else
+                           behavior.parse_claude(stream, work, known, label, 0.5 if "sonnet" in model else 1.0))
+        block, summ = behavior.render_task(pid, task, parsed, metas, label, len(known), agent)
+        blocks.append(block)
+        sums.append(summ)
+    return build_log(agent, model, commit, arms, blocks, sums, dropped, when), sums
+
+
+def model_strip(models) -> list[str]:
+    return [x for m in models if m for x in (m, m.split("/", 1)[-1])]
+
+
+def post_update(cfg: dict, state: dict) -> None:
+    """Post the rounds not yet posted as one comment on your issue, at most once per update_minutes."""
+    pending = [c for c in state["cycles"] if c.get("pending_post")]
+    if not pending or not cfg.get("issue"):
+        return
+    last = state.get("last_update")
+    if last and now() - dt.datetime.fromisoformat(last) < dt.timedelta(minutes=cfg["update_minutes"]):
+        log(f"{plural(len(pending), 'round')} waiting for the next update comment")
+        return
+    parts = [(c, (HOME / "posts" / c["draft"]).read_text(encoding="utf-8")) for c in pending]
+    head = f"## Update · {now():%d %b %H:%M} · {plural(len(parts), 'round')} since the last update\n"
+    body = head + "\n" + "\n".join(t for _, t in parts)
+    if len(body) > 60_000:  # keep the summaries, drop the step tables
+        body = head + "\n" + "\n".join(t.split("\n<details>", 1)[0] for _, t in parts)
+    if len(body) > 64_000:
+        body = body[:64_000].rsplit("\n", 1)[0] + "\n\n(Cut to fit one comment.)\n"
+    name = f"update-{now():%Y%m%d-%H%M}"
+    draft = HOME / "posts" / f"{name}.md"
+    draft.write_text(body, encoding="utf-8")
+    flagged = leakcheck.check(body, strip=model_strip(c["model"] for c, _ in parts) + [platform.system()])
+    if flagged:
+        (HOME / "posts" / f"{name}.flagged.txt").write_text("\n".join(flagged), encoding="utf-8")
+        log(f"update comment: leak check flagged {len(flagged)} lines; not posting (see posts/{name}.flagged.txt)")
+        return
+    gh = shutil.which("gh")
+    if not gh:
+        log("GitHub CLI (gh) not found; the update is saved but not posted")
+        return
+    r = sh([gh, "issue", "comment", str(cfg["issue"]), "--repo", cfg["repo"], "--body-file", draft], timeout=120)
+    if r.returncode != 0:
+        log(f"update comment failed: {r.stderr[:200]}")
+        return
+    for c, _ in parts:
+        c["pending_post"], c["posted"] = False, r.stdout.strip()
+    state["last_update"] = now().isoformat(timespec="seconds")
+    log(f"posted {r.stdout.strip()} ({plural(len(parts), 'round')})")
+
+
+# ---------------------------------------------------------------- commands
+
+def cycle(a: argparse.Namespace) -> int:
+    cfg = config()
+    lock = lock_or_skip()
+    if lock is None:
+        log("another round is running; skipping")
+        return 0
+    why = mac_can_sleep()
+    if why:
+        log(f"skipped ({why})")
+        return 0
+    for left in (HOME / "work").glob("*") if (HOME / "work").exists() else []:  # from a round that was killed
+        stop_index(left)
+        shutil.rmtree(left, ignore_errors=True)
+    agent = a.agent or cfg["agent"]
+    post = cfg["post"] if a.post is None else a.post
+    tasks = load_tasks(cfg)
+    state = load_state()
+    when = now()
+    try:
+        commit, instr = update_atlas()
+    except Exception as e:  # no raw text: it can hold local paths
+        log(f"Atlas update failed: {type(e).__name__}")
+        return 1
+    model = a.model or (cfg["claude_model"] if agent == "claude" else None)
+    if agent == "opencode" and not model:
+        model = pick_model(cfg)
+        if not model:
+            log("no free model answered; try again later")
+            return 0
+    picked = pick_tasks(state, agent, a.tasks or cfg["tasks_per_round"], a.ids.split(",") if a.ids else None, tasks)
+    round_id = f"{when:%Y%m%d-%H%M}-{agent}"
+    run_dir = HOME / "runs" / round_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log(f"{round_id}: Atlas {commit}, {model}, tasks {', '.join(picked)}")
+    done, dropped, arms = [], [], cfg["arms"]
+    for i, pid in enumerate(picked):
+        k = (len(state["cycles"]) + i) % len(arms)
+        ok = True
+        for arm in arms[k:] + arms[:k]:
+            meta = {}
+            for attempt in (1, 2):
+                if mac_can_sleep():
+                    log(f"{round_id}: Mac going to sleep; stopping")
+                    break
+                meta = run_arm(tasks[pid], pid, arm, agent, model, run_dir, commit, instr, cfg, attempt)
+                log(f"{round_id}: {pid} {arm} attempt {attempt}: ok={meta['ok']} exit={meta.get('exit')} "
+                    f"{meta.get('wall_secs', 0):.0f} s{' ' + meta['error'] if meta.get('error') else ''}")
+                if meta["ok"]:
+                    break
+                time.sleep(30)
+            if not meta.get("ok"):
+                ok = False
+                break
+        state["runs"].append({"round": round_id, "agent": agent, "model": model, "atlas": commit, "task": pid,
+                              "complete": ok})
+        (done if ok else dropped).append(pid)
+    text, sums = render_runs(run_dir, agent, model, commit, arms, done, dropped, when, tasks)
+    (HOME / "posts").mkdir(exist_ok=True)
+    draft = HOME / "posts" / f"{round_id}.md"
+    draft.write_text(text, encoding="utf-8")
+    (run_dir / "summary.json").write_text(json.dumps(sums, indent=1))
+    flagged = leakcheck.check(text, strip=model_strip([model]) + [platform.system()])
+    if flagged:
+        (HOME / "posts" / f"{round_id}.flagged.txt").write_text("\n".join(flagged), encoding="utf-8")
+        log(f"{round_id}: leak check flagged {len(flagged)} lines; it will not be posted")
+    state["cycles"].append({"when": when.isoformat(timespec="seconds"), "agent": agent, "model": model,
+                            "atlas": commit, "tasks": picked, "complete": done, "draft": draft.name,
+                            "pending_post": bool(post and sums and not flagged)})
+    save_state(state)
+    if post:
+        post_update(cfg, state)
+        save_state(state)
+    log(f"{round_id}: log saved to {draft}" + ("" if post else " (posting is off)"))
+    return 0
+
+
+def setup(a: argparse.Namespace) -> int:
+    cfg = config()
+    if a.issue is not None:
+        cfg["issue"] = a.issue
+    if a.tasks:
+        cfg["tasks"] = str(Path(a.tasks).expanduser().resolve())
+    if a.post:
+        cfg["post"] = a.post == "on"
+    save_config(cfg)
+    tasks = load_tasks(cfg) if cfg.get("tasks") else {}
+    missing = [p for p, t in tasks.items() if not t["orig"].is_dir()]
+    print(f"Settings saved in {HOME / 'config.json'}")
+    print(f"  issue: {cfg.get('issue') or '(not set)'}   posting: {'on' if cfg['post'] else 'off'}")
+    print(f"  tasks: {len(tasks)} ({sum(t['kind'] == 'question' for t in tasks.values())} questions, "
+          f"{sum(t['kind'] == 'fix' for t in tasks.values())} bug fixes)")
+    if missing:
+        print(f"  folders not found for: {', '.join(missing)}")
+    return 1 if missing else 0
+
+
+def status(_a) -> int:
+    s = load_state()
+    for c in s["cycles"][-15:]:
+        print(c["when"], c["agent"], c["atlas"], c["model"], "finished:", ", ".join(c["complete"]) or "none",
+              "| posted" if c.get("posted") else "| waiting" if c.get("pending_post") else "| not posted")
+    print("last update comment:", s.get("last_update") or "none")
+    return 0
+
+
+def main() -> int:
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    ap = argparse.ArgumentParser(description="Run your Atlas comparison again and again; post path-free logs.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("setup", help="save your issue number, tasks file and posting choice")
+    s.add_argument("--issue", type=int)
+    s.add_argument("--tasks")
+    s.add_argument("--post", choices=["on", "off"])
+    c = sub.add_parser("cycle", help="run one round")
+    c.add_argument("--agent", choices=["opencode", "claude"])
+    c.add_argument("--model", help="e.g. opencode/big-pickle, or a Claude model such as sonnet")
+    c.add_argument("--tasks", type=int, help="tasks this round")
+    c.add_argument("--ids", help="run exactly these tasks, e.g. Q01,T02")
+    c.add_argument("--post", dest="post", action="store_true", default=None)
+    c.add_argument("--no-post", dest="post", action="store_false")
+    sub.add_parser("status", help="list recent rounds")
+    a = ap.parse_args()
+    return {"setup": setup, "cycle": cycle, "status": status}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
