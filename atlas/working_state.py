@@ -46,15 +46,18 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .chunk import (
-    PROTECTED_EVAL_DIRS,
-    _is_link_or_junction,
+    DEFAULT_EXCLUDE_DIRS,
     _is_secret_file_name,
     _luhn_ok,
     container_kind,
     is_secret_path_v3,
+    iter_admitted_files,
+    open_verified,
+    redact_source_bytes_v3,
     reject_protected_eval_path,
 )
 from .extract import (
+    MAX_CONTAINER_BYTES,
     ContainerExtractionError,
     canonical_json,
     docx_extractor_spec,
@@ -67,9 +70,7 @@ from .extract import (
 
 SCHEMA_VERSION = "atlas.working_state.v1"
 STATE_FILENAME = "working_state.v1.json"  # never scanned as corpus content
-# Version control, this package's own store, and generated tool caches.
-DEFAULT_EXCLUDE_DIRS = (".git", "__pycache__", ".atlas", ".pytest_cache", ".mypy_cache", ".ruff_cache")
-MAX_RAW_READ_BYTES = 32 * 1024 * 1024  # largest file read whole; matches the container cap
+MAX_RAW_READ_BYTES = MAX_CONTAINER_BYTES  # largest file read whole
 MAX_DELTA_CACHE_BYTES = 64 * 1024 * 1024  # regions and normalized text kept by one maintenance call, together
 _BINARY_MAGIC = (b"PK\x03\x04", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"%PDF-", b"\x1f\x8b", b"OggS")
 MAX_LISTED_SOURCES = 20  # per rendered list; the remainder is counted, never silently dropped
@@ -162,34 +163,29 @@ def scan_corpus(corpus_root: str | Path, *, exclude_dirs: Iterable[str] = DEFAUL
                 ) -> dict[str, dict[str, Any]]:
     """Deterministic manifest of every admissible file: raw-byte hashes only, no text extraction.
 
-    Links, credential paths, and protected evaluator directories are never followed or listed."""
-    root = _corpus_root(corpus_root)
-    excluded = {d.lower() for d in exclude_dirs} | PROTECTED_EVAL_DIRS
+    Shares the index scanner's traversal: its default directories, `.gitignore` rules, link and evaluator
+    exclusions, and handle verification. Unlike the index it also lists binary and oversized files, so a term
+    watch can tell that one changed. `exclude_dirs` replaces the default directory names; `.atlas` and the
+    evaluator directories are always excluded. An unreadable entry or ignore file raises OSError: it must
+    never look like a withdrawal."""
+    root = _corpus_root(corpus_root).resolve()
     specs: dict[str, str] = {}  # each extractor spec is computed at most once, and only if needed
-
-    def fail(exc: OSError) -> None:
-        raise exc  # an unreadable directory must never look like a withdrawal
-
     manifest: dict[str, dict[str, Any]] = {}
-    for base, dirs, files in os.walk(root, onerror=fail):
-        dirs[:] = [d for d in dirs if d.lower() not in excluded and not _is_link_or_junction(os.path.join(base, d))]
-        for name in files:
-            path = Path(base, name)
-            source_id = path.relative_to(root).as_posix()
-            if _is_transient_name(name) or _is_secret_source(source_id) or _is_link_or_junction(path):
-                continue
-            _check_source_id(source_id)
-            with open(path, "rb") as fh:
-                digest = hashlib.file_digest(fh, "sha256").hexdigest()
-                size = fh.tell()
-            container = container_kind(source_id)
-            entry = {"kind": "derived" if container else "raw", "file_sha256": digest, "byte_len": size}
-            if container:
-                if container not in specs:
-                    spec = pdf_extractor_spec() if container == "pdf" else docx_extractor_spec()
-                    specs[container] = spec_sha256(spec)
-                entry["extractor_spec_sha256"] = specs[container]
-            manifest[source_id] = entry
+    for source_id, path in iter_admitted_files(root, ignore_dirs=exclude_dirs):
+        if _is_transient_name(path.name) or _is_secret_source(source_id):
+            continue
+        _check_source_id(source_id)
+        with open_verified(path, root) as (fh, _stat):
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+            size = fh.tell()
+        container = container_kind(source_id)
+        entry = {"kind": "derived" if container else "raw", "file_sha256": digest, "byte_len": size}
+        if container:
+            if container not in specs:
+                spec = pdf_extractor_spec() if container == "pdf" else docx_extractor_spec()
+                specs[container] = spec_sha256(spec)
+            entry["extractor_spec_sha256"] = specs[container]
+        manifest[source_id] = entry
     return dict(sorted(manifest.items()))
 
 
@@ -334,6 +330,43 @@ def _clean_text(text: Any, what: str) -> str:
     return text
 
 
+def clean_annotation(text: Any, what: str, max_chars: int) -> str:
+    """`text` as one line of at most `max_chars`: rejected when it looks like a credential as written or on one
+    line, else redacted exactly like indexed source text. May be empty."""
+    _require(isinstance(text, str), "invalid_text", f"{what} must be a string")
+    line = _one_line(text)
+    _require(len(line) <= max_chars, "text_too_long", f"{what} is over {max_chars} characters")
+    if not line:
+        return ""
+    _clean_text(text, what)
+    return _one_line(redact_source_bytes_v3(_clean_text(line, what).encode("utf-8"))[0].decode("utf-8"))
+
+
+def _unescape_glob(pattern: str) -> str:
+    """`pattern` with every one-character class replaced by its character, as `glob.escape` writes them."""
+    return re.sub(r"\[(.)\]", r"\1", pattern, flags=re.DOTALL)
+
+
+def _check_pattern(pattern: str) -> str:
+    """A pattern outlives its claim in tombstones, so neither spelling may look like a credential."""
+    for text in (pattern, _unescape_glob(pattern)):
+        _clean_text(text, "pattern")
+        _require(not _is_secret_source(text), "secret_source", "pattern names a credential path")
+    return pattern
+
+
+def _check_claim_leak(assertion: str, texts: Iterable[str], what: str) -> None:
+    """No text that outlives a claim contains its assertion."""
+    needle = _norm(assertion)
+    _require(all(needle not in _norm(text) for text in texts), "assertion_leak", what)
+
+
+def _guard_texts(guards: Iterable[Mapping[str, Any]]) -> list[str]:
+    """Caller text of `guards` that a tombstone publishes: terms, and patterns in both spellings."""
+    return [text for g in guards for text in (
+        g["terms"] if g["kind"] == "term_watch" else (g["pattern"], _unescape_glob(g["pattern"])))]
+
+
 def _find_unique(region: bytes, quote: bytes, where: str) -> tuple[int, int]:
     """Exact `region` offsets of the only match, treating CRLF and LF as equal on both sides."""
     lines, quote = region.split(b"\r\n"), quote.replace(b"\r\n", b"\n")
@@ -435,7 +468,7 @@ def _legacy_content_members_sha256(guard: Mapping[str, Any], manifest: Mapping[s
 
 
 def _path_guard(pattern: str, watch_mode: str, manifest: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    guard = {"kind": "path_glob", "pattern": pattern, "watch_mode": watch_mode}
+    guard = {"kind": "path_glob", "pattern": _check_pattern(pattern), "watch_mode": watch_mode}
     members = _glob_members(guard, manifest)
     return {**guard, "members_sha256": _members_sha256(members), "member_count": len(members)}
 
@@ -459,8 +492,8 @@ def commit_claim(state: WorkingState, corpus_root: str | Path, *, topic: str, as
     """Verify and append one claim; `state` is untouched when anything is rejected.
 
     `closed_world` without an explicit `path_glob` watches every file at or below each evidence
-    directory, edits included. `topic`, `claim_id`, and watched terms outlive the claim in its
-    tombstone, so none of them may contain the assertion."""
+    directory, edits included. `topic`, `claim_id`, watched terms, and watched patterns outlive the
+    claim in its tombstone, so none of them may contain the assertion."""
     root = _corpus_root(corpus_root)
     topic, assertion = _clean_text(topic, "topic"), _clean_text(assertion, "assertion")
     if claim_id is not None:
@@ -476,10 +509,9 @@ def commit_claim(state: WorkingState, corpus_root: str | Path, *, topic: str, as
         parents = dict.fromkeys(d["source_id"].rpartition("/")[0] for d in deps)
         guards += [_path_guard(f"{glob_escape(p)}/**" if p else "**", "content", state.corpus_manifest)
                    for p in parents]
-    kept = [topic, claim_id or "", *(t for g in guards for t in g.get("terms", ())),
-            *(q[name] for q in state.quarantines for name in _PUBLISHED)]
-    _require(all(_norm(assertion) not in _norm(text) for text in kept), "assertion_leak",
-             "topic, claim_id, terms, and existing quarantine records must not contain the assertion")
+    _check_claim_leak(assertion, [topic, claim_id or "", *_guard_texts(guards),
+                                  *(q[name] for q in state.quarantines for name in _PUBLISHED)],
+                      "topic, claim_id, guards, and existing quarantine records must not contain the assertion")
     claim = {"claim_id": claim_id or f"claim-{uuid.uuid4()}", "topic": topic, "assertion": assertion,
              "status": "VALID", "certified_epoch": state.epoch_id, "verified_epoch": state.epoch_id,
              "closed_world": bool(closed_world), "evidence_deps": deps, "scope_guards": guards}
@@ -838,12 +870,16 @@ def _validate(doc: Any) -> None:
                      "invalid_state", "evidence span is out of bounds")
         for guard in claim["scope_guards"]:
             _check_guard(guard, manifest)
+        _check_claim_leak(claim["assertion"], (text for g in claim["scope_guards"] if g["kind"] == "path_glob"
+                                               for text in _guard_texts([g])), "path_glob pattern")
     for tomb in doc["tombstones"]:
         _check(tomb, "tombstone", _TOMBSTONE)
         _require(1 <= tomb["retired_at_epoch"] <= epoch, "invalid_state", "tombstone epoch")
         for reason in tomb["invalidation_reasons"]:
             _check(reason, "reason", {k: v for k, v in _REASON.items() if k == "code" or k in reason})
             _require(("source_id" in reason) != ("affected_sources" in reason), "invalid_state", "reason sources")
+            if "pattern" in reason:
+                _check_pattern(reason["pattern"])
     ids = [c["claim_id"] for c in (*doc["claims"], *doc["tombstones"])]
     _require(len(ids) == len(set(ids)), "claim_id_reused", "duplicate claim_id")
     _check_quarantines(doc["claims"], doc["quarantines"], epoch)

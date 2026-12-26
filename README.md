@@ -72,7 +72,7 @@ python -m atlas maintain <index> --withdraw <relative-source-path>
 | ONNX CPU build/update | `python -m atlas.cli maintain CORPUS --index INDEX --onnx-model MODEL.onnx --fast-cpu` |
 | Lean MCP server | `python -m atlas.mcp_orient --index INDEX --bounded-rrf --lean-mcp` |
 
-Key grammar notes: (1) `python -m atlas` uses `--encoder hash` and fusion modes `rrf` / `tail_lift`; `python -m atlas.cli` uses `--encoder hashing` and `--bounded-rrf`; MCP accepts both encoder aliases. (2) Fresh dogfood indexes default to 1 subspan and no moments; existing indexes inherit persisted manifest settings. (3) Set `CUDA_VISIBLE_DEVICES=-1` (not empty string) to force CPU on Windows, and pass `--onnx-model` on every `orient`/`maintain` call for ONNX snapshots.
+Key grammar notes: (1) `python -m atlas` uses `--encoder hash` and fusion modes `rrf` / `tail_lift`; `python -m atlas.cli` uses `--encoder hashing` and `--bounded-rrf`; MCP accepts both encoder aliases. (2) Fresh dogfood indexes default to 1 subspan; existing indexes inherit persisted manifest settings. (3) Set `CUDA_VISIBLE_DEVICES=-1` (not empty string) to force CPU on Windows, and pass `--onnx-model` on every `orient`/`maintain` call for ONNX snapshots.
 
 Host-side Python verification with `CoreReadSession`:
 

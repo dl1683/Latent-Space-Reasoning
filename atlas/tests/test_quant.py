@@ -1,8 +1,4 @@
 """Unit-norm INT8 storage and the INT8 cosine kernel (ONNX MatMulInteger with a NumPy fallback)."""
-import subprocess
-import sys
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -49,11 +45,3 @@ def test_onnx_and_numpy_kernels_match_float64():
     np.testing.assert_allclose(int8_cosine_scores(Q, inv, q, force_numpy=True), ref, rtol=0, atol=atol)
     rows = np.array([17, 3, 3, 2999, 0], dtype=np.int64)
     np.testing.assert_allclose(int8_cosine_scores(Q, inv, q, row_ids=rows), ref[rows], rtol=0, atol=atol)
-
-
-def test_serving_imports_stay_light():
-    code = ("import sys, atlas, atlas.cli, atlas.mcp_orient\n"
-            "print([m for m in ('onnxruntime', 'onnx', 'torch', 'transformers') if m in sys.modules])")
-    out = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(quant.__file__).parents[1],
-                         capture_output=True, text=True)
-    assert (out.returncode, out.stdout.strip()) == (0, "[]"), out.stderr

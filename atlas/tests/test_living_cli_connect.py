@@ -1,0 +1,240 @@
+"""The `atlas` command, `atlas connect`, and the standard-library-only startup they rely on."""
+
+import json
+import subprocess
+import sys
+import threading
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import atlas
+from atlas import connect, entrypoint
+
+REPO = Path(__file__).resolve().parents[2]
+HEAVY = ("numpy", "scipy", "torch", "onnxruntime", "atlas.engine")
+
+
+def run_python(code: str) -> str:
+    done = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def server_entry(root: Path) -> dict:
+    return {"command": sys.executable, "args": ["-B", "-P", "-m", "atlas.entrypoint", "mcp", str(root.resolve())]}
+
+
+def run_connect(root: Path, harness: str = "auto") -> int:
+    return entrypoint.main(["connect", str(root), "--harness", harness])
+
+
+# --- startup ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("module", ["atlas", "atlas.entrypoint", "atlas.connect"])
+def test_startup_modules_import_only_the_standard_library(module):
+    assert run_python(f"import sys, {module}; print([m for m in {HEAVY} if m in sys.modules])") == "[]"
+
+
+def test_submodules_are_reachable_after_a_bare_import():
+    assert run_python("import atlas; print(atlas.snapshot.AtlasSnapshot.__name__)") == "AtlasSnapshot"
+
+
+def test_unknown_package_attribute_is_an_attribute_error():
+    with pytest.raises(AttributeError, match="no_such_name"):
+        atlas.no_such_name
+
+
+# --- command dispatch ------------------------------------------------------------------------
+
+def test_help_lists_living_and_standard_commands(capsys):
+    assert entrypoint.main(["--help"]) == 0
+    text = capsys.readouterr().out
+    for command in (*entrypoint.COMMANDS, *entrypoint.STANDARD_COMMANDS):
+        assert f"atlas {command}" in text
+
+
+def test_unknown_command_explains_itself_on_stderr(capsys):
+    assert entrypoint.main(["no-such-thing"]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "no-such-thing" in err
+
+
+def test_a_missing_module_is_reported_but_a_missing_dependency_is_not_hidden(monkeypatch, capsys):
+    def missing(name):
+        def importer(_):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return importer
+
+    monkeypatch.setattr(entrypoint, "import_module", missing("atlas.daemon"))
+    assert entrypoint.main(["start", "."]) == 1
+    assert "not available" in capsys.readouterr().err
+    monkeypatch.setattr(entrypoint, "import_module", missing("numpy"))
+    with pytest.raises(ModuleNotFoundError, match="numpy"):
+        entrypoint.main(["start", "."])
+
+
+def test_standard_commands_work_through_the_new_entrypoint(tmp_path, capsys):
+    corpus, index = tmp_path / "corpus", tmp_path / "index"
+    corpus.mkdir()
+    (corpus / "tokens.md").write_text("Refresh tokens rotate every hour.\n", encoding="utf-8")
+    assert entrypoint.main(["build", str(corpus), "--out", str(index)]) == 0
+    (corpus / "billing.md").write_text("Invoices are sent on the first of the month.\n", encoding="utf-8")
+    assert entrypoint.main(["maintain", str(index), "--sync", str(corpus)]) == 0
+    capsys.readouterr()
+    assert entrypoint.main(["orient", str(index), "when are invoices sent", "--json"]) == 0
+    assert "billing.md" in capsys.readouterr().out
+    assert entrypoint.main(["info", str(index)]) == 0
+    assert json.loads(capsys.readouterr().out)["total_unit_records"] == 2
+
+
+# --- atlas connect ---------------------------------------------------------------------------
+
+def test_claude_is_the_default_and_a_second_run_changes_nothing(tmp_path, capsys):
+    assert run_connect(tmp_path) == 0
+    path = tmp_path / ".mcp.json"
+    assert json.loads(path.read_text(encoding="utf-8")) == {"mcpServers": {"atlas": server_entry(tmp_path)}}
+    before = (path.read_bytes(), path.stat().st_mtime_ns)
+    assert run_connect(tmp_path) == 0
+    assert "already connected" in capsys.readouterr().out
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert [p.name for p in tmp_path.iterdir()] == [".mcp.json"]  # no temporary files left
+
+
+def test_cursor_keeps_other_servers_and_settings(tmp_path):
+    path = tmp_path / ".cursor" / "mcp.json"
+    path.parent.mkdir()
+    existing = {"note": "caf\u00e9", "mcpServers": {"github": {"url": "https://example.test/mcp"}}}
+    path.write_text(json.dumps(existing, indent=4, ensure_ascii=False), encoding="utf-8")
+    assert run_connect(tmp_path, "cursor") == 0
+    text = path.read_text(encoding="utf-8")
+    existing["mcpServers"]["atlas"] = server_entry(tmp_path)
+    assert json.loads(text) == existing
+    assert "caf\u00e9" in text and '\n    "note"' in text  # same characters and indentation
+
+
+def test_opencode_entry_in_both_config_layouts(tmp_path):
+    path = tmp_path / "opencode.json"
+    command = [sys.executable, *server_entry(tmp_path)["args"]]
+    assert run_connect(tmp_path, "opencode") == 0
+    assert json.loads(path.read_bytes()) == {
+        "mcp": {"atlas": {"type": "local", "command": command, "enabled": True}}}
+    # OpenCode 2 groups servers under `mcp.servers`
+    other = {"type": "local", "command": ["other"]}
+    path.write_text(json.dumps({"mcp": {"servers": {"other": other}}}), encoding="utf-8")
+    for _ in range(2):
+        assert run_connect(tmp_path, "opencode") == 0
+        assert json.loads(path.read_bytes()) == {
+            "mcp": {"servers": {"other": other, "atlas": {"type": "local", "command": command}}}}
+
+
+@pytest.mark.parametrize("harness, name, content", [
+    ("opencode", "opencode.json", '{\n  // my model\n  "model": "x"\n}\n'),
+    ("opencode", "opencode.json", '{"model": "x",}'),
+    ("opencode", "opencode.jsonc", '{"model": "x"} // note'),
+    ("claude", ".mcp.json", '{"mcpServers": {"atlas": {"command": "mine"}}}'),
+    ("claude", ".mcp.json", '{"mcpServers": {"a": {}, "a": {}}}'),
+    ("claude", ".mcp.json", '{"mcpServers": []}'),
+    ("claude", ".mcp.json", '[]'),
+    ("opencode", "opencode.json", '{"mcp": {"atlas": {"type": "remote", "url": "https://example.test"}}}'),
+    ("codex", ".codex/config.toml", '[mcp_servers.atlas]\ncommand = "mine"\n'),
+    ("codex", ".codex/config.toml", 'model = \n'),
+    ("codex", ".codex/config.toml", 'mcp_servers = { other = { command = "x" } }\n'),
+])
+def test_conflicting_or_unsafe_files_are_left_untouched(tmp_path, capsys, harness, name, content):
+    path = tmp_path / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(content.encode())
+    assert run_connect(tmp_path, harness) == 1
+    assert path.read_bytes() == content.encode()
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == [path]
+    err = capsys.readouterr().err
+    assert "was not changed" in err and "atlas.entrypoint" in err  # says why and prints what to paste
+
+
+@pytest.mark.parametrize("existing", [
+    b'# my settings\nmodel = "x"  # keep\n\n[mcp_servers.other]\ncommand = "o"\n',
+    b'# windows file\r\nmodel = "x"\r\n',
+    b'model = "x" # no final newline',
+    b"",
+])
+def test_codex_append_preserves_every_existing_byte(tmp_path, existing):
+    path = tmp_path / ".codex" / "config.toml"
+    path.parent.mkdir()
+    path.write_bytes(existing)
+    assert run_connect(tmp_path, "codex") == 0
+    merged = path.read_bytes()
+    assert merged.startswith(existing)
+    expected = tomllib.loads(existing.decode())
+    expected.setdefault("mcp_servers", {})["atlas"] = server_entry(tmp_path)
+    assert tomllib.loads(merged.decode()) == expected
+    if b"\r\n" in existing:
+        assert merged.count(b"\n") == merged.count(b"\r\n")
+    assert run_connect(tmp_path, "codex") == 0
+    assert path.read_bytes() == merged
+
+
+def test_auto_connects_every_agent_found_and_reports_a_refusal(tmp_path, capsys):
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".cursor").mkdir()
+    (tmp_path / "opencode.json").write_text("{} // comment", encoding="utf-8")
+    assert run_connect(tmp_path) == 1
+    out, err = capsys.readouterr()
+    assert "Codex CLI: connected" in out and "Cursor: connected" in out and "OpenCode" in err
+    assert (tmp_path / ".codex/config.toml").exists() and (tmp_path / ".cursor/mcp.json").exists()
+    assert not (tmp_path / ".mcp.json").exists()
+
+
+def test_the_printed_snippets_are_valid_settings(tmp_path):
+    command = connect.server_command(tmp_path, python='C:\\Program Files\\Py "3"\\python.exe')
+    assert tomllib.loads(connect.snippet("codex", command))["mcp_servers"]["atlas"]["command"] == command[0]
+    assert json.loads(connect.snippet("opencode", command))["mcp"]["atlas"]["command"] == command
+
+
+def test_relative_and_linked_folders_connect_but_linked_settings_do_not(tmp_path, monkeypatch):
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    project.mkdir(), elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)
+    command = connect.server_command(project)
+    assert connect.connect(Path("project"), "claude", command) == "connected"
+    if sys.platform == "win32":  # a junction needs no special rights
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(project / ".cursor"), str(elsewhere)], check=True, capture_output=True)
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / "alias"), str(project)], check=True, capture_output=True)
+    else:
+        (project / ".cursor").symlink_to(elsewhere, target_is_directory=True)
+        (tmp_path / "alias").symlink_to(project, target_is_directory=True)
+    assert connect.connect(tmp_path / "alias", "claude", command) == "already connected"
+    with pytest.raises(connect.ConnectRefused, match="link"):
+        connect.connect(project, "cursor", command)
+    assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to replace an open file")
+def test_a_settings_file_that_is_briefly_open_is_still_updated(tmp_path):
+    path = tmp_path / ".mcp.json"
+    path.write_text("{}", encoding="utf-8")
+    fh = open(path, "rb")
+    closer = threading.Timer(0.3, fh.close)
+    closer.start()
+    try:
+        assert connect.connect(tmp_path, "claude", connect.server_command(tmp_path)) == "connected"
+    finally:
+        closer.join()
+    assert [p.name for p in tmp_path.iterdir()] == [".mcp.json"]
+
+
+def test_python_override_is_used(tmp_path):
+    assert entrypoint.main(["connect", str(tmp_path), "--python", sys.executable + "-other"]) == 0
+    assert json.loads((tmp_path / ".mcp.json").read_bytes())["mcpServers"]["atlas"]["command"].endswith("-other")
+
+
+def test_warns_only_when_git_would_commit_the_index(tmp_path, capsys):
+    run_connect(tmp_path)
+    assert ".gitignore" not in capsys.readouterr().err  # not a repository
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    run_connect(tmp_path)
+    assert ".gitignore" in capsys.readouterr().err
+    (tmp_path / ".gitignore").write_text(".atlas/\n", encoding="utf-8")
+    run_connect(tmp_path)
+    assert ".gitignore" not in capsys.readouterr().err

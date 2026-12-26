@@ -13,7 +13,7 @@ Warm mode: `--serve-tcp 127.0.0.1:0` loads the encoder/snapshot once and serves 
 loopback after a bearer-token handshake (token from env ATLAS_MCP_TOKEN); `python -B -P <abs>/atlas/mcp_orient.py
 --connect-tcp 127.0.0.1:<port>` is the stdlib-only stdio<->TCP proxy (no atlas/numpy/torch import).
 
-A Tier-1 factory is trusted local code called once at startup as factory(atlas=..., index=..., encoder=...).
+An adapter factory is trusted local code called once at startup as factory(atlas=..., index=..., encoder=...).
 It returns an object with kind="tier1", name, and orient(query, *, k, hop2_quota, max_per_source), which
 returns (OrientationResult, receipt). The receipt is persisted outside the prompt and requires exact
 source-manifest/pin identities, admitted and actually used item IDs, reader invocations, status/fallback,
@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 import math
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -338,7 +339,7 @@ class _NoEncoder:
 
 
 class AtlasBackend:
-    """The built-in Tier-0 Atlas path; Tier-1 adapters are selected at process startup."""
+    """The built-in Atlas path; adapters are selected at process startup."""
 
     kind = "tier0"
     supports_impact_orient = True
@@ -362,7 +363,7 @@ class AtlasBackend:
         if max_bridges is not None and not self.lazy_anchors:
             raise ValueError("max_bridges requires lazy_anchors=True")
         self.max_bridges = max_bridges  # None: the engine default (k); 0: direct leads only, no row is built
-        # sig_2hop alone has no facets (evidence_set + sig_2hop does); Tier-1 factories keep the 4-kwarg contract
+        # sig_2hop alone has no facets (evidence_set + sig_2hop does); adapter factories keep the 4-kwarg contract
         self.supports_subqueries = bool(evidence_set or not sig_2hop) and not self.lazy_anchors
         self.evidence_set = evidence_set
         self.dedup_revisions = bool(dedup_revisions)
@@ -450,7 +451,7 @@ _TIER1_RECEIPT_FIELDS = {
     "actual_backend", "source_manifest_id", "pin_identity", "admitted_items", "used_items",
     "reader_invocations", "status", "fallback", "raw_source_reads", "latent_steps", "memory_budget",
 }
-# Numeric Tier-1 work a call accumulates over EVERY attempt (discarded stale attempts included).
+# Numeric adapter work a call accumulates over EVERY attempt (discarded stale attempts included).
 _TIER1_WORK_COUNTERS = ("reader_invocations", "raw_source_reads", "latent_steps")
 
 
@@ -458,9 +459,9 @@ def _validate_tier1_backend(backend: Any) -> None:
     if getattr(backend, "kind", None) != "tier1":
         raise ValueError("backend factory must return an object with kind='tier1'")
     if not isinstance(getattr(backend, "name", None), str) or not backend.name.strip():
-        raise ValueError("Tier-1 backend must expose a non-empty name")
+        raise ValueError("adapter backend must expose a non-empty name")
     if not callable(getattr(backend, "orient", None)):
-        raise ValueError("Tier-1 backend must expose orient(query, *, k, hop2_quota, max_per_source)")
+        raise ValueError("adapter backend must expose orient(query, *, k, hop2_quota, max_per_source)")
 
 
 def _load_backend_factory(spec: str) -> Any:
@@ -625,7 +626,7 @@ class OrientServer:
         if getattr(self.backend, "kind", None) == "tier1":
             _validate_tier1_backend(self.backend)
             if self.receipt_path is None or not self.run_id:
-                raise ValueError("Tier-1 mode requires an out-of-prompt receipt path and run_id")
+                raise ValueError("adapter mode requires an out-of-prompt receipt path and run_id")
         self._call_index = 0
         self._run_totals = {
             "calls": 0, "admitted_item_ids": set(), "used_item_ids": set(), "reader_invocations": 0,
@@ -933,33 +934,33 @@ class OrientServer:
 
     def _tier1_receipt(self, value: Any) -> dict[str, Any]:
         if not isinstance(value, Mapping):
-            raise ValueError("Tier-1 backend did not return a receipt mapping")
+            raise ValueError("adapter backend did not return a receipt mapping")
         missing = sorted(_TIER1_RECEIPT_FIELDS - set(value))
         if missing:
-            raise ValueError(f"Tier-1 receipt is missing fields: {', '.join(missing)}")
+            raise ValueError(f"adapter receipt is missing fields: {', '.join(missing)}")
         receipt = {key: value[key] for key in _TIER1_RECEIPT_FIELDS}
         for key in ("actual_backend", "source_manifest_id", "pin_identity", "status"):
             if not isinstance(receipt[key], str) or not receipt[key].strip():
-                raise ValueError(f"Tier-1 receipt {key} must be a non-empty string")
+                raise ValueError(f"adapter receipt {key} must be a non-empty string")
         for key in ("admitted_items", "used_items"):
             if not isinstance(receipt[key], (list, tuple)) or any(
                 not isinstance(item, (str, int)) or isinstance(item, bool) for item in receipt[key]
             ):
-                raise ValueError(f"Tier-1 receipt {key} must be a list of string/integer item IDs")
+                raise ValueError(f"adapter receipt {key} must be a list of string/integer item IDs")
             receipt[key] = list(receipt[key])
         if not set(receipt["used_items"]).issubset(set(receipt["admitted_items"])):
-            raise ValueError("Tier-1 receipt used_items must be a subset of admitted_items")
+            raise ValueError("adapter receipt used_items must be a subset of admitted_items")
         for key in ("reader_invocations", "raw_source_reads", "latent_steps"):
             if isinstance(receipt[key], bool) or not isinstance(receipt[key], int) or receipt[key] < 0:
-                raise ValueError(f"Tier-1 receipt {key} must be a non-negative integer")
+                raise ValueError(f"adapter receipt {key} must be a non-negative integer")
         if not isinstance(receipt["fallback"], bool):
-            raise ValueError("Tier-1 receipt fallback must be a boolean")
+            raise ValueError("adapter receipt fallback must be a boolean")
         try:
             if receipt["memory_budget"] is None:
                 raise ValueError("missing budget")
             json.dumps(receipt["memory_budget"], allow_nan=False)
         except (TypeError, ValueError) as exc:
-            raise ValueError("Tier-1 receipt memory_budget must be JSON serializable and finite") from exc
+            raise ValueError("adapter receipt memory_budget must be JSON serializable and finite") from exc
         return receipt
 
     def _write_receipt(self, query: str, result: Any, *, memory_status: str, partial: bool,
@@ -1427,7 +1428,7 @@ class OrientServer:
                             backend_invocations=backend_invocations, total_backend_ms=total_backend_ms)
         terms, dups = d.get("pointer_terms") or [], d.get("pointer_dup_counts") or []
         sibs = d.get("sibling_sources") or []
-        listed = {p.get("source_id") for p in d["pointers"]}  # Tier-1 adapters may append pointers late
+        listed = {p.get("source_id") for p in d["pointers"]}  # adapters may append pointers late
         unlisted = [s for s in d.get("unlisted_siblings") or [] if s not in listed]
         warnings = list(d.get("warnings") or [])
         pointers = []
@@ -1556,7 +1557,7 @@ class OrientServer:
                         for folder, total in accepted_folders[:6]
                     ]
                 # Engine facts only, never on an empty snapshot (its fixed wire stays byte-identical):
-                # the engine-ordered unlisted siblings (late Tier-1 pointers excluded above), capped here
+                # the engine-ordered unlisted siblings (late adapter pointers excluded above), capped here
                 # only, and the raw engine warning tokens (never the ABSENCE_CLAUSE prose).
                 if n_units > 0:
                     if unlisted:
@@ -1679,7 +1680,7 @@ class OrientServer:
             if unlisted:
                 lines.append(f"unlisted_siblings (not opened above): {', '.join(_shown(s) for s in unlisted)}")
             lines.append(f"tier1_memory_status={tier1_memory_status} partial={str(partial).lower()}")
-            if ABSENCE_CLAUSE not in text:  # Tier-1 / custom backends may not carry it
+            if ABSENCE_CLAUSE not in text:  # adapter backends may not carry it
                 lines.append(ABSENCE_CLAUSE)
         return self._mcp_tool_result("\n".join(lines), payload)
 
@@ -1905,6 +1906,40 @@ def _read_line(sock: socket.socket, limit: int, deadline: float) -> bytes | None
     return None
 
 
+def read_hello(conn: socket.socket, token: bytes) -> dict[str, Any] | None:
+    """A new connection's first line if it carries `token`. Otherwise the peer is told so, and no RPC frame is read."""
+    line = _read_line(conn, 512, time.monotonic() + AUTH_TIMEOUT_S)
+    try:
+        hello = json.loads(line) if line is not None else None
+        got = hello.get("auth")
+    except (ValueError, AttributeError):
+        got = None
+    if isinstance(got, str) and hmac.compare_digest(got.encode("utf-8"), token):
+        return hello
+    with contextlib.suppress(OSError):
+        conn.sendall(b'{"auth":"denied"}\n')
+    return None
+
+
+def serve_frames(conn: socket.socket, session: Any, gate: Any = contextlib.nullcontext()) -> None:
+    """Answer newline-delimited frames, each under `gate`, until the peer closes, stalls or sends an oversized one."""
+    with conn.makefile("rb") as rfile:
+        while True:
+            try:
+                raw = rfile.readline(MAX_FRAME_BYTES + 1)
+            except OSError:  # idle timeout / reset
+                return
+            if not raw or len(raw) > MAX_FRAME_BYTES:
+                return
+            with gate:
+                text = _reply_text(session, raw)
+                if text is not None:
+                    try:
+                        conn.sendall(text.encode("utf-8") + b"\n")
+                    except OSError:
+                        return
+
+
 def _parse_loopback(spec: str, *, allow_port_zero: bool) -> tuple[str, int]:
     host, sep, port_s = spec.rpartition(":")
     if not sep or host not in ("127.0.0.1", "localhost") or not port_s.isdigit():
@@ -1960,6 +1995,12 @@ def _proxy_main(argv: list[str]) -> int:
     except OSError as exc:
         print(f"handshake failed: {exc}", file=sys.stderr)
         return 3
+    return pump_stdio(sock, sys.stdout.buffer)
+
+
+def pump_stdio(sock: socket.socket, out: Any) -> int:
+    """Copy stdin to an authenticated connection and its replies to `out` until the server ends the session.
+    End of stdin closes only this connection."""
     sock.settimeout(None)
 
     def pump_in() -> None:
@@ -1977,7 +2018,6 @@ def _proxy_main(argv: list[str]) -> int:
             pass
 
     threading.Thread(target=pump_in, daemon=True).start()
-    out = sys.stdout.buffer
     try:
         while True:
             data = sock.recv(65536)
@@ -2000,7 +2040,7 @@ def _warmup_server(server: OrientServer, atlas: Any, enc: Any, args: Any) -> dic
     if not args.bm25_only:
         enc.encode_queries(["warmup"])  # pre-warm the encoder
     head_state = atlas.head().payload
-    b = server.backend  # warmup only for built-in AtlasBackend (never probe attributes on custom Tier-1 backends)
+    b = server.backend  # warmup only for built-in AtlasBackend (never probe attributes on adapter backends)
     if isinstance(b, AtlasBackend) and (b.hybrid_bm25 or b.evidence_set):
         bm25_warm = atlas._bm25_for(head_state)  # pre-build binary BM25 once
         if b.fusion_mode in ("tail_lift", "bounded_rrf"):
@@ -2012,10 +2052,46 @@ def _warmup_server(server: OrientServer, atlas: Any, enc: Any, args: Any) -> dic
             "backend": str(getattr(server.backend, "name", "tier0"))}
 
 
+class LoopbackServer(socketserver.ThreadingTCPServer):
+    """One thread per loopback connection, at most `MAX_CONNECTIONS` of them; bound to an exclusive port."""
+
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def __init__(self, port: int, handler: Any) -> None:
+        super().__init__(("127.0.0.1", port), handler, bind_and_activate=False)
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: no port sharing/hijack
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            self.server_bind()
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.slots.acquire(blocking=False):  # saturated: close before any thread is spawned
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        print(f"connection error from {client_address}", file=sys.stderr)
+
+
 def _serve_tcp(server: OrientServer, spec: str, ready_out: Any, startup_t0: float, idle_s: float,
                ready_extra: Mapping[str, Any] | None = None) -> None:
-    import socketserver
-
     token = os.environ.get(TOKEN_ENV, "")
     if not token:
         raise SystemExit(f"{TOKEN_ENV} must be set (non-empty) for --serve-tcp (fail closed)")
@@ -2024,68 +2100,12 @@ def _serve_tcp(server: OrientServer, spec: str, ready_out: Any, startup_t0: floa
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self) -> None:
-            conn: socket.socket = self.request
-            line = _read_line(conn, 512, time.monotonic() + AUTH_TIMEOUT_S)
-            try:
-                got = json.loads(line).get("auth") if line is not None else None
-            except (ValueError, AttributeError):
-                got = None
-            if not isinstance(got, str) or not hmac.compare_digest(got.encode("utf-8"), expected):
-                with contextlib.suppress(OSError):
-                    conn.sendall(b'{"auth":"denied"}\n')
-                return  # closed by the server loop; no RPC frame is ever read
-            conn.sendall(b'{"auth":"ok"}\n')
-            conn.settimeout(idle_s)
-            session = _ConnSession(server)
-            with conn.makefile("rb") as rfile:
-                while True:
-                    try:
-                        raw = rfile.readline(MAX_FRAME_BYTES + 1)
-                    except OSError:  # idle timeout / reset
-                        return
-                    if not raw or len(raw) > MAX_FRAME_BYTES:
-                        return
-                    text = _reply_text(session, raw)
-                    if text is not None:
-                        try:
-                            conn.sendall(text.encode("utf-8") + b"\n")
-                        except OSError:
-                            return
+            if read_hello(self.request, expected) is not None:
+                self.request.sendall(b'{"auth":"ok"}\n')
+                self.request.settimeout(idle_s)
+                serve_frames(self.request, _ConnSession(server))
 
-    slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-
-    class Server(socketserver.ThreadingTCPServer):
-        allow_reuse_address = False
-        daemon_threads = True
-
-        def process_request(self, request: Any, client_address: Any) -> None:
-            if not slots.acquire(blocking=False):  # saturated: close before any thread is spawned
-                self.shutdown_request(request)
-                return
-            try:
-                super().process_request(request, client_address)
-            except BaseException:
-                slots.release()
-                raise
-
-        def process_request_thread(self, request: Any, client_address: Any) -> None:
-            try:
-                super().process_request_thread(request, client_address)
-            finally:
-                slots.release()
-
-        def handle_error(self, request: Any, client_address: Any) -> None:
-            print(f"connection error from {client_address}", file=sys.stderr)
-
-    srv = Server((host, port), Handler, bind_and_activate=False)
-    try:
-        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: no port sharing/hijack
-            srv.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        srv.server_bind()
-        srv.server_activate()
-    except BaseException:
-        srv.server_close()
-        raise
+    srv = LoopbackServer(port, Handler)
 
     def watch_stdin() -> None:  # parent closing our stdin (or exiting) is the clean shutdown signal
         try:
@@ -2111,15 +2131,7 @@ def snapshot_content_digest(snap: Any) -> str:
     """TOCTOU-proof SHA-256 of the IN-MEMORY loaded AtlasSnapshot generation and active pointers."""
     h = hashlib.sha256()
     h.update(f"{int(snap.epoch_id)}:{int(snap.data_version)}:{snap.encoder_id}:{int(snap.dim)}\n".encode("utf-8"))
-    h.update(
-        f"whiten={bool(getattr(snap, 'whiten', False))}:"
-        f"shrinkage={getattr(snap, 'whiten_shrinkage', None)}:"
-        f"alpha={getattr(snap, 'whiten_alpha', None)}:"
-        f"lambda={getattr(snap, 'whiten_lambda', None)}\n".encode("utf-8")
-    )
-    whiten_w0 = getattr(snap, "whiten_w0", None)
-    if whiten_w0 is not None:
-        h.update(whiten_w0.tobytes())
+    h.update(b"whiten=False:shrinkage=oas:alpha=None:lambda=None\n")  # fixed: keeps digests of existing indexes stable
     items = [(uid, snap._pointer_at(uid)) for uid in sorted(int(u) for u in snap.active_ids)]
     if any(getattr(p, "kind", "raw") == "derived" for _uid, p in items):
         # Generations serving derived (PDF / DOCX) units: versioned canonical identity of EVERY pointer
@@ -2170,8 +2182,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--compact", action="store_true", help="compact structuredContent and terse saccade-card text")
     ap.add_argument("--serve-tcp", metavar="127.0.0.1:PORT", help="warm loopback daemon (token in ATLAS_MCP_TOKEN)")
     ap.add_argument("--idle-timeout-s", type=float, default=900.0, help="daemon per-connection idle bound")
-    ap.add_argument("--backend-factory", help="trusted local Tier-1 adapter factory as module:callable")
-    ap.add_argument("--receipt-log", help="out-of-prompt JSONL receipt path (required for Tier-1)")
+    ap.add_argument("--backend-factory", help="trusted local adapter factory as module:callable")
+    ap.add_argument("--receipt-log", help="out-of-prompt JSONL receipt path (required for adapter)")
     ap.add_argument("--run-id", help="question/run identifier used to aggregate multiple tool calls")
     return ap
 
@@ -2223,7 +2235,7 @@ def main(argv: list[str] | None = None) -> int:
     if bool(args.receipt_log) != bool(args.run_id):
         ap.error("--receipt-log and --run-id must be supplied together")
     if args.backend_factory and not args.receipt_log:
-        ap.error("Tier-1 backend mode requires --receipt-log and --run-id")
+        ap.error("adapter backend mode requires --receipt-log and --run-id")
     proto_fd = os.dup(1)  # private protocol channel; fd 1 / sys.stdout now belong to stderr
     os.dup2(2, 1)
     sys.stdout = sys.stderr
@@ -2255,7 +2267,7 @@ def main(argv: list[str] | None = None) -> int:
             backend = factory(atlas=atlas, index=index, encoder=enc)
             _validate_tier1_backend(backend)
         except Exception as exc:
-            raise SystemExit(f"Could not initialize Tier-1 backend: {exc}") from exc
+            raise SystemExit(f"Could not initialize adapter backend: {exc}") from exc
     server = OrientServer(
         atlas, args.default_k, args.sig_2hop, max_per_source=args.max_per_source, backend=backend,
         receipt_path=receipt_path, run_id=args.run_id,

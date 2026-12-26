@@ -1,6 +1,6 @@
 # Bounded fusion on the mixed 8B corpus
 
-The [engine replay](embedding_engine_fusion.py) calls Atlas.orient
+The [engine replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/embedding_engine_fusion.py) calls Atlas.orient
 at cec60550 with the same 6,606 public TRAIN documents as the
 [compressed index comparison](portable_subspace.md). Use the three
 prose banks in fit400, sixth and mu80 order plus the cosqa bank.
@@ -35,7 +35,7 @@ unlinked spend **per question**. Pool counts all 16 proposals plus
 any new destinations before cost checks. The two fusion modes share
 nominal caps but can spend different amounts.
 
-| [Mode](embedding_engine_fusion.csv) | Complete pool | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Verified /720 | Calls | Bytes |
+| [Mode](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/embedding_engine_fusion.csv) | Complete pool | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Verified /720 | Calls | Bytes |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | rrf | 501 | 227 | 28 | 104 | 359 | 5,739 | 1,643,710 |
 | bounded_rrf | 560 | 299 | 43 | 149 | 491 | 5,722 | 1,801,516 |
@@ -57,7 +57,7 @@ answer quality or transfer to unanchored repository questions.
 
 Pass `matched=True` to the same replay. Each arm gets a fresh ledger
 capped at the calls and bytes actually spent by rrf on that question.
-The [comparison](embedding_engine_matched.py) preserves the two engine
+The [comparison](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/embedding_engine_matched.py) preserves the two engine
 rankings and the heading expansion above. Reorder uses Directory.plan
 on just the 16 bounded proposals. Index uses the fixed sign directory
 and block4 store on the same frozen document rows. Hybrid interleaves
@@ -67,7 +67,7 @@ then use Directory.plan. The hybrid additionally runs the engine.
 These are source-read comparisons. Vector traffic, CPU time and index
 sizes differ. A deployment would supply its own read caps.
 
-| [Matched replay](embedding_engine_matched.csv) | Complete pool | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Verified /720 | Calls | Bytes |
+| [Matched replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/embedding_engine_matched.csv) | Complete pool | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Verified /720 | Calls | Bytes |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | rrf | 501 | 227 | 28 | 104 | 359 | 5,739 | 1,643,710 |
 | rrf with links | 564 | 257 | 32 | 104 | 393 | 5,652 | 1,621,440 |
@@ -94,11 +94,11 @@ selection policies on fixed candidates, not an executable result.
 ## Choose reads on the same 128 candidates
 
 Run `replay(..., matched=True, selection=True)` and retain the five
-[selection arms](embedding_engine_selection.csv). The replay checks
+[selection arms](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/embedding_engine_selection.csv). The replay checks
 every verified read against the same rrf caps as above. It reproduced
 the matched replay's seven earlier arms on all 720 questions.
 
-A harness can also call [select](embedding_engine_selection.py) with
+A harness can also call [select](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/embedding_engine_selection.py) with
 two ranked lists of source positions and a shared array of byte sizes.
 Pass compare=True to return all five plans, or omit it for Steep alone.
 The first list defines the candidate pool. The second contributes
@@ -121,7 +121,7 @@ steep utility over subsets satisfying both caps. Single uses the same
 optimizer on the primary order alone. Optimization uses dynamic
 programming over calls and bytes. It optimizes the ranking proxy only.
 
-| [Same hybrid pool](embedding_engine_selection.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Verified /720 | Calls | Bytes |
+| [Same hybrid pool](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/embedding_engine_selection.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Verified /720 | Calls | Bytes |
 |---|---:|---:|---:|---:|---:|---:|
 | Original hybrid | 325 | 47 | 154 | 526 | 4,948 | 1,571,562 |
 | Weave | 345 | 49 | 153 | 547 | 5,111 | 1,571,570 |
@@ -165,7 +165,7 @@ Primary drops the second ranking entirely and consumes the full heading
 priority list greedily. This can differ from the original hybrid, which
 checks affordability while constructing its heading priorities.
 
-| [Budget replay](embedding_engine_costs.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Complete /720 | Calls | Bytes |
+| [Budget replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/embedding_engine_costs.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Complete /720 | Calls | Bytes |
 |---|---:|---:|---:|---:|---:|---:|
 | Original hybrid | 325 | 47 | 154 | 526 | 4,948 | 1,571,562 |
 | Nominal | 347 | 49 | 153 | 549 | 5,146 | 1,577,676 |
@@ -188,7 +188,7 @@ on the same development questions. Independent transfer remains open.
 
 ## Use the joint reader from a harness
 
-The opt-in [JointReader](joint_reader.py) accepts whole UTF-8 sources, one
+The opt-in [JointReader](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/joint_reader.py) accepts whole UTF-8 sources, one
 versioned pointer per source and trusted 4,096-dimensional 8B vectors keyed
 by source ID. Use the same encoder space for queries. Preserve the active
 pointer order for reproducibility. The builder verifies source bytes and
@@ -250,7 +250,7 @@ slots from the original plan. Both original costs are upper bounds. This
 can reach beyond the 128 refined vectors without another vector lookup.
 Plans of four or fewer reads cannot benefit. Rebuild on every snapshot.
 
-Run [joint_reader_switch.replay](joint_reader_switch.py) with the same
+Run [joint_reader_switch.replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/joint_reader_switch.py) with the same
 6,606 distractors and frozen 8B document and query lookup for the 576
 synthetic sources in embedding_switch. Use no host proposals. Rebuild for
 each assignment and phase. Only 64 dispatches change per assignment. Both
@@ -280,7 +280,7 @@ remained 154. Keep this switch optional.
 
 ### Does recovery require going beyond shared wording?
 
-Run [joint_reader_overlap.replay](joint_reader_overlap.py) on the same
+Run [joint_reader_overlap.replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/joint_reader_overlap.py) on the same
 6,606-source bank, supplying aligned question text for fit400, sixth and
 MuSiQue only. Count each required source once per question. Atlas generic
 tokens present in at most 330 sources qualify as uncommon. Shared means
@@ -319,7 +319,7 @@ limits and cost more than the reader. They do not warrant a default change.
 
 ### Disjoint TRAIN screen before scoring
 
-Use [joint_reader_screen.panel](joint_reader_screen.py) with the pinned
+Use [joint_reader_screen.panel](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/joint_reader_screen.py) with the pinned
 2Wiki train-00000 shard, MuSiQue-Ans TRAIN JSONL and CoSQA snapshot root
 from embedding_code_transfer. It returns screening counts, additions keyed
 by source digest and (dataset, question, support IDs, overlap scores).
@@ -358,7 +358,7 @@ This is a proposed evaluation. The screen did not encode the new inputs.
 
 ### Four-way comparison and development rehearsal
 
-Use [joint_reader_comparison](joint_reader_comparison.py) with the
+Use [joint_reader_comparison](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/joint_reader_comparison.py) with the
 screened additions and trusted span-pooled 8B rows. Mapping keys are
 whole-source SHA-256 hex digests and exact question strings. Use the same
 encoder and pooling as embedding_source_map.prepare. The screened additions

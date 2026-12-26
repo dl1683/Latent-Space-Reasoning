@@ -9,6 +9,60 @@ uses a hosted model, the model's provider receives your questions, Atlas's resul
 opens, just as it does when the agent reads files without Atlas. Check that this is allowed before you connect
 a folder of private files.
 
+## Quick start: one folder, kept up to date
+
+> **Status:** this works, and has been run on Windows 11 only so far. "What was checked" at the end has the details. If
+> `atlas .` says it "is not available in this version of Atlas", update Atlas or use the manual setup below.
+
+Install Atlas once (step 1 below). Then, using the Python environment you installed it into:
+
+```bash
+cd /path/to/your/folder
+atlas .          # index this folder and keep the index current in the background
+atlas connect    # add Atlas to your agent's settings for this folder
+```
+
+If your shell cannot find `atlas`, use its full path, `~/Latent-Space-Reasoning/.venv/bin/atlas`, or
+`.venv\Scripts\atlas.exe` inside the install folder on Windows. `atlas status` shows how the index is doing and
+`atlas stop` stops the background process. The index is saved in `.atlas/` inside your folder. Add `.atlas/` to your
+`.gitignore`; `atlas connect` warns you if git would commit it.
+
+**What `atlas connect` changes.** It writes only to settings files inside your folder:
+
+| Agent | File | Before it works |
+|---|---|---|
+| Claude Code | `.mcp.json` | Start Claude Code in the folder and approve the server. |
+| Codex CLI | `.codex/config.toml` | Codex reads this file only in folders you have marked as trusted. |
+| Cursor | `.cursor/mcp.json` | Switch `atlas` on in Cursor's MCP settings if it is off. |
+| OpenCode | `opencode.json` (or your existing `opencode.jsonc`) | Nothing. Run `opencode mcp list` to check it. If it lists nothing the first time, run it again. |
+
+With no options it connects every agent that already has settings in the folder, or Claude Code if there are none. To
+choose one, add `--harness claude`, `codex`, `cursor` or `opencode`. Your other servers and settings are kept, and
+running it again changes nothing. If a different `atlas` entry is already there, or the file has comments that
+rewriting would lose, it leaves the file alone and prints the lines to paste in.
+
+The entry contains the full path of your Python and your folder, so it works only on your computer. Think twice before
+you commit these files to a shared repository.
+
+**What stays running.** One background process per folder checks for changes every few seconds while files are changing
+and once a minute when nothing is. Your agent starts it when needed, and it keeps running after the agent closes. The first index of a large folder
+can take minutes; `atlas status` shows how far it is. PDF and Word files are included. To leave them out, run
+`atlas stop`, then `atlas start --no-containers`. Scanned pages, images, audio and video are counted but not read.
+
+**The four tools.** The living server gives your agent:
+
+| Tool | What it is for |
+|---|---|
+| `atlas_map` | Search the folder, or get an overview of it. Returns pointers, not text. |
+| `atlas_open` | Read the exact passage behind a pointer, after checking that the file has not changed. |
+| `atlas_changes` | See what was added, edited or removed since an earlier point. |
+| `atlas_trace` | Record a confirmation, a dead end, a note or a possible conflict for later sessions. |
+
+The rest of this guide sets up the search-only server (`atlas_orient`) by hand, then shows how to measure whether
+Atlas pays off.
+
+## Manual setup and comparison
+
 The question to answer is simple: **does Atlas give you higher intelligence per dollar?** There are two ways to win:
 
 - **Stronger, more complete grounded answers at equal or comparable spend**, including solving things your agent
@@ -78,7 +132,8 @@ Good to know:
 - On a big index the first search of a session is slow. It took 17 seconds on that 68,000-file index, and
   about a second for each search after that.
 - Files that are not text, and files over 2 MB, are skipped. The summary counts them.
-- PDF and Word files need an extra package (`pymupdf`). We have not tested that.
+- PDF and Word files are included in a new index. The package PDFs need (`pymupdf`) is now installed with Atlas. The
+  checks at the end of this guide did not cover them.
 
 ## 3. Connect your agent
 
@@ -305,7 +360,18 @@ For Cursor, running the step 3 command again replaces the file. For OpenCode, de
 
 ## What was checked
 
-Last checked on 22 December 2026 against the project's commit `29548aa`. OpenCode was checked separately, on
+The quick start was checked on 25 December 2026, on Windows 11 only. Atlas was installed with `pip` into a separate
+Python environment that reused packages already on the computer. `atlas .` and `atlas connect` were run in small folders.
+OpenCode 2.1.1 then listed the server as connected, and Claude Code listed it as waiting for your approval. No agent has
+answered a question through the four tools yet; they were tested by sending the same MCP messages an agent sends. Codex
+CLI 0.180.0 loaded a settings file of the same form earlier. Cursor was not checked.
+
+On a real 1.5 GB folder (1,057 files, 453 of them PDFs), the first index took about 7 minutes and up to 770 MB of
+memory. After that, a search took 0.4 to 0.5 seconds. Opening a passage took up to 1.7 seconds the first time a large
+file was opened. The default install in step 1 has also grown since then (`onnxruntime`,
+`tokenizers`, `pymupdf` and `pillow`), and the larger install has not been repeated on macOS.
+
+The manual setup was last checked on 22 December 2026 against the project's commit `29548aa`. OpenCode was checked separately, on
 Windows, and the semantic section was last run at commit `04c38b9`.
 
 | Setup | What was run |

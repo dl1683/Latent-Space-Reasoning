@@ -3,18 +3,13 @@
 Zero raw file reads inside orient(). Zero cloud calls at serve time.
 Calling agent harnesses open returned verified pointers directly with their own tools.
 
-Optional Tier 1 (`kv_store` + `kv_reader`): `orient(deep=True)` composes the hop-1 units'
-persisted KV checkpoints, emits a one-line latent clue, and runs a second whole-corpus Tier-0
-lookup, all inside one pinned Tier-0 read. Tier-1 units are bound to Tier-0 pointers by
-`Pointer.binding_sha256`; `maintain()` durably revokes retired bindings before publishing.
-
-`orient(sig_2hop=True)` is the zero-LLM Tier-0 two-hop: the hop-1 units' rare-IDF sparse
-signature terms (query terms excluded) form the clue for the same pinned hop-2 lookup.
+`orient(sig_2hop=True)` is a model-free two-hop: the hop-1 units' rare-IDF sparse signature
+terms (query terms excluded) form the clue for a second lookup inside the same pin.
 `refresh(atlas_dir)` lets a reader process adopt a newer on-disk generation.
 """
 from __future__ import annotations
 
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 import contextlib
 import dataclasses
@@ -22,6 +17,7 @@ from dataclasses import asdict, dataclass, field, replace
 import datetime
 import hashlib
 import heapq
+import itertools
 import json
 import math
 import re
@@ -48,6 +44,7 @@ from .chunk import (
     is_secret_like,
     is_secret_path_v3,
     redact_text_v3,
+    iter_scan_sources,
     scan_directory_sources,
     scrub_secret_spans,
     tokenize_generic,
@@ -65,14 +62,6 @@ from .core_read_session import (
 from .custody import Destination, Pin, Publication, same_destination
 from .quant import Int8UnitRows, dequantize_unit_int8, int8_cosine_scores, validate_unit_int8_chunk
 from .embed import Encoder, HashingEncoder, validate_encoder_for_snapshot
-from .kv_reader import (
-    BankConflict,
-    BankIntegrityError,
-    BankRevokedError,
-    KvBankStore,
-    ModelFingerprintMismatch,
-    NativeKvReader,
-)
 from .extract import parse_locator
 from .snapshot import (
     AnyPointer,
@@ -96,7 +85,7 @@ from .snapshot import (
     validate_manifest_format_and_tokenizer,
 )
 
-_DEEP_FIELDS = ("latent_clue", "hop2_added", "deep_meta")
+_HOP2_FIELDS = ("latent_clue", "hop2_added")
 _HEX64 = frozenset("0123456789abcdef")
 _OPENED_REQUIRED_KEYS = RAW_RECEIPT_KEYS
 _GENERATION_BINDING_KEYS = ("snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id")
@@ -859,14 +848,13 @@ class FunnelTelemetry:
     selected_direct_seeds: int
     selected_diffused_bridges: int
     route_ms: float
-    # Set only by orient(deep=True); omitted from to_dict() otherwise.
+    # Set only by orient(sig_2hop=True); omitted from to_dict() otherwise.
     latent_clue: str | None = None
     hop2_added: int | None = None
-    deep_meta: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
-        for key in _DEEP_FIELDS:
+        for key in _HOP2_FIELDS:
             if out[key] is None:
                 del out[key]
         return out
@@ -1395,7 +1383,6 @@ class _EnginePinState:
     mv_q: np.ndarray
     mv_s: np.ndarray
     pointers: Mapping[int, Pointer]
-    whiten_w0: np.ndarray | None = None
     tok_off: np.ndarray | None = None
     tok_tid: np.ndarray | None = None
     vocab: Sequence[str] = ()
@@ -1435,6 +1422,7 @@ class _EnginePinState:
     _src_pos_off: np.ndarray | None = None  # CSR: active positions grouped by cartography source
     _src_pos_idx: np.ndarray | None = None
     _src_lex_rank: np.ndarray | None = None  # lexicographic rank of each cartography source name
+    _src_folder_ids: np.ndarray | None = None  # top-level folder id of each cartography source
     _src_v3_safe: np.ndarray | None = None  # `_src_v3_safe_mask` cache (v1/v2 pins only)
     _n_observed_safe: int = 0
     _top_safe_folders: tuple[tuple[str, int], ...] = ()
@@ -1460,16 +1448,9 @@ class _EnginePinState:
         return self.center_rows(np.asarray(x, dtype=np.float32)[None, :])[0]
 
     def center_rows(self, X: np.ndarray) -> np.ndarray:
-        """Row-wise `center_vector`: the same pinned mean subtraction, optional whitening (`W.T`), unit
-        normalization, and raw-row fallback for near-zero (< 1e-8) centered rows."""
+        """Row-wise `center_vector`: the same pinned mean subtraction, unit normalization, and raw-row fallback for near-zero (< 1e-8) centered rows."""
         X = np.asarray(X, dtype=np.float32)
         diff = X - self.center
-        if self.whiten_w0 is not None:
-            wt = self.whiten_w0.T
-            if diff.shape[0] <= 1:
-                diff = diff @ wt
-            else:
-                diff = np.vstack([diff[i : i + 1] @ wt for i in range(diff.shape[0])])
         norms = np.linalg.norm(diff, axis=1)
         # center_vector promotes its float32 norm to Python float BEFORE comparing to 1e-8.
         # Compare in float64 here too: float32(1e-8) is just below the exact Python-float cutoff.
@@ -1631,23 +1612,27 @@ class _FrozenPostings(Mapping[str, tuple[tuple[int, float], ...]]):
     _active_set: _PinnedActive | AbstractSet[int]
 
     def __getitem__(self, term: str) -> tuple[tuple[int, float], ...]:
-        entries = self._frozen.postings[term]
+        if not (entries := self._frozen._posting(term)):
+            raise KeyError(term)
         active = self._active_set
         return tuple((int(uid), float(w)) for uid, w in entries.items() if int(uid) in active)
 
     def __iter__(self):
-        return iter(self._frozen.postings)
+        if (decoded := self._frozen._postings_store) is not None:
+            return iter(decoded)
+        return map(self._frozen._vocab.__getitem__, np.flatnonzero(np.diff(self._frozen._posting_index()[0])).tolist())
 
     def __len__(self) -> int:
-        return len(self._frozen.postings)
+        decoded = self._frozen._postings_store
+        return len(decoded) if decoded is not None else int(np.count_nonzero(np.diff(self._frozen._posting_index()[0])))
 
     def __contains__(self, term: object) -> bool:
-        return term in self._frozen.postings
+        return self.posting_len(term) > 0  # type: ignore[arg-type]
 
     def posting_len(self, term: str) -> int:
         """O(1) posting length without materializing it (withdrawals delete their postings, so
         the stored list holds active units only)."""
-        return len(self._frozen.postings.get(term, ()))
+        return self._frozen._posting_len(term)
 
 
 def _posting_len(postings: Mapping[str, Sequence[tuple[int, float]]], term: str) -> int:
@@ -1701,7 +1686,7 @@ _CARTOGRAPHY_BYTES_PER_SOURCE = 768
 def _admit_lazy_build(nbytes: int, label: str) -> None:
     """Host-RAM admission of one phase of a lazily built pin index (small builds never sample RAM)."""
     if nbytes >= _BM25_ADMIT_MIN_BYTES:
-        from atlas.gpu_guard import admit_host_ram_allocation
+        from atlas.ram_guard import admit_host_ram_allocation
         admit_host_ram_allocation(nbytes, label)
 
 
@@ -1729,7 +1714,7 @@ class _BinaryBM25:
         build_bytes = (total * _BM25_BUILD_BYTES_PER_TOKEN + int(act.size) * _BM25_BUILD_BYTES_PER_ROW
                        + v * _BM25_BUILD_BYTES_PER_VOCAB)
         if build_bytes >= _BM25_ADMIT_MIN_BYTES:
-            from atlas.gpu_guard import admit_host_ram_allocation
+            from atlas.ram_guard import admit_host_ram_allocation
             admit_host_ram_allocation(build_bytes, "lexical postings build")
         self.lookup = {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
         owner = tid = np.zeros(0, dtype=np.int64)
@@ -2688,6 +2673,15 @@ def _tie_pick(scores: Mapping[int, float], srcs: Mapping[int, str],
     return max(band, key=lambda u: (srcs[u], scores[u], -u))
 
 
+def _ranked_representatives(scores: np.ndarray, groups: np.ndarray) -> np.ndarray:
+    """Indexes of each group's best row, ordered by `(-score, index)`; every score must be finite."""
+    order = np.argsort(-scores, kind="stable")
+    ranks, ranked = np.arange(order.size), groups[order]
+    first = np.full(int(groups.max()) + 1 if groups.size else 0, order.size, dtype=np.int64)
+    np.minimum.at(first, ranked, ranks)  # each group's lowest rank
+    return order[first[ranked] == ranks]
+
+
 def _folder_of(source_id: str) -> str:
     return source_id.split("/", 1)[0] if "/" in source_id else "."
 
@@ -2822,7 +2816,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
     copy-on-write on the live snapshot. Raw rows are detached on access, and the private
     cold-cache z matrix is detached from every live-snapshot cache.
     """
-    from atlas.gpu_guard import admit_host_ram_allocation
+    from atlas.ram_guard import admit_host_ram_allocation
 
     with snapshot._lock:
         if freeze_bytes := snapshot._freeze_copy_bytes():
@@ -2850,11 +2844,10 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             and (snapshot._zcache is None or snapshot._zcache[3] is not z_view)
         ):
             pin_copy_bytes += int(z_view.nbytes)
-        # Copied by every pin, warm or cold: token CSR, centre, whitening, IDF; then the pin's own scratch
+        # Copied by every pin, warm or cold: token CSR, centre, IDF; then the pin's own scratch
         # (one read-only proxy per delta row, the gathered + sorted source column of the active rows).
         pin_copy_bytes += (
             8 * (n + 1) + 4 * int(frozen._tok_off[n]) + 4 * int(frozen.mu_epoch.size)
-            + (0 if frozen.whiten_w0 is None else 4 * int(frozen.whiten_w0.size))
             + max(sys.getsizeof(frozen.idf_epoch), 256 + _PIN_BYTES_PER_IDF_TERM * len(frozen.idf_epoch))
             + _PIN_BYTES_PER_DELTA_ROW * len(frozen._delta_adj) + _PIN_BYTES_PER_ACTIVE_ROW * int(active_view.size)
         )
@@ -2910,10 +2903,6 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
         pointers = _FrozenPointers(frozen, active_set)
         center = np.array(frozen.mu_epoch, dtype=np.float32, copy=True)
         center.setflags(write=False)
-        whiten_w0 = None
-        if frozen.whiten_w0 is not None:
-            whiten_w0 = np.array(frozen.whiten_w0, dtype=np.float32, copy=True)
-            whiten_w0.setflags(write=False)
         raw_x = _DeferredRawRows(frozen, n)
         tok_off = np.array(frozen._tok_off[: n + 1], dtype=np.int64, copy=True)
         tok_off.setflags(write=False)
@@ -2940,7 +2929,6 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
             mv_q=mv_q,
             mv_s=mv_s,
             pointers=pointers,
-            whiten_w0=whiten_w0,
             tok_off=tok_off,
             tok_tid=tok_tid,
             vocab=frozen._vocab,
@@ -2964,7 +2952,7 @@ def _capture_engine_pin(snapshot: AtlasSnapshot) -> _EnginePinState:
 
 
 # ----------------------------------------------------------------------
-# Tier 1: latent hop clue, two-hop merge, binding custody
+# Two-hop clue, lookup and merge
 # ----------------------------------------------------------------------
 
 
@@ -2974,7 +2962,7 @@ def clean_clue(text: str) -> str:
 
 
 def egress_clue(clue: str) -> str:
-    """The clue as it may leave the engine (prose, `latent_clue`, `deep_meta["clue"]`): every lineage
+    """The clue as it may leave the engine (prose, `latent_clue`): every lineage
     first applies the whole-text v3 redaction (multi-token shapes: spaced cards, `api_key = v`,
     `password: v`, PEM headers), then drops the terms the strictest (v3) rules call secret-like. The
     hop-2 lookup itself keeps the pin's own clue.
@@ -3258,22 +3246,6 @@ def _same_generation(disk_token: str | None, base: str | None) -> bool:
     return bool(disk_token) and bool(base) and disk_token == base
 
 
-def _tier0_disk_matches(
-    tier0_dir: str | Path, tier0: tuple[int, int], expected_base: str | None, expected_tokenizer_version: int,
-) -> bool:
-    """True iff `tier0_dir/manifest.json` matches `(epoch_id, data_version)`, the exact unified
-    manifest token captured at sync start (catches in-place rebuilds & refreshes), AND the
-    snapshot's lexical tokenizer version."""
-    try:
-        ep, dv, _enc, token, _lineage, disk_tv = _manifest_identity(tier0_dir)
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    return (
-        (ep, dv) == tier0 and expected_base is not None and token == expected_base
-        and disk_tv == int(expected_tokenizer_version)
-    )
-
-
 def _cap_per_source(sources: Iterable[str], limit: int, max_per_source: int) -> list[int]:
     """Two-pass source cap over a priority-ordered (lazy) source stream: indices (ascending) of
     the first `limit` items whose source has < max_per_source picks, backfilled from over-cap
@@ -3502,6 +3474,19 @@ def _src_lex_rank(state: _EnginePinState) -> np.ndarray:
         cached[np.asarray(order, dtype=np.int64)] = np.arange(len(order), dtype=np.int64)
         cached.setflags(write=False)
         object.__setattr__(state, "_src_lex_rank", cached)
+    return cached
+
+
+def _src_folder_ids(state: _EnginePinState) -> np.ndarray:
+    """An integer per cartography source, equal exactly for sources in the same `_folder_of` folder (cached
+    read-only on the pin)."""
+    _ensure_cartography(state)
+    cached = state._src_folder_ids
+    if cached is None:
+        ids: dict[str, int] = {}
+        cached = np.array([ids.setdefault(_folder_of(s), len(ids)) for s in state._src_names], dtype=np.int64)
+        cached.setflags(write=False)
+        object.__setattr__(state, "_src_folder_ids", cached)
     return cached
 
 
@@ -3957,7 +3942,7 @@ def _trim_fallback_bands(
 
 def _role_lane(role: str, *, lexical_only: bool) -> str:
     """Lane for a pointer whose route carries no per-pointer admission origin (plain dense /
-    graph orient, sig-2hop, deep): hop-2 and graph-diffused bridges were reached by a hop."""
+    graph orient, sig-2hop): hop-2 and graph-diffused bridges were reached by a hop."""
     if role in ("hop2", "bridge"):
         return "hop2"
     return "lex" if lexical_only else "dense"
@@ -4358,338 +4343,6 @@ def merge_two_hop(
     )
 
 
-def latent_hop_clue(
-    kv_store: KvBankStore,
-    kv_reader: NativeKvReader,
-    pointers: Sequence[Pointer],
-    query: str,
-    *,
-    max_new_tokens: int = 32,
-    max_composed_tokens: int = 2048,
-    checkpoint_fn: Any | None = None,
-) -> dict[str, Any]:
-    """One pinned Tier-1 read: binding-verify -> all-or-nothing load -> `emit_hop_clue`.
-
-    Every unit is admitted only if its manifest entry's source_sha256 equals the Tier-0
-    pointer's `binding_sha256` and the binding is not revoked; the store re-checks revocation
-    around the load. Custody failures never raise: they return `status` != "ok" and no clue
-    (fail closed). Empty `pointers` is the query-only baseline on the same path.
-    """
-    seeds = list(pointers)
-    meta: dict[str, Any] = {
-        "status": "ok", "tier1_generation": None, "seed_units": len(seeds), "units_loaded": 0,
-        "missing_units": [], "binding_mismatch_units": [], "revoked_units": [],
-        "budget_omitted_units": [], "budget_omitted_count": 0, "clue": "",
-    }
-    if kv_reader.fingerprint != kv_store.fingerprint:
-        meta["status"] = "fingerprint_mismatch"
-        return meta
-
-    def _fence(keys: Sequence[str], units_map: Mapping[str, Any]) -> None:
-        """Revocation fence: no admitted binding may be revoked at this point."""
-        revoked_now = kv_store.revoked()
-        bad = [key for key in keys if units_map[key].source_sha256 in revoked_now]
-        if bad:
-            raise BankRevokedError(f"binding(s) revoked during the latent hop: units {bad[:8]}")
-
-    def _pinned(bp: Any) -> tuple[Any, ...]:
-        units_map = bp.manifest.units
-        revoked = kv_store.revoked()
-        keys: list[str] = []
-        missing: list[str] = []
-        mismatch: list[str] = []
-        rev: list[str] = []
-        for p in seeds:
-            key = str(p.unit_id)
-            entry = units_map.get(key)
-            if entry is None:
-                missing.append(key)
-            elif entry.source_sha256 != p.binding_sha256:
-                mismatch.append(key)
-            elif entry.source_sha256 in revoked:
-                rev.append(key)
-            else:
-                keys.append(key)
-        if seeds and not keys:
-            return bp.generation, keys, missing, mismatch, rev, [], None
-        slot_budget = max(0, int(max_composed_tokens) - int(kv_reader.sink_len))
-        units = (
-            bp.load(keys, device=kv_reader.device, geometry=kv_reader.geometry, max_total_slots=slot_budget)
-            if keys
-            else []
-        )
-        admitted_keys = keys[: len(units)]
-        budget_omitted = keys[len(units) :]
-        if seeds and not admitted_keys:
-            units.clear()
-            return bp.generation, admitted_keys, missing, mismatch, rev, budget_omitted, None
-        try:
-            if [u.unit_key for u in units] != admitted_keys:
-                raise BankIntegrityError("loaded Tier-1 unit keys differ from the verified bindings")
-            _fence(admitted_keys, units_map)  # admission: nothing revoked after load reaches composition
-            info = kv_reader.emit_hop_clue(
-                units, query, max_new_tokens=max_new_tokens,
-                max_composed_tokens=max_composed_tokens, checkpoint_fn=checkpoint_fn,
-            )
-            _fence(admitted_keys, units_map)  # release: a clue from since-revoked memory is discarded
-        finally:
-            units.clear()
-        return bp.generation, admitted_keys, missing, mismatch, rev, budget_omitted, info
-
-    try:
-        read = kv_store.read(_pinned)
-    except BankRevokedError as exc:
-        meta.update(status="revoked", error=str(exc)[:200])
-        return meta
-    except (BankIntegrityError, ModelFingerprintMismatch, OSError) as exc:
-        meta.update(status="integrity_error", error=f"{type(exc).__name__}: {exc}"[:200])
-        return meta
-    if read.partial or read.value is None:
-        meta["status"] = "tier1_churn"
-        return meta
-    gen, keys, missing, mismatch, rev, budget_omitted, info = read.value
-    meta.update(
-        tier1_generation=gen, units_loaded=len(keys), missing_units=missing,
-        binding_mismatch_units=mismatch, revoked_units=rev,
-        budget_omitted_units=budget_omitted,
-        budget_omitted_count=len(budget_omitted),
-    )
-    if info is None:
-        meta["status"] = "no_memory"
-        return meta
-    meta.update(info)
-    if budget_omitted:
-        meta["units_dropped"] = int(meta.get("units_dropped", 0) or 0) + len(budget_omitted)
-    if missing or mismatch or rev or budget_omitted or int(meta.get("units_dropped", 0) or 0) > 0:
-        meta["status"] = "partial_memory"
-    return meta
-
-
-def revoke_tier1(kv_store: KvBankStore, pointers: Sequence[Pointer], *, reason: str) -> dict[str, Any]:
-    """Durably revoke the pointers' bindings, then publish removal of every revoked Tier-1 unit.
-
-    Revocation is fsynced before the removal is published (and before the caller publishes
-    Tier 0), so a crash anywhere in between leaves those units unloadable (fail closed). The
-    removal set covers the whole ledger, healing any earlier crash between the two steps.
-    """
-    bindings = {p.binding_sha256 for p in pointers}
-    if not bindings:
-        return {"revoked_bindings": 0, "removed_units": 0, "tier1_generation": kv_store.head().generation}
-    kv_store.revoke(bindings, reason=reason)
-    for attempt in (0, 1):
-        head = kv_store.refresh()  # another writer process may have advanced HEAD
-        revoked = kv_store.revoked()
-        removals = sorted(key for key, e in head.manifest.units.items() if e.source_sha256 in revoked)
-        if not removals:
-            return {"revoked_bindings": len(bindings), "removed_units": 0, "tier1_generation": head.generation}
-        try:
-            gen = kv_store.publish(head, removals=removals).generation
-        except BankConflict:
-            if attempt:
-                raise  # revocation is already durable: loads stay fail-closed regardless
-            continue
-        return {"revoked_bindings": len(bindings), "removed_units": len(removals), "tier1_generation": gen}
-    raise AssertionError("unreachable")
-
-
-def snapshot_has_derived(snapshot: AtlasSnapshot) -> bool:
-    """True when the snapshot serves at least one active PDF / DOCX derived container unit."""
-    return any(snapshot._is_active(u) for u in snapshot._derived)
-
-
-def reject_derived_tier1(snapshot: AtlasSnapshot, *, what: str = "Tier-1 sync") -> None:
-    """Pre-mutation preflight: Tier-1 KV ingestion of derived container units does not exist yet, so
-    a snapshot serving derived units (mixed or container-only) is refused (fail-closed) BEFORE any write."""
-    if snapshot_has_derived(snapshot):
-        raise ValueError(f"{what} does not support PDF/DOCX derived container units yet (fail-closed); "
-                         "rebuild without containers (--no-containers) to use Tier 1")
-
-
-def sync_tier1(
-    snapshot: AtlasSnapshot,
-    kv_store: KvBankStore,
-    kv_reader: NativeKvReader | None,
-    *,
-    sources_text: Mapping[str, str | bytes] | None = None,
-    checkpoint_l0: int | None = 2,
-    max_length: int = 320,
-    pace_fn: Callable[[str], None] | None = None,
-    max_units: int | None = None,
-    only_unit_ids: Sequence[int] | None = None,
-    tier0_dir: str | Path | None = None,
-) -> dict[str, Any]:
-    """Reconcile the Tier-1 KV bank with the snapshot's active units (one published generation).
-
-    Unit key `str(unit_id)`, bound by `Pointer.binding_sha256` as `source_sha256`. Units already
-    bound correctly are skipped; stale or foreign entries are revoked and removed. Missing
-    units are encoded (`checkpoint_l0=None` -> full depth) from `sources_text[source_id]`;
-    span bytes must hash to the pointer's sha256 or the unit is skipped. `max_units` caps the
-    encodes per call (thermal bursts); `remaining` reports the rest. With `kv_reader=None` only
-    reconciliation runs. Truncation at `max_length` tokens is counted exactly.
-
-    `tier0_dir` makes the on-disk Tier-0 manifest authoritative at the commit fence: if its
-    `(epoch_id, data_version)` differs from this snapshot's view (or it is unreadable), nothing
-    is revoked or published, so a stale in-memory snapshot never overwrites a newer generation.
-    """
-    t0 = time.perf_counter()
-    if max_length < 2:
-        raise ValueError("max_length must be >= 2")
-    if kv_reader is not None and kv_reader.fingerprint != kv_store.fingerprint:
-        raise ModelFingerprintMismatch("kv_reader fingerprint does not match the Tier-1 store")
-    reject_derived_tier1(snapshot)  # before any bank policy bind, revocation or publication
-    with snapshot._lock:
-        start_state_ref = snapshot.__dict__
-        active = np.flatnonzero(snapshot._active[: snapshot._n]).tolist()
-        ptrs = {str(uid): snapshot._pointer_at(uid) for uid in active}
-        tier0 = (int(snapshot.epoch_id), int(snapshot.data_version))
-        tier0_tv = int(snapshot.tokenizer_version)
-        start_base = (
-            start_state_ref.get("_disk_bases", {}).get(_disk_key(Path(tier0_dir)))
-            if tier0_dir is not None
-            else None
-        )
-        early_stale = tier0_dir is not None and not _tier0_disk_matches(tier0_dir, tier0, start_base, tier0_tv)
-    if early_stale:
-        head = kv_store.refresh()
-        return {
-            "tier0_epoch_id": tier0[0],
-            "tier0_data_version": tier0[1],
-            "n_active": len(ptrs),
-            "already_synced": 0,
-            "encoded": 0,
-            "remaining": len(ptrs) if only_unit_ids is None else sum(1 for u in only_unit_ids if str(int(u)) in ptrs),
-            "removed_stale": 0,
-            "revoked_active": 0,
-            "missing_text": 0,
-            "sha_mismatch": 0,
-            "truncated_units": 0,
-            "truncation_rate": 0.0,
-            "tokens_dropped": 0,
-            "total_slots": 0,
-            "max_length": int(max_length),
-            "checkpoint_l0": None if checkpoint_l0 is None else int(checkpoint_l0),
-            "tier1_generation": head.generation,
-            "published": False,
-            "tier0_changed": True,
-            "seconds": round(time.perf_counter() - t0, 3),
-        }
-    if kv_reader is not None:
-        # Every unit in one bank shares one encoding policy (a reused bank must match the run).
-        kv_store.bind_policy({
-            "checkpoint_l0": None if checkpoint_l0 is None else int(checkpoint_l0),
-            "max_length": int(max_length),
-            "sink_prefix": kv_reader.sink_prefix,
-        })
-    live_bindings = {p.binding_sha256 for p in ptrs.values()}
-    head = kv_store.refresh()
-    units_map = head.manifest.units
-    revoked = kv_store.revoked()
-    stale = sorted(
-        key for key, e in units_map.items()
-        if key not in ptrs or e.source_sha256 != ptrs[key].binding_sha256 or e.source_sha256 in revoked
-    )
-    stale_set = set(stale)
-    allowed_keys = None if only_unit_ids is None else {str(int(u)) for u in only_unit_ids}
-    todo: list[str] = []
-    revoked_active = 0
-    for key, p in ptrs.items():
-        if allowed_keys is not None and key not in allowed_keys:
-            continue
-        if key in units_map and key not in stale_set:
-            continue
-        if p.binding_sha256 in revoked:
-            revoked_active += 1  # retired binding still active in Tier 0: never re-admitted
-            continue
-        todo.append(key)
-    scope_n = len(ptrs) if allowed_keys is None else sum(1 for k in ptrs if k in allowed_keys)
-    already = scope_n - len(todo) - revoked_active
-    batch = todo if max_units is None else todo[: max(int(max_units), 0)]
-    if kv_reader is None:
-        batch = []
-
-    upserts: dict[str, Any] = {}
-    counts = Counter()
-    slots = 0
-    tokens_dropped = 0
-    for i, key in enumerate(batch):
-        p = ptrs[key]
-        src = None if sources_text is None else sources_text.get(p.source_id)
-        if src is None:
-            counts["missing_text"] += 1
-            continue
-        raw = src.encode("utf-8") if isinstance(src, str) else bytes(src)
-        span = raw[p.byte_start : p.byte_end]
-        if hashlib.sha256(span).hexdigest() != p.sha256:
-            counts["sha_mismatch"] += 1
-            continue
-        text = span.decode("utf-8", errors="replace")
-        n_tok = int(kv_reader.tokenizer(
-            f"{kv_reader.sink_prefix}- {text}\n", add_special_tokens=True, return_tensors="pt"
-        )["input_ids"].shape[1])
-        if n_tok > max_length:
-            counts["truncated_units"] += 1
-            tokens_dropped += n_tok - max_length
-        if pace_fn is not None:
-            pace_fn(f"tier1_encode_{key}")
-        unit = kv_reader.encode_unit(
-            text, unit_key=key, keep_bf16=False, max_length=max_length, checkpoint_l0=checkpoint_l0
-        )
-        slots += int(unit.n_slots)
-        upserts[key] = kv_store.put(unit, source_id=p.source_id, source_sha256=p.binding_sha256)
-        del unit
-        counts["encoded"] += 1
-
-    # Check-to-commit under snapshot lock -> shared Tier-0 save lock -> bank locks (same order as
-    # AtlasSnapshot.save + Atlas.maintain), so no concurrent saver or in-place rebuild can slip in
-    # between the manifest identity check and Tier-1 revocation/publication.
-    lock_ctx = (
-        _save_lock(tier0_dir)
-        if tier0_dir is not None and Path(tier0_dir).is_dir()
-        else contextlib.nullcontext()
-    )
-    with snapshot._lock, lock_ctx:
-        tier0_changed = (
-            snapshot.__dict__ is not start_state_ref
-            or (int(snapshot.epoch_id), int(snapshot.data_version)) != tier0
-        )
-        if tier0_dir is not None and not tier0_changed:
-            tier0_changed = not _tier0_disk_matches(tier0_dir, tier0, start_base, tier0_tv)
-        fresh_revocations = {units_map[key].source_sha256 for key in stale} - revoked - live_bindings
-        if fresh_revocations and not tier0_changed:
-            kv_store.revoke(fresh_revocations, reason="sync_tier1: stale or foreign binding")
-        generation = head.generation
-        published = bool(upserts or stale) and not tier0_changed
-        if published:
-            epoch = head.epoch_id + 1 if head.epoch_id < tier0[0] else head.epoch_id
-            generation = kv_store.publish(
-                head, upserts=upserts, removals=stale, epoch_id=epoch,
-                data_version=max(tier0[1], head.data_version),
-            ).generation
-    encoded = counts["encoded"]
-    return {
-        "tier0_epoch_id": tier0[0],
-        "tier0_data_version": tier0[1],
-        "n_active": len(ptrs),
-        "already_synced": already,
-        "encoded": encoded,
-        "remaining": len(todo) - (0 if tier0_changed else len(batch)),
-        "removed_stale": len(stale),
-        "revoked_active": revoked_active,
-        "missing_text": counts["missing_text"],
-        "sha_mismatch": counts["sha_mismatch"],
-        "truncated_units": counts["truncated_units"],
-        "truncation_rate": round(counts["truncated_units"] / encoded, 4) if encoded else 0.0,
-        "tokens_dropped": tokens_dropped,
-        "total_slots": slots,
-        "max_length": int(max_length),
-        "checkpoint_l0": None if checkpoint_l0 is None else int(checkpoint_l0),
-        "tier1_generation": generation,
-        "published": published,
-        "tier0_changed": tier0_changed,
-        "seconds": round(time.perf_counter() - t0, 3),
-    }
-
-
 def _is_encoderless(encoder: Any) -> bool:
     return encoder is None or bool(getattr(encoder, "is_no_encoder", False))
 
@@ -4720,7 +4373,7 @@ _ABORT_LOCK_TIMEOUT_S = 5.0  # a failed commit whose writer lock stays busy this
 def _authoritative_generation(
     directory: str | Path, destination: Destination, token: str | None, *, timeout_s: float = 120.0,
 ) -> Iterator[None]:
-    """Hold the Tier-0 writer lock of `directory` while it provably is `destination` and its live manifest is
+    """Hold the writer lock of `directory` while it provably is `destination` and its live manifest is
     exactly `token`, so no compliant writer can advance it before the publication decision made inside.
 
     Raises SnapshotConflict otherwise; an absent directory or a missing / empty token never matches."""
@@ -4749,9 +4402,6 @@ class Atlas:
         encoder: Encoder | None = None,
         *,
         reader_fn: Callable[[str, OrientationResult], str] | None = None,
-        kv_store: KvBankStore | None = None,
-        kv_reader: NativeKvReader | None = None,
-        kv_dir: str | Path | None = None,
         mmap: bool = False,
     ) -> None:
         if snapshot is None:
@@ -4768,16 +4418,8 @@ class Atlas:
         self.encoder = encoder
         # Optional co-evolved local latent reader hook (Milestone 2)
         self.reader_fn = reader_fn
-        # Optional Tier 1 (persistent KV checkpoints). Absent -> orient/maintain are Tier-0 only.
-        # `kv_dir` lets maintain() reopen an existing bank (no model weights) to revoke units.
-        if kv_store is not None and kv_reader is not None and kv_store.fingerprint != kv_reader.fingerprint:
-            raise ModelFingerprintMismatch("kv_reader fingerprint does not match the attached Tier-1 store")
-        self.kv_store = kv_store
-        self.kv_reader = kv_reader
-        self.kv_dir = Path(kv_dir) if kv_dir is not None else None
         # Load mode for this reader's snapshots; refresh() reloads newer generations the same way.
         self._mmap = bool(mmap)
-        self.last_tier1_revocation: dict[str, Any] | None = None
         # Ephemeral session scratchpad keyed by session_id -> (pin_version, epoch_id, data_version, seen_uids)
         self._sessions: dict[str, tuple[int, int, int, set[int]]] = {}
         self._session_lock = Lock()
@@ -4801,16 +4443,16 @@ class Atlas:
         return self._publication.head_state()
 
     def _require_writable(self, op: str) -> None:
-        """Fail closed before any mutation, whitening or persist by a read-only reader: an
+        """Fail closed before any mutation or persist by a read-only reader: an
         encoderless (BM25-only) reader or a dense-free (`load_dense=False`) snapshot."""
         if _is_encoderless(self.encoder):
             raise ValueError(
-                f"{op}: encoderless (BM25-only) reader cannot mutate, whiten or persist a snapshot (fail-closed)"
+                f"{op}: encoderless (BM25-only) reader cannot mutate or persist a snapshot (fail-closed)"
             )
         if not bool(getattr(self.snapshot, "dense_loaded", True)):
             raise ValueError(
-                f"{op}: snapshot was loaded with load_dense=False (BM25-only); it cannot be mutated, "
-                "whitened or persisted (fail-closed)"
+                f"{op}: snapshot was loaded with load_dense=False (BM25-only); it cannot be mutated "
+                "or persisted (fail-closed)"
             )
 
     @classmethod
@@ -4826,17 +4468,21 @@ class Atlas:
     ) -> "Atlas":
         """Fresh atlas over `root_dir`; `tokenizer_version` pins the lineage's lexical tokenizer (v1 and
         v2 controls share this exact build path: same scan, chunking, epoch rotation and centering).
-        `scan_stats` (optional) receives the scan's exclusion diagnostics."""
+        `scan_stats` (optional) receives the scan's exclusion diagnostics. Containers are read and
+        extracted one at a time, never all resident."""
         enc = encoder or HashingEncoder(dim=256)
+        exclude_paths = tuple(exclude_paths)
         scan = scan_directory_sources(
             str(root_dir), exclude_paths=exclude_paths, expected_root=expected_root,
             include_containers=bool(snapshot_kwargs.get("include_containers", False)), scan_stats=scan_stats,
+            defer_containers=True,
         )
         if scan.errors:
             details = "; ".join(f"{sid}: {msg}" for sid, msg in scan.errors)
             raise OSError(f"directory scan failed: {details}")
         snap = AtlasSnapshot.build_from_sources(
-            scan.sources, enc, empty_sources=scan.empty, tokenizer_version=tokenizer_version, **snapshot_kwargs,
+            iter_scan_sources(root_dir, scan, exclude_paths=exclude_paths), enc, empty_sources=scan.empty,
+            tokenizer_version=tokenizer_version, **snapshot_kwargs,
         )
         return cls(snap, enc)
 
@@ -4848,12 +4494,16 @@ class Atlas:
         encoder: Encoder | None = None,
         atlas_dir: str | Path | None = None,
         extensions: Sequence[str] | None = None,
+        include_containers: bool = False,
+        exclude_paths: Iterable[str] = (),
     ) -> "Atlas":
         """Fresh atlas over every readable file under `root` via maintain(); optionally saved.
 
         `extensions` (e.g. `[".py", ".md"]`, case-insensitive) restricts which files are ingested.
+        `include_containers` also extracts `.pdf` / `.docx` files, read one at a time, and is persisted.
+        `exclude_paths` names folders to leave out. An unreadable entry raises OSError.
         Fails closed if `atlas_dir` already holds a snapshot (use `Atlas.load` + `maintain` to
-        update an existing index with custody/KV revocation intact) or contains `root`. A snapshot
+        update an existing index with custody intact) or contains `root`. A snapshot
         another writer publishes there meanwhile, or one `atlas_dir` is redirected to, is never
         overwritten (`SnapshotConflict`).
         """
@@ -4872,21 +4522,29 @@ class Atlas:
                 )
             if adir_p.is_relative_to(root_p):
                 exclude_prefix = adir_p.relative_to(root_p).as_posix() + "/"
-        scan = scan_directory_sources(str(root_p))
-        sources, empties = scan.sources, list(scan.empty)
-        if exclude_prefix is not None:
-            sources = [(sid, data) for sid, data in sources if not sid.startswith(exclude_prefix)]
-            empties = [sid for sid in empties if not sid.startswith(exclude_prefix)]
-        if extensions is not None:
-            exts = tuple(e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions)
-            sources = [(sid, data) for sid, data in sources if sid.lower().endswith(exts)]
-            empties = [sid for sid in empties if sid.lower().endswith(exts)]
+        exts = None if extensions is None else tuple(
+            e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions)
+
+        def keep(sid: str) -> bool:
+            return not (exclude_prefix is not None and sid.startswith(exclude_prefix)) and (
+                exts is None or sid.lower().endswith(exts))
+
+        exclude_paths = tuple(exclude_paths)
+        scan = scan_directory_sources(
+            str(root_p), exclude_paths=exclude_paths, include_containers=include_containers, defer_containers=True)
+        if scan.errors:
+            details = "; ".join(f"{sid}: {msg}" for sid, msg in scan.errors)
+            raise OSError(f"directory scan failed: {details}")
+        has_sources = any(map(keep, (*(sid for sid, _ in scan.sources), *scan.deferred)))
+        empties = [sid for sid in scan.empty if keep(sid)]
         atlas = cls(encoder=encoder)
-        if sources or empties:
+        if has_sources or empties or include_containers:
             # Observed empty files are recorded exactly as build_directory records them.
-            # rotate_epoch freezes IDF, centering, and moments over the first ingest
+            # rotate_epoch freezes IDF and centering over the first ingest
             # (an empty snapshot has none to inherit).
-            atlas.maintain(add_or_edit_sources=sources, empty_sources=empties, rotate_epoch=bool(sources))
+            atlas.maintain(
+                add_or_edit_sources=iter_scan_sources(root_p, scan, exclude_paths=exclude_paths, keep=keep) if has_sources else (),
+                empty_sources=empties, rotate_epoch=has_sources, include_containers=include_containers)
         if atlas_dir is not None:
             # First publication CAS: save() refuses if a peer created the manifest after the absence
             # observed above, or if the path no longer resolves to the pinned destination.
@@ -4900,15 +4558,12 @@ class Atlas:
         encoder: Encoder,
         *,
         edge_scorer: EdgeScorerFn | None = None,
-        kv_store: KvBankStore | None = None,
-        kv_reader: NativeKvReader | None = None,
-        kv_dir: str | Path | None = None,
         mmap: bool = False,
         load_dense: bool = True,
     ) -> "Atlas":
         """`load_dense=False` opens no dense column (BM25-only readers; refresh() keeps the mode)."""
         snap = AtlasSnapshot.load(atlas_dir, edge_scorer=edge_scorer, mmap=mmap, load_dense=load_dense)
-        return cls.from_loaded_snapshot(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir, mmap=mmap)
+        return cls.from_loaded_snapshot(snap, encoder, mmap=mmap)
 
     @classmethod
     def from_loaded_snapshot(
@@ -4916,21 +4571,18 @@ class Atlas:
         snap: AtlasSnapshot,
         encoder: Encoder,
         *,
-        kv_store: KvBankStore | None = None,
-        kv_reader: NativeKvReader | None = None,
-        kv_dir: str | Path | None = None,
         mmap: bool = False,
     ) -> "Atlas":
         """Wrap an already loaded (e.g. generation-pinned) snapshot; `__init__` applies the
         centralized `validate_encoder_for_snapshot` check (exactly `load()`'s)."""
-        return cls(snap, encoder, kv_store=kv_store, kv_reader=kv_reader, kv_dir=kv_dir, mmap=mmap)
+        return cls(snap, encoder, mmap=mmap)
 
     def save(
         self, atlas_dir: str | Path, *, before_replace: Callable[[str], None] | None = None,
         expected_manifest_token: str | None = None, expected_disk_key: str | None = None,
     ) -> Path:
-        """Persist the live snapshot; `before_replace(new_token)` runs under the Tier-0 writer
-        lock after the CAS passes and before the manifest swap (e.g. Tier-1 revocation).
+        """Persist the live snapshot; `before_replace(new_token)` runs under the writer
+        lock after the CAS passes and before the manifest swap.
         `expected_manifest_token` / `expected_disk_key` pin the CAS base and the destination identity
         (see `AtlasSnapshot.save`). Refused (SnapshotConflict) to every destination while a durable commit
         is unresolved: the live snapshot may still hold what that commit withdrew."""
@@ -4986,12 +4638,6 @@ class Atlas:
                 object.__setattr__(head, "loaded_manifest_sha256", digest)
             return out
 
-    def _tier1_store(self) -> KvBankStore | None:
-        """Attached Tier-1 store, or an existing bank reopened from `kv_dir` (no model needed)."""
-        if self.kv_store is None and self.kv_dir is not None and (self.kv_dir / "HEAD").exists():
-            self.kv_store = KvBankStore.open_existing(self.kv_dir)
-        return self.kv_store
-
     # ------------------------------------------------------------------
     # Job 1: maintain() — grow, update, enrich, withdraw, rotate
     # ------------------------------------------------------------------
@@ -5029,33 +4675,10 @@ class Atlas:
             "wrote; reads stay fenced. Retry the commit there, or, when another writer has advanced it, open it with a "
             "fresh Atlas.load() and replay the outstanding changes")
 
-    def apply_whitening(
-        self, shrinkage: str | float = "median_ridge", *, rebuild_graph: bool = True
-    ) -> None:
-        """Whiten the snapshot and atomically publish a fresh orientation pin."""
-        with self._maintenance_lock:
-            self._require_writable("apply_whitening")
-            self._require_fence_destination("apply_whitening")
-            expected = self._publication.head()
-            with self.snapshot._lock:
-                previous_state = self.snapshot.__dict__
-                replacement: Pin[_EnginePinState] | None = None
-                try:
-                    self.snapshot.apply_whitening(shrinkage, rebuild_graph=rebuild_graph)
-                    state = _capture_engine_pin(self.snapshot)
-                    replacement = Pin(state.epoch_id, expected.version + 1, state)
-                    if not self._publication.publish(expected, replacement):
-                        raise RuntimeError("Atlas publication head changed during serialized maintenance")
-                except BaseException:
-                    if replacement is None or self._publication.head() is not replacement:
-                        self.snapshot.__dict__ = previous_state
-                    raise
-            self._prune_sessions(self._publication.head().version)
-
     def maintain(
         self,
         *,
-        add_or_edit_sources: Sequence[tuple[str, bytes]] = (),
+        add_or_edit_sources: Iterable[tuple[str, bytes]] = (),
         withdraw_sources: Sequence[str] = (),
         empty_sources: Iterable[str] = (),
         enrich: bool = False,
@@ -5071,13 +4694,8 @@ class Atlas:
     ) -> MaintenanceReport:
         """Continuously grow, edit, withdraw, enrich, or rotate the Atlas.
 
-        With Tier 1 attached (or an existing bank at `kv_dir`), every retired unit's
-        `binding_sha256` is durably revoked in Tier 1 after the candidate is fully built and
-        BEFORE the new Tier-0 head is published, so a crash in between fails closed.
-
         `persist_dir` makes the change one transaction: reads are fenced, the candidate is
-        saved (Tier-1 revocation runs under the writer lock after the CAS, before the manifest
-        swap), then the new pin is adopted. A failure before the swap leaves disk and the live
+        saved, then the new pin is adopted. A failure before the swap leaves disk and the live
         head unchanged; an unknown disk outcome keeps reads fenced until `refresh()` or a retry of that
         same `persist_dir`: every other destination (and any in-memory change) raises `SnapshotConflict`.
         A failure while the live head holds changes never saved there also keeps reads fenced, and only
@@ -5087,10 +4705,9 @@ class Atlas:
         `Atlas.load()` and replay the outstanding changes there. So is one this Atlas left by adopting another
         directory's generation (`refresh()`): the live head no longer descends from what it holds.
 
-        `before_commit()` (optional) runs only when the head changes, before any Tier-1
-        revocation and before the head is published; with `persist_dir` it runs under the
-        Tier-0 writer lock after the CAS and before the manifest swap. Raising from it aborts
-        the transaction with zero revocation and zero swap.
+        `before_commit()` (optional) runs only when the head changes, before it is published; with
+        `persist_dir` it runs under the writer lock after the CAS and before the manifest swap.
+        Raising from it aborts the transaction with zero swap.
 
         A `persist_dir` this Atlas has no recorded generation for (it never loaded from or saved to it) is
         a first publication: it is rejected before staging when a manifest already exists there (a foreign
@@ -5103,24 +4720,20 @@ class Atlas:
 
         Omitted (None) `max_subspans` / `min_bytes` / `max_bytes` / `overlap_bytes` inherit the snapshot's
         persisted settings; explicit values are call-local and never change the persisted ones.
+
+        `add_or_edit_sources` may be a lazy iterable (`iter_scan_sources`): one payload is resident at a time.
         """
         with self._maintenance_lock:
             # Write-side custody BEFORE any encode: an encoderless reader, a read-only legacy
             # compatibility attach, or a mismatched encoder never writes into this lineage.
             validate_encoder_for_snapshot(self.snapshot.encoder_id, self.snapshot.dim, self.encoder, for_write=True)
             self._require_writable("maintain")
-            self.last_tier1_revocation = None
-            store = self._tier1_store()
-            store_root = getattr(store, "root", None)
             # Destination identity is resolved ONCE here and pinned through save(): never re-resolved.
             destination = None if persist_dir is None else _publication_destination(persist_dir)
             dest_key = None if destination is None else destination[0]
             self._require_fence_destination("maintain", destination)
             if dest_key is not None:  # before anything is staged or fenced
                 self.snapshot._refuse_diverged_destination(dest_key)
-            if dest_key is not None and store_root is not None and _disk_key(store_root) == dest_key:
-                # Tier-1 revocation runs under the Tier-0 writer lock: one dir would self-deadlock.
-                raise ValueError("persist_dir must differ from the Tier-1 KV bank directory")
             # Owner check BEFORE staging: without a recorded generation for `persist_dir`, an existing
             # manifest there belongs to an unrelated index.
             first_publication = (
@@ -5176,32 +4789,19 @@ class Atlas:
                         replacement_state,
                     )
 
-                    def revoke_retired() -> None:
+                    def final_checks() -> None:
                         if before_commit is not None:
                             before_commit()
                         # Skip maps / unchanged verdicts were decided earlier: a container extractor
-                        # that vanished or drifted since aborts here, before revocation or swap.
+                        # that vanished or drifted since aborts here, before the swap.
                         candidate._revalidate_container_extractors()
-                        if store is None:
-                            return
-                        old_ids, new_ids = expected.payload.active_ids, replacement_state.active_ids
-                        gone = [expected.payload.pointers[int(uid)] for uid in old_ids[~np.isin(old_ids, new_ids)]]
-                        if gone:
-                            self.last_tier1_revocation = revoke_tier1(
-                                store,
-                                gone,
-                                reason=(
-                                    f"atlas.maintain retired units -> tier0 "
-                                    f"e{report.epoch_id}.v{report.data_version}"
-                                ),
-                            )
 
                     if persist_dir is None:
-                        revoke_retired()
+                        final_checks()
                         self._adopt_and_publish(candidate, expected, replacement)
                     else:
                         assert destination is not None and cas_base is not None
-                        self._commit_to_disk(candidate, expected, replacement, Path(persist_dir), revoke_retired,
+                        self._commit_to_disk(candidate, expected, replacement, Path(persist_dir), final_checks,
                                              destination=destination, cas_base=cas_base)
                 elif self._publication.is_fenced:
                     raise SnapshotConflict(
@@ -5343,7 +4943,7 @@ class Atlas:
         allow_epoch_jump: bool = False,
         allow_lineage_reset: bool = False,
     ) -> bool:
-        """Reader freshness: adopt a newer Tier-0 generation another process saved to `atlas_dir`.
+        """Reader freshness: adopt a newer generation another process saved to `atlas_dir`.
 
         Returns False (no array reload) when the on-disk `(epoch_id, data_version)` and committed
         generation (`_same_generation`) equal the published pin's, True after adopting another
@@ -5360,7 +4960,7 @@ class Atlas:
         open the directory with a fresh `Atlas.load()` and replay the outstanding changes. A fence left by a
         durable commit is reconciled only against that commit's own directory: any other `atlas_dir`, and one
         redirected, replaced or republished during this call, raises `SnapshotConflict` and leaves the head and
-        the fence untouched. The fence is cleared under the Tier-0 writer lock, against the exact live manifest.
+        the fence untouched. The fence is cleared under the writer lock, against the exact live manifest.
         A path redirected or replaced while its generation loads raises `SnapshotConflict`, fenced or not.
         The CAS bases recorded for other directories survive an adoption, but another writer's generation does not
         descend from them: every later save or durable commit there raises `SnapshotConflict` (it could restore
@@ -5414,7 +5014,7 @@ class Atlas:
                     )
                 if epoch_id < current[0] or data_version < current[1]:
                     raise ValueError(
-                        f"refresh: on-disk Tier 0 e{epoch_id}.v{data_version} is older than "
+                        f"refresh: on-disk e{epoch_id}.v{data_version} is older than "
                         f"the published e{current[0]}.v{current[1]}"
                     )
                 if (epoch_id, data_version) != current:
@@ -6007,7 +5607,7 @@ class Atlas:
         exclude_units: set[int] | None = None,
         edge_ledger: _EdgeLedger | None = None,
     ) -> OrientationResult:
-        """Zero-LLM Tier-0 two-hop over one pin: hop-1 -> sparse-signature clue -> hop-2."""
+        """Model-free two-hop over one pin: hop-1 -> sparse-signature clue -> hop-2."""
         t0 = time.perf_counter()
         lookup, lookup2 = self._two_hop_lookups(
             k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
@@ -6069,132 +5669,6 @@ class Atlas:
             pointer_roles=roles,
             pointer_scores=scores,
             funnel=funnel,
-        )
-
-    def _orient_deep_once(
-        self,
-        query: str,
-        q_raw: np.ndarray,
-        state: _EnginePinState,
-        *,
-        k: int,
-        n_seeds: int,
-        alpha: float,
-        frontier_cap: int,
-        edge_budget: int | None,
-        empty_seed_floor: float,
-        drop_warn_threshold: float,
-        hop1_seeds: int,
-        hop2_quota: int,
-        max_new_tokens: int,
-        max_composed_tokens: int,
-        checkpoint_fn: Callable[[str], None] | None,
-        max_per_source: int | None = None,
-        center_multivec: bool = False,
-        exclude_units: set[int] | None = None,
-        edge_ledger: _EdgeLedger | None = None,
-    ) -> OrientationResult:
-        """Pure pinned latent two-hop over one Tier-0 pin (hop-1 -> Tier-1 clue -> hop-2)."""
-        t0 = time.perf_counter()
-        lookup, lookup2 = self._two_hop_lookups(
-            k=k, n_seeds=n_seeds, hop2_quota=hop2_quota, alpha=alpha, frontier_cap=frontier_cap,
-            edge_budget=edge_budget, edge_ledger=edge_ledger, empty_seed_floor=empty_seed_floor,
-            drop_warn_threshold=drop_warn_threshold, max_per_source=max_per_source,
-            center_multivec=center_multivec,
-        )
-        hop1 = self._orient_once(query, q_raw, state, exclude_units=exclude_units, **lookup)
-        seeds = hop1.pointers[: int(hop1_seeds)]
-        if hop1_seeds > 0 and not seeds:
-            meta: dict[str, Any] = {"status": "hop1_empty", "seed_units": 0, "units_loaded": 0, "clue": ""}
-        else:
-            meta = dict(latent_hop_clue(  # own copy: the Tier-1 reader's dict is never mutated
-                self.kv_store, self.kv_reader, seeds, query, max_new_tokens=max_new_tokens,
-                max_composed_tokens=max_composed_tokens, checkpoint_fn=checkpoint_fn,
-            ))
-        status = meta["status"]
-        clue = out_clue = ""
-        if status in ("ok", "partial_memory"):
-            raw_clue = meta.get("clue", "")
-            clue = clean_clue(raw_clue)
-            # Egress view: redact the FULL raw clue before the char cap (a secret straddling the cap
-            # never leaves a partial prefix), then once more after it (the cap cannot form a new shape).
-            out_clue = egress_clue(clean_clue(egress_clue(str(raw_clue))))
-        hop2: OrientationResult | None = None
-        hop2_encode_ms = 0.0
-        if clue:
-            q2 = hop2_query(query, clue)
-            encode_t0 = time.perf_counter()
-            q2_raw = self.encoder.encode_queries([q2])[0]
-            hop2_encode_ms = (time.perf_counter() - encode_t0) * 1000.0
-            hop2 = self._orient_once(q2, q2_raw, state, exclude_units=exclude_units, **lookup2)
-        if clue:
-            # Final fence: a clue whose memory was revoked while hop 2 ran is not released.
-            used = set(meta.get("unit_keys_used", ()))
-            used_bindings = {p.binding_sha256 for p in seeds if str(p.unit_id) in used}
-            try:
-                fenced = "revoked" if used_bindings & self.kv_store.revoked() else None
-            except (BankIntegrityError, OSError) as exc:
-                fenced, meta["error"] = "integrity_error", f"{type(exc).__name__}: {exc}"[:200]
-            if fenced is not None:
-                status = fenced
-                meta["status"] = status
-                meta["clue"] = ""
-                meta.setdefault("error", "binding revoked before release")
-                clue, out_clue, hop2 = "", "", None
-        ptrs, roles, scores, added = merge_two_hop(
-            hop1, hop2, k=k, hop2_quota=hop2_quota, max_per_source=max_per_source
-        )
-        meta["hop2_selected"] = sum(r == "hop2" for r in roles)
-        meta["hop1_kept"] = len(ptrs) - meta["hop2_selected"]
-        meta["clue"] = out_clue  # never the unfiltered Tier-1 clue
-
-        parts = [hop1.orientation_text]
-        if clue:
-            hop2_srcs = Counter(p.source_id for p, r in zip(ptrs, roles) if r == "hop2")
-            summary = ", ".join(f"{_esc_prose(src)} ({cnt})" for src, cnt in hop2_srcs.most_common(4))
-            parts.append(
-                f"Latent 2-hop (Tier-1 g{meta.get('tier1_generation')}, {meta.get('units_used', 0)} memory "
-                f"units, {meta.get('composed_tokens', 0)} tokens): clue \"{out_clue}\"; added {added} new "
-                f"hop-2 span(s)" + (f": {summary}." if summary else ".")
-            )
-        else:
-            tag = "NO_CLUE" if status == "ok" else status.upper()
-            if status == "no_memory" and meta.get("budget_omitted_count", 0):
-                parts.append(
-                    "LATENT_HOP_NO_MEMORY: the slot budget admitted none of the eligible "
-                    f"Tier-1 units (budget_omitted={meta['budget_omitted_count']}); "
-                    "no hop-2 lookup ran; pointers are hop-1 only."
-                )
-            else:
-                parts.append(f"LATENT_HOP_{tag}: no hop-2 lookup ran; pointers are hop-1 only.")
-        if status == "partial_memory":
-            budget_omitted = int(meta.get("budget_omitted_count", 0) or 0)
-            reader_dropped = max(0, int(meta.get("units_dropped", 0) or 0) - budget_omitted)
-            parts.append(
-                "LATENT_MEMORY_PARTIAL: only part of the selected Tier-1 memory was usable "
-                f"(missing={len(meta['missing_units'])}, binding_mismatch={len(meta['binding_mismatch_units'])}, "
-                f"revoked={len(meta['revoked_units'])}, budget_omitted={budget_omitted}, "
-                f"reader_dropped={reader_dropped})."
-            )
-        funnel = replace(
-            hop1.funnel,
-            selected_total=len(ptrs),
-            selected_direct_seeds=sum(r == "direct" for r in roles),
-            selected_diffused_bridges=sum(r == "bridge" for r in roles),
-            route_ms=max(0.0, (time.perf_counter() - t0) * 1000.0 - hop2_encode_ms),
-            latent_clue=out_clue,
-            hop2_added=added,
-            deep_meta=meta,
-        )
-        return replace(
-            hop1,
-            orientation_text=" ".join(parts),
-            pointers=ptrs,
-            pointer_roles=roles,
-            pointer_scores=scores,
-            partial=bool(hop1.partial or status not in ("ok", "hop1_empty")),
-            funnel=funnel,
-            encode_ms=hop2_encode_ms,
         )
 
     def _get_or_build_pin_index(
@@ -6330,7 +5804,7 @@ class Atlas:
         lazy_degree: int = 16,
         max_bridges: int = 0,
     ) -> OrientationResult:
-        """Shared preparation + fusion/follow epilogue of the Deep, signature and ordinary non-evidence
+        """Shared preparation + fusion/follow epilogue of the signature and ordinary non-evidence
         routes: ONE `_ranking_eligibility` per pin feeds the route's base ranking (`base_fn(state,
         exclude_units, eligible_mask)`), the hybrid fusion and the follow expansion. The follow expansion
         reads graph rows only on a `graph_enabled` route, from what the base ranking left in `edge_ledger`.
@@ -6598,11 +6072,14 @@ class Atlas:
         pos = int(state.id_to_pos[uid]) if 0 <= int(uid) < len(state.id_to_pos) else -1
         if pos < 0 or not src_v3_safe[int(state._pos_src_idx[pos])]:
             return ()  # a v3-masked source never proposes pointer terms
-        scored = []
-        for term in state.sparse_signatures[uid]:
-            tid = bm25.lookup.get(term)
-            if (tid is None or int(bm25.df[tid]) < 2 or not _TERM_SHAPE.fullmatch(term)
-                    or _secret_like(term, version=bm25.tokenizer_version) or not _egress_safe_term(term)):
+        known = ((term, bm25.lookup.get(term)) for term in state.sparse_signatures[uid])
+        scored = sorted((-bm25.idf(tid), term, tid) for term, tid in known
+                        if tid is not None and int(bm25.df[tid]) >= 2 and _TERM_SHAPE.fullmatch(term))
+        out: list[str] = []
+        for _, term, tid in scored:  # best first: the costly custody checks stop at `top` accepted terms
+            if len(out) >= top:
+                break
+            if _secret_like(term, version=bm25.tokenizer_version) or not _egress_safe_term(term):
                 continue
             witnessed = witness_cache.get(tid) if witness_cache is not None else None
             if witnessed is None:
@@ -6612,8 +6089,8 @@ class Atlas:
                 if witness_cache is not None:
                     witness_cache[tid] = witnessed
             if witnessed:
-                scored.append((-bm25.idf(tid), term))
-        return tuple(t for _, t in sorted(scored)[:top])
+                out.append(term)
+        return tuple(out)
 
     def _follow_neighbor_scores(
         self,
@@ -6809,11 +6286,6 @@ class Atlas:
         )
         if result.funnel.hop2_added is not None:
             funnel_kw["hop2_added"] = hop2_n
-        if isinstance(result.funnel.deep_meta, Mapping):
-            dm = dict(result.funnel.deep_meta)
-            dm["hop2_selected"] = hop2_n
-            dm["hop1_kept"] = max(0, len(final_ptrs) - hop2_n - follow_n)
-            funnel_kw["deep_meta"] = dm
         return replace(
             result,
             orientation_text=rebuilt_text,
@@ -6879,15 +6351,12 @@ class Atlas:
             if safe.size == 0:
                 return out
 
-            def order(scores_arr: np.ndarray) -> np.ndarray:
-                s_safe = scores_arr[safe]
-                if not np.isfinite(s_safe).all():
-                    raise ValueError("nonfinite ranking score in bounded_rrf")
-                return safe[_dense_sha_seed_positions(s_safe, groups, int(safe.size))[0]]
-
-            reps = order(dense)
-            winners = order(lex)
-            winners = winners[lex[winners] > 0.0]
+            dense_safe, lex_safe = dense[safe], lex[safe]
+            if not (np.isfinite(dense_safe).all() and np.isfinite(lex_safe).all()):
+                raise ValueError("nonfinite ranking score in bounded_rrf")
+            reps = safe[_ranked_representatives(dense_safe, groups)]
+            hit = lex_safe > 0.0
+            winners = safe[hit][_ranked_representatives(lex_safe[hit], groups[hit])]
             lexical = np.zeros(n_groups, dtype=np.float64)
             if winners.size:
                 w_groups = bm25.sha_group[winners]
@@ -6924,20 +6393,27 @@ class Atlas:
                 state, bm25, follow_uids, suppressed_mask, k, seed_query_scores=seed_query_scores,
                 allow_graph=allow_graph, edge_ledger=ledger,
             )
-            follow_sources = {state.pointers[u].source_id for u in follow_uids}
             f_best = np.zeros(n_groups, dtype=np.float64)
             np.maximum.at(f_best, groups, follow_raw[safe])
-            for g in np.flatnonzero((f_best > 0.0) & (representative >= 0)):
-                pos = representative[g]
-                if state.pointers[int(state.active_ids[pos])].source_id not in follow_sources:
-                    follow_arr[pos] = 0.5 * f_best[g]
+            hit_groups = np.flatnonzero((f_best > 0.0) & (representative >= 0))
+            follow_sources = state._pos_src_idx[state.id_to_pos[np.asarray(follow_uids, dtype=np.int64)]]
+            hit_groups = hit_groups[~np.isin(state._pos_src_idx[representative[hit_groups]], follow_sources)]
+            follow_arr[representative[hit_groups]] = 0.5 * f_best[hit_groups]
             total = base_total + follow_arr  # never in place: `total` may alias `facet_arrays[0]`
 
+        # Only a group's one representative ever scores above zero, so no exact copy can be picked twice.
         pos_indices = np.flatnonzero(eligible_safe_mask & (total > 0.0))
-        order = pos_indices[np.lexsort((state.active_ids[pos_indices], -total[pos_indices]))]
-        order_ids = state.active_ids[order].tolist()
-        folders = {u: _folder_of(state.pointers[u].source_id) for u in order_ids}
-        qualified = set()
+        head = _top_k_deterministic(pos_indices, total, state.active_ids, max(_CENSUS_POOL, 4 * k))
+
+        def ranked() -> Iterator[int]:
+            """Every candidate position by `(-score, unit id)`; the full sort runs only if `head` is used up."""
+            yield from head.tolist()
+            if head.size < pos_indices.size:
+                rest = pos_indices[np.lexsort((state.active_ids[pos_indices], -total[pos_indices]))]
+                yield from rest[head.size:].tolist()
+
+        src_folder, pos_src = _src_folder_ids(state), state._pos_src_idx
+        qualified = np.zeros(src_folder.size + 1, dtype=bool)  # by folder id
         requested = {query, *subqueries}
         best_groups: dict[str, int] = {}
         lanes: list[tuple[str | None, np.ndarray]] = list(zip(texts, facet_arrays, strict=True))
@@ -6946,47 +6422,41 @@ class Atlas:
         for name, scores in lanes:
             positive = pos_indices[scores[pos_indices] > 0.0]
             top = _top_k_deterministic(positive, scores, state.active_ids, k)
-            qualified.update(folders[int(state.active_ids[p])] for p in top)
+            qualified[src_folder[pos_src[top]]] = True
             if name is not None and name in requested and top.size:
                 best_groups[name] = int(bm25.sha_group[top[0]])
-        target = min(len(qualified), k, max(2, k // 2)) if k > 0 else 0
-        selected: list[Pointer] = []
-        seen_folders: set[str] = set()
-        seen_hashes: set[str] = set()
-        src_counts: Counter[str] = Counter()
-        while len(selected) < k:
-            reserve = folder_diversity and (k - len(selected) <= max(0, target - len(seen_folders)))
-            pick: int | None = None
-            for u in order_ids:
-                ptr = state.pointers[u]
-                # Ranking / content-grouping ONLY (`pointer_content_sha256`), never receipt custody.
-                if (pointer_content_sha256(ptr) in seen_hashes
-                        or (max_per_source is not None and src_counts[ptr.source_id] >= max_per_source)):
-                    continue
-                if pick is None:
-                    pick = u
-                if not reserve or (folders[u] in qualified and folders[u] not in seen_folders):
-                    pick = u
-                    break
-            if pick is None:
+        target = min(int(qualified.sum()), k, max(2, k // 2)) if k > 0 else 0
+        final_pos: list[int] = []
+        picked: set[int] = set()
+        seen_folders: set[int] = set()
+        src_counts: Counter[int] = Counter()
+        walk = ranked()
+        best = next(walk, None)
+        while len(final_pos) < k:
+            # Once passed over (picked, or its source is at the cap) a candidate can never come back.
+            while best is not None and (best in picked or (
+                    max_per_source is not None and src_counts[int(pos_src[best])] >= max_per_source)):
+                best = next(walk, None)
+            if best is None:
                 break
-            ptr = state.pointers[pick]
-            selected.append(ptr)
-            seen_folders.add(folders[pick])
-            seen_hashes.add(pointer_content_sha256(ptr))
-            src_counts[ptr.source_id] += 1
+            pick = best
+            if folder_diversity and k - len(final_pos) <= max(0, target - len(seen_folders)):
+                # `qualified` now holds only unseen folders, whose sources have no pick to count against the cap.
+                fresh = pos_indices[qualified[src_folder[pos_src[pos_indices]]]]
+                if fresh.size:
+                    pick = int(fresh[np.argmax(total[fresh])])  # the first maximum has the lowest unit id
+            folder = int(src_folder[pos_src[pick]])
+            final_pos.append(pick)
+            picked.add(pick)
+            seen_folders.add(folder)
+            qualified[folder] = False
+            src_counts[int(pos_src[pick])] += 1
 
-        if len(selected) < k:
-            for u in order_ids:
-                ptr = state.pointers[u]
-                if pointer_content_sha256(ptr) not in seen_hashes:
-                    selected.append(ptr)
-                    seen_hashes.add(pointer_content_sha256(ptr))
-                    if len(selected) == k:
-                        break
+        if len(final_pos) < k:  # the source cap yields before a slot stays empty
+            final_pos += itertools.islice((p for p in ranked() if p not in picked), k - len(final_pos))
 
+        selected = [state.pointers[int(state.active_ids[p])] for p in final_pos]
         ptrs = tuple(selected)
-        final_pos = [int(state.id_to_pos[p.unit_id]) for p in selected]
         chosen_groups = {int(bm25.sha_group[p]) for p in final_pos}
         uncovered = any(best_groups.get(t) not in chosen_groups for t in requested)
         roles = (
@@ -7002,15 +6472,8 @@ class Atlas:
             members = bm25.sha_members(g)
             safe_members = members[state._pos_safe_mask[members]]
             dup_counts.append(max(0, int(safe_members.size) - 1))
-            sibs = sorted(
-                {
-                    state.pointers[int(state.active_ids[int(m)])].source_id
-                    for m in safe_members.tolist()
-                    if state.pointers[int(state.active_ids[int(m)])].source_id != p_obj.source_id
-                },
-                reverse=True,
-            )[:_MAX_SIBLINGS]
-            sibling_out.append(tuple(sibs))
+            sibs = {state._src_names[s] for s in pos_src[safe_members].tolist()} - {p_obj.source_id}
+            sibling_out.append(tuple(sorted(sibs, reverse=True)[:_MAX_SIBLINGS]))
 
         src_summary = ", ".join(
             f"{_esc_prose(src)} ({cnt})" for src, cnt in Counter(p.source_id for p in selected).most_common(4)
@@ -7043,13 +6506,13 @@ class Atlas:
             partial=ledger.denials > denials0,
             epoch_id=state.epoch_id,
             data_version=state.data_version,
-            path_census=_path_census(state, order_ids[:_CENSUS_POOL]),
+            path_census=_path_census(state, state.active_ids[head[:_CENSUS_POOL]].tolist()),
             sibling_sources=tuple(sibling_out),
             warnings=("UNCOVERED_FACET",) if uncovered else (),
             funnel=FunnelTelemetry(
                 n_active_units=state.public_n_units,
                 n_seeds=len(ptrs),
-                frontier_size=len(order_ids),
+                frontier_size=int(pos_indices.size),
                 edges_examined=ledger.spent - spent0,
                 dropped_mass_total=0.0,
                 selected_total=len(ptrs),
@@ -8931,12 +8394,8 @@ class Atlas:
         transport_quota: int = 6,
         empty_seed_floor: float = 0.05,
         drop_warn_threshold: float = 0.35,
-        deep: bool = False,
         hop1_seeds: int = 6,
         hop2_quota: int = 3,
-        max_new_tokens: int = 32,
-        max_composed_tokens: int = 2048,
-        checkpoint_fn: Callable[[str], None] | None = None,
         sig_2hop: bool = False,
         sig_terms: int = 12,
         max_per_source: int | None = None,
@@ -8994,19 +8453,11 @@ class Atlas:
         head change retries the complete orientation once; a second change
         returns an empty-pointer churn abstention.
 
-        `deep=True` (needs `kv_store` + `kv_reader`) runs a latent two-hop inside that one
-        pin: a graph-free (`steps=0`) hop-1 lookup with `max(n_seeds, k)` seeds; the top
-        `hop1_seeds` hop-1 units' Tier-1 KV checkpoints are binding-verified, composed, and
-        decoded into a one-line clue; a second whole-corpus `steps=0` lookup on
-        `query + clue` (ranking `k + hop2_quota` candidates) contributes up to `hop2_quota` NEW
-        pointers (`merge_two_hop`).
-        `steps`, `transport_quota` are ignored in deep mode. `hop1_seeds=0` is the query-only
-        baseline. Zero raw file opens; custody failures return hop-1 pointers with
-        `partial=True` and the reason in `funnel.deep_meta["status"]`.
-
-        `sig_2hop=True` (mutually exclusive with `deep`; without `evidence_set`) runs the same pinned two-hop with a
-        zero-LLM clue: the top `sig_terms` sparse-signature terms of the top `hop1_seeds` hop-1
-        units (`signature_clue`). Tier-0 only; `funnel.deep_meta` stays None.
+        `sig_2hop=True` (without `evidence_set`) runs a model-free two-hop inside that one pin: a graph-free
+        (`steps=0`) hop-1 lookup with `max(n_seeds, k)` seeds, then a second whole-corpus lookup on
+        `query + clue`, where the clue is the top `sig_terms` sparse-signature terms of the top `hop1_seeds`
+        hop-1 units (`signature_clue`). It contributes up to `hop2_quota` NEW pointers (`merge_two_hop`).
+        `steps`, `transport_quota` are ignored. `hop1_seeds=0` is the query-only baseline.
 
         `max_per_source` (>= 1; None / 0 = uncapped) is a soft source-diversity cap for seeds and
         returned pointers. Under-cap candidates are preferred; if fewer than `k` exist, over-cap
@@ -9014,12 +8465,12 @@ class Atlas:
         widen the dense seed window with each active source's best `max_per_source` positive units.
 
         `center_multivec` (opt-in, default off) scores frontier multivector MaxSim in the pinned epoch-
-        centered (and, when fitted, whitened) space on both sides instead of raw multivector . raw query.
+        centered space on both sides instead of raw multivector . raw query.
 
         `dense_transport` (opt-in, default off; plain route only) removes the sparse query match from seed
         selection and frontier scoring, so transport is seeded and ranked by dense and graph evidence alone.
         `hybrid_bm25` still fuses snapshot BM25 AFTER transport. Combining it with `evidence_set`,
-        `subqueries`, `deep`, `sig_2hop` or `fusion_mode="bounded_rrf"` raises ValueError.
+        `subqueries`, `sig_2hop` or `fusion_mode="bounded_rrf"` raises ValueError.
 
         `lazy_anchors` (opt-in, default off; plain route only, `hybrid_bm25` / `folder_diversity` allowed) serves two
         separate lanes from one query pass. `pointers` are the direct leads of the same call at `steps=0,
@@ -9065,7 +8516,6 @@ class Atlas:
             unsupported = [name for name, used in (
                 ("evidence_set", bool(evidence_set)),
                 ("subqueries", subqueries is not None and len(subqueries) > 0),
-                ("deep", bool(deep)),
                 ("sig_2hop", bool(sig_2hop)),
                 ("fusion_mode='bounded_rrf'", fusion_mode == "bounded_rrf"),
             ) if on and used]
@@ -9100,17 +8550,15 @@ class Atlas:
                 lexical_only=lexical_only, hybrid_bm25=hybrid_bm25, dense_weight=dense_weight,
                 sig_2hop=sig_2hop, dedup_revisions=dedup_revisions, tail_sources=tail_sources,
             )
-            if deep:
-                raise ValueError("orient: evidence_set/subqueries cannot combine with deep")
             if csr_tail:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
         evidence = bool(evidence_set or subs)
         tail_lift = evidence and fusion_mode == "tail_lift"
         if lexical_only and not evidence:
             raise ValueError("lexical_only=True requires evidence_set=True or subqueries")
-        if lexical_only and (deep or csr_tail or (sig_2hop and not tail_lift)):
+        if lexical_only and (csr_tail or (sig_2hop and not tail_lift)):
             raise ValueError(
-                "lexical_only=True cannot combine with deep or csr_tail, nor with sig_2hop outside fusion_mode='tail_lift'"
+                "lexical_only=True cannot combine with csr_tail, nor with sig_2hop outside fusion_mode='tail_lift'"
             )
         if dense_weight is not None and (
             isinstance(dense_weight, bool) or not math.isfinite(float(dense_weight)) or float(dense_weight) < 0.0
@@ -9135,14 +8583,10 @@ class Atlas:
             raise ValueError("fusion_mode='tail_lift' with dense_weight > 0 requires hybrid_bm25=True")
         if dense_blind and csr_tail:
             raise ValueError("csr_tail needs the dense lane (dense_weight > 0)")
-        if deep and sig_2hop:
-            raise ValueError("orient: deep=True and sig_2hop=True are mutually exclusive")
-        if evidence and deep:
-            raise ValueError("orient: evidence_set/subqueries cannot combine with deep")
         if evidence and sig_2hop:  # bounded supplemental pass: the quota is clamped to the spare slots
             if hop1_seeds < 0 or hop2_quota < 0:
                 raise ValueError(f"need hop1_seeds >= 0 and hop2_quota >= 0 (got {hop1_seeds}, {hop2_quota})")
-        elif (deep or sig_2hop) and (hop1_seeds < 0 or not 0 <= hop2_quota <= k):
+        elif sig_2hop and (hop1_seeds < 0 or not 0 <= hop2_quota <= k):
             raise ValueError(f"need hop1_seeds >= 0 and 0 <= hop2_quota <= k (got {hop1_seeds}, {hop2_quota}, k={k})")
         if sig_2hop and sig_terms < 0:
             raise ValueError(f"need sig_terms >= 0 (got {sig_terms})")
@@ -9211,37 +8655,6 @@ class Atlas:
                 intent_query=query,
                 intent_subqueries=intent_subs,
             )
-        elif deep:
-            store = self._tier1_store()
-            if store is None or self.kv_reader is None:
-                raise ValueError("orient(deep=True) requires an attached kv_store (or kv_dir bank) and kv_reader")
-            if store.fingerprint != self.kv_reader.fingerprint:
-                raise ModelFingerprintMismatch("kv_reader fingerprint does not match the attached Tier-1 store")
-
-            def _deep_base(st: _EnginePinState, excl: set[int] | None, _elig: np.ndarray) -> OrientationResult:
-                return self._orient_deep_once(
-                    query,
-                    q_raw,
-                    st,
-                    k=k_eff,
-                    n_seeds=n_seeds,
-                    alpha=alpha,
-                    frontier_cap=frontier_cap,
-                    edge_budget=edge_budget,
-                    empty_seed_floor=empty_seed_floor,
-                    drop_warn_threshold=drop_warn_threshold,
-                    hop1_seeds=hop1_seeds,
-                    hop2_quota=hop2_quota,
-                    max_new_tokens=max_new_tokens,
-                    max_composed_tokens=max_composed_tokens,
-                    checkpoint_fn=checkpoint_fn,
-                    max_per_source=max_per_source,
-                    center_multivec=center_multivec,
-                    exclude_units=excl,
-                    edge_ledger=ledger,
-                )
-
-            base_fn = _deep_base
         elif sig_2hop:
             def _sig_2hop_base(st: _EnginePinState, excl: set[int] | None, _elig: np.ndarray) -> OrientationResult:
                 return self._orient_sig_2hop_once(
@@ -9297,7 +8710,7 @@ class Atlas:
                 follow_id=follow_id, fuse=fuse, k=k, hybrid_bm25=hybrid_bm25, folder_diversity=folder_diversity,
                 max_per_source=max_per_source, rank_score_sink=rank_score_sinks, dense_blind=dense_blind,
                 intent_query=query, intent_subqueries=intent_subs,
-                graph_enabled=steps > 0 and not deep and not sig_2hop, edge_ledger=ledger,
+                graph_enabled=steps > 0 and not sig_2hop, edge_ledger=ledger,
                 lazy_sink=lazy_sink, lazy_degree=lazy_anchor_degree, max_bridges=k if max_bridges is None else max_bridges,
             )
         attempt = callback

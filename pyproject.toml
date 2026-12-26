@@ -6,16 +6,24 @@ build-backend = "setuptools.build_meta"
 name = "latent-atlas"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["numpy", "scipy"]
+# Everything a laptop CPU needs for the default install. PyTorch is never required.
+dependencies = ["numpy", "scipy", "onnxruntime", "tokenizers", "pymupdf", "pillow"]
 
 [project.optional-dependencies]
-semantic = ["torch", "transformers", "safetensors"]
+# Packages for planned OCR, audio/video and contradiction features; no shipped command uses them yet.
+vision = ["rapidocr"]
+audio = ["av", "faster-whisper"]
+nli = ["huggingface-hub"]
+# PyTorch encoders (`--encoder bge`, `nomic`, `qwen`, `harrier`).
+torch = ["torch", "transformers", "safetensors"]
+all = ["latent-atlas[vision,audio,nli,torch]"]
+# Earlier names, kept so existing install commands work.
+semantic = ["latent-atlas[torch]"]
 onnx = ["onnx", "onnxruntime", "tokenizers"]
 pdf = ["pymupdf"]
-chat = ["bitsandbytes", "accelerate"]
 
 [project.scripts]
-atlas = "atlas.__main__:main"
+atlas = "atlas.entrypoint:main"
 atlas-cli = "atlas.cli:main"
 
 [tool.setuptools.packages.find]

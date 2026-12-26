@@ -24,7 +24,7 @@ python -m atlas.benchmarks.benchmark_moments --units 100000
 
 The 128-dimensional positive-moment route scored 0.6190 Recall@10 versus 0.6258 for the matched centroid route, a paired difference of `-0.0068` (95% CI `[-0.0112, -0.0030]`). It also took about 14× as long. Candidate-pool recall differed by `-0.0075` (`[-0.0122, -0.0031]`). Flat joint dense retrieval scored 0.7647, while an oracle partition by dataset scored 0.7729.
 
-**Decisive contrast.** The tested additive-moment route trailed the centroid control in recall and latency. It remains an ablation rather than the default candidate router. [Retained receipt](results/joint_mteb_router_pilot.json). Original report recoverable at commit `a1a4e8d3`.
+**Decisive contrast.** The tested additive-moment route trailed the centroid control in recall and latency. It remains an ablation rather than the default candidate router. [Retained receipt](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/joint_mteb_router_pilot.json). Original report recoverable at commit `a1a4e8d3`.
 
 For a fresh reproduction with the same pinned local caches, supply a new output destination:
 
@@ -38,7 +38,7 @@ python -m atlas.benchmarks.joint_mteb_router --repeats 3 --output <fresh-output>
 
 Diffusion from centroid seeds reached 0.6776 Recall@10 versus 0.6258 for centroid routing, a +5.17-point paired gain (`[+4.15, +6.19]`). It recovered candidates beyond the centroid frontier, but flat projected search was stronger at 0.6984 and much faster. Two-pass hybrid reached 0.7320; diffusion after fusion reached 0.7327, with no clear final-recall advantage. Reserving two final positions for transport candidates reduced recall by 2.00 points (`[-2.97, -1.06]`).
 
-**Decisive contrast.** Diffusion was useful candidate expansion, not a promoted final router. Flat projected retrieval outscored centroid-seeded diffusion and ran faster. The final-recall difference between diffusion after fusion and two-pass hybrid was inconclusive. [Retained receipt](results/joint_mteb_diffusion_pilot.json). Original report recoverable at commit `a1a4e8d3`.
+**Decisive contrast.** Diffusion was useful candidate expansion, not a promoted final router. Flat projected retrieval outscored centroid-seeded diffusion and ran faster. The final-recall difference between diffusion after fusion and two-pass hybrid was inconclusive. [Retained receipt](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/joint_mteb_diffusion_pilot.json). Original report recoverable at commit `a1a4e8d3`.
 
 For a fresh reproduction with the same pinned local caches:
 
@@ -54,7 +54,7 @@ True graph transport scored 54.82% macro support recall versus 48.09% for centro
 
 The funnel exposed the main loss. The capped frontier retained 62.52% of declared zero-overlap supports, while final direct top-10 selection retained 7.61%. Thus final selection discarded most low-overlap supports that transport reached. G4 later tested a separate frozen recipe under a scripted search protocol and ruled out its targeted margin over hybrid.
 
-**Decisive contrast.** True topology improved macro recall over shuffles. Iterative hybrid led the true graph on macro recall, while the centroid-only arm had the highest zero-overlap point estimate among the centroid, true-graph, and shuffled arms. [Retained receipt](results/musique_ans_dev_joint_router_pilot.json). The original report and its historical code-hash table are recoverable at commit `a1a4e8d3`; some recorded helper paths and hashes no longer match the active tree.
+**Decisive contrast.** True topology improved macro recall over shuffles. Iterative hybrid led the true graph on macro recall, while the centroid-only arm had the highest zero-overlap point estimate among the centroid, true-graph, and shuffled arms. [Retained receipt](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/musique_ans_dev_joint_router_pilot.json). The original report and its historical code-hash table are recoverable at commit `a1a4e8d3`; some recorded helper paths and hashes no longer match the active tree.
 
 Use a fresh output destination for any reproduction rather than overwriting the retained receipt.
 
@@ -64,7 +64,7 @@ Use a fresh output destination for any reproduction rather than overwriting the 
 
 Dense-plus-lexical fusion led full macro and micro recall at 17.77% and 16.80%. True graph transport scored 15.79% and 14.69%, while centered dense scored 17.35% and 16.22%. Iterative feedback scored 17.55% macro recall but used five additional verified reads per query, so its total open count was not matched. True graph and shuffled controls each found 7/683 declared zero-overlap supports.
 
-**Decisive contrast.** Graph transport improved on centroid seeds and shuffled topology, but dense-plus-lexical fusion led final recall. G4 separately matched native-search and open caps. [Retained receipt](results/musique_train_corpus_dev_joint_router_panel.json). Original report recoverable at commit `a1a4e8d3`.
+**Decisive contrast.** Graph transport improved on centroid seeds and shuffled topology, but dense-plus-lexical fusion led final recall. G4 separately matched native-search and open caps. [Retained receipt](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/musique_train_corpus_dev_joint_router_panel.json). Original report recoverable at commit `a1a4e8d3`.
 
 Use fresh cache, source-store and output destinations for reproduction. Do not overwrite the retained receipt.
 
@@ -74,7 +74,7 @@ Use fresh cache, source-store and output destinations for reproduction. Do not o
 
 Initial pin capture took 8.61 ms; one-source withdrawal plus republish took 11.90 ms; 20 warm orientations had 1.248 ms p50 and 1.547 ms p95. Captured arrays used 2,458,720 bytes, excluding Python mappings and pointer objects. The original run reported 56 passing tests. These figures cover in-process publication and retry behavior, not semantic recall, restart durability, multi-process writers or large-corpus scale.
 
-**Decisive contrast.** A hidden-bridge change invalidated an attempt even when the returned target stayed live; a second head change produced an empty-pointer partial abstention. Current implemented custody behavior is specified in [`ARCHITECTURE.md`](../../ARCHITECTURE.md). [Retained receipt](results/atlas_custody_pin_microbench.json). Original report recoverable at commit `a1a4e8d3`.
+**Decisive contrast.** A hidden-bridge change invalidated an attempt even when the returned target stayed live; a second head change produced an empty-pointer partial abstention. Current implemented custody behavior is specified in [`ARCHITECTURE.md`](../../ARCHITECTURE.md). [Retained receipt](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/atlas_custody_pin_microbench.json). Original report recoverable at commit `a1a4e8d3`.
 
 For reproduction, use a fresh output destination:
 
@@ -85,7 +85,7 @@ python -m atlas.benchmarks.atlas_custody_pin_microbench `
 
 ## Matched-open navigation and code-panel evidence
 
-An early 48-question multi-hop pilot with a nominal six-open budget found 20/48 complete evidence sets for one-shot Atlas versus 18/48 for iterative hybrid. The +4.17-point complete-set difference had a 95% CI of `[-6.25, +16.67]`; zero-overlap evidence was 5/10 versus 6/10, and short-answer F1 was 0.2620 versus 0.2743. This did not pass the registered margin or demonstrate answer-quality non-inferiority. The historical audit found asymmetric hash verification, and the scorer counted selected IDs even when verification failed. Sources: [routing receipt](results/gate1_gate2_receipt.json) and [paired harness receipt](results/gate4a_harness_receipt.json).
+An early 48-question multi-hop pilot with a nominal six-open budget found 20/48 complete evidence sets for one-shot Atlas versus 18/48 for iterative hybrid. The +4.17-point complete-set difference had a 95% CI of `[-6.25, +16.67]`; zero-overlap evidence was 5/10 versus 6/10, and short-answer F1 was 0.2620 versus 0.2743. This did not pass the registered margin or demonstrate answer-quality non-inferiority. The historical audit found asymmetric hash verification, and the scorer counted selected IDs even when verification failed. Sources: [routing receipt](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/gate1_gate2_receipt.json) and [paired harness receipt](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/gate4a_harness_receipt.json).
 
 The earlier untouched 173-task code panel found **110/173 complete sets for graph-free Atlas versus 90/173 for iterative hybrid**. Forced graph quota lost seven complete sets relative to seed-only selection. This measured evidence selection, not grounded answer quality, and the split must not be tuned. Its model-qualified receipt remains recoverable at commit `a1a4e8d3`.
 
@@ -93,9 +93,9 @@ G4 later ruled out the targeted zero-overlap margin on its scripted prose panel:
 
 ## Native-reader mechanism screens
 
-The [native state graft receipt](results/wsp1_kv_graft_ladder_receipt.json) reported 6/6 single-unit and 2/2 two-unit strict answer-choice flips with ten simulated-int8 slots, versus 0/6 without memory. The raw-text comparator reached 6/6 and 1/2. Six slots retained 6/6 single-unit but only 1/2 multi-unit flips. This supports a model-compatible mechanism on constructed cases, not free-form correctness or real-document parity.
+The [native state graft receipt](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/wsp1_kv_graft_ladder_receipt.json) reported 6/6 single-unit and 2/2 two-unit strict answer-choice flips with ten simulated-int8 slots, versus 0/6 without memory. The raw-text comparator reached 6/6 and 1/2. Six slots retained 6/6 single-unit but only 1/2 multi-unit flips. This supports a model-compatible mechanism on constructed cases, not free-form correctness or real-document parity.
 
-The learned cross-model layer-0 bridge reached 1/6 after weight-space adaptation in [that reader pilot](results/gate3_wsp_reader_receipt.json). Native corpus score-only and free-generation receipts also exist for constructed counterfactual pairs. Their model-qualified filenames and full provenance are recoverable at commit `a1a4e8d3`.
+The learned cross-model layer-0 bridge reached 1/6 after weight-space adaptation in [that reader pilot](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/results/gate3_wsp_reader_receipt.json). Native corpus score-only and free-generation receipts also exist for constructed counterfactual pairs. Their model-qualified filenames and full provenance are recoverable at commit `a1a4e8d3`.
 
 The generation scorer accepts ambiguous target mentions, including negated or alternative-containing strings. Its reported rates require strict regrading before any free-form correctness claim. Forced-choice accuracy is not free-generation accuracy. Content and order interventions, withdrawal, memory-off controls and a competent raw oracle remain separate requirements.
 

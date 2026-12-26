@@ -37,9 +37,9 @@ $$W_t = \big(D_t,\; Z_t,\; R_t\big), \qquad Z_t = \{Z_i\}_{i \in \mathcal{A}_t}$
 |---|---|---|
 | Immutable generation pins, raw/derived pointers, `CoreReadSession`, logical withdrawal | **Shipped** | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Parser-free chunking, centered dense + BM25F + `bounded_rrf`, exact-content twin suppression, content-addressed unit reuse | **Shipped** | `atlas/engine.py`, `atlas/snapshot.py` |
-| ONNX singleton CPU path, lean MCP, `opened` receipts & `follow_id`, container extraction, canonical GPU guard | **Shipped** | `atlas/cli.py`, `atlas/mcp_orient.py`, `atlas/extract.py`, `atlas/gpu_guard.py` |
+| ONNX singleton CPU path, lean MCP, `opened` receipts & `follow_id`, container extraction, host-memory guard | **Shipped** | `atlas/cli.py`, `atlas/mcp_orient.py`, `atlas/extract.py`, `atlas/ram_guard.py` |
 | Lazy 3-anchor separated MCP wire (`--lazy-anchors`, `--max-bridges`) | **Shipped, opt-in; qualification retired (Stage-1C Gate-12, §5)** | `atlas/mcp_orient.py` |
-| Packed pre-RoPE / checkpoint KV primitives & content-addressed `KvBankStore` | **Experimental (frozen; R26 sweep suspended)** | `atlas/kv_reader.py` |
+| Packed pre-RoPE / checkpoint KV primitives & content-addressed `KvBankStore` | **Retired (removed from the package)** | [LESSONS.md](LESSONS.md) |
 | Phase 1 banked baseline: CPU-only Tier-0 distinct-source pointer plan | **Banked (measured wins; see §5)** | `atlas/engine.py`, `atlas/cli.py` |
 | Phase 2 self-maintaining predictive world state $W_t = (D_t, Z_t, R_t)$ | **Active research direction (proposed)** | §5 below |
 | Reader qualification (compact local reader), compositional reuse (`6 -> 16` worlds) & incremental L0 statistics | **Parked (R30–R32 sequence; R50–R51 Gate-1 `KILL_READER_QUAL` on 4B/8B non-thinking readers retired synthetic Airflow counterfactual prompt-template tuning, and its `542`-token worlds (`8.64%`/`10.99%` prefill share in Runs 3/4) are too short for latent maintenance to pay; future latent-composition tests target natural, family-disjoint multi-document changing corpora where prefill/maintenance dominates decode; falsifications kept in §6 and [LESSONS.md](LESSONS.md))** | §4, §6 below |

@@ -13,6 +13,7 @@ archives/
 .agents/
 
 # Generated environments, caches, indexes, model weights, and large artifacts.
+.atlas/
 __pycache__/
 *.py[cod]
 .pytest_cache/

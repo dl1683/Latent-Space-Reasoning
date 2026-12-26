@@ -1,14 +1,12 @@
 """Epoch-versioned persistent Latent Atlas snapshot (orient + maintain).
 
 Implements the persistent mathematical object A_{e,v} from DESIGN.md:
-  - Frozen representation epoch parameters Theta_e (center mu_e, pinned IDF, feature map)
+  - Frozen representation epoch parameters Theta_e (center mu_e, pinned IDF)
   - Compressed multivector fine codes E_i (int8 + fp16 per-code scale)
   - Epoch-centered routing vectors z_i^{(e)} and rare-term sparse signatures s_i^{(e)}
   - Decoupled sparse co-inspection operator G_{e,v} (fixed-width base + bounded delta)
-  - Optional whole-corpus additive moments (MomentForest) for exact algebraic deletion
   - Atomic manifest (epoch_id, data_version) + disk save/load persistence
   - O(1) copy-on-write frozen read views (freeze()) for lock-free pinned orientation
-  - Opt-in per-epoch OAS shrinkage whitening of centered routing vectors (whiten=True)
 
 Storage is columnar: per-unit vectors, pointer fields, and adjacency live in
 growable numpy arrays; multivectors, sparse signatures, and token sets are CSR.
@@ -71,7 +69,6 @@ from .extract import (
     pdf_extractor_spec,
     spec_sha256,
 )
-from .moments import FixedPositiveRbfMap, MomentForest, mean_multivector_value
 from .quant import Int8UnitRows, dequantize_unit_int8, quantize_unit_int8, validate_unit_int8_chunk
 
 FORMAT_V1 = "latent-atlas-v1"
@@ -111,74 +108,6 @@ _FORMAT_TOKENIZERS: dict[str, tuple[int, ...]] = {
 }
 _V4_DENSE_FILES = ("raw_x_q8", "raw_x_inv", "z_epoch_q8", "z_epoch_inv", "live_x_sum")
 _DECODE_CHUNK_ROWS = 4096
-
-
-def fit_shrinkage_whitener(
-    X: np.ndarray,
-    *,
-    shrinkage: str | float = "oas",
-    eig_floor: float = 1e-3,
-    chunk_size: int = 8192,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Fit a symmetric shrinkage whitener W = C_shrunk^{-1/2}; returns (mu, W, strength).
-
-    Covariance is accumulated in two fp64 passes over row chunks (mean, then centered
-    scatter), so mmapped or fp16/fp32 inputs never materialize a full fp64 copy.
-    C = scatter / (n - 1); C_shrunk = (1 - alpha) C + alpha (tr(C)/d) I.
-    ``shrinkage='oas'`` uses the Oracle Approximating Shrinkage closed form
-    (Chen et al. 2010, computed on the MLE covariance); a float in [0, 1] is used as is.
-    ``shrinkage='median_ridge'`` instead adds the median positive covariance eigenvalue
-    (floored at 1e-3 * tr(C)/d and 1e-6) and returns that lambda as ``strength``.
-    OAS/float eigenvalues are floored at ``eig_floor * tr(C)/d`` before inversion.
-    """
-    n, d = X.shape
-    if n < 1:
-        raise ValueError("cannot fit a whitener on zero rows")
-    step = max(int(chunk_size), 1)
-    total = np.zeros(d, dtype=np.float64)
-    for a in range(0, n, step):
-        total += np.asarray(X[a : a + step], dtype=np.float64).sum(axis=0)
-    mu = total / n
-    scatter = np.zeros((d, d), dtype=np.float64)
-    for a in range(0, n, step):
-        Xc = np.asarray(X[a : a + step], dtype=np.float64) - mu
-        scatter += Xc.T @ Xc
-    cov = scatter / max(n - 1, 1)
-    tr_avg = float(np.trace(cov)) / d
-
-    if isinstance(shrinkage, str) and shrinkage.lower() == "median_ridge":
-        ev, U = np.linalg.eigh(cov)
-        ev = np.maximum(ev, 0.0)
-        if n - 1 < d:
-            ev_pos = ev[ev > 1e-12 * max(tr_avg, 1.0)]
-            med = float(np.median(ev_pos)) if ev_pos.size else float(tr_avg)
-            lam = max(med, 1e-3 * tr_avg, 1e-6)
-        else:
-            lam = max(float(np.median(ev)), 1e-6)
-        W = (U * ((ev + lam) ** -0.5) @ U.T).astype(np.float32)
-        return mu, W, lam
-
-    if isinstance(shrinkage, str):
-        if shrinkage.lower() != "oas":
-            raise ValueError(
-                f"unknown shrinkage {shrinkage!r}; use 'oas', 'median_ridge', or a float in [0, 1]"
-            )
-        emp = scatter / n
-        mu_tr = float(np.trace(emp)) / d
-        alpha_sq = float(np.mean(emp * emp))
-        num = alpha_sq + mu_tr * mu_tr
-        den = (n + 1.0) * (alpha_sq - mu_tr * mu_tr / d)
-        alpha = 1.0 if den <= 0.0 else min(num / den, 1.0)
-    else:
-        alpha = float(shrinkage)
-        if not 0.0 <= alpha <= 1.0:
-            raise ValueError("float shrinkage must lie in [0, 1]")
-
-    c_shrunk = (1.0 - alpha) * cov + alpha * tr_avg * np.eye(d, dtype=np.float64)
-    eigvals, eigvecs = np.linalg.eigh(c_shrunk)
-    eigvals = np.maximum(eigvals, eig_floor * max(tr_avg, 1e-6))
-    W = (eigvecs * (1.0 / np.sqrt(eigvals))[None, :]) @ eigvecs.T  # symmetric [d, d]
-    return mu, W, float(alpha)
 
 
 def _manifest_format_fields(
@@ -260,7 +189,9 @@ def _redact_units_and_lines(
 
 
 # Census keys only a container (derived) source entry carries; a raw entry never has any of them.
-_CONTAINER_CENSUS_KEYS = ("kind", "container", "extractor_spec_sha256", "container_status", "uncovered_pages")
+# `ocr_candidates` is the one key an older manifest may lack: it then loads as 0.
+_CONTAINER_CENSUS_KEYS = ("kind", "container", "extractor_spec_sha256", "container_status", "uncovered_pages",
+                          "ocr_candidates")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 
@@ -323,7 +254,7 @@ def _stage_source(
         raise ValueError("container (derived) sources require a tokenizer-v3 lineage (fail-closed)")
     lines: tuple[bytes, ...] | None = None if is_withheld_path(source_id) else ()
     info: dict[str, Any] = {"kind": "derived", "container": container, "extractor_spec_sha256": "",
-                            "container_status": "", "uncovered_pages": None}
+                            "container_status": "", "uncovered_pages": None, "ocr_candidates": 0}
     try:
         extracted = extract_pdf(data) if container == "pdf" else extract_docx(data)
     except ExtractorUnavailableError:
@@ -339,6 +270,7 @@ def _stage_source(
     info["container_status"] = extracted.status
     if container == "pdf":
         info["uncovered_pages"] = int(extracted.uncovered_pages or 0)
+        info["ocr_candidates"] = int(extracted.ocr_candidates or 0)
     units = chunk_derived(
         source_id, extracted, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes,
     )
@@ -361,15 +293,42 @@ def _container_fields(entry: Mapping[str, Any]) -> dict[str, Any]:
     return {k: entry[k] for k in _CONTAINER_CENSUS_KEYS if k in entry}
 
 
-def _frozen_sources(sources: Iterable[tuple[str, Any]]) -> tuple[tuple[str, bytes], ...]:
-    """Immutable `(source_id, bytes)` copies of caller-owned sources, taken once; a non-bytes-like
-    payload raises TypeError (fail-closed, never `bytes(int)` zero-fill)."""
-    out: list[tuple[str, bytes]] = []
+def generation_cursor(snapshot: Any) -> str:
+    """`lineage:epoch_id:data_version:manifest_sha[:16]` of a committed generation (a snapshot or an engine
+    pin). ValueError when it was never saved or changed since: only a committed manifest has a cursor."""
+    from .traces import Generation
+
+    return Generation.of(snapshot).cursor
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceIdentity:
+    """What the source census keeps of one staged source once its bytes are dropped."""
+
+    sha256: str
+    byte_len: int
+
+
+_EMPTY_SOURCE = _SourceIdentity(hashlib.sha256(b"").hexdigest(), 0)
+
+
+def _iter_frozen_sources(sources: Iterable[tuple[str, Any]], taken: Mapping[str, str]) -> Iterator[tuple[str, bytes]]:
+    """Immutable `(source_id, bytes)` of caller-owned sources, each read exactly once and never retained, so
+    a lazy iterable keeps one payload resident at a time. A non-bytes-like payload raises TypeError
+    (fail-closed, never `bytes(int)` zero-fill); a repeated id, or one in `taken` (id -> why), ValueError."""
+    seen: set[str] = set()
     for sid, data in sources:
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"source {sid!r}: data must be bytes-like (got {type(data).__name__})")
-        out.append((sid, bytes(data)))
-    return tuple(out)
+        if sid in seen:
+            raise ValueError(f"duplicate source_id {sid!r}")
+        if sid in taken:
+            raise ValueError(taken[sid])
+        seen.add(sid)
+        frozen = bytes(data)
+        del data
+        yield sid, frozen
+        del frozen
 
 
 # Historical chunking / sub-span defaults: also what a legacy manifest omitting the keys was built with.
@@ -884,11 +843,11 @@ _DENSE_RAM_RESERVE_BYTES = 2 * 2**30  # keep 2 GiB free after dense reload/build
 
 def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
     """Fail closed (MemoryError) BEFORE a dense FP32 host allocation of `nbytes`: host RAM in use plus
-    `nbytes` must stay below the workstation admission ceiling (gpu_guard's 52 GiB pacing threshold), while
+    `nbytes` must stay below the workstation admission ceiling (ram_guard's 52 GiB pacing threshold), while
     retaining the detail-bank allocator's 2 GiB free-RAM reserve. Unreadable telemetry fails closed."""
     if nbytes <= 0:
         return
-    from .gpu_guard import WORKSTATION_RAM_GIB, _host_ram_available_gib, _host_ram_used_gib
+    from .ram_guard import WORKSTATION_RAM_GIB, _host_ram_available_gib, _host_ram_used_gib
 
     try:
         used = float(_host_ram_used_gib())
@@ -906,32 +865,16 @@ def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
                           f"{free_after} bytes < {_DENSE_RAM_RESERVE_BYTES} byte reserve (fail-closed)")
 
 
-_WHITEN_FIT_CHUNK_ROWS = 8192  # row chunk passed to `fit_shrinkage_whitener`
 # Peak bytes per matrix cell of one rotation row block (FP64 decode + validation / centering / quantization
-# temporaries), per cell of one whitener-fit row chunk, and FP64 [dim, dim] matrices alive in that fit
-# (scatter, covariances, shrunk copy, eigenvectors, LAPACK syevd workspace, W).
+# temporaries).
 _ROTATE_BLOCK_CELL_BYTES = 40  # worst case: `center_matrix`'s fallback when every INT8 row is degenerate
-_WHITEN_FIT_CELL_BYTES = 32
-_WHITEN_FIT_SQUARES = 12
-# Per-row vectors and containers: offsets, id lists, norms / masks and signature holders of one rotated row;
-# paths, digests and membership entries of one unit in the moment forest.
+# Per-row vectors and containers: offsets, id lists, norms / masks and signature holders of one rotated row.
 _ROTATE_ROW_BYTES = 768
-_MOMENT_ROW_BYTES = 768
-_ACTIVE_SCAN_ROWS = 65536  # mask rows per bounded scan block (moment counting rounds to whole 16-leaf parents)
+_ACTIVE_SCAN_ROWS = 65536  # rows per bounded scan block
 # Reuse lookup: per staged unit, its key row, the key's index entry and its hit; per scanned table row, the key
 # prefix, its probe positions and values, and the matching row / unit ids.
 _REUSE_UNIT_BYTES = 320
 _REUSE_SCAN_ROW_BYTES = 40
-# The moment fit keeps its last FP64 finiteness-scan chunk alive, plus one id, digest and rank per row.
-_MOMENT_SCAN_ROWS = 4096
-_MOMENT_FIT_ROW_BYTES = 256
-# Moment fit per [features, features] pair: the FP64 anchor difference and its square (per dimension), then
-# the distance, triangle-index and median vectors.
-_MOMENT_PAIR_CELL_BYTES = 16
-_MOMENT_PAIR_BYTES = 48
-# Mean-pooling one unit's stored multivectors into its moment value, per cell: the FP32 decode, its FP64 copy
-# and the finiteness mask.
-_MOMENT_VALUE_CELL_BYTES = 16
 # Dense graph retrieval: target rows per batch, candidate columns per block (FP32 storage; INT8 decodes
 # `_DECODE_CHUNK_ROWS`), bytes per score cell (FP32 scores, their negation, int64 partition indices), per
 # decoded INT8 candidate cell, per query-batch cell, and per retained / merged top-k entry.
@@ -949,44 +892,22 @@ _EDGE_PAIR_CELL_BYTES = 24
 
 
 def _rotation_dense_peak_bytes(
-    n: int, dim: int, *, detach: int, whiten: bool, n_total: int | None = None, moment_features: int = 0,
-    moment_blocks: int = 0, moment_subspans: int = 0, graph_topk: int = 0, q8: bool = False, copy_z: bool = True,
+    n: int, dim: int, *, detach: int, n_total: int | None = None, graph_topk: int = 0, q8: bool = False,
 ) -> int:
     """Peak incremental dense host bytes of an epoch rotation over `n` active of `n_total` rows.
 
-    `detach` is every column copied or rebuilt beside its predecessor. On top of it (and the retained whitener and
-    active row ids) the phases run one after another, so the peak is the largest of: the opt-in whitener fit; the
-    streamed row blocks; the moment fit; filling the moment forest; dense graph retrieval. The full FP32 `Z_act` lives
-    from the row blocks through the moment fit, the `moment_blocks` accumulators from the forest on (`copy_z=False`:
-    the fit reads the stored FP32 rows instead). Filling it pools at most `moment_subspans` multivectors at a time.
-    `moment_features` / `graph_topk` = 0 disable their phases. The sparse lexical structures (postings, signatures,
-    CSR scores) scale with the text, not with the dense columns, and are not part of this."""
+    `detach` is every column copied or rebuilt beside its predecessor. On top of it (and the retained active row ids)
+    the phases run one after another, so the peak is the larger of the streamed row blocks and dense graph retrieval
+    (`graph_topk` = 0 disables it). The sparse lexical structures (postings, signatures, CSR scores) scale with the
+    text, not with the dense columns, and are not part of this."""
     n_total = n if n_total is None else n_total
-    square = dim * dim * 8 if whiten else 0
     active_idx_bytes = n * np.dtype(np.intp).itemsize  # `active_arr`, resident through every phase
-    base = (detach + square + active_idx_bytes + n_total * _ROTATE_ROW_BYTES + dim * _EPOCH_VECTOR_CELL_BYTES
+    base = (detach + active_idx_bytes + n_total * _ROTATE_ROW_BYTES + dim * _EPOCH_VECTOR_CELL_BYTES
             + _DENSE_RELOAD_OVERHEAD_BYTES)
-    f = min(moment_features, n)
-    z_act = n * dim * 4 if f and copy_z else 0
-    phases = [z_act + min(n, _DECODE_CHUNK_ROWS) * dim * _ROTATE_BLOCK_CELL_BYTES]
-    if whiten:
-        phases.append(min(n, _WHITEN_FIT_CHUNK_ROWS) * dim * _WHITEN_FIT_CELL_BYTES + _WHITEN_FIT_SQUARES * square)
-    forest = 0
-    if f:
-        anchors = f * dim * 20  # gathered FP32 rows, their FP64 copy and the map's own
-        phases.append(z_act + anchors + f * f * (dim * _MOMENT_PAIR_CELL_BYTES + _MOMENT_PAIR_BYTES)
-                      + min(n, _MOMENT_SCAN_ROWS) * dim * 8 + n * _MOMENT_FIT_ROW_BYTES)
-        forest = f * dim * 8 + moment_blocks * f * (dim + 1) * 8 + n * _MOMENT_ROW_BYTES
-        phases.append(forest + _moment_unit_bytes(f, dim, moment_subspans))
+    peak = min(n, _DECODE_CHUNK_ROWS) * dim * _ROTATE_BLOCK_CELL_BYTES
     if graph_topk and n > 1:
-        phases.append(forest + _graph_dense_peak_bytes(n, dim, n_total=n_total, topk=graph_topk, q8=q8))
-    return base + max(phases)
-
-
-def _moment_unit_bytes(features: int, dim: int, subspans: int) -> int:
-    """Adding or removing one unit of at most `subspans` multivectors: pooling them into its value, then its
-    kernel differences and outer product."""
-    return max(features * dim * 24, subspans * dim * _MOMENT_VALUE_CELL_BYTES)
+        peak = max(peak, _graph_dense_peak_bytes(n, dim, n_total=n_total, topk=graph_topk, q8=q8))
+    return base + peak
 
 
 def _graph_dense_peak_bytes(
@@ -1019,10 +940,8 @@ _STAGE_MV_CELL_BYTES = 20
 _STAGE_NORM_CELL_BYTES = 16
 _STAGE_NORM_Q8_CELL_BYTES = 48
 _STAGE_ROW_BYTES = 512
-# Maintenance ingest: id lists, reuse keys and set / dict slots per table row; membership-map copies per table
-# row of a moment forest; the reverse edge scan per base cell; one delta-overlay edge.
+# Maintenance ingest: id lists, reuse keys and set / dict slots per table row; the reverse edge scan per base cell; one delta-overlay edge.
 _INGEST_TABLE_ROW_BYTES = 160
-_INGEST_MEMBER_ROW_BYTES = 256
 _INCOMING_CELL_BYTES = 32
 _DELTA_EDGE_BYTES = 128
 # Incremental graph invalidation: per vocabulary term its recorded posting length and changed mark; the vocabulary
@@ -1039,11 +958,10 @@ _OWNER_CELL_BYTES = 40
 _SCREEN_FIRST_BLOCK = 512
 # Provenance, which grows with the observed sources (0-byte ones included) and not with the units: one new or
 # rewritten census entry with its staging; one entry's slots in the copied census and line-digest tables; one
-# copied retirement record; one block's slots in the three tables of a forked moment forest.
+# copied retirement record.
 _CENSUS_ENTRY_BYTES = 1024
 _CENSUS_SLOT_BYTES = 128
 _RETIRED_ROW_BYTES = 96
-_MOMENT_FORK_BLOCK_BYTES = 384
 _FREEZE_OVERHEAD_BYTES = 4096  # a frozen view's object, lock, array header and small sets
 # Epoch vectors, which grow with the dimension and not with the rows: a snapshot's FP32 center and FP64 live sum,
 # plus one FP64 running total and one FP64 partial sum while a center or live sum is being replaced.
@@ -1053,12 +971,6 @@ _EPOCH_VECTOR_CELL_BYTES = 28
 def _dense_row_bytes(n: int, dim: int, q8: bool) -> int:
     """`n` stored dense rows: FP32, or INT8 codes with their FP32 inverse norms."""
     return n * (dim + 4 if q8 else dim * 4)
-
-
-def _moment_block_bound(n: int, leaf_size: int) -> int:
-    """Moment forest blocks over unit ids `0..n`: root + parents + leaves (`_block_path_for`)."""
-    leaves = -(-n // max(leaf_size, 1))
-    return 1 + leaves + -(-leaves // 16) if n else 0
 
 
 def _staging_encode_peak_bytes(
@@ -1633,7 +1545,7 @@ class Pointer:
 
     @property
     def binding_sha256(self) -> str:
-        """Content-and-identity binding of this unit for Tier-1 custody.
+        """Content-and-identity binding of this unit for external-reader custody.
 
         sha256 over the canonical JSON of (unit_id, source_id, source_version, byte_start,
         byte_end, sha256). Unit ids are append-only and never reused, so identical span bytes
@@ -1700,7 +1612,7 @@ class DerivedPointer:
 
     @property
     def binding_sha256(self) -> str:
-        """Tier-1 binding (`atlas-pointer-binding-v2-derived`): unit_id + the full derived identity."""
+        """External-reader binding (`atlas-pointer-binding-v2-derived`): unit_id + the full derived identity."""
         payload = json.dumps(
             ["atlas-pointer-binding-v2-derived", int(self.unit_id), self.source_id, self.file_sha256,
              self.extractor_spec_sha256, self.locator, int(self.utf8_start), int(self.utf8_end),
@@ -1732,7 +1644,7 @@ def pointer_content_sha256(ptr: AnyPointer) -> str:
 
 
 def pointer_binding_sha256(ptr: AnyPointer) -> str:
-    """Tier-1 binding: `atlas-pointer-binding-v1` (raw) / `atlas-pointer-binding-v2-derived`."""
+    """External-reader binding: `atlas-pointer-binding-v1` (raw) / `atlas-pointer-binding-v2-derived`."""
     return ptr.binding_sha256
 
 
@@ -1983,6 +1895,22 @@ def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 100) -> None:
             time.sleep(0.02)
 
 
+def write_sidecar_atomic(path: Path, data: bytes) -> None:
+    """Durably replace a small index sidecar: readers see the old file or the new one, never a partial one.
+    On POSIX only the current account can read it."""
+    tmp, created = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp"), False
+    try:
+        with open(tmp, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as fh:
+            created = True
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp, path)
+    finally:
+        if created:
+            tmp.unlink(missing_ok=True)
+
+
 # ----------------------------------------------------------------------
 # Source provenance: LF line fingerprints, bounded Myers delta, manifest token
 # ----------------------------------------------------------------------
@@ -2053,17 +1981,6 @@ def _parse_line_hash_version(raw: Any) -> int:
 
 _FP_DRIFT_MSG = ("encoder fingerprint changed during encoding (ambient precision drift); "
                  "aborting snapshot transaction (fail-closed)")
-
-
-def _finite_optional_float(meta: Mapping[str, Any], key: str) -> float | None:
-    """`meta[key]` as a finite float, or None when absent/null; anything else (bool, string, list,
-    NaN, +-Inf) raises ValueError (fail-closed)."""
-    raw = meta.get(key)
-    if raw is None:
-        return None
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
-        raise ValueError(f"manifest {key}={raw!r} is not a finite number (fail-closed)")
-    return float(raw)
 
 
 def _redacted_line_hashes(raw: bytes) -> tuple[bytes, ...]:
@@ -2426,6 +2343,26 @@ def _census_entry(
     }
 
 
+def census_delta(before: Mapping[str, Mapping[str, Any]], after: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Sorted `added` / `modified` / `removed` sources between two source censuses of one lineage.
+
+    A modified source carries `delta_status` and `changed_line_intervals` (new-version lines; for a container,
+    lines of its extracted text), but only when it went through exactly one recorded revision whose delta is
+    exact. Anything else, such as several revisions, a changed extractor or a digest-only change, says
+    "unknown" for both. Withheld paths are left out, so they are never named."""
+    old, new = ({s: e for s, e in census.items() if not is_withheld_path(s)} for census in (before, after))
+    identity = ("content_sha256", "kind", "extractor_spec_sha256", "occurrence_id")
+    modified = []
+    for sid in sorted(old.keys() & new.keys()):
+        a, b = old[sid], new[sid]
+        if a is b or all(a.get(k) == b.get(k) for k in identity):
+            continue
+        exact = b["delta_status"] == "exact" and b["revision_count"] == a["revision_count"] + 1
+        modified.append({"source_id": sid, "delta_status": "exact" if exact else "unknown",
+                         "changed_line_intervals": [list(i) for i in b["changed_line_intervals"]] if exact else "unknown"})
+    return {"added": sorted(new.keys() - old.keys()), "modified": modified, "removed": sorted(old.keys() - new.keys())}
+
+
 def _census_from_json(raw: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for sid, e in raw.items():
@@ -2442,7 +2379,7 @@ def _census_from_json(raw: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 def _check_container_census(sid: str, e: Mapping[str, Any]) -> dict[str, Any]:
     """The validated container fields of one persisted census entry (ValueError: fail closed)."""
-    fields = _container_fields(e)
+    fields = {"ocr_candidates": 0, **_container_fields(e)}
     if set(fields) != set(_CONTAINER_CENSUS_KEYS) or fields["kind"] != "derived":
         raise ValueError(f"census entry {sid!r} has incomplete container metadata")
     if fields["container"] != container_kind(sid):
@@ -2456,6 +2393,8 @@ def _check_container_census(sid: str, e: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"census entry {sid!r} has an invalid extractor_spec_sha256")
     if not (unc is None or (type(unc) is int and unc >= 0)):
         raise ValueError(f"census entry {sid!r} has an invalid uncovered_pages")
+    if type(fields["ocr_candidates"]) is not int or fields["ocr_candidates"] < 0:
+        raise ValueError(f"census entry {sid!r} has an invalid ocr_candidates")
     if not _HEX64_RE.fullmatch(str(e.get("content_sha256", ""))):
         raise ValueError(f"census entry {sid!r} container lacks its full file_sha256")
     return fields
@@ -2589,7 +2528,7 @@ class _SigRow(_MappingABC):
     def get(self, term: str, default: Any = None) -> Any:
         if self._dict is None:
             # Fast path: posted (unit, term) weights equal signature weights.
-            plist = self._snap.postings.get(term)
+            plist = (self._snap.__dict__.get("_postings_store") or {}).get(term)  # never decoded just for this
             if plist is not None:
                 w = plist.get(self._uid)
                 if w is not None:
@@ -2691,12 +2630,7 @@ class AtlasSnapshot:
         posting_df_cap: int = 160,
         dense_candidates: int = 32,
         lex_candidates: int = 32,
-        enable_moments: bool = True,
-        moment_features: int = 32,
-        moment_leaf_size: int = 128,
         edge_scorer: EdgeScorerFn | None = None,
-        whiten: bool = False,
-        whiten_shrinkage: str | float = "oas",
         include_source_context: bool = True,
         tokenizer_version: int = TOKENIZER_VERSION_CURRENT,
         dense_storage: str = "fp32",
@@ -2737,20 +2671,11 @@ class AtlasSnapshot:
         self.posting_df_cap = int(posting_df_cap)
         self.dense_candidates = int(dense_candidates)
         self.lex_candidates = int(lex_candidates)
-        self.enable_moments = bool(enable_moments)
-        self.moment_features = int(moment_features)
-        self.moment_leaf_size = int(moment_leaf_size)
         # The `_graph_config()` under which every stored row was ranked by exact scores, or None. Only a graph
         # construction (`_certify_graph_order`) or a certified manifest sets it; assigning a scorer or clearing the
         # graph resets it.
         self._graph_order_cfg: tuple[int | bool, ...] | None = None
         self.edge_scorer = edge_scorer or default_edge_scorer
-        # Opt-in per-epoch shrinkage whitening of centered routing vectors
-        self.whiten = bool(whiten)
-        self.whiten_shrinkage: str | float = whiten_shrinkage
-        self.whiten_w0: np.ndarray | None = None  # [d, d] fp32 symmetric, frozen per epoch
-        self.whiten_alpha: float | None = None
-        self.whiten_lambda: float | None = None
 
         self._lock = threading.RLock()
         # Copy-on-write bookkeeping for containers shared with frozen views
@@ -2767,11 +2692,9 @@ class AtlasSnapshot:
         self.mu_epoch: np.ndarray = np.zeros(self.dim, dtype=np.float32)
         self.idf_epoch: dict[str, float] = {}
         self.epoch_unit_count: int = 0
-        self.moment_map: FixedPositiveRbfMap | None = None
-        self.moments: MomentForest | None = None
 
         # Live drift diagnostics (additive sum of raw endpoint-local x_i)
-        self._live_x_sum: np.ndarray = np.zeros(self.dim, dtype=np.float64)
+        self._live_x_sum = np.zeros(self.dim, dtype=np.float64)
         # INT8 raw rows built/quantized in-process are canonical by construction; a lazy FORMAT_V4
         # load clears this until `_ensure_raw_q8_validated` has scanned every raw row once.
         self._raw_q8_validated: bool = True
@@ -2862,9 +2785,9 @@ class AtlasSnapshot:
         # columns were never opened (0-row placeholders); every dense read or write fails closed.
         self.dense_loaded = True
 
-        # Capped inverted postings: term -> {unit_id: signature weight}
-        self.postings: dict[str, dict[int, float]] = {}
-        self._term_source_counts: Counter[tuple[str, str]] = Counter()
+        self.postings = {}
+        self._term_source_counts = Counter()
+        self._frozen_n: int | None = None  # units covered by the saved columns the lazy tables decode from
 
         # Decoupled sparse co-inspection operator G_{e,v}:
         # fixed-width base rows + bounded delta overlay (folded into base when full)
@@ -2926,6 +2849,112 @@ class AtlasSnapshot:
     def _active_line_hashes(self, value: dict[str, tuple[bytes, ...]]) -> None:
         self.__dict__["_line_hash_store"] = value
         self.__dict__["_line_hashes_file"] = None
+
+    # A loaded snapshot decodes the three maintenance tables below from its own columns on first use, so a
+    # process that only serves never holds them. `None` in a `_*_store` key means "not decoded yet".
+
+    def _decoded(self, key: str, decode: Callable[[], Any]) -> Any:
+        store = self.__dict__[key]
+        if store is None:
+            with self._lock:
+                store = self.__dict__[key]
+                if store is None:
+                    if self._frozen_n != self._n:
+                        raise RuntimeError(f"{key}: rows were appended before the saved columns were decoded")
+                    store = self.__dict__[key] = decode()
+        return store
+
+    @property
+    def _live_x_sum(self) -> np.ndarray:
+        """Exact FP64 sum of the active raw rows."""
+        return self._decoded("_lxs_store", self._sum_live_rows)
+
+    @_live_x_sum.setter
+    def _live_x_sum(self, value: np.ndarray) -> None:
+        self.__dict__["_lxs_store"] = value
+
+    def _sum_live_rows(self) -> np.ndarray:
+        if not self.dense_loaded or self._n_active == 0:
+            return np.zeros(self.dim, dtype=np.float64)
+        return _sum_rows_f64(self._X, np.flatnonzero(self._active[:self._n]))
+
+    @property
+    def _term_source_counts(self) -> Counter[tuple[str, str]]:
+        """(term, source) -> its number of posted units, which `posting_source_cap` bounds."""
+        return self._decoded("_tsc_store", self._decode_term_source_counts)
+
+    @_term_source_counts.setter
+    def _term_source_counts(self, value: Counter[tuple[str, str]]) -> None:
+        self.__dict__.update(_tsc_store=value, _tsc_col=None)
+
+    def _decode_term_source_counts(self) -> Counter[tuple[str, str]]:
+        if self._tsc_col is None:
+            raise TypeError("a frozen view keeps no posting counts")
+        return Counter({(self._vocab[t], self._src_names[s]): c for t, s, c in self._tsc_col.tolist()})
+
+    @property
+    def postings(self) -> dict[str, dict[int, float]]:
+        """Capped inverted postings: term -> {unit id: signature weight}, unit ids ascending."""
+        return self._decoded("_postings_store", self._decode_postings)
+
+    @postings.setter
+    def postings(self, value: dict[str, dict[int, float]]) -> None:
+        self.__dict__.update(_postings_store=value, _sig_posted_col=None)
+
+    def _decode_postings(self) -> dict[str, dict[int, float]]:
+        out: dict[str, dict[int, float]] = {}
+        voc, off = self._vocab, self._sig_off
+        for uid in np.flatnonzero(self._active[:self._n]).tolist():
+            a, b = int(off[uid]), int(off[uid + 1])
+            for tid, w, posted in zip(self._sig_tid[a:b].tolist(), self._sig_w[a:b].tolist(),
+                                      self._sig_posted_col[a:b].tolist()):
+                if posted:
+                    out.setdefault(voc[tid], {})[uid] = w
+        return out
+
+    def _posting_index(self) -> tuple[np.ndarray, np.ndarray]:
+        """Undecoded `postings` as `(offsets by term id, positions in _sig_tid / _sig_w)`, a few MB per million
+        entries. Within a term the positions, and so the unit ids, ascend."""
+        with self._lock:
+            index = self.__dict__.get("_posting_index_store")
+            if index is None:
+                n = self._frozen_n
+                live = np.repeat(self._active[:n], np.diff(self._sig_off[:n + 1]))
+                at = np.flatnonzero(np.asarray(self._sig_posted_col) & live)
+                tids = np.asarray(self._sig_tid)[at]
+                off = np.concatenate(([0], np.cumsum(np.bincount(tids, minlength=len(self._vocab)))))
+                index = off, at[np.argsort(tids, kind="stable")].astype(np.int32 if live.size < 2**31 else np.int64)
+                self.__dict__["_posting_index_store"] = index
+        return index
+
+    def _posting_span(self, term: object) -> tuple[int, int]:
+        off, tid = self._posting_index()[0], self._vocab_lookup.get(term)
+        return (0, 0) if tid is None or tid + 1 >= len(off) else (int(off[tid]), int(off[tid + 1]))
+
+    def _posting_len(self, term: str) -> int:
+        """`len(self.postings.get(term, ()))` in O(1), without decoding the table."""
+        if (store := self.__dict__["_postings_store"]) is not None:
+            return len(store.get(term, ()))
+        a, b = self._posting_span(term)
+        return b - a
+
+    def _posting(self, term: str) -> Mapping[int, float]:
+        """`self.postings.get(term, {})` without decoding the table; read it, never write to it."""
+        if (store := self.__dict__["_postings_store"]) is not None:
+            return store.get(term, {})
+        a, b = self._posting_span(term)
+        at = self._posting_index()[1][a:b]
+        uids = np.searchsorted(self._sig_off[:self._n + 1], at, side="right") - 1
+        return dict(zip(uids.tolist(), self._sig_w[at].tolist()))
+
+    def _decode_for_write(self) -> None:
+        """Decode every lazy table while the rows it derives from are unchanged: call before the first mutation."""
+        private = self.__dict__["_postings_store"] is None
+        self._live_x_sum, self._term_source_counts, self.postings
+        self.__dict__.update(_tsc_col=None, _sig_posted_col=None, _posting_index_store=None)  # all decoded: let them go
+        if private:  # decoded just now into this snapshot alone: no view can share it
+            self._shared.discard("postings")
+            self._plist_shared = False
 
     def _materialize_line_hashes(self) -> dict[str, tuple[bytes, ...]]:
         """Decode the pinned sidecar; a sidecar already pruned (past the grace window) leaves
@@ -3017,14 +3046,8 @@ class AtlasSnapshot:
         validate_unit_int8_chunk(q, inv)
         return q.astype(np.float64) * float(inv[0])
 
-    def _z_row(self, uid: int) -> np.ndarray:
-        """Stored centered row z_i (FP32 storage: the column row itself; INT8: its decode)."""
-        if not self._is_q8:
-            return self._Zb[uid]
-        return dequantize_unit_int8(self._Zb[uid], self._Zb_inv[uid])
-
     def _ensure_raw_q8_validated(self) -> None:
-        """Once per lazily loaded FORMAT_V4 instance, before any write path (maintain / whitening /
+        """Once per lazily loaded FORMAT_V4 instance, before any write path (maintain /
         save): validate EVERY raw INT8 row `0.._n` (tombstones and retired rows included) in bounded
         4096-row chunks, and check the persisted `_live_x_sum` against the canonical float64 sum of
         the active rows. Raises ValueError on corrupt codes or a rigged sum; the flag is set only on
@@ -3058,10 +3081,6 @@ class AtlasSnapshot:
     @property
     def _sparse_sigs(self) -> _IndexedView:
         return _IndexedView(self._n, lambda i: _SigRow(self, i))
-
-    @property
-    def _block_paths(self) -> _IndexedView:
-        return _IndexedView(self._n, self._block_path_for)
 
     def _pointer_at(self, i: int) -> AnyPointer:
         meta = self._derived.get(i)
@@ -3315,7 +3334,7 @@ class AtlasSnapshot:
         if self.frozen:
             return 0
         tables = (self.__dict__, self.build_timings, self.__dict__.get("_disk_bases", {}), _COW_FIELDS)
-        return int(self._live_x_sum.nbytes) + 2 * sum(map(sys.getsizeof, tables)) + _FREEZE_OVERHEAD_BYTES
+        return self.dim * 8 + 2 * sum(map(sys.getsizeof, tables)) + _FREEZE_OVERHEAD_BYTES
 
     def freeze(self) -> "AtlasSnapshot":
         """Return an immutable O(1) read view of the current state (copy-on-write).
@@ -3324,18 +3343,22 @@ class AtlasSnapshot:
         above the frozen unit count, and every container maintain() mutates in place
         below it is detached by the live snapshot on first write (``_COW_FIELDS``,
         inner posting lists, drift sums), so the view stays bit-identical while the
-        live snapshot keeps changing. Moments are rebuilt lazily on first access.
+        live snapshot keeps changing.
         """
         with self._lock:
             if self.frozen:
                 return self
             view = object.__new__(_FrozenSnapshot)
             state = dict(self.__dict__)
-            state.pop("moments", None)
             state.update(
                 _lock=threading.RLock(),
-                _live_x_sum=self._live_x_sum.copy(),
-                _term_source_counts=None,
+                # The backing keys, never the properties: a table not decoded yet stays so in the view, which
+                # can decode its own from the columns it pins.
+                _lxs_store=None if self._lxs_store is None else self._lxs_store.copy(),
+                _tsc_store=None,
+                _tsc_col=None,
+                _frozen_n=self._n,
+                _posting_index_store=None,
                 _shared=set(),
                 _plist_shared=False,
                 _owned_terms=set(),
@@ -3343,8 +3366,6 @@ class AtlasSnapshot:
                 _frozen_vocab_len=len(self._vocab),
                 _frozen_src_len=len(self._src_names),
                 _frozen_ver_len=len(self._ver_names),
-                _frozen_has_moments=self.moments is not None,
-                _frozen_moments=None,
                 # Independent save lineage: the view must not inherit the live writer's
                 # later CAS tokens (that would let a stale view restore withdrawn units).
                 _disk_bases=dict(self.__dict__.get("_disk_bases", {})),
@@ -3367,22 +3388,13 @@ class AtlasSnapshot:
         Append-only columns and untouched graph/posting containers stay shared;
         fields that maintenance may rewrite below the current unit count detach
         on first write. Small lookup tables and counters are copied eagerly.
-        ``moments`` is the live forest itself, NOT a fork: forking marks the live
-        blocks shared, so ``_maintain_in_place`` forks it only once staging has
-        succeeded and it is about to write (a rotation rebinds a new forest).
-        A candidate discarded before that leaves even the live copy-on-write
-        flags untouched; later, contents and storage stay intact but marked
-        shared (the next live write copies once).
         The caller must hold ``_lock`` until it either adopts or discards the
         candidate.
         """
         if self.frozen:
             raise TypeError("frozen AtlasSnapshot views are read-only")
         state = dict(self.__dict__)
-        for name in (
-            "_frozen_vocab_len", "_frozen_src_len", "_frozen_ver_len",
-            "_frozen_has_moments", "_frozen_moments",
-        ):
+        for name in ("_frozen_vocab_len", "_frozen_src_len", "_frozen_ver_len"):
             state.pop(name, None)
         state.update(
             _lock=self._lock,
@@ -3390,8 +3402,10 @@ class AtlasSnapshot:
             _plist_shared=True,
             _owned_terms=set(),
             build_timings=dict(self.build_timings),
-            _live_x_sum=self._live_x_sum.copy(),
-            _term_source_counts=Counter(self._term_source_counts),
+            # A table the live snapshot has not decoded is decoded by the candidate alone, before it writes.
+            _lxs_store=None if self._lxs_store is None else self._lxs_store.copy(),
+            _tsc_store=None if self._tsc_store is None else Counter(self._tsc_store),
+            _frozen_n=self._n,
             _src_names=list(self._src_names),
             _src_lookup=dict(self._src_lookup),
             _ver_names=list(self._ver_names),
@@ -3415,9 +3429,6 @@ class AtlasSnapshot:
             raise ValueError("candidate must be a mutable fork of this snapshot")
         self.__dict__ = candidate.__dict__
 
-    def _has_moments(self) -> bool:
-        return self.moments is not None
-
     def _name_table_lens(self) -> tuple[int, int, int]:
         return len(self._vocab), len(self._src_names), len(self._ver_names)
 
@@ -3426,10 +3437,8 @@ class AtlasSnapshot:
     # ------------------------------------------------------------------
 
     def center_vector(self, x: np.ndarray) -> np.ndarray:
-        """Apply frozen epoch centering z = W_e (x - mu_e) / ||W_e (x - mu_e)|| (W_e = I unless whitened)."""
+        """Apply frozen epoch centering z = (x - mu_e) / ||x - mu_e||."""
         diff = np.asarray(x, dtype=np.float32) - self.mu_epoch
-        if self.whiten_w0 is not None:
-            diff = diff @ self.whiten_w0
         n = float(np.linalg.norm(diff))
         if n < 1e-8:
             if self._is_q8:  # unit-normalized x (zero vector stays zero), as INT8 rows are unit-norm
@@ -3440,12 +3449,9 @@ class AtlasSnapshot:
         return (diff / n).astype(np.float32, copy=False)
 
     def center_matrix(self, X: np.ndarray) -> np.ndarray:
-        """Batched center_vector over rows of X (bit-identical when unwhitened; gemm vs gemv
-        rounding only when whitened)."""
+        """Batched, bit-identical `center_vector` over rows of X."""
         X = np.asarray(X, dtype=np.float32)
         D = X - self.mu_epoch
-        if self.whiten_w0 is not None:
-            D = D @ self.whiten_w0
         norms = np.linalg.norm(D.astype(np.float64), axis=1)
         out = np.empty_like(D, dtype=np.float32)
         ok = norms >= 1e-8
@@ -3462,13 +3468,12 @@ class AtlasSnapshot:
         return out
 
     def _fit_epoch_center(self, X: np.ndarray | _ActiveRawRows) -> None:
-        """Freeze mu_e (and, if enabled, the shrinkage whitener W_e) from raw unit vectors X.
+        """Freeze mu_e from raw unit vectors X.
 
         INT8 storage passes the canonical float64 X_hat rows. A degenerate epoch (no rows, a single
-        row, identical or sub-LSB-identical rows: max_i ||X_i - mu|| < 1e-6) keeps mu_e = 0 and no
-        whitener, so centering never turns quantization noise into the routing direction."""
+        row, identical or sub-LSB-identical rows: max_i ||X_i - mu|| < 1e-6) keeps mu_e = 0,
+        so centering never turns quantization noise into the routing direction."""
         if self._is_q8:
-            self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
             n = int(X.shape[0])
             mu64 = _sum_rows_f64(X, chunk_size=_DECODE_CHUNK_ROWS) / n if n else np.zeros(self.dim, dtype=np.float64)
             max_disp = 0.0
@@ -3482,22 +3487,6 @@ class AtlasSnapshot:
             self.mu_epoch = mu64.astype(np.float32)
         else:
             self.mu_epoch = X.mean(axis=0).astype(np.float32)
-            self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
-        if self.whiten and (
-            X.shape[0] >= 2
-            or (
-                X.shape[0] >= 1
-                and isinstance(self.whiten_shrinkage, str)
-                and self.whiten_shrinkage.lower() == "median_ridge"
-            )
-        ):
-            _, W, strength = fit_shrinkage_whitener(
-                X, shrinkage=self.whiten_shrinkage, chunk_size=_WHITEN_FIT_CHUNK_ROWS)
-            self.whiten_w0 = W.astype(np.float32)
-            if isinstance(self.whiten_shrinkage, str) and self.whiten_shrinkage.lower() == "median_ridge":
-                self.whiten_lambda = strength
-            else:
-                self.whiten_alpha = strength
 
     def _compute_sparse_sig(
         self, tokens: Sequence[str], *, allow_novel: bool = True
@@ -3530,11 +3519,6 @@ class AtlasSnapshot:
             return {}
         return {t: float(w / norm) for w, t in top}
 
-    def _block_path_for(self, uid: int) -> tuple[str, ...]:
-        leaf = uid // self.moment_leaf_size
-        parent = leaf // 16
-        return ("root", f"p{parent}", f"l{leaf}")
-
     def _z_views(self) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray]:
         """Return the cached (data_version, n, active_ids, Z_active, id_to_pos) tuple.
 
@@ -3566,7 +3550,7 @@ class AtlasSnapshot:
         projected = (active_count * (np.dtype(np.int64).itemsize + np.dtype(np.int32).itemsize)
                      + n * np.dtype(np.int32).itemsize + dense_bytes)
         if projected:
-            from atlas.gpu_guard import admit_host_ram_allocation
+            from atlas.ram_guard import admit_host_ram_allocation
             admit_host_ram_allocation(projected, "active-row serving view gather")
         ids = np.flatnonzero(self._active[:n]).astype(np.int32)
         if self._is_q8:
@@ -4059,9 +4043,9 @@ class AtlasSnapshot:
                     df_cap = effective_df_cap(self._n_active, self.posting_df_cap)
                     lex_acc: dict[int, float] = defaultdict(float)
                     for tid, wu in zip(self._sig_tid[a:b].tolist(), self._sig_w[a:b].tolist()):
-                        plist = self.postings.get(voc[tid])
-                        if not plist or len(plist) > df_cap:
+                        if not 0 < self._posting_len(voc[tid]) <= df_cap:
                             continue
+                        plist = self._posting(voc[tid])
                         for v, wv in plist.items():
                             if v == u or not act[v]:
                                 continue
@@ -4128,7 +4112,7 @@ class AtlasSnapshot:
     @classmethod
     def build_from_sources(
         cls,
-        sources: Sequence[tuple[str, bytes]],
+        sources: Iterable[tuple[str, bytes]],
         encoder: Encoder,
         *,
         max_subspans: int = 4,
@@ -4141,13 +4125,10 @@ class AtlasSnapshot:
         """Build a fresh Epoch-1 AtlasSnapshot from raw (source_id, bytes) pairs.
 
         `empty_sources` are authorized readable 0-byte files: observed in the source census
-        (no units, no vectors). Duplicates or overlap with `sources` fail closed.
+        (no units, no vectors). Duplicates or overlap with `sources` fail closed. `sources` may be a lazy
+        iterable: each payload is staged and dropped before the next one is requested.
         """
-        sources = _frozen_sources(sources)  # materialized once: chunking, redaction and census see these bytes
-        source_ids = _source_id_set("sources", (sid for sid, _ in sources))
         empties = _source_id_set("empty_sources", empty_sources)
-        if set(empties) & set(source_ids):
-            raise ValueError("empty_sources overlap non-empty sources")
         if "redacted_text_provenance" in kwargs:
             raise TypeError("build_from_sources derives redaction provenance itself")
         tv = _check_tokenizer_version(kwargs.setdefault("tokenizer_version", TOKENIZER_VERSION_CURRENT))
@@ -4162,13 +4143,17 @@ class AtlasSnapshot:
         raw_units: list[RawUnit] = []
         line_hashes: dict[str, tuple[bytes, ...]] = {}
         container_info: dict[str, dict[str, Any]] = {}
-        for source_id, data in sources:
+        observed: dict[str, _SourceIdentity] = {}
+        overlap = dict.fromkeys(empties, "empty_sources overlap non-empty sources")
+        for source_id, data in _iter_frozen_sources(sources, overlap):
+            observed[source_id] = _SourceIdentity(hashlib.sha256(data).hexdigest(), len(data))
             # ONE whole-source (or whole logical-document) v3 redaction per source feeds both unit
             # sanitization and line digests.
             units, lines, info = _stage_source(
                 source_id, data, tokenizer_version=tv, include_containers=include_containers,
                 min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes, previously_indexed=False,
             )
+            del data  # only its digest and length are needed from here on
             raw_units.extend(units)
             if lines is not None:
                 line_hashes[source_id] = lines
@@ -4187,14 +4172,14 @@ class AtlasSnapshot:
             gen_before = tx_gen
         kwargs = {**kwargs, "include_source_context": use_ctx, "max_subspans": max_subspans, "min_bytes": min_bytes,
                   "max_bytes": max_bytes, "overlap_bytes": overlap_bytes}
-        # The whole build (encoding, centering, moments, graph) is admitted before the first encoder call.
+        # The whole build (encoding, centering, graph) is admitted before the first encoder call.
         # No units: no encoder call and no build phase, but the minimum staging and the census are still admitted.
         n, dim = len(raw_units), int(encoder.dim)
         probe = cls(dim=dim, encoder_id=encoder.model_id, **kwargs)  # validated, normalized build settings
         q8 = probe._is_q8
         need = _staging_encode_peak_bytes(
             n, n, dim, max_subspans=max_subspans, q8=q8, commit=probe._fresh_build_peak_bytes(n) if n else 0,
-            provenance=probe._provenance_peak_bytes(len(sources) + len(empties)))
+            provenance=probe._provenance_peak_bytes(len(observed) + len(empties)))
         del probe  # sizing only: its epoch vectors never coexist with the real snapshot's
         _admit_dense_host_bytes(need, "unit staging")
         rows = max(n, _MIN_COLUMN_ROWS)
@@ -4220,9 +4205,10 @@ class AtlasSnapshot:
         units_per_source = Counter(u.source_id for u in raw_units)
         snap.source_census, snap._active_line_hashes, snap.next_occurrence_id = {}, {}, 1
         v = snap.data_version
-        for sid, data in sorted({**dict(sources), **{e: b"" for e in empties}}.items()):
+        for sid in sorted((*observed, *empties)):
+            seen = observed.get(sid, _EMPTY_SOURCE)
             snap.source_census[sid] = _census_entry(
-                snap.next_occurrence_id, v, v, hashlib.sha256(data).hexdigest(), len(data),
+                snap.next_occurrence_id, v, v, seen.sha256, seen.byte_len,
                 units_per_source.get(sid, 0), 0, "initial",
             )
             if sid in container_info:  # the container's real size and full file_sha256 (above), + spec
@@ -4322,7 +4308,7 @@ class AtlasSnapshot:
         alike; ok / empty / excluded) must still match the ACTIVE extractor: it must be importable
         and its pinned spec must equal the record's `extractor_spec_sha256`. A record that was only
         ever `extractor_unavailable` pins nothing and is exempt. Raises ExtractorUnavailableError
-        (the transaction then aborts before any Tier-1 revocation or manifest swap)."""
+        (the transaction then aborts before any external-reader revocation or manifest swap)."""
         if not self.include_containers:
             return
         active: dict[str, str] = {}
@@ -4378,7 +4364,7 @@ class AtlasSnapshot:
         self, units: Sequence[RawUnit], routing_vecs: Any, multivecs: Sequence[np.ndarray],
         pre_quantized: _StagedMultivecs | None = None,
     ) -> "AtlasSnapshot":
-        snap, n, d = self, len(units), self.dim
+        snap, n = self, len(units)
 
         timings = snap.build_timings
         t = time.perf_counter()
@@ -4388,7 +4374,7 @@ class AtlasSnapshot:
             norms = np.maximum(np.linalg.norm(routing_vecs, axis=1, keepdims=True), 1e-12)
             X = (routing_vecs / norms).astype(np.float32)
 
-        # Freeze epoch center mu_e (+ optional shrinkage whitener W_e) and center all units
+        # Freeze epoch center mu_e and center all units
         x_rows: Any = X
         z_rows: Any = None
         Z_all: Any = None
@@ -4404,7 +4390,6 @@ class AtlasSnapshot:
             snap._fit_epoch_center(X_hat)
             snap._live_x_sum = _sum_rows_f64(X_hat)
             Zq, Zi = quantize_unit_int8(snap.center_matrix(X_hat))
-            Z_all = dequantize_unit_int8(Zq, Zi)  # canonical decoded z rows (moment fit)
             x_rows, z_rows = (Xq, Xi), (Zq, Zi)
             del X_hat
         else:
@@ -4457,27 +4442,6 @@ class AtlasSnapshot:
             snap._post_unit(new_uid, u.source_id, sig)
         timings["append_post_s"] = time.perf_counter() - t
 
-        # Build optional additive MomentForest for whole-corpus summary & algebraic deletion
-        t = time.perf_counter()
-        if snap.enable_moments and n > 0:
-            n_feat = min(snap.moment_features, n)
-            if Z_all is None:  # streamed INT8 build: the fit is the only reader of the decoded z rows
-                Z_all = np.empty((n, d), dtype=np.float32)
-                for a in range(0, n, _DECODE_CHUNK_ROWS):
-                    b = min(a + _DECODE_CHUNK_ROWS, n)
-                    Z_all[a:b] = dequantize_unit_int8(snap._Zb[a:b], snap._Zb_inv[a:b])
-            snap.moment_map = FixedPositiveRbfMap.fit(
-                Z_all,
-                unit_ids=[str(i) for i in range(n)],
-                n_features=n_feat,
-                seed=20261202 + snap.epoch_id,
-            )
-            del Z_all
-            snap.moments = MomentForest(snap.moment_map, value_dim=d)
-            for uid in range(n):
-                snap._moment_add(uid)
-        timings["moments_s"] = time.perf_counter() - t
-
         # Build decoupled sparse co-inspection base graph
         t = time.perf_counter()
         if not snap._graph_storage_is_disabled():
@@ -4515,16 +4479,13 @@ class AtlasSnapshot:
 
     def _fresh_build_peak_bytes(self, n: int) -> int:
         """Peak dense host bytes of building this EMPTY snapshot over `n` staged units, beyond their staged raw
-        rows and multivector columns: every other new column plus the epoch-fit, moment and graph phases."""
+        rows and multivector columns: every other new column plus the epoch-fit and graph phases."""
         rows = max(n, _MIN_COLUMN_ROWS)
         columns = [(name, rows) for name, _ in _UNIT_COLUMN_FILLS if name not in ("_X", "_X_inv")]
         columns += [(name, max(n + 1, _MIN_COLUMN_ROWS)) for name in _UNIT_OFFSET_COLUMNS]
-        moments = self.moment_features if self.enable_moments else 0
         return _rotation_dense_peak_bytes(
-            n, self.dim, detach=sum(k * self._column_row_bytes(name) for name, k in columns), whiten=self.whiten,
-            moment_features=moments, moment_blocks=_moment_block_bound(n, self.moment_leaf_size) if moments else 0,
-            moment_subspans=self.max_subspans, graph_topk=self.dense_candidates + 1 if self.max_degree > 0 else 0,
-            q8=self._is_q8, copy_z=self._is_q8,
+            n, self.dim, detach=sum(k * self._column_row_bytes(name) for name, k in columns),
+            graph_topk=self.dense_candidates + 1 if self.max_degree > 0 else 0, q8=self._is_q8,
         )
 
     def _column_row_bytes(self, name: str) -> int:
@@ -4538,12 +4499,11 @@ class AtlasSnapshot:
                 + len(self.retired_occurrences) * _RETIRED_ROW_BYTES)
 
     def _ingest_peak_bytes(
-        self, n_new: int, mv_new: int, n_retired: int, mv_unit: int, *, rebuild_graph: bool = False,
+        self, n_new: int, mv_new: int, n_retired: int, *, rebuild_graph: bool = False,
     ) -> int:
         """Peak dense host bytes of committing `n_new` staged units (at most `mv_new` sub-spans) and retiring
-        `n_retired` (no new or retired unit holding more than `mv_unit` sub-spans), beyond the staged arrays: columns
-        that grow by doubling or detach from a shared / read-only backing, touched moment blocks, and the graph
-        invalidation scans and repair. Without new units nothing is appended: a retirement rewrites only the active mask and
+        `n_retired`, beyond the staged arrays: columns that grow by doubling or detach from a shared / read-only
+        backing, and the graph invalidation scans and repair. Without new units nothing is appended: a retirement rewrites only the active mask and
         the graph rows, `rebuild_graph` (a full rebuild of every active row) only the graph rows, and a census-only
         commit no column at all. An epoch rotation in the same call is admitted separately."""
         need = self._n + n_new
@@ -4569,13 +4529,6 @@ class AtlasSnapshot:
                 rows = 0  # written in place past the frozen rows; only a rotation rewrites below them
             nbytes = rows * self._column_row_bytes(name)
             columns, largest = columns + nbytes, max(largest, nbytes)
-        moments = 0
-        if self.moments is not None and (n_new or n_retired):
-            f = self.moments.key_map.output_dim
-            blocks = min(3 * (n_new + n_retired), _moment_block_bound(need, self.moment_leaf_size))
-            moments = (blocks * f * (self.dim + 1) * 8 + need * _INGEST_MEMBER_ROW_BYTES + n_new * _MOMENT_ROW_BYTES
-                       + _moment_unit_bytes(f, self.dim, mv_unit)
-                       + len(self.moments.block_ids) * _MOMENT_FORK_BLOCK_BYTES)
         phases = [largest]  # the predecessor of the column being replaced
         n_active = self._n_active + n_new
         if self.max_degree > 0 and (n_new or n_retired or rebuild_graph):
@@ -4597,51 +4550,24 @@ class AtlasSnapshot:
                 screen += min(need, _ACTIVE_SCAN_ROWS) * _REPAIR_SCAN_BYTES  # held while its batches are built
                 phases.append(_graph_dense_peak_bytes(n_active, self.dim, n_total=need, topk=self.dense_candidates + 1,
                                                       q8=self._is_q8) + largest + screen)
-        return (columns + moments + need * _INGEST_TABLE_ROW_BYTES + n_new * _ROTATE_ROW_BYTES
+        return (columns + need * _INGEST_TABLE_ROW_BYTES + n_new * _ROTATE_ROW_BYTES
                 + self.dim * _EPOCH_VECTOR_CELL_BYTES + max(phases))
 
-    def _commit_peak_bytes(self, n_touched: int, n_retired: int, mv_unit: int, *, rebuild_graph: bool) -> int:
-        """Peak host bytes of a maintenance commit without new units: retiring `n_retired` units (none holding more
-        than `mv_unit` sub-spans), recording `n_touched` sources and, with `rebuild_graph`, rebuilding every active
+    def _commit_peak_bytes(self, n_touched: int, n_retired: int, *, rebuild_graph: bool) -> int:
+        """Peak host bytes of a maintenance commit without new units: retiring `n_retired` units,
+        recording `n_touched` sources and, with `rebuild_graph`, rebuilding every active
         graph row. Nothing is encoded or staged."""
-        return (self._ingest_peak_bytes(0, 0, n_retired, mv_unit, rebuild_graph=rebuild_graph)
+        return (self._ingest_peak_bytes(0, 0, n_retired, rebuild_graph=rebuild_graph)
                 + self._provenance_peak_bytes(n_touched) + _DENSE_RELOAD_OVERHEAD_BYTES)
-
-    def _moment_value(self, uid: int) -> np.ndarray:
-        a, b = int(self._mv_off[uid]), int(self._mv_off[uid + 1])
-        return mean_multivector_value(dequantize_multivec(self._mvq[a:b], self._mvs[a:b]))
-
-    def _moment_add(self, uid: int) -> None:
-        assert self.moments is not None
-        self.moments.add(str(uid), self._block_path_for(uid), self._z_row(uid), self._moment_value(uid))
 
     # ------------------------------------------------------------------
     # Continuous Maintenance: maintain() — grow, edit, withdraw, enrich
     # ------------------------------------------------------------------
 
-    def apply_whitening(
-        self, shrinkage: str | float = "median_ridge", *, rebuild_graph: bool = True
-    ) -> None:
-        """Transactionally rotate the epoch with whitened active routing vectors.
-
-        Live Atlas instances should use atlas.apply_whitening(...) to refresh the serving pin.
-        """
-        if self.frozen:
-            raise TypeError("frozen AtlasSnapshot views are read-only")
-        if not self.dense_loaded:
-            raise ValueError("apply_whitening: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
-        with self._lock:
-            self._ensure_raw_q8_validated()
-            candidate = self._fork_mutable()
-            candidate.whiten = True
-            candidate.whiten_shrinkage = shrinkage
-            candidate._rotate_epoch_in_place(rebuild_graph=rebuild_graph)
-            self._adopt_mutable(candidate)
-
     def maintain(
         self,
         *,
-        add_or_edit_sources: Sequence[tuple[str, bytes]] = (),
+        add_or_edit_sources: Iterable[tuple[str, bytes]] = (),
         withdraw_sources: Sequence[str] = (),
         empty_sources: Iterable[str] = (),
         encoder: Encoder | None = None,
@@ -4660,6 +4586,8 @@ class AtlasSnapshot:
         epoch_id + 1 on top of the same bump), so every published head is a strict
         successor (epoch in {e, e+1}, version == v + 1). `empty_sources` are observed
         0-byte files (census only); duplicate or conflicting source ids raise ValueError.
+        `add_or_edit_sources` may be a lazy iterable: each payload is staged and dropped before the next
+        one is requested.
         Omitted (None) chunking / sub-span settings inherit the snapshot's persisted ones; explicit
         values apply to this call only (chunking, reuse keys, encoding) and never change them.
         `include_containers` (None = the persisted policy) selects whether `.pdf` / `.docx` sources are
@@ -4694,7 +4622,7 @@ class AtlasSnapshot:
     def _maintain_in_place(
         self,
         *,
-        add_or_edit_sources: Sequence[tuple[str, bytes]] = (),
+        add_or_edit_sources: Iterable[tuple[str, bytes]] = (),
         withdraw_sources: Sequence[str] = (),
         empty_sources: Iterable[str] = (),
         encoder: Encoder | None = None,
@@ -4723,24 +4651,17 @@ class AtlasSnapshot:
             self.max_bytes if max_bytes is None else max_bytes,
             self.overlap_bytes if overlap_bytes is None else overlap_bytes,
         )
-        # Materialized ONCE, before validation: every consumer below (id validation, chunking, redaction,
-        # encoding, provenance, withdrawal) sees exactly these bytes, never the caller-owned (mutable)
-        # sequence or buffers again.
-        sources_frozen = _frozen_sources(add_or_edit_sources)
-        del add_or_edit_sources
         self._ensure_raw_q8_validated()  # never extend a lazily loaded, unscanned INT8 raw column
         # The in-memory state no longer IS the loaded manifest; save() re-stamps the committed digest.
         self._loaded_manifest_sha256 = ""
         self.generation_instance_id = uuid.uuid4().hex
-        add_ids = _source_id_set("add_or_edit_sources", (sid for sid, _ in sources_frozen))
         empty_ids = _source_id_set("empty_sources", empty_sources)
         withdraw_ids = set(_source_id_set("withdraw_sources", withdraw_sources))
-        if set(add_ids) & set(empty_ids):
-            raise ValueError("a source_id cannot be both added/edited and empty")
-        if (set(add_ids) | set(empty_ids)) & withdraw_ids:
-            raise ValueError("a source_id cannot be both added/edited/empty and withdrawn")
-        if sources_frozen and encoder is None:
-            raise ValueError("encoder is required when adding or editing sources")
+        withdrawn_msg = "a source_id cannot be both added/edited/empty and withdrawn"
+        if set(empty_ids) & withdraw_ids:
+            raise ValueError(withdrawn_msg)
+        taken = {**dict.fromkeys(withdraw_ids, withdrawn_msg),
+                 **dict.fromkeys(empty_ids, "a source_id cannot be both added/edited and empty")}
         if not self.dense_loaded:
             raise ValueError("maintain: snapshot was loaded with load_dense=False (BM25-only); reload with dense columns (fail-closed)")
         if encoder is not None:
@@ -4770,28 +4691,33 @@ class AtlasSnapshot:
             staged_keys: np.ndarray | None = None
             staged_lines: dict[str, tuple[bytes, ...]] = {}
             staged_containers: dict[str, dict[str, Any]] = {}
-            touched = {*add_ids, *empty_ids, *withdraw_ids}
+            tv = self.tokenizer_version
+            # Each payload is taken from the caller exactly once: chunking, redaction and the census digest
+            # all see the same bytes, which are then dropped.
+            observed: dict[str, _SourceIdentity] = {}
+            for src_id, raw in _iter_frozen_sources(add_or_edit_sources, taken):
+                if encoder is None:
+                    raise ValueError("encoder is required when adding or editing sources")
+                observed[src_id] = _SourceIdentity(hashlib.sha256(raw).hexdigest(), len(raw))
+                # v3: redaction is recomputed over the FULL edited source (or the whole logical
+                # document of a container), never chunk-local, and ONE pass per source feeds both
+                # the unit texts and the provenance line digests. Every extraction runs here, BEFORE
+                # any live state changes: a vanished extractor aborts the whole transaction.
+                units, lines, info = _stage_source(
+                    src_id, raw, tokenizer_version=tv, include_containers=policy,
+                    min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes,
+                    previously_indexed=self._previously_indexed(src_id),
+                )
+                del raw
+                staged_new_units.extend(units)
+                if lines is not None:
+                    staged_lines[src_id] = lines
+                if info is not None:
+                    staged_containers[src_id] = info
+            touched = {*observed, *empty_ids, *withdraw_ids}
             retiring = [uid for sid in touched for uid in self.source_to_units.get(sid, ())]
-            # A retired unit keeps the width it was encoded with, whatever this call's limit is.
-            retired_width = max((int(self._mv_off[uid + 1]) - int(self._mv_off[uid]) for uid in retiring), default=0)
-            if sources_frozen:
+            if observed:
                 assert encoder is not None
-                tv = self.tokenizer_version
-                for src_id, raw in sources_frozen:
-                    # v3: redaction is recomputed over the FULL edited source (or the whole logical
-                    # document of a container), never chunk-local, and ONE pass per source feeds both
-                    # the unit texts and the provenance line digests. Every extraction runs here, BEFORE
-                    # any live state changes: a vanished extractor aborts the whole transaction.
-                    units, lines, info = _stage_source(
-                        src_id, raw, tokenizer_version=tv, include_containers=policy,
-                        min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes,
-                        previously_indexed=self._previously_indexed(src_id),
-                    )
-                    staged_new_units.extend(units)
-                    if lines is not None:
-                        staged_lines[src_id] = lines
-                    if info is not None:
-                        staged_containers[src_id] = info
                 if staged_new_units:
                     texts = _encoder_texts(staged_new_units, self.include_source_context, tv)
                     # The batch-size generation brackets EVERY encode (INT8 and keyless included); the
@@ -4819,14 +4745,13 @@ class AtlasSnapshot:
                     n_new, q8 = len(staged_new_units), self._is_q8
                     hit_widths = [int(self._mv_off[uid + 1]) - int(self._mv_off[uid]) for uid in hits.values()]
                     hit_subspans = sum(hit_widths)
-                    mv_unit = max([max_subspans, retired_width, *hit_widths])
                     # Staging and commit are admitted before the first encoder call and the first staged row,
                     # all-hit batches included. The lookup scratch is already released; the keys and hits it leaves
                     # behind are in the fresh telemetry this gate reads, so they are not charged again.
                     _admit_dense_host_bytes(_staging_encode_peak_bytes(
                         n_new, len(misses), self.dim, max_subspans=max_subspans, q8=q8, hit_subspans=hit_subspans,
                         commit=_dense_row_bytes(n_new, self.dim, q8) + self._ingest_peak_bytes(
-                            n_new, len(misses) * max_subspans + hit_subspans, len(retiring), mv_unit),
+                            n_new, len(misses) * max_subspans + hit_subspans, len(retiring)),
                         provenance=self._provenance_peak_bytes(len(touched)),
                     ), "unit staging")
                     staged_X_new = np.empty((n_new, self.dim), dtype=np.int8 if q8 else np.float32)
@@ -4869,7 +4794,7 @@ class AtlasSnapshot:
                 # or 0-byte ones) and rebuilding the graph, with or without touched sources, still are admitted
                 # before the first census entry or copied table.
                 _admit_dense_host_bytes(
-                    self._commit_peak_bytes(len(touched), len(retiring), retired_width, rebuild_graph=rebuild_graph),
+                    self._commit_peak_bytes(len(touched), len(retiring), rebuild_graph=rebuild_graph),
                     "maintenance commit")
 
             if self._active_dense_only_persistence and staged_containers:
@@ -4879,7 +4804,7 @@ class AtlasSnapshot:
                 )
 
             provenance = self._plan_provenance(
-                sources_frozen, empty_ids, withdraw_ids,
+                observed, empty_ids, withdraw_ids,
                 Counter(u.source_id for u in staged_new_units), v_start + 1, line_hashes=staged_lines,
                 containers=staged_containers,
             )
@@ -4888,14 +4813,10 @@ class AtlasSnapshot:
                 self.edge_scorer = new_edge_scorer
 
             to_withdraw = withdraw_ids | set(empty_ids)
-            for src_id, _ in sources_frozen:
+            for src_id in observed:
                 if src_id in self.source_to_units:
                     to_withdraw.add(src_id)
             to_withdraw &= self.source_to_units.keys()
-
-            # Everything that can be refused is staged by now: only from here on is the forest written.
-            if self.moments is not None and (to_withdraw or staged_new_units):
-                self.moments = self.moments.fork()
 
             retired_uids: list[int] = []
             # Rows the commit invalidates, collected only when step 4 repairs incrementally.
@@ -4909,7 +4830,10 @@ class AtlasSnapshot:
                 if tid < len(postings_before) and postings_before[tid] < 0:
                     postings_before[tid] = len(self.postings.get(term, ()))
 
-            # 1. Withdraw retired sources (exact subtraction from moments & postings)
+            if to_withdraw or staged_new_units:
+                self._decode_for_write()
+
+            # 1. Withdraw retired sources (exact subtraction from the live sum & postings)
             prev_active = self._active  # the mask `prev_keys` is ordered by
             if to_withdraw:
                 if "_active" not in self._shared:  # already private: withdrawals would clear it in place
@@ -4925,10 +4849,6 @@ class AtlasSnapshot:
                     retired_uids.append(uid)
                     self._retired_in_epoch += 1
                     self._live_x_sum -= self._x_row64(uid)
-
-                    # Exact moment deletion using deterministic frozen-epoch inputs
-                    if self.moments is not None:
-                        self.moments.remove(str(uid), self._z_row(uid), self._moment_value(uid))
 
                     # Remove from inverted postings
                     for term, _ in self._sig_items(uid):
@@ -4988,9 +4908,6 @@ class AtlasSnapshot:
                             plist = self._plist_for_write(term, create=True)
                             plist[uid] = w
                             self._term_source_counts[key] += 1
-
-                    if self.moments is not None:
-                        self._moment_add(uid)
 
                     added_uids.append(uid)
 
@@ -5056,7 +4973,7 @@ class AtlasSnapshot:
 
     def _plan_provenance(
         self,
-        sources_frozen: Sequence[tuple[str, bytes]],
+        observed: Mapping[str, _SourceIdentity],
         empty_ids: Sequence[str],
         withdraw_ids: set[str],
         units_per_source: Mapping[str, int],
@@ -5069,8 +4986,8 @@ class AtlasSnapshot:
 
         Returns (entry updates, line-fingerprint updates, removed source ids, keyless
         retirements, next occurrence id). Re-adding after withdrawal is a NEW occurrence.
-        `sources_frozen` are the exact materialized bytes the units were staged from, and `line_hashes`
-        their digests from that same staging redaction pass: never recomputed here. A non-withheld,
+        `observed` holds the digest and length of the exact bytes each unit was staged from, and `line_hashes`
+        the line digests of that same staging pass: neither is recomputed here. A non-withheld,
         non-empty source without a pre-staged entry raises RuntimeError (fail-closed).
 
         `containers` (source_id -> container census fields of `_stage_source`) marks derived sources:
@@ -5103,14 +5020,13 @@ class AtlasSnapshot:
                 retired.append([int(prev["occurrence_id"]), int(next_v)])
             elif sid in fingerprints():
                 removed.append(sid)
-        items = [*sources_frozen, *((sid, b"") for sid in empty_ids)]
-        for sid, data in items:
-            sha = hashlib.sha256(data).hexdigest()
+        for sid, seen in (*observed.items(), *((sid, _EMPTY_SOURCE) for sid in empty_ids)):
+            sha, size = seen.sha256, seen.byte_len
             fields = dict(containers.get(sid) or {})
             # Secret paths keep no digests and no edit-provenance side channels (raw sha stays
             # internal custody only); every other source fingerprints its v3-redacted bytes.
             secret = is_withheld_path(sid)
-            if secret or not data:
+            if secret or not size:
                 lines: tuple[bytes, ...] = ()
             elif sid in line_hashes:
                 lines = line_hashes[sid]
@@ -5120,7 +5036,7 @@ class AtlasSnapshot:
             prev = census.get(sid)
             indexed = bool(s2u.get(sid))
             if prev is None and not indexed:  # fresh appearance (or re-add after withdrawal)
-                updates[sid] = {**_census_entry(occ, next_v, next_v, sha, len(data), n_units, 0, "initial"),
+                updates[sid] = {**_census_entry(occ, next_v, next_v, sha, size, n_units, 0, "initial"),
                                 **fields}
                 if not secret:
                     line_updates[sid] = lines
@@ -5137,7 +5053,7 @@ class AtlasSnapshot:
             if prev["content_sha256"]:
                 same = prev["content_sha256"] == sha and identity_same
             else:  # legacy entry: only the 16-hex source_version and byte length are known
-                same = bool(data) and indexed and not fields and int(prev["byte_len"]) == len(data) and (
+                same = size > 0 and indexed and not fields and int(prev["byte_len"]) == size and (
                     self._ver_names[int(self._p_ver[s2u[sid][0]])] == sha[:16]
                 )
             base = {k: v for k, v in prev.items() if k not in _CONTAINER_CENSUS_KEYS}
@@ -5146,19 +5062,19 @@ class AtlasSnapshot:
             if not same and identity_same and (secret or (
                     not fields and prev["content_sha256"] and sid in fingerprints() and fingerprints()[sid] == lines)):
                 base_entry = _scrub_secret_census(base) if secret else base
-                updates[sid] = {**base_entry, "content_sha256": sha, "byte_len": len(data),
+                updates[sid] = {**base_entry, "content_sha256": sha, "byte_len": size,
                                 "indexed_unit_count": n_units, **fields}
                 continue
             if same:
                 base_entry = _scrub_secret_census(base) if secret else base
-                entry = {**base_entry, "content_sha256": sha, "byte_len": len(data), "indexed_unit_count": n_units,
+                entry = {**base_entry, "content_sha256": sha, "byte_len": size, "indexed_unit_count": n_units,
                          **fields}
                 if entry != census.get(sid):
                     updates[sid] = entry
                 if not secret and fingerprints().get(sid) != lines:
                     line_updates[sid] = lines
                 continue
-            if not data:
+            if not size:
                 status, intervals = "exact", ()
             elif prev["content_sha256"] and int(prev["byte_len"]) == 0:
                 status, intervals = "exact", ((1, len(lines)),)  # every line is new; no Myers budget
@@ -5176,7 +5092,7 @@ class AtlasSnapshot:
             # (never backfilled from pointer data_version); its delta stays "unknown".
             first_v = next_v if prev["first_observed_v"] is None else prev["first_observed_v"]
             updates[sid] = {**_census_entry(
-                prev["occurrence_id"], first_v, next_v, sha, len(data), n_units,
+                prev["occurrence_id"], first_v, next_v, sha, size, n_units,
                 int(prev["revision_count"]) + 1, status, intervals,
             ), **fields}
             line_updates[sid] = lines
@@ -5206,51 +5122,14 @@ class AtlasSnapshot:
             self.provenance_schema = 1
         return census_changed
 
-    def _count_active_and_moment_blocks(self) -> tuple[int, int]:
-        """(active rows, moment forest blocks of `_block_path_for` over them: root + parents + leaves), counted
-        from the mask with bounded scratch so a rotation can be admitted before any row-id array exists.
-        Every scan block starts on a parent boundary, so no leaf or parent is counted twice."""
-        if self.enable_moments and self.moment_leaf_size <= 0:
-            raise ValueError("moment_leaf_size must be positive when moments are enabled")
-        leaf = max(self.moment_leaf_size, 1)  # unused for blocks when moments are disabled
-        parent = 16 * leaf
-        step = parent * max(1, _ACTIVE_SCAN_ROWS // parent)
-        n_active = blocks = 0
-        for a in range(0, self._n, step):
-            mask = self._active[a : min(a + step, self._n)]
-            count = int(np.count_nonzero(mask))
-            n_active += count
-            if not (self.enable_moments and count):
-                continue
-            full, tail = divmod(mask.shape[0], leaf)
-            leaves = np.zeros(-(-mask.shape[0] // parent) * 16, dtype=bool)
-            if full:  # an oversized leaf cannot be a reshape dimension, even of an empty prefix
-                leaves[:full] = mask[: full * leaf].reshape(full, leaf).any(axis=1)
-            if tail:
-                leaves[full] = mask[full * leaf :].any()
-            blocks += int(np.count_nonzero(leaves)) + int(np.count_nonzero(leaves.reshape(-1, 16).any(axis=1)))
-        return n_active, blocks + 1 if blocks else 0
-
-    def _max_active_subspans(self) -> int:
-        """Most multivectors held by one active unit, scanned in bounded blocks."""
-        widest = 0
-        for a in range(0, self._n, _ACTIVE_SCAN_ROWS):
-            b = min(a + _ACTIVE_SCAN_ROWS, self._n)
-            widths = np.diff(self._mv_off[a : b + 1]) * self._active[a:b]
-            widest = max(widest, int(widths.max()))
-        return widest
-
-    def _rotation_peak_bytes(self, n_active: int, moment_blocks: int, *, rebuild_graph: bool) -> int:
-        """`_rotation_dense_peak_bytes` (active row ids included) of rotating this snapshot over `n_active`
-        rows in `moment_blocks` moment blocks."""
+    def _rotation_peak_bytes(self, n_active: int, *, rebuild_graph: bool) -> int:
+        """`_rotation_dense_peak_bytes` (active row ids included) of rotating this snapshot over `n_active` rows."""
         detach = sum(getattr(self, name).nbytes for name in ("_Zb", "_Zb_inv", "_p_epoch", "_p_dv")
                      if name in self._shared and getattr(self, name) is not None)
         detach += self._adj_dst.nbytes + self._adj_w.nbytes + self._adj_len.nbytes  # always rebuilt
         graph = rebuild_graph and self.max_degree > 0
         return _rotation_dense_peak_bytes(
-            n_active, self.dim, detach=detach, whiten=self.whiten, n_total=self._n,
-            moment_features=self.moment_features if self.enable_moments else 0, moment_blocks=moment_blocks,
-            moment_subspans=self._max_active_subspans() if self.enable_moments else 0,
+            n_active, self.dim, detach=detach, n_total=self._n,
             graph_topk=self.dense_candidates + 1 if graph else 0, q8=self._is_q8,
         )
 
@@ -5264,13 +5143,12 @@ class AtlasSnapshot:
         and raw rows are streamed in `_DECODE_CHUNK_ROWS` blocks (never one full decoded matrix). A later
         failure leaves `self` half rotated: only call this on a candidate the caller discards on error.
         """
-        n_active, blocks = self._count_active_and_moment_blocks()
+        n_active = int(np.count_nonzero(self._active[: self._n]))
         self._widen_graph_rows()
-        _admit_dense_host_bytes(self._rotation_peak_bytes(n_active, blocks, rebuild_graph=rebuild_graph),
+        _admit_dense_host_bytes(self._rotation_peak_bytes(n_active, rebuild_graph=rebuild_graph),
                                 "epoch rotation")
         active_arr = np.flatnonzero(self._active[: self._n])
-        # A rotated epoch is no longer any manifest on disk (apply_whitening has no other clear):
-        # never stamp the pre-rotation digest onto the new pin; save() re-stamps a committed one.
+        # A rotated epoch is no longer any manifest on disk: never stamp the pre-rotation digest onto the new pin; save() re-stamps a committed one.
         self._loaded_manifest_sha256 = ""
         self.generation_instance_id = uuid.uuid4().hex
         self.epoch_id += 1
@@ -5299,10 +5177,7 @@ class AtlasSnapshot:
 
         if n == 0:
             self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
-            self.whiten_w0, self.whiten_alpha, self.whiten_lambda = None, None, None
             self.idf_epoch = {}
-            self.moments = None
-            self.moment_map = None
             if self._is_q8:
                 self._live_x_sum = np.zeros(self.dim, dtype=np.float64)
             return
@@ -5332,7 +5207,6 @@ class AtlasSnapshot:
         tid_parts: list[np.ndarray] = []
         w_parts: list[np.ndarray] = []
         new_sigs: dict[int, dict[str, float]] = {}
-        Z_act = np.empty((n, self.dim), dtype=np.float32) if self.enable_moments else None  # moment fit only
         live_sum: np.ndarray | None = None
         for a in range(0, n, _DECODE_CHUNK_ROWS):
             sel = active_arr[a : a + _DECODE_CHUNK_ROWS]
@@ -5343,13 +5217,9 @@ class AtlasSnapshot:
             if self._is_q8:
                 zq, zi = quantize_unit_int8(z_blk)
                 self._Zb[sel], self._Zb_inv[sel] = zq, zi
-                if Z_act is not None:
-                    Z_act[a : a + sel.shape[0]] = dequantize_unit_int8(zq, zi)
-                del zq, zi  # never alive beside the next block's centering or the moment fit
+                del zq, zi  # never alive beside the next block's centering
             else:
                 self._Zb[sel] = z_blk
-                if Z_act is not None:
-                    Z_act[a : a + sel.shape[0]] = z_blk
             del z_blk
         self._live_x_sum = live_sum
         for u in range(n_all):
@@ -5370,19 +5240,6 @@ class AtlasSnapshot:
         self._p_dv[active_arr] = self.data_version
         for u in active:
             self._post_unit(u, self._src_names[int(self._p_src[u])], new_sigs[u])
-
-        if self.enable_moments:
-            n_feat = min(self.moment_features, n)
-            self.moment_map = FixedPositiveRbfMap.fit(
-                Z_act,
-                unit_ids=[str(u) for u in active],
-                n_features=n_feat,
-                seed=20261202 + self.epoch_id,
-            )
-            del Z_act
-            self.moments = MomentForest(self.moment_map, value_dim=self.dim)
-            for u in active:
-                self._moment_add(u)
 
         if rebuild_graph and not self._graph_storage_is_disabled():
             self._build_edges_for_units(active, to_base=True)
@@ -5531,11 +5388,6 @@ class AtlasSnapshot:
             "posting_df_cap": self.posting_df_cap,
             "dense_candidates": self.dense_candidates,
             "lex_candidates": self.lex_candidates,
-            "enable_moments": self.enable_moments,
-            "moment_features": self.moment_features,
-            "moment_leaf_size": self.moment_leaf_size,
-            "whiten": self.whiten,
-            "whiten_shrinkage": self.whiten_shrinkage,
             "include_source_context": self.include_source_context,
             "max_subspans": self.max_subspans,
             "min_bytes": self.min_bytes,
@@ -5840,13 +5692,6 @@ class AtlasSnapshot:
                 "idf_tid": np.array([t for t, _ in idf_items], dtype=np.int32),
                 "idf_val": np.array([v for _, v in idf_items], dtype=np.float64),
             }
-            if self.moment_map is not None:
-                arrays["moment_anchors"] = self.moment_map.anchors
-                arrays["moment_bandwidth"] = np.array(
-                    [self.moment_map.bandwidth, self.moment_map.floor], dtype=np.float64
-                )
-            if self.whiten_w0 is not None:
-                arrays["whiten_w0"] = np.asarray(self.whiten_w0, dtype=np.float32)
             # Active-only redacted line fingerprints (never predecessor text, withdrawn sources, or
             # secret paths -- even ones carried in from an older sidecar).
             line_sources = sorted(sid for sid in self._active_line_hashes if not is_withheld_path(sid))
@@ -5899,9 +5744,6 @@ class AtlasSnapshot:
                 "retired_in_epoch": self._retired_in_epoch,
                 "n_units": n,
                 "n_active": self._n_active,
-                "has_moments": self._has_moments(),
-                "whiten_alpha": self.whiten_alpha,
-                "whiten_lambda": self.whiten_lambda,
                 "vocab": vocab,
                 "src_names": self._src_names[:n_src],
                 "ver_names": self._ver_names[:n_ver],
@@ -6081,7 +5923,7 @@ class AtlasSnapshot:
                     new_token = _manifest_token_from_bytes(raw_meta)
                     # Shared commit gate (in-place `build` publishes here without `maintain`): a
                     # container extractor that vanished or drifted after staging aborts BEFORE any
-                    # Tier-1 revocation callback or manifest swap; the staged set is then discarded.
+                    # external-reader revocation callback or manifest swap; the staged set is then discarded.
                     self._revalidate_container_extractors()
                     def check_publication(stage: str) -> None:
                         # Destination identity and the manifest CAS hold across the WHOLE commit interval:
@@ -6247,10 +6089,12 @@ class AtlasSnapshot:
         be deleted while the snapshot is alive.
 
         With load_dense=False (BM25-only readers) no dense column is ever read: v2/v3 `mu_epoch`,
-        `whiten_w0`, `raw_x`, `z_epoch`, sub-span `mv_off`/`mv_q`/`mv_s` and moment anchors, and
-        the v1 `arrays.npz` dense members (only `active_mask` and the adjacency CSR are read).
-        Active raw rows are not summed and moments are not rebuilt; `dense_loaded` is False and
-        maintain()/save()/whitening and dense reads fail closed.
+        `raw_x`, `z_epoch` and sub-span `mv_off`/`mv_q`/`mv_s`, and the v1 `arrays.npz` dense
+        members (only `active_mask` and the adjacency CSR are read). `dense_loaded` is False and
+        maintain()/save() and dense reads fail closed.
+
+        Older manifests may carry moment settings and a `moment_anchors.npy`: both are ignored. An index
+        whose stored vectors were whitened cannot be searched densely any more and is refused.
 
         A concurrent save() may publish a new manifest and prune the column set this load
         pinned; the resulting FileNotFoundError (or a Windows sharing violation on the
@@ -6308,12 +6152,7 @@ class AtlasSnapshot:
             posting_df_cap=meta["posting_df_cap"],
             dense_candidates=meta["dense_candidates"],
             lex_candidates=meta["lex_candidates"],
-            enable_moments=meta["enable_moments"],
-            moment_features=meta["moment_features"],
-            moment_leaf_size=meta["moment_leaf_size"],
             edge_scorer=edge_scorer,
-            whiten=bool(meta.get("whiten", False)),
-            whiten_shrinkage=meta.get("whiten_shrinkage", "oas"),
             # Older manifests predate source-context encoding; keep them bit-compatible.
             include_source_context=bool(meta.get("include_source_context", False)),
             tokenizer_version=tv,
@@ -6329,24 +6168,21 @@ class AtlasSnapshot:
         # The dense-free flag is passed only when set, so the dense loader keeps its plain signature.
         dense_kw: dict[str, Any] = {} if load_dense else {"load_dense": False}
         if fmt in (FORMAT_V2, *_MINTED_ARRAYS_FORMATS):
-            anchors = snap._load_v2(root, meta, mmap=mmap, **dense_kw)
-            has_moments = bool(meta.get("has_moments", True))
+            snap._load_v2(root, meta, mmap=mmap, **dense_kw)
         else:
-            anchors = snap._load_v1(root, meta, **dense_kw)
-            has_moments = True
+            snap._load_v1(root, meta, **dense_kw)
         snap._graph_order_exact = (meta.get(_GRAPH_ORDER_KEY) == _GRAPH_ORDER_EXACT
                                    and meta.get(_GRAPH_ORDER_CFG_KEY) == list(snap._graph_config())
                                    and snap.edge_scorer is default_edge_scorer)
         snap._load_provenance(meta)
         snap._load_derived(root / meta["arrays_dir"] if fmt in _DERIVED_FORMATS else None, meta, fmt)
         snap.lineage_id = str(meta.get("lineage_id", ""))
-        # save()/refresh()/sync_tier1() CAS against the exact manifest bytes this load pinned.
+        # save()/refresh()/external-reader sync CAS against the exact manifest bytes this load pinned.
         snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = _manifest_token_from_bytes(raw_meta)
         # Bare sha256 hex of the exact manifest bytes this load parsed (generation pinning).
         snap._loaded_manifest_sha256 = hashlib.sha256(raw_meta).hexdigest()
         snap._loaded_dir = str(root.resolve())
         snap._serving_digest_dir = snap._loaded_dir
-        snap._restore_moments(anchors, has_moments)
         return snap
 
     def _load_provenance(self, meta: Mapping[str, Any]) -> None:
@@ -6362,7 +6198,7 @@ class AtlasSnapshot:
 
     def _load_v2(
         self, root: Path, meta: dict[str, Any], *, mmap: bool, load_dense: bool = True
-    ) -> tuple[np.ndarray, np.ndarray] | None:
+    ) -> None:
         adir = root / meta["arrays_dir"]
         fmt = meta.get("format", FORMAT_V1)
 
@@ -6375,7 +6211,7 @@ class AtlasSnapshot:
         n = int(meta["n_units"])
         self._n = n
         self._active_dense_only_persistence = fmt == FORMAT_V6_ACTIVE_DENSE
-        if not load_dense:  # dense-free: no centering mean, no whitening matrix is ever read
+        if not load_dense:  # dense-free: no centering mean is ever read
             self.mu_epoch = np.zeros(self.dim, dtype=np.float32)
         else:
             self.mu_epoch = np.array(col("mu_epoch"), dtype=np.float32)
@@ -6383,18 +6219,9 @@ class AtlasSnapshot:
             if self.mu_epoch.shape != (self.dim,) or not np.all(np.isfinite(self.mu_epoch)):
                 raise ValueError(f"mu_epoch.npy must be finite of shape ({self.dim},) "
                                  f"(got {self.mu_epoch.shape}; fail-closed)")
-        # Validated unconditionally (also BM25-only and unwhitened loads); applied only with the matrix below.
-        whiten_alpha = _finite_optional_float(meta, "whiten_alpha")
-        whiten_lambda = _finite_optional_float(meta, "whiten_lambda")
-        has_w0 = (adir / "whiten_w0.npy").exists()
-        if load_dense and (whiten_alpha is not None or whiten_lambda is not None) and not has_w0:
-            raise ValueError("manifest declares whitening parameters but whiten_w0.npy is missing (fail-closed)")
-        if load_dense and has_w0:
-            self.whiten_w0 = np.array(col("whiten_w0"), dtype=np.float32)
-            if self.whiten_w0.shape != (self.dim, self.dim) or not np.all(np.isfinite(self.whiten_w0)):
-                raise ValueError(f"whiten_w0.npy must be finite of shape ({self.dim}, {self.dim}) "
-                                 f"(got {self.whiten_w0.shape}; fail-closed)")
-            self.whiten_alpha, self.whiten_lambda = whiten_alpha, whiten_lambda
+        if load_dense and ((adir / "whiten_w0.npy").exists()
+                           or meta.get("whiten_alpha") is not None or meta.get("whiten_lambda") is not None):
+            raise ValueError("this index stores whitened vectors, which are no longer supported: rebuild the index")
         active = col("active")
         if active.dtype != np.bool_ or tuple(active.shape) != (n,):
             raise ValueError(f"active.npy must be bool of shape ({n},) (got {active.dtype} {tuple(active.shape)})")
@@ -6519,25 +6346,22 @@ class AtlasSnapshot:
             self._vocab[t]: v
             for t, v in zip(col("idf_tid").tolist(), col("idf_val").tolist())
         }
-        for t, s, c in col("term_src_counts").tolist():
-            self._term_source_counts[(self._vocab[t], self._src_names[s])] = c
+        # Only the headers are checked here: the payloads are decoded by the lazy properties, if ever.
+        counts, posted, n_sig = col("term_src_counts"), col("sig_posted"), int(self._sig_off[n])
+        if counts.dtype != np.int64 or counts.ndim != 2 or counts.shape[1] != 3:
+            raise ValueError(f"term_src_counts.npy must be int64 of shape (rows, 3) (got {counts.dtype} {counts.shape})")
+        if posted.dtype != np.bool_ or posted.shape != (n_sig,):
+            raise ValueError(f"sig_posted.npy must be bool of shape ({n_sig},) (got {posted.dtype} {posted.shape})")
+        self.__dict__.update(_tsc_store=None, _tsc_col=counts, _postings_store=None, _sig_posted_col=posted, _frozen_n=n)
+        if not self._is_q8:  # INT8 indexes store the sum itself
+            self.__dict__["_lxs_store"] = live_x_sum_v6 if load_dense and fmt == FORMAT_V6_ACTIVE_DENSE else None
 
-        posted = np.load(adir / "sig_posted.npy", allow_pickle=False)
-        voc = self._vocab
-        active_mask = self._active[:n]
-        for uid in range(n):
-            if not active_mask[uid]:
-                continue
-            self.source_to_units[self._src_names[int(self._p_src[uid])]].append(uid)
-            a, b = int(self._sig_off[uid]), int(self._sig_off[uid + 1])
-            for tid, w, ok in zip(
-                self._sig_tid[a:b].tolist(), self._sig_w[a:b].tolist(), posted[a:b].tolist()
-            ):
-                if ok:
-                    self.postings.setdefault(voc[tid], {})[uid] = w
-        if load_dense and self._n_active > 0 and not self._is_q8:
-            self._live_x_sum = (live_x_sum_v6 if fmt == FORMAT_V6_ACTIVE_DENSE
-                                else _sum_rows_f64(self._X, np.flatnonzero(active_mask)))
+        # Each source's active units ascending, sources in the order of their first unit.
+        uids = np.flatnonzero(self._active)
+        by_source = np.argsort(np.asarray(self._p_src)[uids], kind="stable")
+        starts = np.flatnonzero(np.diff(np.asarray(self._p_src)[uids[by_source]])) + 1
+        for group in sorted((g.tolist() for g in np.split(uids[by_source], starts) if g.size), key=lambda g: g[0]):
+            self.source_to_units[self._src_names[int(self._p_src[group[0]])]] = group
 
         if _LINE_HASH_KEY_REDACTED in meta:  # current layout: always redacted (v2) digests
             lh_key, lh_files, lh_version = _LINE_HASH_KEY_REDACTED, _LINE_HASH_FILES_REDACTED, _LINE_HASH_VERSION_REDACTED
@@ -6555,10 +6379,6 @@ class AtlasSnapshot:
             self.__dict__["_line_hashes_file_names"] = lh_files
 
         self._reuse_keys = self._load_reuse_keys(adir, meta) if load_dense and not self._is_q8 else None
-
-        if load_dense and (adir / "moment_anchors.npy").exists():
-            return np.load(adir / "moment_anchors.npy"), np.load(adir / "moment_bandwidth.npy")
-        return None
 
     def _load_reuse_keys(self, adir: Path, meta: Mapping[str, Any]) -> np.ndarray | None:
         """The checksum-bound reuse-key table, or None (reuse disabled) when it is absent or does not
@@ -6622,7 +6442,7 @@ class AtlasSnapshot:
 
     def _load_v1(
         self, root: Path, meta: dict[str, Any], *, load_dense: bool = True
-    ) -> tuple[np.ndarray, np.ndarray] | None:
+    ) -> None:
         """Legacy latent-atlas-v1 (arrays.npz + JSON pointers/signatures) reader. With
         `load_dense=False` only `active_mask` and the adjacency CSR are read from the (lazy) npz."""
         arrs = np.load(root / "arrays.npz")
@@ -6697,74 +6517,15 @@ class AtlasSnapshot:
             self._set_row(i, row, to_base=True)
         self._reuse_keys = None  # legacy rows carry no reuse keys
 
-        if load_dense and "moment_anchors" in arrs.files and "moment_bandwidth" in arrs.files:
-            return arrs["moment_anchors"], arrs["moment_bandwidth"]
-        return None
-
-    def _restore_moments(
-        self, anchors: tuple[np.ndarray, np.ndarray] | None, has_moments: bool
-    ) -> None:
-        """Rebuild additive moments deterministically using the exact saved anchor bank."""
-        if not (self.enable_moments and has_moments and self.dense_loaded):
-            return  # dense-free readers never even enumerate the active rows
-        active = np.flatnonzero(self._active[: self._n]).tolist()
-        if anchors is not None:
-            # Always restore the saved epoch map, even with zero live rows: an empty forest bound
-            # to it keeps tracking later same-epoch additions (withdraw all -> save -> load -> add).
-            bank, bw_arr = anchors
-            self.moment_map = FixedPositiveRbfMap(
-                anchors=np.asarray(bank),
-                bandwidth=float(bw_arr[0]),
-                floor=float(bw_arr[1]),
-            )
-        elif not active:
-            return
-        else:
-            Z_act = (dequantize_unit_int8(self._Zb[active], self._Zb_inv[active], dtype=np.float64)
-                     if self._is_q8 else np.asarray(self._Zb[active], dtype=np.float64))
-            self.moment_map = FixedPositiveRbfMap.fit(
-                Z_act,
-                unit_ids=[str(u) for u in active],
-                n_features=min(self.moment_features, len(active)),
-                seed=20261202 + self.epoch_id,
-            )
-        self.moments = self._rebuild_moments(active)
-
-    def _rebuild_moments(self, active: Sequence[int]) -> MomentForest:
-        assert self.moment_map is not None
-        forest = MomentForest(self.moment_map, value_dim=self.dim)
-        for u in active:
-            forest.add(str(u), self._block_path_for(u), self._z_row(u), self._moment_value(u))
-        return forest
-
 
 class _FrozenSnapshot(AtlasSnapshot):
     """Immutable copy-on-write read view produced by ``AtlasSnapshot.freeze()``.
 
     Shares append-only columns with the live snapshot; reads are bounded by the
-    frozen unit count and name-table lengths. ``maintain()`` raises. Moments are
-    not shared (the live forest is updated in place); they are rebuilt exactly
-    from the frozen unit columns on first access.
+    frozen unit count and name-table lengths. ``maintain()`` raises.
     """
 
     frozen = True
-
-    @property
-    def moments(self) -> MomentForest | None:  # type: ignore[override]
-        if not self._frozen_has_moments:
-            return None
-        forest = self._frozen_moments
-        if forest is None:
-            with self._lock:
-                forest = self._frozen_moments
-                if forest is None:
-                    active = np.flatnonzero(self._active[: self._n]).tolist()
-                    forest = self._rebuild_moments(active)
-                    self._frozen_moments = forest
-        return forest
-
-    def _has_moments(self) -> bool:
-        return bool(self._frozen_has_moments)
 
     def _name_table_lens(self) -> tuple[int, int, int]:
         return self._frozen_vocab_len, self._frozen_src_len, self._frozen_ver_len

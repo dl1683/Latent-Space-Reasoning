@@ -1,6 +1,6 @@
 # A shared low-rank index for code and prose
 
-The [NumPy reader](portable_subspace.py) can rank the whole snapshot
+The [NumPy reader](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/portable_subspace.py) can rank the whole snapshot
 without retrieving the original vectors. The optional second pass
 requires a backing store in the same order.
 
@@ -37,7 +37,7 @@ payload bytes per query before any protocol overhead.
 
 ## Mixed development replay
 
-Use [the existing transfer inputs](portable_directory.md#mixed-corpus-replay)
+Use [the existing transfer inputs](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/portable_directory.md#mixed-corpus-replay)
 and call `portable_subspace_replay.replay(banks, code, changed_bodies)`.
 The three prose panels have 560 questions over 6,094 sources. CoSQA
 TRAIN adds 160 questions over 512 code bodies. Two sanitized targets
@@ -45,7 +45,7 @@ count as misses with costs retained. Code is treated as text. Queries
 have previously been examined. Every arm uses the same Directory.plan
 policy and its own verified ledger capped at eight reads and 4,096 bytes.
 
-| [Arm](portable_subspace.csv) | Same first as exhaustive /720 | Complete in pool | Prose verified /560 | Code verified /160 | Total verified |
+| [Arm](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/portable_subspace.csv) | Same first as exhaustive /720 | Complete in pool | Prose verified /560 | Code verified /160 | Total verified |
 |---|---:|---:|---:|---:|---:|
 | Exhaustive | 720 | 620 | 434 | 155 | 589 |
 | Fixed sign codes | 580 | 591 | 341 | 154 | 495 |
@@ -83,7 +83,7 @@ Instead ranking 96, then using heading links from the best eight to
 prioritize the next 32, fixes 57 of the 60 overall, including 43 of
 those 46 omissions. This uses the existing Directory.rerank policy.
 
-The [four-bit refinement store](portable_residual.py) supports both
+The [four-bit refinement store](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/portable_residual.py) supports both
 the fixed directory alone and a shared subspace. Use independently
 trusted bank and artifact pins, and the same source order throughout.
 
@@ -122,7 +122,7 @@ mixed top 128 fixed. Linked arms select the second batch adaptively.
 All arms retain the same heading-aware read planner. Same first compares
 each compressed arm with float32 for that router and candidate policy.
 
-| [720 questions](portable_residual.csv) | Same first | Complete pool | Verified prose | Verified code | Total verified |
+| [720 questions](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/portable_residual.csv) | Same first | Complete pool | Verified prose | Verified code | Total verified |
 |---|---:|---:|---:|---:|---:|
 | Plain float | 720 | 608 | 392 | 154 | 546 |
 | Plain block | 712 | 608 | 390 | 154 | 544 |
@@ -196,7 +196,7 @@ deliberate offline intervention. All arms are capped at the baseline's
 actual calls and bytes per question. Success requires both the dispatch
 and its assigned trip. Other counts opening the alternate trip.
 
-| [64 changed assignments](portable_revision.csv) | Before | After | Both | Other after | After calls | After bytes |
+| [64 changed assignments](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/portable_revision.csv) | Before | After | Both | Other after | After calls | After bytes |
 |---|---:|---:|---:|---:|---:|---:|
 | Baseline | 0 | 0 | 0 | 0 | 512 | 38,327 |
 | Current | 54 | 58 | 51 | 0 | 510 | 37,900 |
@@ -213,7 +213,7 @@ binding, native joint reasoning or generated answer correctness.
 
 ### Refresh phrase links from the edited bytes
 
-The [private builder](portable_phrase_revision.py) can update a
+The [private builder](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/portable_phrase_revision.py) can update a
 whole-source PhraseRoute using only new source bytes and prior builder
 state. Use unique SHA-256 content digests in vector-bank order. Keep
 the builder in a trusted process. It retains sensitive token sequences
@@ -314,7 +314,7 @@ or less. Construct the full plan before consuming its prefix.
 
 Run `portable_prefix.replay(banks, code, {data[k] for k in changed})`
 with data, cases and changed from code_panel and the same mixed inputs
-as above. The [receipts](portable_prefix.csv) record the first verified
+as above. The [receipts](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/portable_prefix.csv) record the first verified
 prefix containing every required source (zero for failure), its byte cost,
 and full execution costs. Labels are used only to grade. Every arm
 gathers 128 distinct block4 vectors and executes up to eight verified
@@ -345,7 +345,7 @@ when to stop, save actual calls, or answer correctly.
 
 ## Can the index decide when to stop?
 
-Use [portable_checkpoint.replay](portable_checkpoint.py) with the same
+Use [portable_checkpoint.replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/portable_checkpoint.py) with the same
 inputs as the prefix replay. It chooses between the first four reads
 of the promoted plan and the full plan before opening sources. Each
 arm executes only its chosen reads. This simulates a harness using
@@ -361,7 +361,7 @@ the 128 compressed rows already gathered by the linked route.
   reads one and two in either direction. Strict requires all three.
   Pair and strict were added after examining the first results.
 
-| [Multi-source development replay](portable_checkpoint.csv) | Shortened | Reads | Bytes | Complete /560 | Lost vs full | Expected random losses |
+| [Multi-source development replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/portable_checkpoint.csv) | Shortened | Reads | Bytes | Complete /560 | Lost vs full | Expected random losses |
 |---|---:|---:|---:|---:|---:|---:|
 | Full | 0 | 4,365 | 1,654,445 | 431 | 0 | 0 |
 | Four | 553 | 2,237 | 977,342 | 375 | 56 | 56 |
@@ -392,7 +392,7 @@ against these receipts at equal read cost.
 
 ## What does the index add to external search?
 
-Use [portable_search_value.replay](portable_search_value.py) with the
+Use [portable_search_value.replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/e95dc374/atlas/benchmarks/portable_search_value.py) with the
 same mixed inputs as portable_prefix plus a questions mapping from
 panel name to original question strings in bank order. Verify each
 bank's source bytes and target positions against the TRAIN panels.
@@ -405,7 +405,7 @@ bytes actually used by that control on that question (at most eight
 verified whole reads and 4,096 bytes). Each alternative gathers 128
 distinct block4 rows. Use the standard plan without promotion.
 
-| [Development replay](portable_search_value.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Total /720 | Gains / losses vs search | Calls | Bytes |
+| [Development replay](https://github.com/dl1683/Latent-Space-Reasoning/blob/46d8d678/atlas/benchmarks/portable_search_value.csv) | 2Wiki /480 | MuSiQue /80 | CoSQA /160 | Total /720 | Gains / losses vs search | Calls | Bytes |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Search + heading plan | 301 | 18 | 100 | 419 | — | 5,633 | 2,089,940 |
 | Rerank same search pool | 315 | 46 | 131 | 492 | 92 / 19 | 5,380 | 1,848,028 |

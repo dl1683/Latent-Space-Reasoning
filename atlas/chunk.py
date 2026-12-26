@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import codecs
 from collections import Counter
+import contextlib
 from dataclasses import dataclass, field
 import functools
 import hashlib
@@ -16,7 +17,7 @@ from pathlib import Path
 import re
 import stat
 import sys
-from typing import Any, BinaryIO, Iterable, Mapping
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping
 
 import numpy as np
 
@@ -1095,6 +1096,9 @@ def chunk_bytes(
             end = _find_split_point(data, start, target_end, min_end)
             if end <= start:
                 end = target_end
+            whole = _utf8_back(data, end, max(start + 1, end - 3))  # a UTF-8 character has at most 3 such bytes
+            if (data[whole] & 0xC0) != 0x80:  # else this is not UTF-8, and any cut is as good
+                end = whole
         span = data[start:end]
         line_base += data.count(b"\n", line_pos, start)
         line_pos = start
@@ -1141,8 +1145,8 @@ def utf8_chunk_spans(
 
     Same split preferences as `_find_split_point`, but every split candidate (rolling-hash anchor
     and hard fallback included) and every overlap restart is snapped onto a UTF-8 character
-    boundary, with strict forward progress, so every span decodes with `errors="strict"`. Raw
-    `chunk_bytes` keeps its historical boundaries untouched."""
+    boundary, with strict forward progress, so every span decodes with `errors="strict"`. `chunk_bytes`
+    snaps only a cut that would split a character, and accepts bytes that are not UTF-8."""
     if min_bytes <= 0 or max_bytes < min_bytes:
         raise ValueError("require 0 < min_bytes <= max_bytes")
     if overlap_bytes < 0 or overlap_bytes >= min_bytes:
@@ -1276,6 +1280,7 @@ _IGNORE_DIRS = (
     ".tox",
     ".eggs",
 )
+DEFAULT_EXCLUDE_DIRS = _IGNORE_DIRS  # the shared default of every corpus walk
 # Credential files excluded by default (`ignore_secrets`), by file name, case-insensitively: `.env` and
 # `.env.*` except these templates, private-key / keystore suffixes, and default SSH private-key names.
 _ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults"})
@@ -1592,6 +1597,23 @@ def _verify_scanned_handle(actual: Path, path: Path, root: Path, excludes: tuple
         raise CustodyViolationError(f"opened handle resolves to {actual}, not the enumerated path {path}")
 
 
+@contextlib.contextmanager
+def open_verified(path: Path, root: Path, excludes: tuple[Path, ...] = ()) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+    """Handle-bound `(stream, fstat)` of one enumerated file under the resolved `root`.
+
+    The handle is verified before any byte is read and again when the block completes, so whatever the
+    caller read came from exactly `path`. Raises `CustodyViolationError` otherwise."""
+    stream, st, actual = _open_handle_bound(path)
+    with stream:
+        _verify_scanned_handle(actual, path, root, excludes)
+        yield stream, st
+        try:
+            again = _canonical_handle_path(stream.fileno())
+        except OSError as exc:
+            raise CustodyViolationError(f"handle-bound verification unavailable for {path}: {exc}") from exc
+        _verify_scanned_handle(again, path, root, excludes)
+
+
 def _stream_digest(
     stream: BinaryIO, max_file_bytes: int, *, is_txt: bool = False, container: bool = False,
 ) -> tuple[str, int] | object:
@@ -1632,6 +1654,7 @@ def _read_scanned_file(
     non-regular file; `CustodyViolationError` when the opened handle is not strictly inside
     `root`, outside every exclude, and exactly the enumerated `path`, or cannot be verified.
 
+    A full read raises OSError when the file's size or modification time moved under it.
     With `expected_sha256`, the file is first streamed through SHA-256 (nothing resident): a
     match returns `_UNCHANGED`; binary / oversized returns `_BINARY` / `_OVERSIZED`; 0 bytes returns b"". On a
     mismatch the SAME descriptor is rewound, its handle re-verified, and the bytes re-read
@@ -1660,6 +1683,9 @@ def _read_scanned_file(
         if expected_sha256 is None:
             raw = stream.read(max_file_bytes + 1)
             recheck_handle()
+            now = os.fstat(stream.fileno())
+            if (now.st_mtime_ns, now.st_size) != (st.st_mtime_ns, st.st_size):
+                raise OSError(f"{path}: file modified while it was being read")
             return raw
 
         # Every verdict (binary/oversized, empty, unchanged, raw bytes) is accepted only after the
@@ -1939,13 +1965,10 @@ class _ScanPolicy:
         try:
             if _is_link_or_junction(path):
                 raise CustodyViolationError("is a symlink/junction")
-            stream, st, actual = _open_handle_bound(path)
-            with stream:
-                _verify_scanned_handle(actual, path, self.root, self.exclude_paths)
+            with open_verified(path, self.root, self.exclude_paths) as (stream, st):
                 if st.st_size > MAX_GITIGNORE_BYTES:
                     raise ValueError(f"exceeds {MAX_GITIGNORE_BYTES} bytes")
                 raw = stream.read(MAX_GITIGNORE_BYTES + 1)
-                _verify_scanned_handle(_canonical_handle_path(stream.fileno()), path, self.root, self.exclude_paths)
             if len(raw) > MAX_GITIGNORE_BYTES:
                 raise ValueError(f"exceeds {MAX_GITIGNORE_BYTES} bytes")
             return parse_gitignore(raw.decode("utf-8"))
@@ -1983,6 +2006,92 @@ class _ScanPolicy:
         return stack
 
 
+def _resolves_outside(cand: Path, root: Path, on_error: Callable[[OSError, Path], None]) -> bool:
+    """Symlink, Windows junction, or anything resolving outside `root` (fail closed)."""
+    if _is_link_or_junction(cand):
+        return True
+    try:
+        return not _within(cand.resolve(), root)
+    except OSError as exc:
+        on_error(exc, cand)
+        return True
+    except (RuntimeError, ValueError):
+        return True
+
+
+def _walk_policy_files(
+    policy: _ScanPolicy, root: Path, on_error: Callable[[OSError, Path], None], prefix: tuple[str, ...] = (),
+) -> Iterator[tuple[str, Path]]:
+    """`(source_id, path)` of every regular file under the resolved `root` that `policy` admits by name.
+
+    The one traversal behind every corpus walk; nothing is opened except `.gitignore` files. Links,
+    junctions and excluded directories are never entered. `prefix` is `root` relative to the policy root.
+    `on_error` gets each unreadable entry: raise from it to abort, or return to skip the entry. Yields in
+    walk order; callers sort by source id."""
+    root_stack = policy.descend(prefix, is_dir=True)
+    if root_stack is None:
+        return
+    # Rules inherited by each directory still to be visited, keyed by its `os.walk` spelling.
+    pending: dict[str, _IgnoreStack] = {str(root): root_stack}
+    walk = os.walk(root, onerror=lambda exc: on_error(exc, Path(getattr(exc, "filename", None) or root)),
+                   followlinks=False)
+    for dirpath, dirnames, filenames in walk:
+        cur = Path(dirpath)
+        here = (*prefix, *cur.relative_to(root).parts)
+        # Before anything here is entered or admitted: a policy failure aborts the whole walk.
+        stack = policy.with_rules(cur, len(here), pending.pop(dirpath), (*dirnames, *filenames))
+        kept = []
+        for d in sorted(dirnames):
+            cand = cur / d
+            if policy.excluded((*here, d), True, stack) or _resolves_outside(cand, root, on_error):
+                continue
+            if any(_within(cand, ex) for ex in policy.exclude_paths):
+                continue
+            kept.append(d)
+            pending[os.path.join(dirpath, d)] = stack
+        dirnames[:] = kept
+        for fn in sorted(filenames):
+            fp = cur / fn
+            if policy.excluded((*here, fn), False, stack) or _resolves_outside(fp, root, on_error):
+                continue
+            try:
+                if not stat.S_ISREG(fp.stat().st_mode):
+                    continue
+            except FileNotFoundError:  # gone since it was listed
+                continue
+            except OSError as exc:  # it is there but cannot be examined: an error, never a deletion
+                on_error(exc, fp)
+                continue
+            yield fp.relative_to(root).as_posix(), fp
+
+
+def iter_admitted_files(
+    root: Path, *, ignore_dirs: Iterable[str] = DEFAULT_EXCLUDE_DIRS,
+) -> Iterator[tuple[str, Path]]:
+    """`(source_id, path)` of every file under the resolved `root` that the default scan policy admits by
+    name, whatever its content or size. Any unreadable entry raises: it must never look like a deletion."""
+    def fail(exc: OSError, _path: Path) -> None:
+        raise exc
+
+    return _walk_policy_files(_ScanPolicy(root, ignore_dirs=ignore_dirs), root, fail)
+
+
+def is_excluded_relpath(
+    root: str | Path, source_id: str, *, is_dir: bool = False, ignore_dirs: Iterable[str] = DEFAULT_EXCLUDE_DIRS,
+    exclude_globs: Iterable[str] = (), respect_gitignore: bool = True, ignore_secrets: bool = True,
+) -> bool:
+    """Whether a scan of `root` excludes the POSIX `source_id` or one of its parent directories by name:
+    default directories, credential file names, `exclude_globs`, then `.gitignore`. Never opens the target;
+    ValueError for a non-canonical path, `IgnorePolicyError` when the rules cannot be read."""
+    parts = tuple(source_id.split("/"))
+    if ("\\" in source_id or ":" in source_id or not source_id.isprintable()
+            or any(p in ("", ".", "..") for p in parts)):
+        raise ValueError(f"{source_id!r} is not a canonical relative POSIX path")
+    policy = _ScanPolicy(Path(root).resolve(), ignore_dirs=ignore_dirs, exclude_globs=exclude_globs,
+                         respect_gitignore=respect_gitignore, ignore_secrets=ignore_secrets)
+    return policy.descend(parts, is_dir=is_dir) is None
+
+
 def target_excluded(
     target: Path, policy_root: Path, *, is_dir: bool, exclude_paths: Iterable[str] = (),
     exclude_globs: Iterable[str] = (), respect_gitignore: bool = True, ignore_secrets: bool = True,
@@ -2014,7 +2123,9 @@ class DirectoryScan:
     unchanged: files whose streamed SHA-256 equals the caller's `skip_unchanged_sha256` digest
     (still present and authorized, but no bytes held); excluded_records: canonical absolute path ->
     (`"binary"` | `"oversized"`, lowercased extension) of every excluded file, so callers merging
-    overlapping scans count each file once (in memory only: never serialized).
+    overlapping scans count each file once (in memory only: never serialized); deferred: admitted
+    non-empty containers of a `defer_containers` scan, whose bytes `iter_scan_sources` reads later.
+    Every source-id list is in code-point order of the POSIX id, the same on every platform.
     """
 
     sources: list[tuple[str, bytes]]
@@ -2023,6 +2134,7 @@ class DirectoryScan:
     errors: list[tuple[str, str]]
     unchanged: list[str] = field(default_factory=list)
     excluded_records: dict[str, tuple[str, str]] = field(default_factory=dict)
+    deferred: list[str] = field(default_factory=list)
 
 
 def scan_directory_sources(
@@ -2039,6 +2151,7 @@ def scan_directory_sources(
     respect_gitignore: bool = True,
     ignore_secrets: bool = True,
     policy_root: str | Path | None = None,
+    defer_containers: bool = False,
 ) -> DirectoryScan:
     """The ONE canonical corpus scanner (text/code files, no domain filters).
 
@@ -2073,7 +2186,10 @@ def scan_directory_sources(
     `include_containers` (default False: the legacy text-only policy) admits `.pdf` / `.docx`
     files (`container_kind`) as container sources: their raw bytes are returned in `sources`
     unclassified (callers extract them), capped by the pinned `extract.MAX_CONTAINER_BYTES` instead
-    of `max_file_bytes` on both the streamed-digest and the full-read path.
+    of `max_file_bytes` on both the streamed-digest and the full-read path. With `defer_containers` an
+    admitted container is verified and sized but not read: its id is listed in `deferred`, and
+    `iter_scan_sources` yields its bytes one file at a time, so a large library is never resident at once.
+    (A container named in `skip_unchanged_sha256` is still digested here.)
 
     Name-based exclusions are decided before an entry is opened, and excluded entries appear in no
     result list or counter (so a sync retires them if they were indexed): `ignore_dirs`, credential
@@ -2140,97 +2256,64 @@ def scan_directory_sources(
     excluded_containers: dict[str, str] = {}
     excluded_records: dict[str, tuple[str, str]] = {}
 
-    def outside_or_link(cand: Path) -> bool:
-        """Symlink, Windows junction, or anything resolving outside the root (fail closed).
+    deferred: list[str] = []
 
-        Transient OS errors during `resolve()` are recorded in `errors` so `--sync` protects
-        any active sources under `cand` instead of silently dropping the subtree as deleted.
-        """
-        if _is_link_or_junction(cand):
-            return True
+    def on_error(exc: OSError, path: Path) -> None:
+        """Transient errors are recorded so a sync protects active sources there instead of dropping them."""
         try:
-            return not _within(cand.resolve(), root_p)
-        except OSError as exc:
-            try:
-                rel = cand.relative_to(root_p).as_posix()
-            except ValueError:
-                rel = str(cand)
-            errors.append((rel, str(exc)))
-            return True
-        except (RuntimeError, ValueError):
-            return True
-
-    def on_error(exc: OSError) -> None:
-        name = getattr(exc, "filename", None)
-        try:
-            rel = Path(name).resolve().relative_to(root_p).as_posix() if name else "."
+            rel = path.relative_to(root_p).as_posix()
         except ValueError:
-            rel = str(name)
+            rel = str(path)
         errors.append((rel, str(exc)))
 
-    root_stack = policy.descend(prefix, is_dir=True)
-    # Rules inherited by each directory still to be visited, keyed by its `os.walk` spelling.
-    pending: dict[str, _IgnoreStack] = {} if root_stack is None else {str(root_p): root_stack}
-    walk = () if root_stack is None else os.walk(root_p, onerror=on_error, followlinks=False)
-    for dirpath, dirnames, filenames in walk:
-        cur = Path(dirpath)
-        here = (*prefix, *cur.relative_to(root_p).parts)
-        # Before anything here is entered or admitted: a policy failure aborts the whole scan.
-        stack = policy.with_rules(cur, len(here), pending.pop(dirpath), (*dirnames, *filenames))
-        kept = []
-        for d in sorted(dirnames):
-            cand = cur / d
-            if policy.excluded((*here, d), True, stack) or outside_or_link(cand):
-                continue
-            if excludes and any(_within(cand, ex) for ex in excludes):
-                continue
-            kept.append(d)
-            pending[os.path.join(dirpath, d)] = stack
-        dirnames[:] = kept
-        for fn in sorted(filenames):
-            fp = cur / fn
-            if policy.excluded((*here, fn), False, stack) or outside_or_link(fp) or not fp.is_file():
-                continue
-            rel = fp.relative_to(root_p).as_posix()
-            is_container = bool(include_containers) and container_kind(fp) is not None
-            try:
+    for rel, fp in _walk_policy_files(policy, root_p, on_error, prefix):
+        is_container = bool(include_containers) and container_kind(fp) is not None
+        try:
+            if is_container and defer_containers and rel not in skip_sha:
+                with open_verified(fp, root_p, excludes) as (_stream, st):
+                    size = st.st_size
+                if 0 < size <= _MAX_CONTAINER_BYTES:
+                    deferred.append(rel)
+                    continue
+                raw = _OVERSIZED if size else b""
+            else:
                 raw = _read_scanned_file(
                     fp, root_p, excludes, max_file_bytes, skip_sha.get(rel), container=is_container,
                 )
-            except CustodyViolationError:
-                raise
-            except OSError as exc:
-                errors.append((rel, str(exc)))
-                continue
-            if raw is _UNCHANGED:
-                unchanged.append(rel)
-                continue
-            if isinstance(raw, bytes) and raw and is_container:
-                if len(raw) > _MAX_CONTAINER_BYTES:  # grew past the pinned cap after `fstat`
-                    raw = _OVERSIZED
-            elif isinstance(raw, bytes) and raw:
-                # The same classifier as `_stream_digest` (an over-cap read grew past the cap after `fstat`).
-                verdict = _classify_bytes(raw, is_txt=_is_txt(fp), max_file_bytes=max_file_bytes)
-                if verdict is not _TEXT:
-                    raw = verdict
-            if raw is _BINARY or raw is _OVERSIZED:
-                excluded.append(rel)
-                if raw is _BINARY:
-                    n_binary += 1
-                else:
-                    n_oversized += 1
-                ext = fp.suffix.lower()
-                by_ext[ext] = by_ext.get(ext, 0) + 1
-                canon = _canonical_compare_str(fp)  # root is resolved and links are never followed
-                excluded_records[canon] = ("binary" if raw is _BINARY else "oversized", ext)
-                if container_kind(fp) is not None:
-                    excluded_containers[canon] = rel
-            elif not raw:
-                empty.append(rel)
+        except CustodyViolationError:
+            raise
+        except OSError as exc:
+            errors.append((rel, str(exc)))
+            continue
+        if raw is _UNCHANGED:
+            unchanged.append(rel)
+            continue
+        if isinstance(raw, bytes) and raw and is_container:
+            if len(raw) > _MAX_CONTAINER_BYTES:  # grew past the pinned cap after `fstat`
+                raw = _OVERSIZED
+        elif isinstance(raw, bytes) and raw:
+            # The same classifier as `_stream_digest` (an over-cap read grew past the cap after `fstat`).
+            verdict = _classify_bytes(raw, is_txt=_is_txt(fp), max_file_bytes=max_file_bytes)
+            if verdict is not _TEXT:
+                raw = verdict
+        if raw is _BINARY or raw is _OVERSIZED:
+            excluded.append(rel)
+            if raw is _BINARY:
+                n_binary += 1
             else:
-                sources.append((rel, raw))
-    # Same deterministic order as a sorted recursive glob (platform path ordering).
-    sources.sort(key=lambda item: Path(item[0]))
+                n_oversized += 1
+            ext = fp.suffix.lower()
+            by_ext[ext] = by_ext.get(ext, 0) + 1
+            canon = _canonical_compare_str(fp)  # root is resolved and links are never followed
+            excluded_records[canon] = ("binary" if raw is _BINARY else "oversized", ext)
+            if container_kind(fp) is not None:
+                excluded_containers[canon] = rel
+        elif not raw:
+            empty.append(rel)
+        else:
+            sources.append((rel, raw))
+    # Code-point order of the POSIX source id: identical on every platform and filesystem.
+    sources.sort(key=lambda item: item[0])
     if scan_stats is not None:
         scan_stats.update(oversized=n_oversized, binary=n_binary, excluded_by_ext=dict(sorted(by_ext.items())))
         # A reused accumulator never keeps a prior merge's dedup map (`atlas.__main__.merge_scan_stats`):
@@ -2241,9 +2324,35 @@ def scan_directory_sources(
         else:  # a reused dict never keeps a prior scan's exclusions
             scan_stats.pop("excluded_containers", None)
     return DirectoryScan(
-        sources, sorted(empty, key=Path), sorted(excluded, key=Path), errors, sorted(unchanged, key=Path),
-        dict(sorted(excluded_records.items())),
+        sources, sorted(empty), sorted(excluded), sorted(errors), sorted(unchanged),
+        dict(sorted(excluded_records.items())), sorted(deferred),
     )
+
+
+def iter_scan_sources(
+    root: str | Path, scan: DirectoryScan, *, exclude_paths: Iterable[str] = (),
+    keep: Callable[[str], bool] | None = None,
+) -> Iterator[tuple[str, bytes]]:
+    """Every source of `scan`, deferred containers included, in canonical source-id order.
+
+    Each deferred container is read (handle-verified, size-capped) only when the iterator reaches it and is
+    not retained here, so at most one is resident if the consumer drops it before asking for the next.
+    `root` and `exclude_paths` must be those of the scan. One that vanished, emptied, grew past the cap or
+    became unreadable since the scan raises OSError: it is never skipped as if it were absent. `keep`
+    filters by source id before anything is read."""
+    root_p, excludes = Path(root).resolve(), tuple(Path(e).resolve() for e in exclude_paths)
+    held = dict(scan.sources)
+    for sid in sorted((*held, *scan.deferred)):
+        if keep is not None and not keep(sid):
+            continue
+        if sid in held:
+            yield sid, held.pop(sid)
+            continue
+        raw = _read_scanned_file(root_p / sid, root_p, excludes, _MAX_CONTAINER_BYTES, container=True)
+        if not isinstance(raw, bytes) or not 0 < len(raw) <= _MAX_CONTAINER_BYTES:
+            raise OSError(f"{sid} changed size while the corpus was being read; scan again")
+        yield sid, raw
+        del raw
 
 
 def unique_sources(pairs: Iterable[tuple[str, bytes]], *, what: str = "sources") -> list[tuple[str, bytes]]:

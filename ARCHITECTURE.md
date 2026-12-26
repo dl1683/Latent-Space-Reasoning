@@ -51,7 +51,8 @@ over hybrid on one prose panel. See [`experiments/EXPERIMENTS.md`](experiments/E
 > Perception of a large, changing corpus should be persistent, local, and cheap. Decisions about what to read should
 > stay with the frontier model, using its own native tools.
 
-Atlas therefore exposes exactly **two primitives**:
+The engine and its `atlas/mcp_orient.py` server therefore expose exactly **two primitives** (Section 2.2 describes the
+living server, which adds a verified read, change history and traces):
 
 1. **`orient(question)`** reads only the pinned local snapshot: zero raw file reads and zero cloud calls. It returns
    ranked **dumb verified pointers** — tagged either as raw byte-range pointers `(source_id, byte_start, byte_end, sha256, epoch_id, data_version)`
@@ -59,7 +60,7 @@ Atlas therefore exposes exactly **two primitives**:
    plus optional index facts, multi-section `hot_bands`, and coverage diagnostics when permitted by the output style.
    The recommended MCP output style is `compact_facts`; `free_form` adds a brief templated summary.
 2. **`maintain()`** grows, updates, enriches, and prunes the snapshot as the corpus changes, including withdrawal
-   from accepted live serving and exact subtraction from live statistics and optional frozen-epoch moments.
+   from accepted live serving and exact subtraction from live statistics.
 
 This division is deliberate: Atlas approximates corpus structure; the agent decides what to inspect; raw sources verify
 exact claims.
@@ -134,10 +135,9 @@ The serving paths share the same snapshot and custody model:
 
 - **`python -m atlas build <corpus> --out <atlas_dir>`** indexes eligible files, records verified empty files, encodes
   units, and writes a columnar snapshot. The standard CLI defaults to `--encoder hash` (fusion modes `rrf` and `tail_lift`,
-  maximum 4 subspans per unit, and additive moments enabled), whereas `python -m atlas.cli` defaults to `--encoder auto`
-  (with `--encoder hashing` as the explicit lexical option, `--bounded-rrf`, and fresh-index defaults of 1 subspan and moments
-  disabled; existing indexes inherit persisted manifest settings). `--encoder auto` selects a cached semantic backend when
-  available and otherwise uses lexical hashing. Keep output outside the corpus; the scanner prunes protected Atlas/KV subtrees
+  maximum 4 subspans per unit), whereas `python -m atlas.cli` defaults to `--encoder auto`
+  (with `--encoder hashing` as the explicit lexical option, `--bounded-rrf`, and a fresh-index default of 1 subspan; existing indexes inherit persisted manifest settings). `--encoder auto` selects a cached semantic backend when
+  available and otherwise uses lexical hashing. Keep output outside the corpus; the scanner prunes protected Atlas subtrees
   and rejects a corpus rooted inside one.
 - **`python -m atlas maintain <atlas_dir> --sync <corpus>`** reconciles the snapshot with the corpus incrementally
   (Section 5). `--withdraw <path>` removes a source explicitly.
@@ -153,18 +153,57 @@ The serving paths share the same snapshot and custody model:
   under a file lock. Replay on restart reads committed lines only, bounded at `_MAX_RECEIPT_LINE_BYTES = 1_048_576`
   per row. It truncates a newline-free tail and rejects malformed committed rows rather than trusting or repairing them.
 
-### 2.2 Why there is no `atlas.open()`
+### 2.2 Two serving modes and their custody boundaries
 
-Atlas deliberately has no call that opens sources on the agent's behalf.
+**Pointer-only mode (`atlas/mcp_orient.py`) [Shipped].** This mode deliberately has no call that opens sources on the
+agent's behalf.
 
 - **Perception stays separate from decision.** Atlas provides a cheap, approximate, whole-corpus view. The frontier
   model decides what is worth reading and verifies it. Wrapping file access in Atlas would make Atlas a gatekeeper of
   evidence, recreating the RAG failure mode the interface is designed to avoid.
 - **The harness remains neutral.** Every serious harness already has mature, permissioned, audited `Read`/`Grep` tools.
   Reimplementing them per harness adds attack surface and behavioral drift without adding capability.
-- **Custody stays bounded.** Atlas never returns source bytes. Its obligation is to exclude withdrawn sources from
+- **Custody stays bounded.** This mode never returns source bytes. Its obligation is to exclude withdrawn sources from
   accepted serving on a refreshed generation and to pin every pointer to a hash; it does not enforce read permissions
   on bytes it never serves.
+
+**Living mode (`atlas/mcp_living.py`, `atlas/daemon.py`) [Shipped].** The living server adds `atlas_open`, which
+returns a verbatim passage. Native `Read` cannot tell an agent that a file changed after it was indexed, and it cannot
+open the extracted text behind a PDF or DOCX pointer. Because this mode serves bytes, it takes on obligations that the
+pointer-only mode does not have. The boundary is:
+
+- **Pointers only, from the active generation.** `atlas_open` accepts a pointer ID issued by `atlas_map` for the current
+  `(snapshot_lineage_id, epoch_id, data_version, manifest)`. It accepts no paths or line ranges. An ID from an older
+  generation returns `stale_generation` and is never rebound to newer bytes.
+- **Admitted evidence only.** The source must be active in the snapshot and pass the same root-containment, exclusion,
+  `.gitignore`, link and secret checks as the scanner, on the open file handle.
+- **Verified before release.** The whole-file SHA-256 and the exact span must both match. For PDF and DOCX, the span is
+  re-derived under the pinned extractor spec. If the file on disk differs, the call returns `stale_source` and no text.
+- **Secrets are refused.** The document secret policy applies to every tool's output, including notes and change history.
+
+`atlas_open` is optional: agents can keep using their own `Read` and `Grep`, and evidence selection stays with the agent.
+`atlas/tests/test_living_daemon_mcp.py` checks these rules through real processes.
+
+**One background process per folder.** `atlas mcp` is a standard-library proxy that finds or starts the folder's daemon.
+
+- **Lifetime.** The daemon holds an operating-system lock on `<index>/daemon.lock` until it exits, so two starts at once
+  end with one daemon. The lock file is never deleted. Closing an agent ends only that agent's connection.
+- **Identity.** The daemon binds a loopback port, then writes the port, a random token and an instance ID to
+  `<index>/daemon.json`, which only the current account can read. If it cannot restrict that file, it does not start. A
+  client trusts a daemon that returns the matching instance ID and folder, never a process ID.
+- **Publication.** Requests read one frozen bundle: snapshot, traces, history and coverage. The daemon commits a new
+  generation, writes its traces and history, and only then swaps the bundle. A trace or history file that belongs to
+  another generation loads empty. A crash between those two writes therefore loses the traces, not the index, and the
+  history then answers `history_unavailable` for the gap instead of an empty list. After a start, or after another
+  process saves the index, nothing is answered until the index matches the folder. An answer whose generation was
+  replaced while it was being written is refused with `stale_generation`.
+- **Watching.** It compares file times and sizes every 5 seconds, slowing to every 60 while nothing changes, and
+  re-reads every file on each 20th check. A file that changes while it is being read keeps its indexed version until it settles.
+- **Older indexes.** An index built with an encoder that is not loaded (for example `hf:`) is served read-only by word
+  search, with a notice. It is never re-encoded or converted.
+
+The `atlas` command, `atlas connect` and the proxy import only the standard library at startup, and `import atlas` loads
+the engine on first use.
 
 ## 3. Building and Storing the Persistent Latent Snapshot (`build`) **[Shipped]**
 
@@ -193,8 +232,8 @@ in the source census. `subspan_texts` gives the encoder up to four subviews of a
 **Singleton ONNX reuse [Shipped]** (`a707b3c3`, `affdd8db`, `1ff6881d`). Dynamic INT8 scales can depend on batch neighbors.
 Alongside fixed CPU FP32 reuse (`c73aaa13`), `singleton_bs1` binds keys to the ONNX artifact and requires a deterministic
 batch-one probe. Changing batch settings during maintenance invalidates the transaction. Chunk settings persist across runs.
-`python -m atlas.cli maintain` with `--onnx-model` and `--fast-cpu` fixes the maximum at 1024 B, one subspan, FP32 storage,
-no moments and batch size one. Missing models and incompatible indexes fail before scanning. Omit the preset to preserve
+`python -m atlas.cli maintain` with `--onnx-model` and `--fast-cpu` fixes the maximum at 1024 B, one subspan, FP32 storage
+and batch size one. Missing models and incompatible indexes fail before scanning. Omit the preset to preserve
 older segmentation or rebuild to adopt it.
 
 **Handle-bound custody.** Files are opened through `_open_handle_bound` (`O_NOFOLLOW`/`O_CLOEXEC`). Windows
@@ -206,16 +245,15 @@ handle is checked again during reads because a file can be renamed while open.
 
 ### 3.2 Dense latent encoding and additive epoch centering (`atlas/embed.py`, `atlas/snapshot.py`)
 
-Each unit is encoded by a local encoder into an output $a_i \in \mathbb{R}^d$ and normalized **before** centering or
-whitening into a routing vector $x_i = a_i / \max(\lVert a_i \rVert_2, 10^{-12})$ stored as `raw_x`.
+Each unit is encoded by a local encoder into an output $a_i \in \mathbb{R}^d$ and normalized **before** centering
+into a routing vector $x_i = a_i / \max(\lVert a_i \rVert_2, 10^{-12})$ stored as `raw_x`.
 
 **Live sufficient statistics and frozen serving center.** Over the active unit set $\mathcal{A}$ the snapshot keeps
 
 $$N = |\mathcal{A}|, \qquad S_1 = \sum_{i \in \mathrm{active}} x_i, \qquad
 \mu_{\mathrm{live}} = \frac{S_1}{N}\quad (N>0).$$
 
-A build or epoch rotation freezes the serving center $\mu_e$ and optional whitening operator $W_e$ (with $W_e = I$ when
-whitening is disabled). Defining $r_e(v) = W_e(v - \mu_e)$, centered unit vectors (`z_epoch`) and the centered query
+A build or epoch rotation freezes the serving center $\mu_e$. Defining $r_e(v) = v - \mu_e$, centered unit vectors (`z_epoch`) and the centered query
 $q_{\text{cent}}$ both map an input vector $v$ through
 
 $$f_e(v) = \begin{cases} \dfrac{r_e(v)}{\lVert r_e(v) \rVert_2}, & \lVert r_e(v) \rVert_2 \ge 10^{-8}, \\[6pt] v, & \lVert r_e(v) \rVert_2 < 10^{-8}, \end{cases}$$
@@ -226,9 +264,9 @@ scores across all active units are computed as $Z q_{\text{cent}}$ ($d_i = z_i^\
 **Why mean subtraction?** Contextual sentence embeddings are anisotropic: they occupy a narrow cone with a large shared
 component, so raw cosine similarities between unrelated texts can be compressed into a narrow band. The
 "all-but-the-top" embedding post-processing method motivates mean subtraction, but that method also removes leading
-principal directions. Atlas's default operation is **mean subtraction only**, a first-moment correction; it does not
-claim to reproduce the full method. Optional whitening precedes normalization when enabled and was rejected as a
-default (Section 7.3).
+principal directions. Atlas performs **mean subtraction only**, a first-moment correction; it does not claim to
+reproduce the full method. Covariance whitening was tested, rejected and removed (Section 7.3); an index built with it
+must be rebuilt.
 
 **Incremental live statistics and epoch rotation.** $N$ and $S_1$ are sums, so withdrawing a retired set
 $\mathcal{R}$ updates them by subtraction:
@@ -236,10 +274,10 @@ $\mathcal{R}$ updates them by subtraction:
 $$N' = N - |\mathcal{R}|, \qquad S_1' = S_1 - \sum_{i \in \mathcal{R}} x_i, \qquad
 \mu_{\mathrm{live}}' = \frac{S_1'}{N'}\quad (N'>0).$$
 
-Withdrawal also removes the unit from optional frozen-epoch moments. Serving `z_epoch` vectors do **not** re-center on
+Serving `z_epoch` vectors do **not** re-center on
 every withdrawal: survivors are re-centered from stored `raw_x` only on epoch rotation, which `maintain --sync` can
 trigger. Surviving unchanged documents are not re-encoded during rotation; changed files are rechunked, with unchanged units reused
-by content address on eligible CPU recipes and new or modified units encoded. Exact subtraction is scoped to $N$, $S_1$, and those optional moments. It does not imply immediate
+by content address on eligible CPU recipes and new or modified units encoded. Exact subtraction is scoped to $N$ and $S_1$. It does not imply immediate
 re-centering, lexical-lane erasure, or physical erasure of array rows.
 
 ### 3.3 On-disk columnar layout (`latent-atlas-v2` / `v3` / `v4`)
@@ -453,7 +491,7 @@ overwrite a generation it did not see.
   stored vectors for unchanged units by content address on eligible CPU recipes and re-encoding only new
   or modified units.
 - **Transient read errors are shielded on inferred `--sync` withdrawals.** A scan error shields regular sources at or
-  under the error path from inferred withdrawal during a sync pass; previously indexed Atlas/KV artifacts in protected
+  under the error path from inferred withdrawal during a sync pass; previously indexed Atlas artifacts in protected
   paths remain eligible for retirement.
 
 ### 5.3 Bounded line-diff provenance
@@ -474,7 +512,7 @@ so observed and indexed counts can differ.
 
 ```mermaid
 flowchart LR
-    W["Source deleted or --withdraw"] -->|"has indexed units"| T["Tombstone active = false; update N, S1, and optional frozen-epoch moments"]
+    W["Source deleted or --withdraw"] -->|"has indexed units"| T["Tombstone active = false; update N and S1"]
     T --> L["If census occurrence exists: append keyless [occurrence_id, retired_at_v]"]
     W -->|"empty census-only source"| L
     L --> P1["Initial publish: atomically swap JSON manifest under _save_lock (optional pre-commit hook)"]
@@ -488,8 +526,7 @@ The shipped withdrawal contract has four concrete guarantees:
 
 - **Tombstoning:** retired units are marked `active = false` and excluded from accepted live selection on a refreshed
   generation.
-- **Scoped exact subtraction:** Section 3.2's update removes retired vectors from $N$ and $S_1$ and removes their
-  optional frozen-epoch moment contributions. $\mu_{\mathrm{live}}$ is the surviving mean up to floating-point
+- **Scoped exact subtraction:** Section 3.2's update removes retired vectors from $N$ and $S_1$. $\mu_{\mathrm{live}}$ is the surviving mean up to floating-point
   summation order when $N>0$. Survivors re-center only on epoch rotation, not on every withdrawal.
 - **Keyless retirement records:** `retired_occurrences` stores only `[occurrence_id, retired_at_v]` integers, never the
   withdrawn path or digest. This is a ledger-level guarantee only.
@@ -613,8 +650,7 @@ Section 7.3's retired dead ends.
 
 The current branch ships **dual-lane literal-preserving tokenization (v2/v3)**, **redacted line provenance (`line_hash_version = 2`)**,
 **folder counts, sibling hints, interleaved set-cover selection**, **opt-in `FORMAT_V4` dual-channel INT8 dense storage with an
-embedded ONNX residual CPU kernel**, **content-addressed `maintain()` unit-vector reuse**, and an **opt-in packed INT8 pre-RoPE
-KV reader** (`atlas/kv_reader.py`). The items below distinguish remaining proposals and open research:
+embedded ONNX residual CPU kernel**, and **content-addressed `maintain()` unit-vector reuse**. The items below distinguish remaining proposals and open research:
 
 1. **Dual-lane tokenization [Shipped].** Byte-exact secret scrubbing runs *before* chunking. Then two lanes operate
    over the scrubbed content: **Lane N**, Unicode-normalized words, and **Lane L**, an active-only salted-hash literal
@@ -628,9 +664,8 @@ KV reader** (`atlas/kv_reader.py`). The items below distinguish remaining propos
    Section 4.6 wire compaction remain unshipped proposals.
 4. **Contextual late-chunked multi-vector MaxSim [Research]:** retain fine, token-level similarity structure instead of
    forcing every passage distinction through one final-layer cosine vector.
-5. **Model-native latent reader integration [Shipped opt-in primitives / Research training]:** the branch includes an opt-in
-   packed INT8 pre-RoPE KV store and native generation (`atlas/kv_reader.py`, `atlas/native_generate.py`),
-   while trained end-to-end native latent reading remains active research (see [`LESSONS.md`](LESSONS.md)).
+5. **Model-native latent reader integration [Retired]:** the packed KV store and native generation path were removed
+   from the package; what they taught is in [`LESSONS.md`](LESSONS.md).
 
 Weight-space programming remains useful for analytically solved adapters and grafts, but any candidate must pass both
 local minimal-pair tests and global paraphrase, scope, vintage, and held-out retrieval controls. Improvement on one
@@ -664,7 +699,7 @@ flowchart LR
 
 What carries over from today's system is the substrate, not necessarily the retrieval heuristics: a whole-corpus
 representation encoded once and maintained incrementally; additive sufficient statistics with scoped exact withdrawal
-from live sums and optional frozen-epoch moments; hash-pinned pointers so a model can leave latent space to verify
+from live sums; hash-pinned pointers so a model can leave latent space to verify
 verbatim facts or citations; and per-attempt generation pinning so an accepted routing attempt does not mix two corpus
 versions.
 
@@ -687,14 +722,17 @@ Recommended CLI and MCP serving flags are in [`README.md`](README.md).
 | `atlas/extract.py` | Derived container extraction (PDF via PyMuPDF `pdf:page=N`, DOCX via ZIP/XML `docx:para=N`) and pinned extractor specs |
 | `atlas/embed.py` | Lexical hashing, local transformer, and torch-free ONNX CPU backends; query/unit encoding and reuse fingerprinting |
 | `atlas/quant.py` | Dual-channel unit-norm INT8 quantization and embedded ONNX `MatMulInteger` 2-col residual CPU scoring kernel |
-| `atlas/snapshot.py` | Columnar `latent-atlas-v2`/`v3`/`v4` layout, manifest, `reuse_keys`, additive moments, census, retirement ledger, writer lock, grace pruning |
+| `atlas/snapshot.py` | Columnar `latent-atlas-v2`/`v3`/`v4` layout, manifest, `reuse_keys`, census, retirement ledger, writer lock, grace pruning |
 | `atlas/engine.py` | Generation pinning, fusion (`rrf`, `tail_lift`, `bounded_rrf`), evidence-set selection, residual and 2-hop probing, `hot_bands`, result schema |
 | `atlas/core_read_session.py` | Production generation-pinned exact-pointer range verification and read-budget tracking (`CoreReadSession`) |
-| `atlas/moments.py` | Epoch-pinned additive kernel routing moments |
 | `atlas/transport.py` | Bounded sparse 2-hop transport operator |
 | `atlas/custody.py` | Custody invariants shared across build, maintain, and serve |
-| `atlas/gpu_guard.py` | Hardware thermal/RAM supervision and exclusive GPU lock utilities |
+| `atlas/ram_guard.py` | Host-memory readings and the admission check before large allocations |
 | `atlas/mcp_orient.py` | MCP server, warm TCP daemon, stdlib proxy, lean wire format, run receipts |
-| `atlas/kv_reader.py`, `atlas/native_generate.py` | Opt-in packed-INT8 pre-RoPE KV bank and native generation (research path) |
+| `atlas/entrypoint.py` | The `atlas` command: standard-library-only dispatch to the living and standard commands |
+| `atlas/daemon.py` | Living background process: folder lock, private descriptor, file watcher, atomic publication; `atlas start`, `status`, `stop` |
+| `atlas/mcp_living.py` | Living MCP server: `atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace`, and the `atlas mcp` proxy |
+| `atlas/traces.py` | Bounded traces, notes, candidate conflicts and change history, each bound to one generation |
+| `atlas/connect.py` | `atlas connect`: project-scoped agent settings that preserve existing content and refuse conflicts |
 | `atlas/__main__.py`, `atlas/cli.py` | Standard CLI (`python -m atlas`) and dogfood CLI (`python -m atlas.cli`) |
 | `atlas/tests/` | Custody, correctness, quantization and working-state guards |

@@ -9,26 +9,33 @@ the span from the raw container bytes and checks every link of that chain.
 Extraction is fail-closed: any encryption, corruption, unsupported encoding, unsafe
 XML, or limit breach raises `ContainerExtractionError` and returns no partial output.
 The limits below are output/structural limits; they are not guaranteed peak-memory
-bounds for the MuPDF C parser. No OCR is performed: image-only pages are counted in
-`uncovered_pages`, never silently filled.
+bounds for the MuPDF C parser. No OCR is performed and no page is rendered: pages without text are
+counted in `uncovered_pages`, and near-textless pages that show an image or drawing are counted,
+independently, in `ocr_candidates`. Neither is ever silently filled.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
 import re
+import threading
 import zipfile
 import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from xml.etree import ElementTree as ET
 
-MAX_CONTAINER_BYTES = 32 * 1024 * 1024
+MAX_CONTAINER_BYTES = 64 * 1024 * 1024
 # PDF output/structural limits.
-MAX_PAGES = 500
+MAX_PAGES = 1000
 MAX_PAGE_BYTES = 512 * 1024
 MAX_EXTRACTED_BYTES = 8 * 1024 * 1024
+# A page with fewer stripped characters than this that shows an image or drawing is an OCR candidate.
+OCR_MIN_TEXT_CHARS = 60
+MAX_OCR_PAGE_INDICES = 64  # page numbers kept for diagnostics; the count itself is never capped
 # DOCX archive/XML limits.
 MAX_ZIP_ENTRIES = 1024
 MAX_XML_BYTES = 16 * 1024 * 1024
@@ -90,7 +97,9 @@ class ContainerExtract:
     segments: tuple[DerivedSegment, ...]
     total_pages: int | None = None
     extracted_pages: int | None = None
-    uncovered_pages: int | None = None
+    uncovered_pages: int | None = None  # pages whose extracted text is empty
+    ocr_candidates: int | None = None  # pages with little text and an image or drawing
+    ocr_candidate_pages: tuple[int, ...] = ()  # the first `MAX_OCR_PAGE_INDICES` of them
     total_paragraphs: int | None = None
     extracted_paragraphs: int | None = None
     excluded_parts: tuple[tuple[str, int], ...] | None = None
@@ -107,6 +116,38 @@ def canonical_json(obj: Any) -> bytes:
 
 def spec_sha256(spec: Mapping[str, Any]) -> str:
     return _sha256(canonical_json(dict(spec)))
+
+
+class PdfWorker:
+    """One dedicated thread for PyMuPDF, which must not be used from several threads, not even in turns."""
+
+    def __init__(self) -> None:
+        self._pool, self._ident = ThreadPoolExecutor(max_workers=1, thread_name_prefix="atlas-pdf"), 0
+
+    def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future:
+        def job() -> Any:
+            self._ident = threading.get_ident()
+            return fn(*args, **kwargs)
+        return self._pool.submit(job)
+
+    def run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if threading.get_ident() == self._ident:  # already there: queueing behind ourselves would never end
+            return fn(*args, **kwargs)
+        return self.submit(fn, *args, **kwargs).result()
+
+    def close(self) -> None:
+        """Finish what was submitted, then end the thread."""
+        self._pool.shutdown(wait=True)
+
+
+pdf_worker: PdfWorker | None = None  # set by a process that extracts from several threads; else calls run in place
+
+
+def _on_pdf_worker(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        return fn(*args, **kwargs) if pdf_worker is None else pdf_worker.run(fn, *args, **kwargs)
+    return run
 
 
 def _load_fitz():
@@ -129,6 +170,7 @@ def parse_locator(locator: Any) -> tuple[str, int]:
     return ("pdf", int(m.group(2))) if m.group(1) else ("docx", int(m.group(4)))
 
 
+@_on_pdf_worker
 def pdf_extractor_spec() -> dict[str, Any]:
     fitz = _load_fitz()
     return {
@@ -197,10 +239,10 @@ def _open_pdf(fitz, raw: bytes):
     return doc
 
 
-def _pdf_page_bytes(doc, p: int, flags: int) -> bytes:
-    """LF-normalized UTF-8 text of page `p` (bounded by `MAX_PAGE_BYTES`)."""
+def _pdf_page_bytes(page, p: int, flags: int) -> bytes:
+    """LF-normalized UTF-8 text of loaded page `p` (bounded by `MAX_PAGE_BYTES`)."""
     try:
-        text = doc.load_page(p).get_text("text", flags=flags, sort=True)
+        text = page.get_text("text", flags=flags, sort=True)
         data = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
     except Exception as exc:
         raise ContainerExtractionError("corrupt_pdf", f"page {p}: {type(exc).__name__}") from exc
@@ -209,6 +251,24 @@ def _pdf_page_bytes(doc, p: int, flags: int) -> bytes:
     return data
 
 
+def _load_pdf_page(doc, p: int):
+    try:
+        return doc.load_page(p)
+    except Exception as exc:
+        raise ContainerExtractionError("corrupt_pdf", f"page {p}: {type(exc).__name__}") from exc
+
+
+def _is_ocr_candidate(page, p: int, data: bytes) -> bool:
+    """Little text plus an image or drawing: the page likely shows content its text layer lacks."""
+    if len(data.decode("utf-8").strip()) >= OCR_MIN_TEXT_CHARS:
+        return False
+    try:
+        return bool(page.get_image_info()) or bool(page.get_drawings())  # images shown, not merely referenced
+    except Exception as exc:
+        raise ContainerExtractionError("corrupt_pdf", f"page {p}: {type(exc).__name__}") from exc
+
+
+@_on_pdf_worker
 def extract_pdf(raw: bytes) -> ContainerExtract:
     """Extract per-page LF-normalized UTF-8 text; reject every encrypted/repaired/oversized PDF."""
     fitz = _load_fitz()
@@ -219,14 +279,18 @@ def extract_pdf(raw: bytes) -> ContainerExtract:
     try:
         total = int(doc.page_count)
         segments: list[DerivedSegment] = []
+        ocr_pages: list[int] = []
         extracted_bytes = 0
         for p in range(total):
-            data = _pdf_page_bytes(doc, p, flags)
+            page = _load_pdf_page(doc, p)
+            data = _pdf_page_bytes(page, p, flags)
             extracted_bytes += len(data)
             if extracted_bytes > MAX_EXTRACTED_BYTES:
                 raise ContainerExtractionError("resource_limit_pdf", "output exceeds max_extracted_bytes")
             if data.strip():
                 segments.append(DerivedSegment(f"pdf:page={p}", data))
+            if _is_ocr_candidate(page, p, data):
+                ocr_pages.append(p)
         if doc.is_repaired:  # MuPDF may repair lazily while loading pages.
             raise ContainerExtractionError("corrupt_pdf", "document required repair")
     finally:
@@ -240,6 +304,8 @@ def extract_pdf(raw: bytes) -> ContainerExtract:
         total_pages=total,
         extracted_pages=len(segments),
         uncovered_pages=total - len(segments),
+        ocr_candidates=len(ocr_pages),
+        ocr_candidate_pages=tuple(ocr_pages[:MAX_OCR_PAGE_INDICES]),
     )
 
 
@@ -496,6 +562,7 @@ def verify_derived_span(
     return _check_span(matches[0].utf8_bytes, utf8_start, utf8_end, derived_span_sha256)
 
 
+@_on_pdf_worker
 def _verify_admitted_pdf_span(
     raw_container_bytes: bytes,
     *,
@@ -526,7 +593,7 @@ def _verify_admitted_pdf_span(
         try:
             if not 0 <= page < int(doc.page_count):
                 raise SpanVerificationError("locator_missing")
-            data = _pdf_page_bytes(doc, page, _pdf_flags(fitz))
+            data = _pdf_page_bytes(_load_pdf_page(doc, page), page, _pdf_flags(fitz))
             if doc.is_repaired:
                 raise ContainerExtractionError("corrupt_pdf", "document required repair")
         finally:

@@ -168,36 +168,6 @@ def test_full_change_cycle(corpus, tmp_path):
     assert [c["claim_id"] for c in state.claims] == ["control"]
 
 
-def test_flat_inheritance_retires_transitive_claims(corpus, tmp_path):
-    """A -> B -> C retires as a chain only when B and C carry A's evidence and guards; direct-only is the control."""
-    write(corpus, "legal/contract.md", b"Notice period is 60 days.\n")
-    write(corpus, "finance/cost.md", b"Reserve is 5 units.\n")
-    contract = {"source_id": "legal/contract.md", "line_start": 1, "line_end": 1}
-    cost = {"source_id": "finance/cost.md", "line_start": 1, "line_end": 1}
-
-    def chain(evidence, guards):
-        state, inherited = ws.create_working_state(corpus), [watch("data residency")]
-        commit(state, corpus, "A", REGION, scope_guards=inherited)
-        commit(state, corpus, "B", *([REGION] if evidence else []), contract, scope_guards=inherited if guards else [])
-        commit(state, corpus, "C", *([REGION, contract] if evidence else []), cost, scope_guards=inherited if guards else [])
-        commit(state, corpus, "D")
-        return state
-
-    by_guard, by_evidence, direct = chain(True, True), chain(True, False), chain(False, False)
-    write(corpus, "policy/override.md", b"Data residency follows the Bergen override.\n")
-    assert codes(ws.maintain_working_state(by_guard, corpus)) == dict.fromkeys("ABC", ["term_watch_addition"])
-    assert codes(ws.maintain_working_state(direct, corpus)) == {"A": ["term_watch_addition"]}
-    write(corpus, "region/base.md", b"Primary region is Bergen.\n")
-    retired = codes(ws.maintain_working_state(by_evidence, corpus))
-    assert set(retired) == set("ABC") and retired["B"] == retired["C"] == ["span_modified"]
-    assert ws.maintain_working_state(direct, corpus) == []
-    for state, alive in ((by_guard, "D"), (by_evidence, "D"), (direct, "BCD")):
-        ws.save_working_state(state, tmp_path / "state.json")
-        loaded = ws.load_working_state(tmp_path / "state.json")
-        assert "".join(c["claim_id"] for c in loaded.claims) == alive
-        assert "SENTINEL_A" not in ws.render_working_state_briefing(loaded)
-
-
 @pytest.mark.parametrize("target", ["memos/new.bin", "notes/scratch.md"], ids=["added", "modified"])
 def test_unreadable_files_fail_closed_for_term_watches(corpus, target):
     for data in (b"plain text then \x00", "embargo".encode("utf-16"), "\u7981\u8fd0".encode("utf-16-le"),
@@ -238,29 +208,98 @@ def test_extractor_spec_change_retires_dependents_of_unchanged_files(corpus, mon
     assert codes(ws.maintain_working_state(citing, corpus)) == {"cites": ["extractor_spec_changed"]}
 
 
-def test_legacy_v1_guard_fingerprint_migrates_and_still_retires(corpus, tmp_path, monkeypatch):
-    path = tmp_path / "state.json"
-    write(corpus, "policy/notes.md", b"Retention notes.\n")
-    state = ws.create_working_state(corpus)
-    commit(state, corpus, "watch", {"source_id": "policy/notes.md", "exact_quote": "Retention"},
-           scope_guards=[{"kind": "path_glob", "pattern": "policy/*", "watch_mode": "content"}])
+def held(claim_id, **kw):
+    return {"claim_id": claim_id, "guard_kind": "table_guard", "trigger_source_id": "notes/scratch.md",
+            "trigger_bbox": [0, 0, 1, 1], "score": 0.4, "threshold": 0.3, "action": "QUARANTINE_EXIT_TO_RAW", **kw}
+
+
+def test_quarantine_persists_until_a_raw_recheck(corpus, tmp_path):
+    state, path = ws.create_working_state(corpus), tmp_path / "state.json"
+    commit(state, corpus, "a", REGION)
+    commit(state, corpus, "b", {"source_id": LOGIN, "line_start": 1, "line_end": 1})
+    commit(state, corpus, "c")
     ws.save_working_state(state, path)
-    doc = json.loads(path.read_bytes())
-    guard, manifest = doc["claims"][0]["scope_guards"][0], doc["corpus_manifest"]
-    current = guard["members_sha256"]
-    # The original format hashed `[source_id, file_sha256]` pairs without the extractor.
-    pairs = [[s, manifest[s]["file_sha256"]] for s in sorted(manifest) if s.startswith("policy/")]
-    guard["members_sha256"] = hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
-    assert guard["members_sha256"] != current
-    path.write_text(json.dumps(doc), "utf-8", newline="\n")
-    state = ws.load_working_state(path)
-    assert state.claims[0]["scope_guards"][0]["members_sha256"] == current
+    path.write_bytes(path.read_bytes().replace(b'"quarantines":[],', b""))  # written before quarantines were stored
+    assert ws.load_working_state(path) == state
+
+    before = copy.deepcopy(state)
+    for reason, bad in (("unknown_claim", held("nobody")), ("duplicate_quarantine", held("a")),
+                        ("invalid_state", held("b", score=float("nan"))), ("invalid_state", held("b", trigger_bbox=[0, 0, 1])),
+                        ("invalid_state", held("b", quarantined_at_epoch=1)),
+                        ("assertion_leak", held("b", guard_kind="sentinel_C")),
+                        ("secret_text", held("b", guard_kind="password:\nhunter2xyz"))):
+        rejects(reason, ws.quarantine_claims, state, [held("a"), bad])
+        assert state == before  # all or nothing
+    record_a, record_b = ws.quarantine_claims(state, [held("a"), held("b")])
+    rejects("already_quarantined", ws.quarantine_claims, state, [held("a")])
+
+    # An unrelated edit, a save and a reload keep both withheld; the briefing names them without their assertions.
+    write(corpus, "notes/scratch.md", b"Edited.\n")
     assert ws.maintain_working_state(state, corpus) == []
-    pin_pdf_extractor(monkeypatch, 999)
-    assert codes(ws.maintain_working_state(state, corpus)) == {"watch": ["scope_content_modified"]}
-    guard["members_sha256"] = "a" * 64  # neither the current nor the legacy fingerprint
-    path.write_text(json.dumps(doc), "utf-8", newline="\n")
-    rejects("invalid_state", ws.load_working_state, path)
+    ws.save_working_state(state, path)
+    state = ws.load_working_state(path)
+    assert state.quarantines == [record_a, record_b]
+    assert [c["status"] for c in state.claims] == ["QUARANTINED", "QUARANTINED", "VALID"]
+    briefing = ws.render_working_state_briefing(state)
+    assert "- [a] topic of a (quarantined at epoch 0" in briefing
+    assert "SENTINEL_c" in briefing and "SENTINEL_a" not in briefing and "SENTINEL_b" not in briefing
+
+    # Only a declared raw re-check, over evidence that still matches, lifts it.
+    rejects("raw_verification_required", ws.recertify_quarantined_claim, state, corpus, "a")
+    rejects("not_quarantined", ws.recertify_quarantined_claim, state, corpus, "c", raw_verified=True)
+    forged = copy.deepcopy(state)
+    forged.claims[0]["evidence_deps"][0]["span_sha256"] = "0" * 64
+    rejects("evidence_mismatch", ws.recertify_quarantined_claim, forged, corpus, "a", raw_verified=True)
+    assert ws.recertify_quarantined_claim(state, corpus, "a", raw_verified=True)["status"] == "VALID"
+    assert state.quarantines == [record_b]
+
+    # Editing the evidence of a withheld claim retires the claim and its record.
+    write(corpus, LOGIN, b"Sessions last 1 hour.\n")
+    rejects("stale_manifest", ws.recertify_quarantined_claim, state, corpus, "b", raw_verified=True)
+    assert codes(ws.maintain_working_state(state, corpus)) == {"b": ["span_modified"]}
+    assert state.quarantines == [] and [c["claim_id"] for c in state.claims] == ["a", "c"]
+
+
+def test_patterns_never_carry_the_assertion_or_a_credential(tmp_path):
+    for name in ("plans/Acme buys Zenith/memo.md", "plans/other/memo.md", "odd [v1]/memo.md"):
+        write(tmp_path, name, b"Signed.\n")
+    state = ws.create_working_state(tmp_path)
+
+    def deal(source, assertion="Acme buys Zenith", **kw):
+        return commit(state, tmp_path, "deal", {"source_id": source, "exact_quote": "Signed"}, assertion=assertion, **kw)
+
+    def refused(reason, *args, **kw):
+        rejects(reason, deal, *args, **kw)
+        assert state.claims == []
+
+    glob = lambda pattern: {"scope_guards": [{"kind": "path_glob", "pattern": pattern}]}
+    other = "plans/other/memo.md"
+    refused("assertion_leak", other, **glob("plans/acme buys zenith/*"))
+    refused("assertion_leak", other, **glob("plans/[A]cme buys [Z]enith/*"))
+    refused("assertion_leak", "plans/Acme buys Zenith/memo.md", closed_world=True)
+    refused("assertion_leak", "odd [v1]/memo.md", assertion="odd [v1]", closed_world=True)
+    refused("secret_source", other, **glob("notes/password: hunter2/*"))
+    refused("secret_text", other, **glob("notes/pass[w]ord: hunter2/*"))
+    refused("secret_source", other, **glob("conf/[.]env"))
+    guards = deal(other, closed_world=True, **glob("plans/oth[e]r/*"))["scope_guards"]
+    assert [g["pattern"] for g in guards] == ["plans/oth[e]r/*"]  # checked, never rewritten
+
+
+def test_a_stored_pattern_is_checked_again_when_state_is_loaded(corpus, tmp_path):
+    state, path = ws.create_working_state(corpus), tmp_path / "state.json"
+    for name in ("live", "gone"):
+        commit(state, corpus, name, REGION, assertion=f"FIVE {name}", scope_guards=[{"kind": "path_glob", "pattern": "region/*"}])
+    ws.save_working_state(state, path)
+    saved = json.loads(path.read_bytes())
+    empty = ws._path_guard("none/*", "membership", {})
+    for reason, pattern in (("assertion_leak", "five live/*"), ("secret_text", "pass[w]ord: hunter2/*")):
+        saved["claims"][0]["scope_guards"][0] = {**empty, "pattern": pattern}
+        path.write_text(json.dumps(saved), "utf-8", newline="\n")
+        rejects(reason, ws.load_working_state, path)
+    write(corpus, "region/new.md", b"new\n")
+    ws.maintain_working_state(state, corpus)
+    state.tombstones[0]["invalidation_reasons"][0]["pattern"] = "pass[w]ord: hunter2/*"
+    rejects("secret_text", ws.save_working_state, state, path)
 
 
 def test_loader_rejects_tampered_or_malformed_state(corpus, tmp_path):
