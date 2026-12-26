@@ -94,6 +94,44 @@ def test_looking_for_a_model_imports_no_other_runtime_and_opens_no_connection(tm
         assert done.stdout.strip() == ("False hash ['onnxruntime']" if installed else "False hash []"), done.stderr
 
 
+def uncached_hash_vector(text, dim=64, seed=7, version=1):
+    """The original sparse hashing loop, retained as an independent bit-parity reference."""
+    vec = np.zeros(dim, dtype=np.float32)
+    toks = embed.tokenize_generic(text, version=1) if version == 1 else HashingEncoder._tokens_v2(text)
+    if not toks:
+        toks = [text.lower().strip()[:32] or "_empty_"]
+    for token in toks:
+        digest = hashlib.blake2b(f"{seed}:{token}".encode("utf-8"), digest_size=8).digest()
+        value = int.from_bytes(digest, "little")
+        vec[value % dim] += 1.0 if ((value >> 16) & 1) else -1.0
+        if len(token) >= 4:
+            gram_cap = 8 if version == 1 else 48
+            for k in range(0, min(len(token) - 3, gram_cap)):
+                gram = token[k:k + 4]
+                digest = hashlib.blake2b(f"{seed}:g:{gram}".encode("utf-8"), digest_size=8).digest()
+                gram_value = int.from_bytes(digest, "little")
+                vec[gram_value % dim] += 0.35 if ((gram_value >> 16) & 1) else -0.35
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-12:
+        vec /= norm
+    return vec
+
+
+def test_hashing_memoization_preserves_bit_parity_for_both_versions():
+    texts = [
+        "Session token validation",
+        "fun validateSessionToken(jwt: String)",
+        "snake_case and 0.010000000000000000208",
+        "ΚαλημέραΤόκενΔιακριτικά 東京の認証トークン",
+        "ExtremelyLongCamelCaseIdentifierWithManyMorphologicalFragments" * 3,
+        "é" * 140 + "_mixedÅßCode",
+    ]
+    for version in (1, 2):
+        actual = HashingEncoder(dim=64, seed=7, version=version).encode_queries(texts)
+        expected = np.stack([uncached_hash_vector(text, version=version) for text in texts])
+        assert np.array_equal(actual, expected), f"hash-v{version} changed float bits"
+
+
 def test_hash_v1_is_byte_identical_and_v2_splits_identifier_subwords():
     texts = ["Session token validation", "fun validateSessionToken(jwt: String)", "snake_case and 0.010000000000000000208"]
     legacy = HashingEncoder(dim=64, seed=7)
@@ -106,6 +144,41 @@ def test_hash_v1_is_byte_identical_and_v2_splits_identifier_subwords():
     assert modern.model_id == "hash-v2:d=64:s=7"
     query, document = modern.encode_queries(["session token", "fun validateSessionToken(jwt: String)"])
     assert float(query @ document) > 0.25
+
+
+def test_hash_v2_memoization_is_bounded_and_speeds_2000_repeated_chunks():
+    import time
+
+    cache = embed._hash_token_contributions
+    cache.cache_clear()
+    assert cache.cache_info().maxsize == 65_536
+    unique = [
+        "def validateSessionToken(request): return verifyJWT(request.credentials)",
+        "class AddressChangeService extends BranchCircularService { async applyChange() {} }",
+        "The branch circular explains address changes and supporting document requirements.",
+        "Session validation rotates credentials while preserving the signed request envelope.",
+        "snake_case_identifier and ExtremelyLongCamelCaseIdentifier share morphology.",
+        "Unicode prose: ΚαλημέραΤόκενΔιακριτικά 東京の認証トークン.",
+        "A long operational paragraph " + "with repeated searchable terminology " * 8,
+        "0.010000000000000000208 appears in numeric regression fixtures.",
+    ]
+    chunks = [unique[i % len(unique)] for i in range(2000)]
+    encoder = HashingEncoder(dim=64, seed=7, version=2)
+    encoder.encode_queries(chunks)  # warm every distinct token before the cached pass
+
+    start = time.perf_counter()
+    cached = encoder.encode_queries(chunks)
+    cached_seconds = time.perf_counter() - start
+    start = time.perf_counter()
+    uncached = np.stack([uncached_hash_vector(text, version=2) for text in chunks])
+    uncached_seconds = time.perf_counter() - start
+
+    speedup = uncached_seconds / cached_seconds
+    assert np.array_equal(cached, uncached)
+    assert speedup > 1.0, (cached_seconds, uncached_seconds)
+    assert cache.cache_info().currsize <= cache.cache_info().maxsize == 65_536
+    print(f"hash-v2 memoization on 2000 repeated chunks: {speedup:.2f}x "
+          f"({cached_seconds:.4f}s cached, {uncached_seconds:.4f}s uncached)")
 
 
 def test_living_hash_specs_and_manifest_restoration_cover_both_versions(home):

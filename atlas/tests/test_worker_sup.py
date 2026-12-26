@@ -35,6 +35,7 @@ WORKERS = {
         while True:
             sys.stdout.write("x" * 65536)""",
     "w_crash": "raise SystemExit('no such luck')",
+    "w_boom": "raise OSError('payload boom')",
     "w_text": "print('not json')",
     "w_refuse": """print('{"ok": false, "error": "bad pairs"}')""",
 }
@@ -121,6 +122,7 @@ def test_oversized_payloads_are_refused(lab):
 
 @pytest.mark.parametrize("module, request_, status, error", [
     ("w_crash", {}, "failed", "no such luck"),
+    ("w_boom", {}, "failed", "OSError: payload boom"),  # it ran: what it says does not make it a failed start
     ("w_no_such_module", {}, "failed", "No module named"),
     ("w_text", {}, "bad_output", "JSONDecodeError"),
     ("w_refuse", {}, "worker_error", "bad pairs"),
@@ -130,6 +132,22 @@ def test_oversized_payloads_are_refused(lab):
 def test_every_failure_is_a_result(lab, module, request_, status, error):
     result = WorkerSupervisor().run_job(module, request_)
     assert (result.ok, result.status) == (False, status) and error in result.error
+
+
+@pytest.mark.parametrize("owner, name, exc", [
+    (subprocess, "Popen", BlockingIOError("resource temporarily unavailable")),
+    (threading.Thread, "start", RuntimeError("can't start new thread")),
+])
+def test_a_worker_that_could_not_be_started_says_so_and_frees_the_slot(lab, monkeypatch, owner, name, exc):
+    def refuse(*args, **how):
+        raise exc
+
+    sup = WorkerSupervisor()
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, refuse)
+        result = sup.try_start("w_echo", {}).result(PATIENCE_S)
+    assert (result.ok, result.status, result.payload) == (False, "start_failed", None) and str(exc) in result.error
+    assert sup._run is None and sup.run_job("w_echo", {}).ok
 
 
 on_windows = pytest.mark.skipif(os.name != "nt", reason="job objects are a Windows facility")

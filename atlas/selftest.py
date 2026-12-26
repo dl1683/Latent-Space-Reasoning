@@ -31,7 +31,7 @@ TOTAL_BUDGET_S = 15.0
 TOOL_NAMES = ["atlas_map", "atlas_open", "atlas_changes", "atlas_trace"]
 TOOL_PROPERTIES = {
     "atlas_map": {"query", "modality", "k", "view", "include_bridges"},
-    "atlas_open": {"ptr_id", "max_chars", "scope"},
+    "atlas_open": {"ptr_id", "max_chars", "scope", "render", "dpi", "verify_semantic", "allow_uninspected_visual"},
     "atlas_changes": {"since", "paths"},
     "atlas_trace": {"kind", "pointers", "summary"},
 }

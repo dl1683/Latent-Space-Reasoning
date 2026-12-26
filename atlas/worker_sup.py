@@ -18,9 +18,9 @@ POLL_S, TERM_S, REAP_S, STDERR_TAIL = 0.02, 1.0, 10.0, 2000
 
 
 class WorkerResult(NamedTuple):
-    """`status` is `ok`, `worker_error` (the worker answered `"ok": false`), `failed`, `bad_output`, `timeout`,
-    `cancelled`, `containment_error` (the worker was never let run), `oversized_input`, `oversized_output`,
-    `invalid_request`, `busy`, `closed` or `unreaped`."""
+    """`status` is `ok`, `worker_error` (the worker answered `"ok": false`), `failed`, `start_failed` (the worker could
+    not be started and never ran), `bad_output`, `timeout`, `cancelled`, `containment_error` (the worker was never let
+    run), `oversized_input`, `oversized_output`, `invalid_request`, `busy`, `closed` or `unreaped`."""
     ok: bool
     status: str
     payload: dict[str, Any] | None = None
@@ -218,6 +218,7 @@ class _Run:
         self.future.set_running_or_notify_cancel()  # `Future.cancel` cannot reach a process; `cancel_and_reap` does
         self.wake, self.reason = threading.Event(), ""
         self.tree: _Tree | None = None
+        self.started = False  # whether the worker process was created and let run
         self.gone = False
         self.reap_lock = threading.Lock()
 
@@ -306,7 +307,7 @@ class WorkerSupervisor:
             except RuntimeError as exc:  # the system has no thread to give
                 self._run = None
                 self._slot.notify_all()
-                return refuse("failed", str(exc))
+                return refuse("start_failed", str(exc))
         return run.future
 
     def _own(self, run: _Run, module: str, data: bytes, limit: float) -> None:
@@ -316,7 +317,8 @@ class WorkerSupervisor:
         except ContainmentError as exc:
             result = WorkerResult(False, "containment_error", error=str(exc))
         except Exception as exc:  # noqa: BLE001 - e.g. the process could not be created
-            result = WorkerResult(False, "failed", error=f"{type(exc).__name__}: {exc}"[:STDERR_TAIL])
+            status = "failed" if run.started else "start_failed"
+            result = WorkerResult(False, status, error=f"{type(exc).__name__}: {exc}"[:STDERR_TAIL])
         run.gone = run.tree is None or run.tree.reaped
         if not run.gone:
             result = WorkerResult(False, "unreaped", error=result.error or "the worker process was not reaped")
@@ -329,8 +331,9 @@ class WorkerSupervisor:
     def _execute(self, run: _Run, module: str, data: bytes, deadline: float) -> WorkerResult:
         if run.reason:
             return WorkerResult(False, run.reason)
-        tree, out, err = _Tree(module, run), bytearray(), bytearray()
-        proc = tree.proc
+        tree = _Tree(module, run)
+        run.started = True
+        proc, out, err = tree.proc, bytearray(), bytearray()
 
         def feed() -> None:
             with contextlib.suppress(OSError, ValueError):  # the worker ended without reading everything

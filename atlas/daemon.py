@@ -11,6 +11,10 @@ While the folder is quiet the same thread enriches the generation being served: 
 and scores pairs of passages in a short-lived child process. It gives way as soon as a file changes, and publishes what
 it found only if that exact generation is still the latest. None of this can delay or fail an index update.
 
+Images, sound, video and the pages of PDFs are read in the same way, one page or file at a time, by a child process of their
+own. Only one child runs at once, and the two kinds of work take turns. What was read of them is kept beside the index and
+never becomes a part of it, so a change of nothing but such files makes no new generation: `media_rev` counts those.
+
 A new index that is to use an ONNX model is first built with the hashing encoder, which takes seconds, and served. One
 background thread then builds the ONNX index in memory from the very same files. The writer publishes it, if nothing it was
 made from has changed: HASH_READY -> ENRICHING -> COMMITTING -> ONNX_READY. An edit throws it away and it is begun again.
@@ -25,12 +29,13 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Iterator, M
 from xml.etree import ElementTree
 
 import atlas  # its submodules load on first use, so `atlas status` and `atlas stop` never import NumPy
-from . import nli_worker
+from . import media_obs, nli_worker
+from .media_obs import MediaCensus, MediaObservationStore, MediaSource
 from .mcp_living import (LOCK_HELD_EXIT, MAX_TEXT_BYTES, LivingSession, Place, absolute_model_paths, connect_daemon,
-                         ensure_daemon, modality_of, parse_place, read_descriptor)
+                         daemon_options, ensure_daemon, modality_of, parse_place, read_descriptor)
 from .mcp_orient import AtlasBackend, LoopbackServer, _NoEncoder, read_hello, serve_frames
 from .traces import MAX_LOCATORS, ChangeJournal, Generation, TraceStore, _require, _Sidecar, make_ptr_id
-from .worker_sup import WorkerSupervisor
+from .worker_sup import WorkerResult, WorkerSupervisor
 
 if TYPE_CHECKING:  # it loads NumPy: the functions that need it import it
     from .tensions import TensionStore, _Source
@@ -41,8 +46,13 @@ FIRST_PREVIEW_BYTES = 256 * 1024  # of text files whose previews a first index w
 TRACE_WAIT_S, OPENED_WAIT_S = 30.0, 0.25  # for the writer to record a trace, and to note that a source was opened
 REST = 10  # after re-reading every file, leave that alone for this many times as long as it took
 PREVIEW_CHARS, SCOPE_CHARS = 108, 48
-NLI_MODULE = "atlas.nli_worker"
+NLI_MODULE, MEDIA_MODULE = "atlas.nli_worker", "atlas.media_worker"
+MAX_MEDIA_BYTES = 64 * 1024 * 1024  # of one image, sound, video or PDF: larger ones can be neither read nor shown
+INLINE_MEDIA_BYTES, QUIET_MEDIA_BYTES = 64 * 1024 * 1024, 512 * 1024 * 1024  # digested before the list of them is published
+SIGN_S = 5.0  # for the drawings of a page that is shown before it was read
+MEDIA_TRIES, MAX_PDF_SCANS = 2, 32  # for a page or file that gave no result; PDFs whose search for secrets is remembered
 BATCH_PAIRS, BATCH_CHARS, PASSAGE_BYTES = 16, 40_000, 4096  # one scoring job; the most sent of one passage
+SCORE_TRIES = 3  # for a scoring job whose process fails
 MAX_EXTRACTS, MAX_EXTRACT_BYTES, MAX_ONE_EXTRACT = 32, 8 * 1024 * 1024, 2 * 1024 * 1024  # opened documents kept as text
 MAX_SAMPLES = 5  # names of files that are too large, in the overview
 ENCODE_BATCH, ENCODE_ROOM = 16, 64 * 1024 * 1024  # texts handed to the encoder together; memory that must be free before each run
@@ -69,6 +79,8 @@ class Bundle(NamedTuple):
     encoder_reason: str = ""
     line_counts: Mapping[tuple[str, str], int] = {}  # (source id, file sha256) -> lines, counted when the file was read
     withheld: Mapping[str, frozenset] = {}  # Word file -> its paragraphs with a part of a credential; without one not judged yet
+    media_census: MediaCensus | None = None  # images, sound, video and PDFs as they are now
+    media_obs: MediaObservationStore | None = None  # what was read of exactly those: derived, and never to be trusted
 
     def line_count(self, source_id: str, file_sha256: str) -> int | None:
         return self.line_counts.get((source_id, file_sha256))
@@ -137,6 +149,7 @@ class _Extract(NamedTuple):
     parts: tuple[tuple[str, int, int], ...]  # (locator, start, end) in `joined`
     secrets: tuple[tuple[int, int], ...]
     withheld: frozenset = frozenset()  # the parts of which nothing is given
+    pages: int = 0  # of a PDF, also those without text
 
     @property
     def size(self) -> int:
@@ -471,6 +484,21 @@ def _statement(end: Mapping[str, Any], text: str, span: Iterable[int]) -> dict[s
     return {**end, "quote": quote, "span": [end["span"][0] + first, end["span"][0] + last], "digest": digest}
 
 
+def _own_copy(store: MediaObservationStore) -> MediaObservationStore:
+    """A copy that can be changed while others read `store`. Records are never changed in place, so they are shared."""
+    new = copy.copy(store)
+    new.observations = dict(store.observations)
+    new.page_progress = {sid: [*entry[:2], list(entry[2])] for sid, entry in store.page_progress.items()}
+    new.source_index = {sid: set(ids) for sid, ids in store.source_index.items()}
+    new.page_sig_hints = {sid: dict(sigs) for sid, sigs in store.page_sig_hints.items()}
+    new.pixel_verdicts = {sid: [*entry[:2], dict(entry[2])] for sid, entry in store.pixel_verdicts.items()}
+    return new
+
+
+def _was_read(record: Mapping[str, Any]) -> bool:
+    return record["modality"] == "audio_activity" or record["metadata"].get("ocr_status") in ("ok", "partial")
+
+
 def _write_private(path: Path, doc: Mapping[str, Any]) -> None:
     """Atomically publish `doc` in a file only the current account can open, or raise before writing any of it."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -589,8 +617,19 @@ class Daemon:
         self.rest_until = 0.0
         self.pairs: tuple[Generation | None, list] = None, []  # the generation, and its pairs still to score
         self.scored: set[tuple[int, int]] = set()  # an edited file gets new unit ids, so its pairs are new
+        self.score_fails = 0  # how often in a row the scoring process failed
         self.asked = 0  # how many sources were waiting to be read again when quiet work began
         self.job: tuple | None = None  # (its future, what it was given to vouch for, edge id -> (pair, its two ends))
+        self.media_job: tuple | None = None  # (its future, what it was given to vouch for, the source, its page or None)
+        self.media_turn = False  # does the next free slot go to media; decided by what ran last
+        self.media_due = True  # may the published list of media files differ from what is known of them
+        # source_id -> ((mtime_ns, size), sha256 or "" if it could not be read), the one digested last at the end
+        self.media_seen: dict[str, tuple] = {}
+        self.media_again: set[str] = set()  # those to digest again though they look the same
+        self.media_rest, self.media_owed = 0.0, False  # when all of them may next be, and whether they are to be
+        self.media_tries: collections.Counter = collections.Counter()  # (source, page) -> how often it gave no result
+        self.page_sigs: dict[MediaSource, list[str]] = {}  # PDF -> the signatures of all its pages
+        self.pdf_scans: collections.OrderedDict[str, tuple] = collections.OrderedDict()  # only the PDF thread touches it
         self._worker_sup = WorkerSupervisor()
         # The ONNX index that is to replace the one being served, which was built to answer sooner.
         self.chosen: dict[str, Any] = {}  # the content of living.v1.json
@@ -730,14 +769,62 @@ class Daemon:
                 raise refuse("extraction_failed", "re-extraction identity drifted")
             text = _judge(p.source_id, raw, extracted.segments)
             found = _Extract(text.joined, tuple((part.locator, at, at + len(part.utf8_bytes)) for part in extracted.segments
-                                                for at in [text.begins[part.locator]]), text.secrets, text.withheld)
+                                                for at in [text.begins[part.locator]]), text.secrets, text.withheld,
+                             extracted.total_pages or 0)
             if served():  # else what was read may already be out of date
                 self.extracts.put(key, found)
         if len(places := [(start, end) for at, start, end in found.parts if at == p.locator]) != 1:
             raise refuse("locator_duplicate" if places else "locator_missing")
         [(start, end)] = places
         e._check_span(part := found.joined[start:end], p.utf8_start, p.utf8_end, p.derived_span_sha256)
-        return part, start, ((start, end),) if p.locator in found.withheld else found.secrets
+        return part, start, ((start, end),) if p.locator in found.withheld else found.secrets, found.pages
+
+    def render_page(self, source_id: str, raw: bytes, page: int, dpi: int, raw_sha256: str, *, page_signature: str | None = None,
+                    **allowed: Any) -> tuple[Any, int]:
+        """Runs on `self.pdf`, for a caller that holds a `visual_slot` since before it read `raw`. The picture of one page, and how
+        many there are. Which pages have a secret in their text is found once for the same bytes. A page whose signature is not
+        known is given one now: text alone never clears a page of which no signature can be made."""
+        from . import visual_open
+
+        render = getattr(visual_open.render_pdf_page, "__wrapped__", visual_open.render_pdf_page)  # without a slot of its own
+
+        if (known := self.pdf_scans.get(raw_sha256)) is not None:
+            self.pdf_scans.move_to_end(raw_sha256)
+        try:
+            if known is None:
+                scan = visual_open.scan_pdf_text(raw)
+                with contextlib.closing(atlas.extract._open_pdf(atlas.extract._load_fitz(), raw)) as doc:
+                    known = scan, doc.page_count
+                self.pdf_scans[scan.raw_sha256] = known
+                while len(self.pdf_scans) > MAX_PDF_SCANS:
+                    self.pdf_scans.popitem(last=False)
+            if page_signature is None and 0 <= page < known[1]:
+                page_signature = self._signed(raw, page)
+            return render(source_id, raw, page, dpi, raw_sha256=raw_sha256, scan=known[0], page_signature=page_signature, **allowed), known[1]
+        finally:
+            atlas.extract._load_fitz().TOOLS.store_shrink(100)  # decoded pictures, of which it would keep up to 256 MiB
+
+    @staticmethod
+    def _signed(raw: bytes, page: int) -> str:
+        """The signature of a page as the process that reads media would make it."""
+        from .media_worker import page_forms, v2_page_dep_sig
+
+        try:
+            with contextlib.closing(atlas.extract._open_pdf(atlas.extract._load_fitz(), raw)) as doc:
+                shown = doc.load_page(page)
+                return v2_page_dep_sig(shown, page, page_forms(shown, time.monotonic() + SIGN_S))
+        except Exception:  # noqa: BLE001 - whatever a damaged page raises
+            return "unknown"
+
+    @contextlib.contextmanager
+    def media_file(self, source_id: str) -> Iterator[tuple[BinaryIO, int]]:
+        """An open handle on exactly this file of the folder, and its size. OSError if it is not that, or not any more."""
+        c, path, custody = atlas.chunk, self.root / source_id, (self.root, (self.index,))
+        with _open_without_blocking(path) as stream:
+            check = lambda: c._verify_scanned_handle(c._canonical_handle_path(stream.fileno()), path, *custody)
+            check()
+            yield stream, os.fstat(stream.fileno()).st_size
+            check()
 
     def _open_index(self) -> None:
         from . import __main__ as cli
@@ -1025,7 +1112,12 @@ class Daemon:
         if self.retry - tried:
             self.wake.set()
 
-    def _coverage(self, census: Mapping[str, Any], stats: Mapping[str, Any]) -> dict[str, Any]:
+    def _unread_media(self, stats: Mapping[str, Any], store: MediaObservationStore | None) -> dict[str, int]:
+        """How many images, sound and video files there are of which nothing was read, by kind."""
+        read = {r["source_id"] for r in store.observations.values() if _was_read(r)} if store else ()
+        return dict(collections.Counter(m for s in stats if (m := modality_of(s)) in ("image", "audio", "video") and s not in read))
+
+    def _coverage(self, census: Mapping[str, Any], stats: Mapping[str, Any], store: MediaObservationStore | None) -> dict[str, Any]:
         derived = [e for e in census.values() if e.get("kind") == "derived"]
         off = 0 if self.policy else sum(atlas.chunk.container_kind(s) is not None for s in stats)
         from ._open_guard import is_secret_path
@@ -1038,7 +1130,7 @@ class Daemon:
         more = {"unextractable_documents": sum(e["container_status"] not in ("ok", "empty_container") for e in derived),
                 "unreadable_files": len(self.retry), **self.skipped, "oversized_files_skipped": len(large),
                 "oversized_samples": list(itertools.islice(named, MAX_SAMPLES)), "notices": self.notices + switch * bool(off),
-                "media_not_indexed": dict(collections.Counter(m for s in stats if (m := modality_of(s)) in ("image", "audio", "video")))}
+                "media_not_indexed": self._unread_media(stats, store)}
         return {**{name: sum(e.get(name) or 0 for e in derived) for name in ("uncovered_pages", "ocr_candidates")},
                 "legacy_containers_disabled": off, **{k: v for k, v in more.items() if v}}
 
@@ -1123,8 +1215,8 @@ class Daemon:
 
         head, old = self.atlas.head(), self.bundle
         pin, census = head.payload, head.payload.source_obs
-        coverage = self._coverage(census, stats)
         if old is not None and old.pin is pin:
+            coverage = self._coverage(census, stats, old.media_obs)
             with self.fence:
                 self.bundle = self.bundle._replace(coverage=coverage)
             return
@@ -1145,6 +1237,11 @@ class Daemon:
         loaded = {"tensions": tensions.load_status, "previews": known.load_status}
         tensions, table = self._tensions(tensions, generation, self.steps[0][1], census), self._table(known, generation, pin)
         shown = self._shown(table, pin)
+        media, store = (MediaCensus.load(self.index, first), MediaObservationStore.load(self.index, first)) if old is None else (
+            old.media_census, old.media_obs)
+        loaded |= {"media_census": media.load_status, "media_obs": store.load_status}
+        media, store = self._moved_media(media, store, generation, census, stats, self.retry)
+        coverage = self._coverage(census, stats, store)
         details: list[dict[str, Any]] = []
         for was, now in itertools.pairwise(self.steps):
             try:
@@ -1169,13 +1266,16 @@ class Daemon:
                 journal.record_transition(step, before, after, report, **more)
             traces.save(self.index)
             journal.save(self.index)
-            for store in (tensions, table):
-                self._save_optional(store)
+            for sidecar in (tensions, table, media, store):
+                self._save_optional(sidecar)
             net = journal.query_since()["summary"] or {"added": (), "modified": ()}
             changed = frozenset([*net["added"], *(m["source_id"] for m in net["modified"])])
             self.bundle = Bundle(pin, generation.cursor, traces, journal, coverage, modalities, changed, backend, bridges,
-                                 generation, tensions, **shown, encoder_mode=self.encoder_mode, encoder_reason=self.encoder_reason)
+                                 generation, tensions, **shown, encoder_mode=self.encoder_mode, encoder_reason=self.encoder_reason,
+                                 media_census=media, media_obs=store)
         self.table, self.fresh, self.docs, self.texts, self.room = table, {}, {}, {}, MAX_INLINE_BYTES
+        self.page_sigs = {s: sigs for s, sigs in self.page_sigs.items() if media.is_active(*s[:3])}
+        self.media_tries = collections.Counter({task: n for task, n in self.media_tries.items() if media.is_active(*task[0][:3])})
         del self.steps[:-1], old
         gc.collect()
 
@@ -1238,6 +1338,11 @@ class Daemon:
             self._note()
             self.manifest_stat, full = now, True
         diff = {s for s, st in stats.items() if self.stats.get(s) != st} | self.stats.keys() - stats.keys()
+        for sid in [s for s, seen in self.media_seen.items() if s in self.retry or s not in stats or full and not seen[1]]:
+            del self.media_seen[sid]  # digested again
+        self.media_owed = self.media_owed or full  # an edit may show in neither size nor time
+        if self.media_owed and time.monotonic() >= self.media_rest:  # a full check during the rest is made up for after it
+            self.media_again, self.media_owed = set(self.media_seen), False
         tried, self.retry = self.retry, set(failed)  # a failed sync is followed by a full one: nothing is forgotten
         if not self.read_only and (full or diff or tried):
             self.state = "syncing" if self.bundle else "indexing"
@@ -1255,6 +1360,11 @@ class Daemon:
         self.stats, self.detail, self.last_sync = stats, "", time.strftime(UTC, time.gmtime())
         self.state = "read_only" if self.read_only else "watching"
         self.ready.set()
+        if not self.read_only:
+            try:
+                self._list_media(INLINE_MEDIA_BYTES)
+            except Exception:  # noqa: BLE001 - quiet time tries again
+                traceback.print_exc()
         return bool(diff)
 
     def _quiet(self) -> None:
@@ -1263,7 +1373,7 @@ class Daemon:
         if self.last_quiet is None or time.monotonic() - self.last_quiet > QUIET_EVERY_S:
             self._fade()
         self.asked = len(self.retry)
-        for step in (self._merge_scores, self._backfill, self._reconcile, self._start_scoring):
+        for step in (self._merge_scores, self._merge_media, self._backfill, self._reconcile, self._list_media, self._start_worker):
             try:
                 step()
             except InterruptedError:
@@ -1328,38 +1438,64 @@ class Daemon:
             return None
 
     def _cancel_scoring(self) -> None:
-        """End a scoring job whose files are being replaced, without waiting for its process to be gone. `_merge_scores`
-        collects it later: until its future is done, it holds the one slot there is."""
-        if self.job is not None and not self.job[0].done():
+        """End the job whose files are being replaced, of either kind, without waiting for its process to be gone.
+        `_merge_scores` or `_merge_media` collects it later: until its future is done, it holds the one slot there is."""
+        if any(job is not None and not job[0].done() for job in (self.job, self.media_job)):
             self._worker_sup.cancel_and_reap(close=False, wait_s=0.0)
 
     def _endpoints(self, pin: Any, sources: Iterable[str]) -> dict[str, list[Any]]:
         return {s: [e["occurrence_id"], e["content_sha256"]] for s in sorted(sources) if (e := pin.source_obs.get(s))}
 
-    def _start_scoring(self) -> None:
-        """Hand the next few similar pairs of passages to the scoring process, without waiting for it."""
+    def _start_worker(self) -> None:
+        """Give the free slot to one job. Scoring and media take turns; when one has nothing to do, the other goes on. One that
+        was turned away keeps its turn."""
+        if self.job or self.media_job or self.encoding or self.read_only:
+            return
+        kinds = [(self._start_scoring, True), (self._start_media, False)]  # and whose turn it is afterwards
+        for start, media_next in reversed(kinds) if self.media_turn else kinds:
+            if (begun := start()) is not False:
+                self.media_turn = media_next if begun else self.media_turn
+                return
+
+    @staticmethod
+    def _refused(future: Future) -> bool:
+        """Whether a job was turned away because the slot was taken: then it never ran, and nothing was used up."""
+        return future.done() and future.result().status in ("busy", "closed")
+
+    @staticmethod
+    def _launch_failed(result: WorkerResult) -> bool:
+        """Whether the worker never ran its payload, so the batch is not evidence of a payload crash."""
+        return result.status == "start_failed"
+
+    def _wake_when_done(self, future: Future[WorkerResult]) -> None:
+        if future.result().status not in ("start_failed", "containment_error"):
+            self.wake.set()
+
+    def _start_scoring(self) -> bool | None:
+        """Hand the next few similar pairs of passages to the scoring process, without waiting for it. False if there are
+        none or it could not be started, None if it was turned away; pairs leave the queue only once a job has them."""
         from .tensions import _Source
 
         seen = self.bundle
         if self.job or self.encoding or self.read_only or seen.tensions.needs_reconcile or self.pairs == (seen.generation, []):
-            return
+            return False
         fresh = self.pairs[0] != seen.generation
         if fresh:
-            self.pairs = seen.generation, []  # tried once, whatever comes of it
+            self.pairs, self.score_fails = (seen.generation, []), 0  # looked for once, whatever comes of it
         if nli_worker.find_model() is None:
-            return
+            return False
         active = _active(seen.pin.source_obs)
         if fresh:
             self.scored = {pair for pair in self.scored if all(u in seen.pin.active_set for u in pair)}
             found = [pair for pair in _similar_pairs(seen.pin, seen.changed) if pair not in self.scored]
             self.pairs = seen.generation, found[:MAX_SCORED]
         if not self.pairs[1] or (spec := self._nli_spec()) is None:
-            return
+            return False
         todo, files, texts = self.pairs[1], _Files(self, active), _Texts(self, active)
-        sources, batch, room = {}, {}, BATCH_CHARS
-        while todo and len(batch) < BATCH_PAIRS:
+        sources, batch, room, taken = {}, {}, BATCH_CHARS, 0
+        while taken < len(todo) and len(batch) < BATCH_PAIRS:
             ends = []
-            for p in (seen.pin.pointers[u] for u in todo[0]):
+            for p in (seen.pin.pointers[u] for u in todo[taken]):
                 try:
                     if (source := sources.get(sid := p.source_id)) is None:
                         kind = atlas.chunk.container_kind(sid)
@@ -1367,24 +1503,35 @@ class Daemon:
                     if source.sha256 == active.get(p.source_id) and (end := _passage(source, p)):
                         ends.append(end)
                 except InterruptedError:
-                    todo[:0] = [pair for pair, _ in batch.values()]  # they were not sent
-                    raise
+                    raise  # nothing was taken from the queue yet
                 except (OSError, ValueError, LookupError, RuntimeError):  # unreadable now, or not text
                     pass
             if (size := sum(len(text) for _, text in ends)) > room:
                 break
-            pair = todo.pop(0)
+            pair, taken = todo[taken], taken + 1
             if len(ends) == 2:
                 batch[f"p{len(batch)}"], room = (pair, ends), room - size
         if not batch:
-            return
+            del todo[:taken]  # none of them can be scored
+            return False
         custody = {"generation": list(seen.generation), "policy_version": seen.tensions.policy_version, "model_spec": spec,
                    "endpoint_shas": self._endpoints(seen.pin, {e["source_id"] for _, ends in batch.values() for e, _ in ends})}
         pairs = [{"edge_id": i, "premise": a[1], "hypothesis": b[1]} for i, (_, (a, b)) in batch.items()]
-        future = self._worker_sup.try_start(NLI_MODULE, {"custody": custody, "pairs": pairs, "max_pairs": BATCH_PAIRS,
-                                                         "clauses": True})  # whole passages, compared by their statements
+        try:
+            future = self._worker_sup.try_start(NLI_MODULE, {"custody": custody, "pairs": pairs, "max_pairs": BATCH_PAIRS,
+                                                             "clauses": True})  # whole passages, compared by their statements
+            if self._refused(future):
+                return None
+            begun = not future.done() or (result := future.result()).status != "start_failed"
+        except Exception as exc:  # noqa: BLE001 - it could not even be tried
+            begun, result = False, WorkerResult(False, "failed", error=f"{type(exc).__name__}: {exc}")
+        if not begun:  # the pairs stay for the next check of the folder; meanwhile media may have the slot
+            print(f"atlas: scoring could not be started: {result.error}", file=sys.stderr)
+            return False
+        del todo[:taken]
         self.job = future, custody, batch
-        future.add_done_callback(lambda _: self.wake.set())
+        future.add_done_callback(self._wake_when_done)
+        return True
 
     def _merge_scores(self) -> None:
         """Add the finished job's scores as candidates, if everything it was given is still what is being served and the
@@ -1394,12 +1541,21 @@ class Daemon:
         (future, custody, batch), self.job = self.job, None
         result, spec = future.result(), custody["model_spec"]
         answer = result.payload or {}
-        if result.status == "cancelled":  # files that were only touched leave the generation, and its pairs, as they were
+        launch_failed = self._launch_failed(result)
+        uncontained = result.status == "containment_error"
+        # A launch or containment failure says nothing about the payload: its batch stays queued and its crashes stay counted.
+        if launch_failed or uncontained or result.status in ("cancelled", "busy"):
             self.pairs[1][:0] = [pair for pair, _ in batch.values()]
             return
+        self.score_fails = self.score_fails + 1 if result.status == "failed" else 0
+        if 0 < self.score_fails < SCORE_TRIES:
+            self.pairs[1][:0] = [pair for pair, _ in batch.values()]
+            return
+        if self.score_fails >= SCORE_TRIES:
+            self.score_fails = 0  # this batch is given up; the next one starts afresh
         if not result.ok or answer.get("status") != "ok" or answer.get("custody") != custody:
             print(f"atlas: scoring gave no result: {result.status} {answer.get('status')} {result.error}", file=sys.stderr)
-            if "containment_error" == result.status or "unavailable" == answer.get("status"):
+            if "unavailable" == answer.get("status"):
                 self.pairs = self.pairs[0], []  # the next job of this generation would fare no better
             return
         rows = [{**row, "src": _statement(*ends[0], row["premise_span"]), "dst": _statement(*ends[1], row["hypothesis_span"])}
@@ -1420,6 +1576,209 @@ class Daemon:
                 self._save_optional(tensions)
                 self.bundle = now._replace(tensions=tensions)
             self.scored.update(pair for pair, _ in batch.values())  # also those without comparable statements
+
+    # --- images, sound, video and the pages of PDFs ---
+
+    def _digested(self, sid: str) -> str:
+        """The digest of a media file, read as a stream."""
+        with self.media_file(sid) as (stream, size):
+            if size > MAX_MEDIA_BYTES:
+                raise OSError("too large")
+            digest = hashlib.sha256()
+            while part := stream.read(1 << 20):
+                digest.update(part)
+        return digest.hexdigest()
+
+    def _list_media(self, room: int = 0) -> None:
+        """Digest the media files that are new or changed, those listed before first, then those to digest again, the longest
+        waiting first, and publish the list if it differs. After a check of the folder up to `room` bytes, but at least one file;
+        in quiet time all of them, a part at a time, and a change of the folder comes first."""
+        quiet, more = not room, True
+        while more:
+            seen, spent, more, order = self.bundle, 0, False, {s: n for n, s in enumerate(self.media_seen)}
+            same = lambda s: self.media_seen.get(s, (None,))[0] == self.stats[s]
+            waiting = [s for s, st in self.stats.items() if media_obs.media_modality(s) not in (None, "pdf")
+                       and st[1] <= MAX_MEDIA_BYTES and (s in self.media_again or not same(s))]
+            for sid in sorted(waiting, key=lambda s: (same(s), s not in seen.media_census.sources, order.get(s, 0), s)):
+                if quiet:
+                    self._give_way()
+                if spent and spent + self.stats[sid][1] > (room or QUIET_MEDIA_BYTES):
+                    more = quiet
+                    break
+                spent, began = spent + self.stats[sid][1], time.monotonic()
+                try:
+                    sha = self._digested(sid)
+                except (OSError, ValueError):
+                    sha = ""
+                if quiet and same(sid):  # a large collection is not read all the time
+                    self.media_rest = max(self.media_rest, time.monotonic()) + REST * (time.monotonic() - began)
+                if self._stat(sid) == self.stats[sid]:  # else the next check finds that it changed
+                    before, self.media_seen[sid] = self.media_seen.pop(sid, None), (self.stats[sid], sha)
+                    self.media_due = self.media_due or self.media_seen[sid] != before
+                    self.media_again.discard(sid)
+            if not self.media_due and all(s.modality == "pdf" or self.stats.get(sid, (0, MAX_MEDIA_BYTES + 1))[1] <= MAX_MEDIA_BYTES
+                                          for sid, s in seen.media_census.sources.items()):
+                return
+            census, store = self._moved_media(seen.media_census, seen.media_obs, seen.generation, seen.pin.source_obs, self.stats,
+                                               self.retry)
+            if census.media_rev != seen.media_census.media_rev:
+                self._cancel_media()
+                if not self._publish_media(seen, census, store):
+                    return  # it is still due
+            self.media_due = False
+
+    def _moved_media(self, census: MediaCensus, store: MediaObservationStore, generation: Generation, sources: Mapping[str, Any],
+                     stats: Mapping[str, Any], pending: Iterable[str] = ()) -> tuple[MediaCensus, MediaObservationStore]:
+        """Copies of both for `generation` and the files as they are now. What was read of a file goes with its bytes. A
+        secret found in a picture stays for as long as the very same bytes do, also when the index begins a new history, and
+        while a file that is there is not listed yet: until it is digested, nobody knows that it is another one."""
+        census, store = copy.copy(census), _own_copy(store)  # `update` replaces what it changes
+        pending = frozenset(pending)  # present but not stat-able yet: an unbound secret must wait for its hash
+        secrets = store._secret_verdicts()
+        try:
+            seen, unread = {}, []
+            for sid, st in stats.items():
+                if (kind := media_obs.media_modality(sid)) == "pdf":
+                    entry = sources.get(sid, {})
+                    if entry.get("kind") == "derived" and len(entry["content_sha256"]) == 64 and entry["byte_len"]:
+                        seen[sid] = entry["content_sha256"], entry["byte_len"]
+                elif kind and st[1] <= MAX_MEDIA_BYTES:
+                    then, sha = self.media_seen.get(sid, (None, ""))
+                    if then == st and sha:
+                        seen[sid] = sha, st[1]
+                    else:
+                        unread.append(sid)
+            census.update(generation, seen, unread=unread)
+            store.on_corpus_delta(generation, census, preserved=pending)
+        except Exception:  # noqa: BLE001 - the index is served without them
+            traceback.print_exc()
+            census, store = MediaCensus(generation), MediaObservationStore(generation)
+        for sid, (_, sha, found) in secrets.items():
+            if (now := census.sources.get(sid)) is None and (sid in stats or sid in pending):
+                store.pixel_verdicts[sid] = [None, sha, found]  # of these bytes, in whatever life of the file
+            elif now and now.raw_sha256 == sha and sid not in store.pixel_verdicts:
+                store.pixel_verdicts[sid] = [now.occurrence_id, sha, found]
+        return census, store
+
+    def _publish_media(self, seen: Bundle, census: MediaCensus, store: MediaObservationStore) -> bool:
+        """Serve `census` and `store`, both made from `seen`, once they are on disk. The generation stays what it is."""
+        with self.fence:
+            now = self.bundle
+            if (now.generation, now.media_census, now.media_obs) != (seen.generation, seen.media_census, seen.media_obs):
+                return False
+            try:
+                if census is not seen.media_census:
+                    census.save(self.index)
+                store.save(self.index)
+            except (OSError, ValueError):
+                traceback.print_exc()
+                return False
+            unread, coverage = self._unread_media(self.stats, store), {**now.coverage}
+            coverage.pop("media_not_indexed", None)
+            self.bundle = now._replace(media_census=census, media_obs=store,
+                                       coverage={**coverage, **({"media_not_indexed": unread} if unread else {})})
+            return True
+
+    def _cancel_media(self) -> None:
+        if self.media_job is not None:
+            self._cancel_scoring()
+
+    def _media_task(self, seen: Bundle) -> tuple[MediaSource, int | None] | None:
+        """What to read next: a file, or a page of a PDF, where None asks for the signatures of all its pages. Files before
+        PDFs, and PDFs with pages that hold hardly any text before the others."""
+        census, store, listed = seen.media_census, seen.media_obs, seen.pin.source_obs
+
+        def rank(source: MediaSource) -> tuple:
+            pdf = source.modality == "pdf"
+            return pdf, pdf and not listed.get(source.source_id, {}).get("ocr_candidates"), source.modality == "video", source.source_id
+
+        for source in sorted(census.sources.values(), key=rank):
+            sid, progress = source.source_id, store.page_progress.get(source.source_id)
+            done = progress[2] if progress and tuple(progress[:2]) == source[1:3] else ()
+            if source.modality != "pdf":
+                pages = [] if done else [0]
+            elif (sigs := self.page_sigs.get(source)) is None:  # not asked for since this process began
+                pages = [] if done and len(done) >= self._page_count(seen.pin, sid) else [None]
+            else:
+                pages = [] if len(done) >= len(sigs) else store.pages_to_extract(census, source, sigs)
+            for page in pages:
+                if self.media_tries[source, page] < MEDIA_TRIES and not atlas.chunk.standalone_file_excluded(sid):
+                    return source, page
+        return None
+
+    @staticmethod
+    def _page_count(pin: Any, sid: str) -> int:
+        """How many pages an indexed PDF has: those with a passage in the index, and those that were found to have no text."""
+        shown = {pin.pointers[int(u)].locator for u in pin._generation.source_to_units.get(sid, ())}
+        return len(shown) + (pin.source_obs[sid].get("uncovered_pages") or 0)
+
+    def _start_media(self) -> bool | None:
+        """Hand one file or one page to the process that reads media, without waiting for it. Only one, so that even a slow
+        computer finishes it in time. False if there is none or it could not be started, None if it was turned away."""
+        from .media_worker import extractor_spec
+
+        seen = self.bundle
+        if self.media_job or self.encoding or self.read_only or (task := self._media_task(seen)) is None:
+            return False
+        source, page = task
+        custody = {"generation": list(seen.generation), "media_rev": seen.media_census.media_rev,
+                   "policy_digest": seen.media_obs.policy_digest, "extractor_spec": extractor_spec()}
+        about = {**dict(zip(("source_id", "occurrence_id", "raw_sha256"), source)), "path": str(self.root / source.source_id)}
+        if source.modality == "pdf":
+            about |= {"pages": [], "signatures": True} if page is None else {"pages": [page]}
+        kind = {"pdf": "pdf_pages", "image": "images", "audio": "audio_wavs", "video": "videos"}[source.modality]
+        future = self._worker_sup.try_start(MEDIA_MODULE, {"custody": custody, kind: [about]})
+        if self._refused(future):
+            return None
+        if future.done() and (result := future.result()).status == "start_failed":  # still due; meanwhile scoring may have the slot
+            print(f"atlas: reading media could not be started: {result.error}", file=sys.stderr)
+            return False
+        self.media_job = future, custody, source, page
+        future.add_done_callback(self._wake_when_done)
+        return True
+
+    def _merge_media(self) -> None:
+        """Keep what the finished job read, if everything it was given is still what is being served."""
+        from .media_worker import extractor_spec
+
+        if self.media_job is None or not self.media_job[0].done():
+            return
+        (future, custody, source, page), self.media_job = self.media_job, None
+        result = future.result()
+        answer = result.payload or {}
+        if result.status in ("cancelled", "busy", "start_failed", "containment_error"):
+            return  # it never ran to its end, which says nothing about the file: it is still due
+        seen = self.bundle
+        census, store = seen.media_census, seen.media_obs
+        if (custody["generation"], custody["media_rev"], custody["policy_digest"], custody["extractor_spec"]) != (
+                [*seen.generation], census.media_rev, store.policy_digest, extractor_spec()) or not census.is_active(*source[:3]):
+            print("atlas: the files changed meanwhile; what was read of one was discarded", file=sys.stderr)
+            return
+        self.media_tries[source, page] += 1  # until it turns out to be done
+        [found] = answer.get("results") or [{}]
+        if not result.ok or answer.get("custody") != custody or answer.get("extractor_spec") != custody["extractor_spec"] or tuple(
+                found.get(k) for k in ("source_id", "occurrence_id", "raw_sha256")) != source[:3]:
+            print(f"atlas: reading media gave no result: {result.status} {result.error}", file=sys.stderr)
+            return
+        if found["status"] == "stale_source":
+            self.suspect(source.source_id)
+        if found["status"] != "ok":
+            return
+        if source.modality == "pdf" and page is None:
+            self.page_sigs[source] = found["page_sigs"]
+            return
+        store = _own_copy(store)
+        for observation in found["observations"]:
+            try:
+                store.add(census, source, **observation)
+            except ValueError:  # too large to keep
+                traceback.print_exc()
+        pages = found.get("pages", [{"page": 0, "status": "ok"}])
+        late = any(o["metadata"].get("ocr_status") == "deferred" for o in found["observations"])
+        if not late and all(entry["status"] == "ok" for entry in pages):
+            store.mark_page_extracted(census, source, page or 0, pages[0].get("v2_page_dep_sig", "unknown"))
+        if self._publish_media(seen, census, store) and store.page_progress.get(source.source_id, [0, 0, ()])[2].count(page or 0):
+            del self.media_tries[source, page]
 
     # --- replacing the index that was built to answer sooner ---
 
@@ -1744,9 +2103,7 @@ def _show(place: Place, status: Mapping[str, Any]) -> int:
 
 def cmd_start(argv: list[str]) -> int:
     place, args = parse_place("start", argv, options=True)
-    options = [f"--{k.replace('_', '-')}={v}" for k in ("poll_s", "reconcile_every", "encoder", "onnx_model")
-               if (v := getattr(args, k)) is not None]
-    options += [] if args.containers is None else ["--containers" if args.containers else "--no-containers"]
+    options = daemon_options(args)
     if connect_daemon(place, "status"):
         print("Already running. To change its options, run `atlas stop` first.")
     try:

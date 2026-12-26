@@ -1361,12 +1361,14 @@ class TensionStore(_Sidecar):
         if filtering and not terms:
             return []
         if terms:
+            non_year_terms = {term for term in terms if re.fullmatch(r"(?:19|20)\d{2}", term) is None}
             edge_text = [" ".join(
                 e[side][k] for side in ("src", "dst") for k in ("source_id", "quote")
             ) for e in edges]
             shared = [terms & _query_tokens(text) for text in edge_text]
-            edges = [e for e, words in zip(edges, shared) if words]
-            edge_text = [text for text, words in zip(edge_text, shared) if words]
+            keep = [bool(words) and (not non_year_terms or bool(words & non_year_terms)) for words in shared]
+            edges = [e for e, wanted_edge in zip(edges, keep) if wanted_edge]
+            edge_text = [text for text, wanted_edge in zip(edge_text, keep) if wanted_edge]
             def stems(text: str) -> set[str]:
                 return {word[:6] for word in re.findall(r"[^\W_]+", text.lower())}
 

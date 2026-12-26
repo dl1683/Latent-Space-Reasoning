@@ -795,6 +795,20 @@ def test_queries_filter_order_and_return_whole_pairs():
     assert store.query_edges(query="travel policy superseded")[0]["src"]["quote"] != "changed by a caller"
 
 
+def test_mixed_queries_require_a_non_year_match_but_year_only_queries_still_match():
+    files = {"address.md": "Alpha\n", "branch.md": "Beta\n", "aml.md": "Gamma\n", "advisory.md": "Delta\n"}
+    store, (_, active) = build(files), corpus(files)
+    rows = [pair(active, "address.md", "branch.md"), pair(active, "aml.md", "advisory.md")]
+    rows[0]["src"]["quote"] = "Address Change SR-ADR Branch Circular 2026-010"
+    rows[1]["src"]["quote"] = "Unrelated AML advisory issued in 2026"
+    assert store.merge_nli_results(rows, GEN, active, store.policy_version, "m")["merged"] == 2
+
+    matches = store.query_edges(query="Address Change SR-ADR Branch Circular 2026-010")
+    assert [(e["src"]["source_id"], e["dst"]["source_id"]) for e in matches] == [("address.md", "branch.md")]
+    assert len(store.query_edges(query="2026")) == 2
+    assert len(store.query_edges(query="")) == 2
+
+
 def test_query_filtering_also_applies_to_candidate_edges():
     files = {"SessionPolicy.md": "Alpha\n", "Billing.md": "Beta\n", "Gamma.md": "Gamma\n", "Delta.md": "Delta\n"}
     store, (_, active) = build(files), corpus(files)

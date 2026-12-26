@@ -1,0 +1,401 @@
+"""Bounded, secret-checked pictures of standalone images and PDF pages, and live checks of PDF notes and links.
+
+Every size limit is checked before the memory it limits is allocated: an image's dimensions come from its own header
+bytes, a page's from the exact integer box it would render to. A picture is refused when the document's text holds a
+credential there, and by default also when it shows pixels that nothing has inspected. Every refusal is a
+`VisualOpenError` with a stable `reason`. Pillow and PyMuPDF load on first use.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import math
+import re
+import threading
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, NamedTuple
+
+from . import extract
+
+MAX_INPUT_BYTES, MAX_HEADER_BYTES, MAX_INPUT_PIXELS = 64 * 1024 * 1024, 64 * 1024, 16_000_000
+MAX_DPI, MAX_EDGE, MAX_PIXELS = 150, 2048, 3_000_000
+MAX_PNG_BYTES, MAX_FRAME_BYTES = 720 * 1024, 1024 * 1024
+MAX_CONCURRENT_VISUAL, SLOT_WAIT_S, MAX_FIELD_CHARS = 2, 5.0, 2000
+_slots = threading.BoundedSemaphore(MAX_CONCURRENT_VISUAL)
+
+
+class VisualOpenError(ValueError):
+    """Fail-closed refusal; `reason` is a stable machine-readable code."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+def _require(ok: Any, reason: str, detail: str = "") -> None:
+    if not ok:
+        raise VisualOpenError(reason, detail)
+
+
+class VisualRender(NamedTuple):
+    png: bytes
+    png_sha256: str
+    width: int
+    height: int
+    effective_dpi: float | None  # None for a standalone image
+    quantized: bool  # reduced to 256 colours to fit
+    pixels: str  # "inspected", "uninspected" (the caller opted in) or "text_scanned" (a page that shows no image)
+
+
+@contextlib.contextmanager
+def visual_slot() -> Iterator[None]:
+    """At most `MAX_CONCURRENT_VISUAL` renders at once; one that waits too long is refused, not queued."""
+    _require(_slots.acquire(timeout=SLOT_WAIT_S), "visual_busy", "retry shortly")
+    try:
+        yield
+    finally:
+        _slots.release()
+
+
+# ---------------------------------------------------------------------- secrets
+# The two shapes the credential scanner mistakes for card numbers or random tokens.
+_BENIGN = re.compile(rb"\d{1,4}/\d{1,3}\.\d{1,3}\.\d{1,3}/\d{4}-\d{4}|\d{1,5}x\d{1,5}pt")
+# A token stands alone: whitespace or an opening mark before it, or a citation prefix that ends in `No.`.
+_OPENS = re.compile(rb"(?:\A|\s)[(\[\"']?(?:(?:[A-Z][A-Za-z]{0,11}\.){0,8}No\.)?\Z")
+_CLOSES = re.compile(rb"[)\]\"',;.:]{0,2}(?:\s|\Z)")
+# A credential label earlier on the token's line with `=` or `:`, or directly before it, also across lines.
+_LABELLED = re.compile(
+    rb"(?:secret|passw(?:or)?d|passphrase|passcode|pwd|token|credential|bearer|(?:api|access|private|signing|auth)[_-]?key"
+    rb"|(?<![a-z])key)(?:s|[_-][\w-]{0,64})?(?:[\"']?\s{0,64}[=:][^\n]*|\W{0,256})\Z", re.IGNORECASE)
+_CONTEXT_BYTES = 512
+
+
+def _stands_alone(raw: bytes, start: int, end: int) -> bool:
+    from .chunk import _path_compact_pan_v3
+
+    token, before = raw[start:end], raw[max(0, start - _CONTEXT_BYTES):start]
+    opening = _OPENS.search(before)
+    return bool(opening and _BENIGN.fullmatch(token) and _CLOSES.match(raw[end:end + 3])
+                and not _LABELLED.search(before) and not _LABELLED.search(before[:opening.start()])
+                and not _path_compact_pan_v3(re.sub(rb"\D", b"", token).decode()))  # not a valid card number
+
+
+def secret_spans(raw: bytes) -> tuple[tuple[int, int], ...]:
+    """Byte ranges of `raw`, one whole logical document, that must not be shown.
+
+    These are the ranges the index redacts, minus benign citation numbers and page sizes. One is let through only if
+    it stands alone and, replaced by a plain word, changes no other finding: it was then flagged for its own shape
+    and is no part of an assignment, a key block or a longer number."""
+    from .chunk import redact_source_bytes_v3
+
+    flagged = redact_source_bytes_v3(raw)[1]
+    benign = {span for span in flagged if _stands_alone(raw, *span)}
+    if benign:
+        plain = bytearray(raw)
+        for a, b in benign:
+            plain[a:b] = b"o" * (b - a)
+        if set(redact_source_bytes_v3(bytes(plain))[1]) != set(flagged) - benign:
+            return flagged
+    return tuple(span for span in flagged if span not in benign)
+
+
+def redact_visual_text(text: str) -> tuple[str, int]:
+    """`text` with every secret range blanked, and how many there were. Give it the whole text, before any cut."""
+    raw, hits = text.encode("utf-8", "replace"), 0
+    while spans := secret_spans(raw):  # blanking one range can expose another
+        clean = bytearray(raw)
+        for a, b in spans:
+            clean[a:b] = b" " * (b - a)
+        if clean == raw:
+            break
+        raw, hits = bytes(clean), hits + len(spans)
+    return raw.decode("utf-8"), hits
+
+
+def _check_source(source_id: str) -> None:
+    from .chunk import standalone_file_excluded
+    from .snapshot import is_withheld_path
+
+    _require(not is_withheld_path(source_id) and not standalone_file_excluded(source_id), "secret_refused",
+             "the file name looks like a credential")
+
+
+def _check_pixels(inspection: str | None, full_page_inspected: bool, allow_uninspected_visual: bool) -> str:
+    """Whether pixels may be shown, given what `MediaObservationStore.pixel_inspection` says of them. `clean` counts only
+    if the whole picture was read; `secret` counts always, and no consent overrides it."""
+    _require(inspection in (None, "clean", "secret"), "invalid_inspection")
+    _require(inspection != "secret", "secret_refused", "text recognized in the picture looks like a credential")
+    inspected = inspection == "clean" and full_page_inspected is True
+    _require(inspected or allow_uninspected_visual is True, "visual_uninspected_pixels", "text recognition has not checked "
+             "all of this picture for credentials; allow_uninspected_visual=true shows it anyway")
+    return "inspected" if inspected else "uninspected"
+
+
+# ---------------------------------------------------------------------- standalone images
+def image_header_size(fh: BinaryIO, byte_len: int) -> tuple[str, int, int]:
+    """`(format, width, height)` of a PNG, JPEG or WebP file from at most 64 KiB of header bytes. No decoder runs."""
+    _require(byte_len <= MAX_INPUT_BYTES, "visual_input_too_large", "file is over 64 MiB")
+    budget = MAX_HEADER_BYTES
+
+    def take(n: int, skip: int = 0) -> bytes:
+        nonlocal budget
+        budget -= n
+        fh.seek(skip, io.SEEK_CUR)
+        data = fh.read(n) if budget >= 0 else b""
+        _require(len(data) == n, "visual_input_malformed", "no image size in the header")
+        return data
+
+    number = int.from_bytes
+    fh.seek(0)
+    head = take(12)
+    if head == b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d":
+        head = take(12)
+        _require(head[:4] == b"IHDR", "visual_input_malformed", "PNG without IHDR")
+        kind, width, height = "PNG", number(head[4:8], "big"), number(head[8:12], "big")
+    elif head[:3] == b"\xff\xd8\xff":
+        kind = "JPEG"
+        fh.seek(2)
+        while True:
+            _require(take(1) == b"\xff", "visual_input_malformed", "JPEG marker expected")
+            while (marker := take(1)[0]) == 0xFF:
+                pass  # fill bytes
+            if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                continue  # carries no length
+            length = number(take(2), "big")
+            _require(length >= 2 and marker not in (0x00, 0xD8, 0xD9, 0xDA), "visual_input_malformed", "JPEG without SOF")
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                frame = take(5)
+                height, width = number(frame[1:3], "big"), number(frame[3:5], "big")
+                break
+            fh.seek(length - 2, io.SEEK_CUR)
+    elif head[:4] == b"RIFF" and head[8:] == b"WEBP":
+        kind, chunk = "WEBP", take(8)[:4]
+        if chunk == b"VP8 ":
+            data = take(10)
+            _require(data[3:6] == b"\x9d\x01\x2a", "visual_input_malformed", "bad VP8 frame")
+            width, height = (number(data[i:i + 2], "little") & 0x3FFF for i in (6, 8))
+        elif chunk == b"VP8L":
+            data = take(5)
+            _require(data[0] == 0x2F, "visual_input_malformed", "bad VP8L frame")
+            bits = number(data[1:], "little")
+            width, height = (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+        else:
+            _require(chunk == b"VP8X", "visual_input_malformed", "unknown WebP chunk")
+            data = take(10)
+            width, height = number(data[4:7], "little") + 1, number(data[7:10], "little") + 1
+    else:
+        raise VisualOpenError("visual_unsupported_type", "not a PNG, JPEG or WebP file")
+    _require(width > 0 and height > 0 and width * height <= MAX_INPUT_PIXELS, "visual_input_too_large",
+             f"{width}x{height} pixels")
+    return kind, width, height
+
+
+def load_bounded_image(fh: BinaryIO, byte_len: int, raw_sha256: str) -> Any:
+    """The first frame of an image file as an RGB Pillow image within the serving limits, upright and over white.
+    `fh` is read whole only after its size and header passed, and must still hash to `raw_sha256`."""
+    kind, width, height = image_header_size(fh, byte_len)
+    fh.seek(0)
+    raw = fh.read(MAX_INPUT_BYTES + 1)
+    _require(len(raw) <= MAX_INPUT_BYTES, "visual_input_too_large", "file is over 64 MiB")
+    _require(hashlib.sha256(raw).hexdigest() == raw_sha256, "stale_source", "the file changed")
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = MAX_INPUT_PIXELS
+    try:
+        with Image.open(io.BytesIO(raw), formats=(kind,)) as im:
+            _require(im.width * im.height <= MAX_INPUT_PIXELS, "visual_input_too_large", f"{im.width}x{im.height} pixels")
+            _require(im.size == (width, height), "visual_input_malformed", "the header and the decoder disagree on the size")
+            turn = None
+            with contextlib.suppress(Exception):  # damaged metadata does not make the pixels unreadable
+                turn = {2: 0, 3: 3, 4: 1, 5: 5, 6: 4, 7: 6, 8: 2}.get(im.getexif().get(0x0112))  # -> Image.Transpose
+            if im.mode.startswith("I"):  # 16 bits per pixel: scaled to 8, where a plain conversion would clip
+                im = im.convert("I").point(lambda v: v * (1 / 256)).convert("L")
+            im = im.convert("RGBA" if im.has_transparency_data else "RGB")
+        scale = min(1.0, MAX_EDGE / max(im.size), math.sqrt(MAX_PIXELS / (width * height)))
+        if scale < 1.0:
+            im = im.resize([max(1, int(n * scale)) for n in im.size], Image.Resampling.LANCZOS, reducing_gap=3.0)
+        if im.mode == "RGBA":  # colours under transparent pixels stay hidden
+            im = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im).convert("RGB")
+        im = im if turn is None else im.transpose(Image.Transpose(turn))
+        im.info = {}  # no metadata of the file reaches the picture that is served
+        return im
+    except Image.DecompressionBombError:
+        raise VisualOpenError("visual_input_too_large", "decompression bomb") from None
+    except VisualOpenError:
+        raise
+    except Exception as exc:  # whatever a decoder raises on hostile bytes
+        raise VisualOpenError("visual_input_malformed", type(exc).__name__) from exc
+
+
+def _encode_png(im: Any) -> tuple[bytes, bool]:
+    """`(png, quantized)` of an RGB image: full colour if it fits, else one fixed reduction to 256 colours."""
+    from PIL import Image
+
+    for quantized in (False, True):
+        if quantized:
+            im = im.quantize(256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        out = io.BytesIO()
+        im.save(out, "PNG", optimize=False, compress_level=6)
+        if out.tell() <= MAX_PNG_BYTES:
+            return out.getvalue(), quantized
+    raise VisualOpenError("visual_payload_too_large", "the picture does not compress to 720 KiB")
+
+
+def _rendered(im: Any, effective_dpi: float | None, pixels: str) -> VisualRender:
+    png, quantized = _encode_png(im)
+    return VisualRender(png, hashlib.sha256(png).hexdigest(), im.width, im.height, effective_dpi, quantized, pixels)
+
+
+@visual_slot()
+def render_image(source_id: str, fh: BinaryIO, byte_len: int, *, raw_sha256: str, inspection: str | None = None,
+                 full_page_inspected: bool = False, allow_uninspected_visual: bool = False) -> VisualRender:
+    """A standalone image as a bounded PNG. `fh` is an open, already verified handle on the file, `byte_len` its size."""
+    _require(byte_len <= MAX_INPUT_BYTES, "visual_input_too_large", "file is over 64 MiB")
+    _check_source(source_id)
+    pixels = _check_pixels(inspection, full_page_inspected, allow_uninspected_visual)
+    return _rendered(load_bounded_image(fh, byte_len, raw_sha256), None, pixels)
+
+
+# ---------------------------------------------------------------------- PDF pages: only ever on the PyMuPDF thread
+class PdfTextScan(NamedTuple):
+    """What the text of one exact PDF says about showing its pages. Small, so a caller can keep it for the next page."""
+    raw_sha256: str
+    secret_pages: frozenset[int]
+    textless_pages: frozenset[int]
+
+
+def scan_pdf_text(raw: bytes) -> PdfTextScan:
+    """Scan all text of a PDF as one document, so that a credential that runs over a page break counts for both pages."""
+    from .chunk import derived_logical_document
+
+    try:
+        found = extract.extract_pdf(raw)
+    except (extract.ContainerExtractionError, extract.ExtractorUnavailableError) as exc:
+        raise VisualOpenError("visual_input_malformed", exc.reason) from exc
+    text, offsets = derived_logical_document(found.segments)
+    spans, secret, shown = secret_spans(text), set(), set()
+    for segment, start in zip(found.segments, offsets):
+        page, end = extract.parse_locator(segment.locator)[1], start + len(segment.utf8_bytes)
+        shown.add(page)
+        if any(a < end and b > start for a, b in spans):
+            secret.add(page)
+    return PdfTextScan(found.file_sha256, frozenset(secret), frozenset(set(range(found.total_pages)) - shown))
+
+
+def fit_page_scale(rect: Any, dpi: int) -> tuple[float, int, int]:
+    """`(scale, width, height)` for a page box: `dpi`, lowered until the exact integer pixel box is within both limits."""
+    _require(type(dpi) is int and 0 < dpi <= MAX_DPI, "visual_dpi_refused", f"dpi must be 1 to {MAX_DPI}")
+    _require(all(map(math.isfinite, rect)) and rect.width > 0 and rect.height > 0, "visual_input_malformed", "page size")
+    fitz, scale = extract._load_fitz(), dpi / 72.0
+    for _ in range(64):
+        box = (rect * fitz.Matrix(scale, scale)).irect
+        longest, area = max(box.width, box.height), box.width * box.height
+        if longest <= MAX_EDGE and area <= MAX_PIXELS:
+            _require(box.width > 0 and box.height > 0, "visual_input_malformed", "page size")
+            return scale, box.width, box.height
+        scale *= min(MAX_EDGE / longest, math.sqrt(MAX_PIXELS / max(1, area))) * 0.995
+    raise VisualOpenError("visual_input_too_large", "page size")
+
+
+@contextlib.contextmanager
+def _open_page(raw: bytes, page: int) -> Iterator[Any]:
+    _require(type(page) is int, "visual_single_page_only", "page must be one whole number, counted from 0")
+    _require(len(raw) <= MAX_INPUT_BYTES, "visual_input_too_large", "file is over 64 MiB")
+    try:
+        doc = extract._open_pdf(extract._load_fitz(), raw)
+    except (extract.ContainerExtractionError, extract.ExtractorUnavailableError) as exc:
+        raise VisualOpenError("visual_input_malformed", exc.reason) from exc
+    try:
+        _require(0 <= page < doc.page_count, "visual_page_out_of_range", f"the file has {doc.page_count} pages")
+        yield doc.load_page(page)
+    except VisualOpenError:
+        raise
+    except Exception as exc:  # whatever PyMuPDF raises on hostile bytes
+        raise VisualOpenError("visual_input_malformed", type(exc).__name__) from exc
+    finally:
+        doc.close()
+
+
+def _needs_pixel_inspection(page: Any, textless: bool, page_signature: str | None = None) -> bool:
+    """Text alone clears only a page with no non-text marks; an unreadable display signature clears nothing."""
+    if textless or page_signature == "unknown":
+        return True
+    try:
+        return bool(page.get_images() or page.get_image_info() or page.get_xobjects() or page.get_drawings())
+    except Exception:
+        return True
+
+
+@visual_slot()
+@extract._on_pdf_worker
+def render_pdf_page(source_id: str, raw: bytes, page: int, dpi: int = 120, *, raw_sha256: str,
+                    scan: PdfTextScan | None = None, inspection: str | None = None, page_signature: str | None = None,
+                    full_page_inspected: bool = False, allow_uninspected_visual: bool = False) -> VisualRender:
+    """One PDF page (counted from 0) as a bounded PNG. `scan` is an earlier `scan_pdf_text` of the same bytes."""
+    _check_source(source_id)
+    with _open_page(raw, page) as shown:
+        scale, width, height = fit_page_scale(shown.rect, dpi)
+        _require(hashlib.sha256(raw).hexdigest() == raw_sha256, "stale_source", "the file changed")
+        scan = scan or scan_pdf_text(raw)
+        _require(scan.raw_sha256 == raw_sha256, "stale_source", "the text scan is of other bytes")
+        _require(page not in scan.secret_pages, "secret_refused", "the page contains credential-like text")
+        pictured = _needs_pixel_inspection(shown, page in scan.textless_pages, page_signature)
+        if pictured or inspection == "secret":
+            pixels = _check_pixels(inspection, full_page_inspected, allow_uninspected_visual)
+        else:
+            pixels = "text_scanned"
+        fitz = extract._load_fitz()
+        pix = shown.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
+        _require((pix.width, pix.height) == (width, height), "visual_input_malformed", "unexpected render size")
+        from PIL import Image
+
+        im = Image.frombytes("RGB", (width, height), pix.samples_mv, "raw", "RGB", pix.stride)
+        del pix
+        return _rendered(im, round(scale * 72.0, 2), pixels)
+
+
+# ---------------------------------------------------------------------- notes and links, which pixels cannot prove
+def semantic_value_digest(obj: Mapping[str, Any]) -> str:
+    """Digest of one redacted note or link, before any of its text is cut."""
+    return hashlib.sha256(extract.canonical_json(dict(obj))).hexdigest()
+
+
+def pdf_semantic_objects(page: Any) -> list[dict[str, Any]]:
+    """Every annotation and link of a loaded PyMuPDF page as redacted plain data, each with its `value_digest`.
+
+    The digest is of the redacted object, so it never lets anyone test guesses of a secret. Indexing and
+    `verify_pdf_semantic_objects` both use this function, so equal pages give equal digests."""
+    from .media_obs import canonicalize_pdf_link, canonical_rect
+
+    found = [{"kind": "annot", "annot_type": a.type[1], "rect": canonical_rect(a.rect),
+              **{name: a.info.get(name) or "" for name in ("title", "subject", "content")}} for a in page.annots()]
+    out = []
+    for obj in (*found, *map(canonicalize_pdf_link, page.get_links())):
+        obj = {k: redact_visual_text(v)[0] if isinstance(v, str) else v for k, v in obj.items()}
+        cut = {k: v[:MAX_FIELD_CHARS] for k, v in obj.items() if isinstance(v, str) and len(v) > MAX_FIELD_CHARS}
+        out.append({**obj, **cut, **({"truncated": True} if cut else {}), "value_digest": semantic_value_digest(obj)})
+    return out
+
+
+@extract._on_pdf_worker
+def verify_pdf_semantic_objects(pdf_bytes: bytes, page_idx: int, expected_value_digest: str) -> dict[str, Any]:
+    """Read the notes and links of one page again and return those with this digest. None left is a refusal.
+    The caller has checked that `pdf_bytes` are the current bytes of the source."""
+    with _open_page(pdf_bytes, page_idx) as page:
+        matches = [obj for obj in pdf_semantic_objects(page) if obj["value_digest"] == expected_value_digest]
+    _require(matches, "semantic_object_mismatch", "no note or link on this page has that value")
+    return {"verified": True, "locator": f"pdf:page={page_idx}", "value_digest": expected_value_digest,
+            "trust_tier": "derived_untrusted", "objects": matches}
+
+
+# ---------------------------------------------------------------------- the reply
+def verify_visual_frame_budget(frame_dict: Mapping[str, Any]) -> int:
+    """Bytes of the actual JSON-RPC reply on the wire, newline included, or a refusal if it is over 1 MiB."""
+    from .mcp_orient import _encode_frame
+
+    try:
+        size = len(_encode_frame(frame_dict).encode("ascii")) + 1
+    except (TypeError, ValueError) as exc:
+        raise VisualOpenError("visual_frame_malformed", type(exc).__name__) from exc
+    _require(size <= MAX_FRAME_BYTES, "visual_payload_too_large", f"the reply is {size} bytes")
+    return size

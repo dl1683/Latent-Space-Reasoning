@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import fitz
 import pytest
 
-from atlas import _open_guard, chunk, daemon as daemon_module, embed, extract, mcp_living, nli_worker, ram_guard, snapshot, traces
+from atlas import _open_guard, chunk, daemon as daemon_module, embed, extract, mcp_living, nli_worker, ram_guard, snapshot, traces, worker_sup
 from atlas.daemon import PREVIEW_CHARS, SCOPE_CHARS, Daemon
 from atlas.embed import HashingEncoder
 from atlas.engine import Atlas
@@ -247,19 +247,28 @@ def test_a_worker_that_may_not_run_and_pairs_without_statements_are_tried_once(s
         until(lambda: daemon.pairs[1] == [] and len(collected) == len(asked) > 1 and daemon.job is None, "all were tried")
         assert len(asked) == len(daemon.scored) and not scores(daemon.bundle)
         assert all(r["clauses"] and any("\n" in p["premise"] + p["hypothesis"] for p in r["pairs"]) for r in asked)  # as written
-        refused = []
+        refused, remaining = [], []
 
         def uncontained(self, module, request):
             refused.append(request)
+            remaining.append(list(daemon.pairs[1]))
             future = Future()
             future.set_result(WorkerResult(False, "containment_error", error="no job object"))
             return future
 
+        start_scoring = Daemon._start_scoring
+
+        def only_one_launch(self):
+            return False if refused else start_scoring(self)
+
+        monkeypatch.setattr(Daemon, "_start_scoring", only_one_launch)
         monkeypatch.setattr(daemon_module.WorkerSupervisor, "try_start", uncontained)
-        before = daemon.bundle.generation
-        put(shop, {"part0.md": "Customers receive a full refund within forty days of purchase.\n"})
-        until(lambda: refused and daemon.job is None and daemon.pairs[1] == [], "it was refused")
-        assert len(refused) == 1 and daemon.bundle.generation != before and daemon.state == "watching"
+        before, merged = daemon.bundle.generation, len(collected)
+        put(shop, {f"part{i}.md": f"Customers receive a full refund within forty days of purchase, says part {i}.\n"
+                   for i in range(4)})
+        until(lambda: len(collected) > merged, "the containment failure was merged")
+        assert daemon.job is None and len(remaining[0]) > 1 and daemon.pairs[1] == remaining[0]
+        assert daemon.bundle.generation != before and daemon.state == "watching"
 
 
 def test_an_edit_is_scored_before_what_is_left_and_nothing_twice(shop, worker, monkeypatch):
@@ -276,6 +285,137 @@ def test_an_edit_is_scored_before_what_is_left_and_nothing_twice(shop, worker, m
             until(lambda: len(asked) > edit and daemon.job is None, "one more pair is scored")
             assert not edit or "part5.md" in asked[edit]["custody"]["endpoint_shas"]
         assert len(asked) == 3
+
+
+def test_pairs_stay_in_the_queue_until_a_job_has_them(shop, worker, monkeypatch):
+    offered, start = [], daemon_module.WorkerSupervisor.try_start
+
+    def full(self, module, request):
+        if module == daemon_module.NLI_MODULE and len(offered) < 2:
+            offered.append((list(daemon.pairs[1]), request))
+            future = Future()
+            future.set_result(WorkerResult(False, "busy", error="another worker is running"))
+            daemon.wake.set()
+            return future
+        return start(self, module, request)
+
+    monkeypatch.setattr(daemon_module.WorkerSupervisor, "try_start", full)
+    with running(shop) as daemon:
+        until(lambda: daemon.bundle and scores(daemon.bundle), "they are scored after all")
+        assert offered[0] == offered[1] and offered[0][0]  # the very same pairs were offered again
+
+
+@pytest.mark.parametrize("how", ["no thread", "raises", "no process"])
+def test_pairs_whose_job_could_not_be_started_are_scored_later(shop, worker, monkeypatch, how):
+    offered, wanted, start, find = [], [], daemon_module.WorkerSupervisor.try_start, daemon_module._similar_pairs
+    broken = lambda: len(offered) <= daemon_module.SCORE_TRIES - 1
+
+    def starting(self, module, request):
+        offered.append((list(daemon.pairs[1]), request))
+        if broken() and how == "raises":
+            raise MemoryError("no such luck")
+        if broken() and how == "no thread":
+            (future := Future()).set_result(WorkerResult(False, "start_failed", error="can't start new thread"))
+            return future
+        return start(self, module, request)
+
+    class Tree(worker_sup._Tree):
+        def __init__(self, *args):
+            if broken() and how == "no process":
+                raise OSError("the paging file is too small")
+            super().__init__(*args)
+
+    monkeypatch.setattr(worker_sup, "_Tree", Tree)
+    monkeypatch.setattr(daemon_module.WorkerSupervisor, "try_start", starting)
+    monkeypatch.setattr(daemon_module, "_similar_pairs", lambda *args: wanted.append(find(*args)) or list(wanted[-1]))
+    with running(shop) as daemon:
+        until(lambda: daemon.bundle and scores(daemon.bundle), "they are scored after all")
+        assert len(wanted) == 1 and offered[0][0] == wanted[0] and all(o == offered[0] for o in offered[:daemon_module.SCORE_TRIES])
+
+
+def test_async_process_creation_failures_do_not_use_the_payload_retry_cap(shop, worker, monkeypatch):
+    broken = threading.Event()
+    broken.set()
+
+    class Tree(worker_sup._Tree):
+        def __init__(self, module, run=None):
+            if module == daemon_module.NLI_MODULE and broken.is_set():
+                until(lambda: daemon.job, "the job has its pairs")  # so that it fails later, not while it is being started
+                raise BlockingIOError("resource temporarily unavailable")
+            super().__init__(module, run)
+
+    monkeypatch.setattr(worker_sup, "_Tree", Tree)
+    asked, collected = watch_asked(monkeypatch), watch_collected(monkeypatch)
+    with running(shop) as daemon:
+        until(lambda: len(collected) > daemon_module.SCORE_TRIES or collected and daemon.job is None and not daemon.pairs[1],
+              "failed starts either stop or continue beyond the payload retry cap")
+        failed = [job.result(0) for job in list(collected)]
+        assert len(failed) > daemon_module.SCORE_TRIES
+        assert all(r.status == "start_failed" and "resource temporarily unavailable" in r.error for r in failed)
+        broken.clear()
+        until(lambda: daemon.bundle and scores(daemon.bundle), "the same batch is scored after process creation recovers")
+        assert all(request["pairs"] == asked[0]["pairs"] for request in asked)
+
+
+def test_payload_crash_with_oserror_text_consumes_retry_cap(shop, worker, monkeypatch):
+    put(worker.folder, {"stand_in_nli.py": "raise OSError('bad input')\n"})
+    asked, collected = watch_asked(monkeypatch), watch_collected(monkeypatch)
+    with running(shop) as daemon:
+        until(lambda: len(collected) >= daemon_module.SCORE_TRIES and daemon.job is None, "it has crashed as often as it may")
+        time.sleep(0.6)  # some more checks of the folder
+        assert len(asked) == len(collected) == daemon_module.SCORE_TRIES and daemon.pairs == (daemon.bundle.generation, [])
+        assert all((r := job.result(0)).status == "failed" and "OSError: bad input" in r.error for job in collected)
+        assert not scores(daemon.bundle) and daemon.state == "watching"
+
+
+def test_already_done_failed_future_consumes_retry_cap(shop, worker, monkeypatch):
+    asked, collected = [], watch_collected(monkeypatch)
+
+    def crashed(self, module, request):
+        asked.append(request)
+        (future := Future()).set_result(WorkerResult(False, "failed", error="exit code 1: fast crash"))
+        return future
+
+    monkeypatch.setattr(daemon_module.WorkerSupervisor, "try_start", crashed)
+    with running(shop) as daemon:
+        until(lambda: len(asked) > daemon_module.SCORE_TRIES or len(collected) == daemon_module.SCORE_TRIES, "it is given up")
+        time.sleep(0.6)  # some more checks of the folder
+        assert len(asked) == len(collected) == daemon_module.SCORE_TRIES and daemon.pairs == (daemon.bundle.generation, [])
+        assert daemon.score_fails == 0 and not scores(daemon.bundle) and daemon.state == "watching"
+
+
+def test_alternating_launch_failures_do_not_reset_payload_retry_cap(shop, worker, monkeypatch):
+    asked, collected, order = [], watch_collected(monkeypatch), ("failed", "start_failed", "failed", "containment_error")
+    most = 2 * daemon_module.SCORE_TRIES - 1  # every second one is a crash of the payload, the first and the last too
+
+    def ending(self, module, request):
+        future, result = Future(), WorkerResult(False, order[len(asked) % len(order)], error="it ended")
+        asked.append(request)
+
+        def end():
+            until(lambda: daemon.job and daemon.job[0] is future, "the job has its pairs")  # so that `_merge_scores` sees it
+            future.set_result(result)
+
+        threading.Thread(target=end, daemon=True).start()
+        return future
+
+    monkeypatch.setattr(daemon_module.WorkerSupervisor, "try_start", ending)
+    with running(shop) as daemon:
+        until(lambda: len(asked) > most or len(collected) == most, "the batch is given up")
+        time.sleep(0.6)  # some more checks of the folder
+        assert len(asked) == len(collected) == most and all(r["pairs"] == asked[0]["pairs"] for r in asked)
+        assert [job.result(0).status for job in collected].count("failed") == daemon_module.SCORE_TRIES
+        assert daemon.pairs == (daemon.bundle.generation, []) and daemon.score_fails == 0
+        assert not scores(daemon.bundle) and daemon.state == "watching"
+
+
+def test_pairs_on_which_the_process_always_fails_are_given_up(shop, worker, monkeypatch):
+    monkeypatch.setattr(daemon_module, "NLI_MODULE", "no_such_module")
+    asked, collected = watch_asked(monkeypatch), watch_collected(monkeypatch)
+    with running(shop) as daemon:
+        until(lambda: len(collected) == daemon_module.SCORE_TRIES and daemon.pairs == (daemon.bundle.generation, []), "they are given up")
+        time.sleep(0.6)  # some more checks of the folder
+        assert len(asked) == daemon_module.SCORE_TRIES and not scores(daemon.bundle) and daemon.state == "watching"
 
 
 def test_quiet_work_gives_way_to_a_file_that_is_waiting_to_be_read(shop):

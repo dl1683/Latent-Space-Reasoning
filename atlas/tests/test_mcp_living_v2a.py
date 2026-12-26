@@ -658,6 +658,14 @@ def test_a_mistaken_call_is_told_how_to_correct_itself(daemon):
     assert secret["error"] == "secret_refused" and "detail" not in secret and "AKIA" not in json.dumps(secret)
 
 
+def test_a_refusal_never_counts_as_use(books, monkeypatch):
+    noted = []
+    monkeypatch.setattr(type(books), "buffer_coaccess", lambda self, *args: noted.append(args))
+    first = pointers_of(books, "leaky.py")[0]
+    assert call(books, "atlas_open", ptr_id=first)[0]["error"] == "secret_refused" and not noted
+    assert call(books, "atlas_open", ptr_id=first, scope="unit")[0]["verified"] and len(noted) == 1
+
+
 def test_media_that_was_not_read_is_not_reported_as_absent(daemon):
     b = daemon.bundle
     daemon.bundle = b._replace(coverage={**b.coverage, "media_not_indexed": {"image": 2}})
@@ -761,10 +769,33 @@ def test_a_secret_anywhere_in_what_was_chosen_refuses_all_of_it(books):
         assert refused["error"] == "secret_refused" and 'scope="unit"' in refused["hint"]
         assert refused.keys() <= {"error", "hint", "source_id", "reason"} and not re.search(r"hunter2|\d", json.dumps(refused))
     assert call(books, "atlas_open", ptr_id=first, scope="unit")[0]["verified"]
-    refused, _ = call(books, "atlas_open", ptr_id=pointers[-1], scope="unit")
-    assert refused["error"] == "secret_refused" and "hunter2" not in json.dumps(refused)
+    for scope in ("unit", "auto"):  # the passage has the secret itself: asking for it alone would be refused too, so nobody is told to
+        refused, _ = call(books, "atlas_open", ptr_id=pointers[-1], scope=scope)
+        assert refused["error"] == "secret_refused" and "hunter2" not in json.dumps(refused)
+        assert refused["hint"] == mcp_living.HINTS["secret_refused"] and "unit" not in json.dumps(refused)
     for more in ({"query": "password connect"}, {"view": "conflicts"}, {}):
         assert "hunter2" not in json.dumps(call(books, "atlas_map", **more)[0])
+
+
+def test_a_passage_that_cannot_be_opened_by_itself_is_not_named_as_a_way_on(tmp_path):
+    prose = [f"Paragraph {n} tells how invoices of region {n} are settled within the quarter.\n\n".encode() for n in range(40)]
+    prose[2] = b"The caf\xe9 of region 2 settles its invoices by hand.\n\n"  # not UTF-8
+    prose[30] = b"password = 'hunter2-Correct-Horse-9'\n\n"
+    root = tmp_path / "latin"
+    put(root, {"guide.md": b"# Guide\n\n" + b"".join(prose)})
+    with running(root) as daemon:
+        until(lambda: daemon.current_bundle(0.1), "it is indexed")
+        raw, pin = (root / "guide.md").read_bytes(), daemon.bundle.pin
+        spans = {ptr_id: raw[p.byte_start:p.byte_end] for ptr_id in pointers_of(daemon, "guide.md")
+                 for p in [pin.pointers[int(ptr_id.rpartition("_")[2])]]}
+        [broken] = [ptr_id for ptr_id, span in spans.items() if b"\xe9" in span and b"hunter2" not in span]
+        sound = next(ptr_id for ptr_id, span in spans.items() if b"\xe9" not in span and b"hunter2" not in span)
+        told = call(daemon, "atlas_open", ptr_id=broken)[0]
+        assert told["error"] == "secret_refused" and told["hint"] == mcp_living.HINTS["secret_refused"] and "unit" not in json.dumps(told)
+        assert call(daemon, "atlas_open", ptr_id=broken, scope="unit")[0]["error"] == "non_utf8_span"
+        told = call(daemon, "atlas_open", ptr_id=sound)[0]
+        assert told["error"] == "secret_refused" and 'scope="unit"' in told["hint"]
+        assert call(daemon, "atlas_open", ptr_id=sound, scope="unit")[0]["verified"]
 
 
 @pytest.mark.parametrize("inside, kind, first, last", [
@@ -896,6 +927,25 @@ def test_conflicts_that_the_query_is_not_about_are_left_out_of_every_list(daemon
     assert "Open both sides" in shipping["hint"]
 
 
+def test_a_conflict_that_shares_only_a_year_with_the_query_is_left_out(daemon):
+    b = daemon.bundle
+    units = {b.pin.pointers[int(u)].source_id: int(u) for u in b.pin.active_ids}
+    pair = [units["policy.md"], units["guide.md"]]
+    daemon.bundle = with_conflicts(
+        with_candidates(b, [(end(b, "policy.md", quote="Unrelated advisory of 2026"), end(b, "guide.md", quote="The rules"))]),
+        ("Address change circular 2026-010 disagrees", pair), ("Unrelated money laundering advisory issued in 2026", pair))
+    ask = lambda query: call(daemon, "atlas_map", view="conflicts", query=query)[0]
+    summaries = lambda query: {c["summary"].split()[0] for c in ask(query)["conflicts"]}
+    mixed = ask("Address Change SR-ADR Branch Circular 2026-010")
+    assert [c["summary"].split()[0] for c in mixed["conflicts"]] == ["Address"] and not mixed["candidates"]
+    assert mixed["totals"] == {"verified": 0, "conflicts": 1, "candidates": 0}
+    assert summaries("2026") == summaries("") == summaries("advisory circular 2026") == {"Address", "Unrelated"}
+    assert ask("2026")["candidates"] and summaries("1999 2026") == {"Address", "Unrelated"}  # nothing but years was asked for
+    assert not summaries("photosynthesis 2026")
+    # Notes are ordered by the query and never left out, and a search of text knows nothing of the rule.
+    assert call(daemon, "atlas_map", query="refund 2026")[0]["hits"]
+
+
 def test_a_conflict_is_found_by_what_it_says_and_never_by_what_it_is_called(daemon):
     b = daemon.bundle
     units = {b.pin.pointers[int(u)].source_id: int(u) for u in b.pin.active_ids}
@@ -938,6 +988,6 @@ def test_bridges_come_only_when_asked_for_and_only_in_a_folder_of_modest_size(bo
 
 def test_what_every_session_is_told_stays_short():
     told = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False) + mcp_living.INSTRUCTIONS
-    assert len(told) <= 1350 * 4  # at least four characters to a token of English
-    for word in ("Grep/Glob directly", "distinct facets with ';'", "lines <= 300", "PDF/DOCX", 'view=\\"conflicts\\"'):
+    assert len(told) <= 1450 * 4  # at least four characters to a token of English
+    for word in ("Grep/Glob directly", "distinct facets with ';'", "lines <= 300", "PDF/DOCX", 'view=\\"conflicts\\"', "render=true"):
         assert word in told, word

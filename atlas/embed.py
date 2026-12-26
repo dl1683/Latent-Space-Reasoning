@@ -15,6 +15,7 @@ Supports:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 import hashlib
 import importlib.util
 import json
@@ -230,6 +231,22 @@ def resolve_encoder_prompts(model_path: Path) -> tuple[str, str]:
     return _first(_QUERY_PROMPT_KEYS), _first(_DOC_PROMPT_KEYS)
 
 
+@functools.lru_cache(maxsize=65_536)
+def _hash_token_contributions(token: str, dim: int, seed: int, version: int) -> tuple[tuple[int, float], ...]:
+    """Ordered sparse updates for one token; collisions remain separate so cached accumulation is bit-identical."""
+    digest = hashlib.blake2b(f"{seed}:{token}".encode("utf-8"), digest_size=8).digest()
+    value = int.from_bytes(digest, "little")
+    contributions = [(value % dim, 1.0 if ((value >> 16) & 1) else -1.0)]
+    if len(token) >= 4:
+        gram_cap = 8 if version == 1 else 48
+        for k in range(0, min(len(token) - 3, gram_cap)):
+            gram = token[k:k + 4]
+            digest = hashlib.blake2b(f"{seed}:g:{gram}".encode("utf-8"), digest_size=8).digest()
+            gram_value = int.from_bytes(digest, "little")
+            contributions.append((gram_value % dim, 0.35 if ((gram_value >> 16) & 1) else -0.35))
+    return tuple(contributions)
+
+
 class HashingEncoder:
     """Deterministic char-ngram + word-token signed random projection encoder (CPU, <1ms)."""
 
@@ -274,21 +291,8 @@ class HashingEncoder:
         if not toks:
             toks = [text.lower().strip()[:32] or "_empty_"]
         for t in toks:
-            h = hashlib.blake2b(f"{self._seed}:{t}".encode("utf-8"), digest_size=8).digest()
-            val = int.from_bytes(h, "little")
-            idx = val % self._dim
-            sign = 1.0 if ((val >> 16) & 1) else -1.0
-            vec[idx] += sign
-            # Also hash 4-char trigrams for morphology/symbol similarity
-            if len(t) >= 4:
-                gram_cap = 8 if self._version == 1 else 48
-                for k in range(0, min(len(t) - 3, gram_cap)):
-                    ng = t[k : k + 4]
-                    h2 = hashlib.blake2b(
-                        f"{self._seed}:g:{ng}".encode("utf-8"), digest_size=8
-                    ).digest()
-                    v2 = int.from_bytes(h2, "little")
-                    vec[v2 % self._dim] += 0.35 if ((v2 >> 16) & 1) else -0.35
+            for idx, delta in _hash_token_contributions(t, self._dim, self._seed, self._version):
+                vec[idx] += delta
         n = float(np.linalg.norm(vec))
         if n > 1e-12:
             vec /= n

@@ -8,7 +8,7 @@ Every answer is computed from one published bundle, so it describes exactly one 
 """
 from __future__ import annotations
 
-import argparse, functools, hashlib, itertools, json, math, os, re, socket, subprocess, sys, time, unicodedata
+import argparse, base64, functools, hashlib, itertools, json, math, os, re, socket, subprocess, sys, threading, time, unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator, Mapping, NamedTuple, Sequence
@@ -31,6 +31,8 @@ MAX_TRIED, HEADER_ROOM, LEAST_RECORD = 256, 1500, 100  # records of one list tri
 MAX_REDLINES = 16  # tracked changes shown with one opened paragraph
 MAX_LINED_FILES, LEADING_FILES = 10, 2  # files of a search told with their length; those that may show a second passage
 MAX_BRIDGE_UNITS, KEPT_BRIDGES = 20_000, 3  # passages in an index whose bridges are looked for; bridges given up last
+MAX_MEDIA_FOUND, MEDIA_CHARS = 3, 200  # pictures, sounds and pages told beside the hits, and characters of each
+MEDIA_LOOKS = 3  # at the list of media for one search, while it keeps changing
 MODALITIES = ("all", "text", "code", "pdf", "image", "audio", "video")
 _SUFFIXES = {
     "pdf": "pdf",
@@ -44,6 +46,8 @@ _SUFFIXES = {
 _MODALITY = {suffix: kind for kind, names in _SUFFIXES.items() for suffix in names.split()}
 _LANDMARK = re.compile(r"(?i)(readme|overview|architecture|design|index|main|summary|pyproject|package|contributing)\b")
 _PTR = re.compile(r"p_[0-9a-f]{12}_(0|[1-9][0-9]{0,15})")
+_MEDIA_PTR = re.compile(r"(mptr:[0-9a-f]{32})(?:#(pdf:page=(0|[1-9][0-9]{0,6})|video:t=[0-9]{1,9}\.[0-9]{3}))?")
+_YEAR = re.compile(r"(?:19|20)\d{2}")
 
 
 def modality_of(source_id: str) -> str:
@@ -142,6 +146,13 @@ def absolute_model_paths() -> dict[str, str]:
     return {name: os.path.abspath(path) for name in MODEL_PATHS if (path := os.environ.get(name))}
 
 
+def daemon_options(args: argparse.Namespace) -> list[str]:
+    """What was read by `parse_place(options=True)`, as arguments for the background process."""
+    options = [f"--{k.replace('_', '-')}={v}" for k in ("poll_s", "reconcile_every", "encoder", "onnx_model")
+               if (v := getattr(args, k)) is not None]
+    return options + ([] if args.containers is None else ["--containers" if args.containers else "--no-containers"])
+
+
 def _spawn(place: Place, options: Sequence[str]) -> subprocess.Popen:
     """Start the background process with no console, no inherited handles and no shell."""
     env = {**os.environ, **absolute_model_paths(), "CUDA_VISIBLE_DEVICES": "-1"}
@@ -181,9 +192,12 @@ def cmd_mcp(argv: list[str]) -> int:
     wire = os.dup(1)  # the protocol owns the real stdout; anything else printed here goes to stderr
     os.dup2(2, 1)
     sys.stdout = sys.stderr
-    place, _ = parse_place("mcp", argv)
+    place, args = parse_place("mcp", argv, options=True)
+    chosen = args.encoder is not None or args.containers is not None
     try:
-        sock, _ = ensure_daemon(place)
+        if chosen and connect_daemon(place, "status"):
+            print("atlas mcp: already running with the options it was started with. To change them, run `atlas stop` first.", file=sys.stderr)
+        sock, _ = ensure_daemon(place, options=daemon_options(args))
     except OSError as exc:
         print(f"atlas mcp: {exc}", file=sys.stderr)
         return 1
@@ -206,6 +220,18 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "busy": "the index is being updated and nothing was recorded; retry shortly",
     "reply_too_large": "ask for less: a smaller k, or fewer paths",
     "text_too_long": "shorten `summary` to at most 300 characters",
+    "stale_media_pointer": "the file changed or is gone; call atlas_map again",
+    "media_changed": "a picture, sound or video changed while this was being read; send the same call again",
+    "visual_input_malformed": "this file cannot be shown; it may be damaged",
+    "visual_input_too_large": "this file is too large to be shown",
+    "visual_payload_too_large": "this picture is too detailed to be sent; for a PDF page retry with a smaller dpi",
+    "visual_busy": "other pictures are being made; retry shortly",
+    "visual_uninspected_pixels": "nothing has checked all of this picture for credentials yet. Retry later, or pass "
+                                 "allow_uninspected_visual=true to see it anyway",
+    "visual_unsupported_type": "render=true shows only PNG, JPEG and WebP images and PDF pages",
+    "semantic_unsupported_type": "verify_semantic=true reads the notes and links of a PDF page",
+    "semantic_not_read": "the notes and links of this page were not read yet, or are not kept any more, so there may be some; retry "
+                         "later, or look at the page with render=true",
 }
 
 
@@ -231,8 +257,8 @@ TOOLS = [
           "specific unique symbol or exact file path, Grep/Glob directly.",
           query={**_STR, "default": "", "description": "What to look for. Empty: overview. In view conflicts: only what matches."},
           modality={**_STR, "enum": list(MODALITIES), "default": "all",
-                    "description": "Only files of this kind. Images (except SVG), audio and video are not read yet, only counted in "
-                                   "coverage_gaps.media_not_indexed."},
+                    "description": "Only files of this kind. What was recognized in images, sound, video and PDF pages is in `media`, "
+                                   "untrusted; coverage_gaps.media_not_indexed counts files not read."},
           k={"type": "integer", "default": 8, "description": "Number of files, 1 to 20."},
           view={**_STR, "enum": ["search", "conflicts", "notes"], "default": "search",
                 "description": "conflicts: `verified` is witnessed in the files, `candidates` are unverified leads, `conflicts` "
@@ -240,12 +266,17 @@ TOOLS = [
           include_bridges={"type": "boolean", "default": False,
                            "description": "Also return related passages that may not match the query words (smaller folders only)."}),
     _tool("atlas_open", "Returns the exact text behind one ptr_id, verified against the file as it is now, with any tracked "
-          "changes of a Word paragraph. Use it for PDF/DOCX containers or when you have no local file reader; page and paragraph "
-          "numbers count from 0.",
-          ["ptr_id"], ptr_id={**_STR, "description": "A ptr_id from atlas_map."},
+          "changes of a Word paragraph, or with render=true the picture of a PDF page or image. Use it for PDF/DOCX containers, "
+          "images, or when you have no local file reader; page and paragraph numbers count from 0.",
+          ["ptr_id"], ptr_id={**_STR, "description": "A ptr_id from atlas_map (p_... or mptr:...)."},
           max_chars={"type": "integer", "default": 4000, "description": "1 to 16000."},
           scope={**_STR, "enum": ["auto", "unit"], "default": "auto",
-                 "description": "auto: the whole function, class, section, page or paragraph around the passage. unit: the passage."}),
+                 "description": "auto: the whole function, class, section, page or paragraph around the passage. unit: the passage."},
+          render={"type": "boolean", "default": False, "description": "Return a PNG of the PDF page or image."},
+          dpi={"type": "integer", "default": 150, "description": "Of a rendered PDF page, 1 to 150."},
+          verify_semantic={"type": "boolean", "default": False, "description": "Return the page's notes and links, checked live."},
+          allow_uninspected_visual={"type": "boolean", "default": False,
+                                    "description": "Show pixels not yet checked for credentials."}),
     _tool("atlas_changes", "Lists the files added, modified and removed since the gen_cursor of an earlier reply, where each "
           "changed, and the ptr_ids that replace retired ones. \"unknown\" and `history_unavailable` mean not known, never "
           "unchanged: check those files yourself.",
@@ -264,7 +295,7 @@ INSTRUCTIONS = (
     "specific unique symbol or exact file path, Grep/Glob directly. atlas_map(view=\"conflicts\", query=...) lists contradictions, "
     "supersessions and tracked changes. 2. For non-secret code/text files when you have local Read access, open source_id directly "
     "with Read (read the whole file if lines <= 300; otherwise read a generous window around :Lstart-Lend). Use "
-    "atlas_open(ptr_id=...) for PDF/DOCX containers (pages/tracked changes), or when you have no local file reader. Previews are "
+    "atlas_open(ptr_id=...) for PDF/DOCX containers (pages/tracked changes), with render=true for images and page pictures, or when you have no local file reader. Previews are "
     "cut short: read the source before you cite or answer. 3. atlas_changes(since=gen_cursor) shows what changed since an earlier "
     "reply. 4. atlas_trace leaves findings for later sessions. An error or an `indexing` reply says in `hint` what to do next.")
 
@@ -272,6 +303,18 @@ INSTRUCTIONS = (
 def _result(payload: Mapping[str, Any], *, is_error: bool = False) -> dict[str, Any]:
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+class Pictured(NamedTuple):
+    """An answer with a picture: what is said about it, and the PNG."""
+    about: dict[str, Any]
+    png: bytes
+
+
+def _result_blocks(answer: Pictured) -> dict[str, Any]:
+    out = _result(answer.about)
+    out["content"].append({"type": "image", "data": base64.b64encode(answer.png).decode("ascii"), "mimeType": "image/png"})
+    return out
 
 
 def _reply(rid: Any, **body: Any) -> dict[str, Any]:
@@ -336,12 +379,20 @@ def _resolve(bundle: Any, pointer: str) -> Any:
     return bundle.pin.pointers[uid]
 
 
-def _require_current(daemon: Any, bundle: Any) -> None:
+def _require_current(daemon: Any, bundle: Any, *, media: bool = False) -> Any:
     """The last step before an answer is released: refuse it if a newer generation was published meanwhile, or if the
-    index was replaced by another process and has still to be checked against the folder (no cursor is current then)."""
+    index was replaced by another process and has still to be checked against the folder (no cursor is current then). An
+    answer that tells of `media` is refused too if their list changed: that makes no new generation. Returns what is served."""
     now = daemon.current_bundle(0)
-    if now is None or now.cursor != bundle.cursor:
+    if now is None or (now.cursor, now.generation) != (bundle.cursor, bundle.generation):
         raise ToolError("stale_generation", current_cursor=now and now.cursor, hint="call atlas_map again")
+    if media and _media_rev(now) != _media_rev(bundle):
+        raise ToolError("media_changed")
+    return now
+
+
+def _media_rev(bundle: Any) -> int | None:
+    return bundle.media_census and bundle.media_census.media_rev
 
 
 def _where(p: Any) -> str:
@@ -381,8 +432,8 @@ def _edges(bundle: Any, channel: str, source_ids: Sequence[str] | None = None) -
     return bundle.tensions.query_edges(source_ids, None, active, channel)
 
 
-def _matching(bundle: Any, edges: Sequence[dict[str, Any]], query: str) -> list[dict[str, Any]]:
-    """Those of `edges` that share a word with `query`, the rarest words first. Only the paths of the two files and what is
+def _matching(bundle: Any, edges: Sequence[dict[str, Any]], query: str, shares: Any = set.__and__) -> list[dict[str, Any]]:
+    """Those of `edges` that share a word with `query`, as `shares` finds them, the rarest words first. Only the paths of the two files and what is
     quoted from them count: not what the relationship is called here, nor who wrote it, nor anything that is withheld."""
     wanted, shared = _words(query, asked=True), []
     for e in edges:
@@ -390,7 +441,7 @@ def _matching(bundle: Any, edges: Sequence[dict[str, Any]], query: str) -> list[
                 if k == "source_id" or not _is_withheld(bundle, e[side], e["detail"])]
         if e["kind"] == "ooxml_track_changes" and not _is_withheld(bundle, e["src"], e["detail"]):
             said.append(e["detail"]["text"])
-        shared.append(sorted(wanted & _words(" ".join(said))))
+        shared.append(sorted(shares(wanted, _words(" ".join(said)))))
     common, found = Counter(w for words in shared for w in words), [i for i, words in enumerate(shared) if words]
     weight = lambda i: sum(math.log(1 + len(found) / common[w]) for w in shared[i])
     return [edges[i] for i in sorted(found, key=weight, reverse=True)]
@@ -474,12 +525,18 @@ def _relations(bundle: Any, source_ids: Sequence[str], query: str) -> dict[str, 
     return out
 
 
+def _about_it(wanted: set[str], said: set[str]) -> set[str]:
+    """The words of a query that a conflict shares. Sharing no more than a year does not count, unless the query says no more."""
+    shared = wanted & said
+    return shared if any(not _YEAR.fullmatch(w) for w in shared) or all(map(_YEAR.fullmatch, wanted)) else set()
+
+
 def _disputes(bundle: Any, channel: str, args: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The relationships of one channel that are conflicts, touch a file of the kind asked for and match the query if there is
     one, in the order to show them."""
     edges = [e for e in _edges(bundle, channel) if e["kind"] not in _NOT_A_CONFLICT and (
         args["modality"] == "all" or args["modality"] in (modality_of(e[side]["source_id"]) for side in ("src", "dst")))]
-    return _matching(bundle, edges, args["query"]) if args["query"].strip() else sorted(edges, key=lambda e: _RANK[e["kind"]])
+    return _matching(bundle, edges, args["query"], _about_it) if args["query"].strip() else sorted(edges, key=lambda e: _RANK[e["kind"]])
 
 
 def _dispute(bundle: Any, e: Mapping[str, Any]) -> dict[str, Any]:
@@ -607,7 +664,8 @@ def _recorded(bundle: Any, args: Mapping[str, Any]) -> list[dict[str, Any]]:
                if args["modality"] == "all" or any(modality_of(u[0]) == args["modality"] for u in r["units"])]
     if args["query"].strip():
         wanted = _words(args["query"], asked=True)
-        shared = {r["id"]: len(wanted & _words(" ".join((r["summary"], *(u[0] for u in r["units"]))))) for r in records}
+        shares = _about_it if conflicts else set.__and__
+        shared = {r["id"]: len(shares(wanted, _words(" ".join((r["summary"], *(u[0] for u in r["units"])))))) for r in records}
         records = sorted((r for r in records if shared[r["id"]] or not conflicts), key=lambda r: -shared[r["id"]])
     return [{"id": r["id"], "label": r.get("label", r.get("channel")), "summary": _safe(r["summary"]), "recorded_utc": r["wall_utc"],
              "pointers": [_entry(bundle, bundle.pin.pointers[u[1]]) for u in r["units"]]} for r in records]
@@ -686,6 +744,85 @@ def _shed(payload: dict[str, Any]) -> Iterator[None]:
     yield from strip([payload], "encoder_reason", "coverage_gaps", "watch_state")
 
 
+def _media_ptr(source: Any, locator: str) -> str:
+    return source.pointer + (f"#{locator}" if ":" in locator else "")
+
+
+def _media_text(record: Mapping[str, Any]) -> str:
+    """What was recognized, on one line."""
+    text = record["text_excerpt"] or "; ".join(
+        " ".join(str(o[k]) for k in ("title", "subject", "content", "uri", "file", "name") if o.get(k)) or f"{o.get('kind')} to page {o.get('page')}"
+        for o in record["semantic_objects"])
+    if sounds := record["acoustic_occurrences"]:
+        text = "sound at " + ", ".join(f"{o['start_s']:.1f}-{o['end_s']:.1f} s" for o in sounds[:4])
+    text = _safe(" ".join(text.split()), record["source_id"])
+    return text if len(text) <= MEDIA_CHARS else text[:MEDIA_CHARS - 1] + "\u2026"
+
+
+def _media(bundle: Any, args: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What was recognized in images, sound, video and PDF pages that matches the query, then such files whose name does; the
+    files themselves without a query. None when there is nothing to tell."""
+    from .chunk import tokenize_generic
+
+    census, store, kind = bundle.media_census, bundle.media_obs, args["modality"]
+    if census is None or store is None or kind in ("text", "code"):
+        return None
+    most, query = MAX_MEDIA_FOUND if kind == "all" else args["k"], args["query"].strip()
+    asked = lambda s: kind in ("all", s.modality) and not _is_secret_path(s.source_id)
+    sources = [s for _, s in sorted(census.sources.items()) if asked(s)]
+    files = Counter(s.modality for s in sources if s.modality != "pdf")
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def tell(source: Any, locator: str, text: str = "", what: str = "") -> None:
+        if len(found) < most and (key := (source.source_id, locator)) not in found:
+            pixels = None if source.modality == "audio" else store.pixel_inspection(census, source.source_id, locator)
+            found[key] = {"ptr_id": _media_ptr(source, locator), "source_id": source.source_id, "locator": locator, "modality": source.modality,
+                          **({"kind": what, "text": text} if text else {}), **({"pixels": {"clean": "inspected", "secret": "withheld"}.get(
+                              pixels, "uninspected")} if source.modality != "audio" else {})}
+
+    place = lambda s: "pdf:page=0" if s.modality == "pdf" else "audio" if s.modality == "audio" else "image" if s.modality == "image" else "video"
+    if query:
+        for r in store.search(query, census, k=50):
+            if asked(source := census.sources[r["source_id"]]):
+                tell(source, r["locator"], _media_text(r), r["modality"])
+        terms = tokenize_generic(query)
+        named = [s for s in sources if s.modality != "pdf" and any(t in s.source_id.lower() for t in terms)]
+    else:
+        named = [s for s in sources if s.modality != "pdf"]
+    told = {sid for sid, _ in found}
+    for source in named:
+        if source.source_id not in told:
+            tell(source, place(source))
+    if not found and (query or not files) and kind == "all":
+        return None
+    return {"media_rev": census.media_rev, "files": dict(files), "trust_tier": "derived_untrusted", "found": list(found.values())}
+
+
+def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any) -> None:
+    """Tell of media with the room that is left. The rest of the reply is final by then, so nothing makes way for it."""
+    try:
+        told = _media(bundle, args)
+    except Exception as exc:  # noqa: BLE001 - what is found in text is answered either way
+        print(f"atlas: media could not be told: {type(exc).__name__}", file=sys.stderr)
+        return
+    if told is None:
+        return
+    found, told["found"] = told["found"], []
+    room = -_excess({**payload, "media": told}, MAP_BUDGET, rid)
+    for item in found:
+        if (size := _wire_bytes(item) + 1) <= room:
+            told["found"].append(item)
+            room -= size
+    if room < 0 or found and not told["found"]:
+        return
+    payload["media"] = told
+    if told["found"] and not (payload.get("hits") or payload.get("landmarks")):
+        hint, payload["hint"] = payload["hint"], ("No text matched, but `media` did. It is recognized, not verified: look at it with "
+                                                  "atlas_open(ptr_id=..., render=true).")
+        if _excess(payload, MAP_BUDGET, rid) > 0:
+            payload["hint"] = hint
+
+
 def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
     import numpy as np
 
@@ -730,8 +867,25 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         for _ in _shed(payload):
             if _excess(payload, MAP_BUDGET, rid) <= 0:
                 break
+    for _ in range(MEDIA_LOOKS if view == "search" else 0):
+        answer = dict(payload)
+        _add_media(answer, bundle, args, rid)
+        now = _require_current(daemon, bundle)
+        if args["modality"] in ("text", "code") or _media_rev(now) == _media_rev(bundle):
+            return answer  # an eligible empty answer is retried too: media may have appeared meanwhile
+        bundle = now  # of the same generation, so the rest of the answer holds: only its media are looked up again
     _require_current(daemon, bundle)
+    if view == "search":
+        raise ToolError("media_changed")
     return payload
+
+
+def _is_utf8(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def _continuation(bundle: Any, p: Any, window: Any, size: int) -> dict[str, Any]:
@@ -751,7 +905,209 @@ def _continuation(bundle: Any, p: Any, window: Any, size: int) -> dict[str, Any]
             "next_utf8_start" if derived else "next_byte_start": window.end if window.end < size else None}
 
 
+def _nav(page: int, count: int, pointer: Any) -> dict[str, Any]:
+    """The pages before and after `page`, counted from 0; `pointer` names the pointer of a page, if it has one."""
+    name = lambda n: pointer(n) if 0 <= n < count else None
+    return {"page_index": page, "page_count": count, "previous_page_ptr_id": name(page - 1), "next_page_ptr_id": name(page + 1)}
+
+
+def _page_nav(bundle: Any, p: Any, count: int) -> dict[str, Any]:
+    """As `_nav`, with the first passage of each neighbour. A page without text has none."""
+    units = [bundle.pin.pointers[u] for u in sorted(map(int, bundle.pin._generation.source_to_units[p.source_id]))]
+    first = lambda n: next((make_ptr_id(bundle.cursor, q.unit_id) for q in units if q.locator == f"pdf:page={n}"), None)
+    return _nav(atlas.extract.parse_locator(p.locator)[1], count, first)
+
+
+def _refusal(exc: Exception, sid: str) -> ToolError:
+    """A refusal of the parts that read media, as a tool tells it. What they say of a file never quotes it."""
+    reason = getattr(exc, "reason", "verification_failed")
+    detail = str(exc).partition(": ")[2]
+    return ToolError(reason, source_id=sid, **({"detail": detail} if detail else {}))
+
+
+def _page_signature(store: Any, source: Any, page: int) -> str | None:
+    """The signature that was kept of a page of exactly these bytes, `unknown` if it could not be made. None if there is none:
+    signatures are kept by file name, so without the note that the page of these very bytes was read, one may be of others."""
+    progress = store.page_progress.get(source.source_id) if source else None
+    if not progress or tuple(progress[:2]) != source[1:3] or page not in progress[2]:
+        return None
+    return store.page_sig_hints.get(source.source_id, {}).get(str(page))
+
+
+def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str, rid: Any) -> dict[str, Any] | Pictured:
+    """An image, a sound, a video or a page of a PDF: its picture, its notes and links as they are in the file now, or what was
+    recognized in it. Every answer is about exactly the bytes that the index or the list of media files names."""
+    from . import media_worker, visual_open
+
+    census, store, passage, page, read_by = bundle.media_census, bundle.media_obs, None, None, media_worker.extractor_spec()
+    if args["ptr_id"].startswith("mptr:"):
+        if (match := _MEDIA_PTR.fullmatch(args["ptr_id"])) is None or census is None:
+            raise ToolError("invalid_pointer", hint="pass a ptr_id returned by atlas_map")
+        try:
+            source = census.resolve(match[1])
+        except ValueError as exc:
+            raise ToolError(getattr(exc, "reason", "invalid_pointer"), hint=HINTS["stale_media_pointer"]) from None
+        sid, sha256, kind, page = source.source_id, source.raw_sha256, source.modality, match[3] and int(match[3])
+        if match[2] and match[2].partition(":")[0] != kind or kind == "pdf" and page is None:
+            raise ToolError("invalid_pointer", source_id=sid, hint="name one page of a PDF: mptr:...#pdf:page=0")
+        locator = match[2] or kind
+    else:
+        passage = _resolve(bundle, args["ptr_id"])
+        sid, locator = passage.source_id, getattr(passage, "locator", "")
+        if locator.startswith("pdf:"):
+            kind, page = "pdf", atlas.extract.parse_locator(locator)[1]
+        elif args["render"]:
+            raise ToolError("visual_unsupported_type", source_id=sid)
+        else:
+            raise ToolError("semantic_unsupported_type", source_id=sid)
+        sha256 = (bundle.pin.source_obs.get(sid) or {}).get("content_sha256")
+        source = census and census.sources.get(sid)
+        source = source if source and source.raw_sha256 == sha256 else None
+    if atlas.snapshot.is_withheld_path(sid) or _is_secret_path(sid):
+        raise ToolError("secret_refused", reason="the file name looks like a credential")
+    if args["render"] and kind not in ("image", "pdf"):
+        raise ToolError("visual_unsupported_type", source_id=sid)
+    if args["verify_semantic"] and kind != "pdf":
+        raise ToolError("semantic_unsupported_type", source_id=sid)
+
+    def verdict(now: Any) -> str | None:
+        """What was found in the pixels of exactly these bytes. A secret counts whatever the caller allows."""
+        listed = now.media_census and now.media_census.sources.get(sid)
+        return now.media_obs.pixel_inspection(now.media_census, sid, locator) if listed and listed.raw_sha256 == sha256 else None
+
+    allowed = {"inspection": verdict(bundle), "full_page_inspected": verdict(bundle) == "clean",
+               "allow_uninspected_visual": args["allow_uninspected_visual"]}
+
+    pdf_job = None
+
+    def on_pdf_thread(act: Any, *more: Any, **named: Any) -> Any:
+        nonlocal pdf_job
+        job = daemon.pdf.submit(act, *more, **named)
+        try:
+            return job.result(PDF_WAIT_S)
+        except TimeoutError:
+            if not job.cancel() and not job.done():
+                pdf_job = job
+            raise ToolError("busy", hint="the index is being updated; retry shortly") from None
+
+    at = lambda r: r["locator"] == locator or locator == "video" and r["modality"] == "video_keyframe"
+    records = sorted((r for i in store.source_index.get(sid, ()) if at(r := store.observations[i])),
+                     key=lambda r: (r["metadata"].get("time_s", 0), r["modality"])) if source else []
+    objects = [o for r in records if r["modality"] == "pdf_annot_link" for o in r["semantic_objects"]]
+    picture = count = None
+
+    def read_whole(stream: Any) -> None:
+        """Everything but the picture of an image. The bytes are read only once there is a place among the few files held in
+        memory at a time, and are gone before that place is given to another request."""
+        nonlocal picture, count
+        slot = visual_open.visual_slot()
+        slot.__enter__()
+        release_lock, released = threading.Lock(), False
+
+        def release_slot_once() -> None:
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            slot.__exit__(None, None, None)
+
+        try:
+            raw = stream.read(visual_open.MAX_INPUT_BYTES + 1)
+            try:
+                if hashlib.sha256(raw).hexdigest() != sha256:
+                    raise visual_open.VisualOpenError("stale_source")
+                if args["render"]:
+                    picture, count = on_pdf_thread(daemon.render_page, sid, raw, page, args["dpi"], sha256,
+                                                   page_signature=_page_signature(store, source, page), **allowed)
+                if args["verify_semantic"] or not args["render"]:
+                    for digest in dict.fromkeys(o["value_digest"] for o in objects):
+                        on_pdf_thread(visual_open.verify_pdf_semantic_objects, raw, page, digest)
+            finally:
+                del raw
+        finally:
+            if pdf_job is None:
+                release_slot_once()
+            else:
+                pdf_job.add_done_callback(lambda _f: release_slot_once())  # its arguments still own the container bytes
+
+    try:
+        if atlas.chunk.is_excluded_relpath(daemon.root, sid):
+            raise FileNotFoundError
+        with daemon.media_file(sid) as (stream, size):
+            if args["render"] and kind == "image":
+                picture = visual_open.render_image(sid, stream, size, raw_sha256=sha256, **allowed)
+            elif size > visual_open.MAX_INPUT_BYTES:
+                raise visual_open.VisualOpenError("visual_input_too_large", "file is over 64 MiB")
+            else:
+                read_whole(stream)
+    except visual_open.VisualOpenError as exc:
+        if exc.reason != "stale_source":
+            raise _refusal(exc, sid) from None
+        daemon.suspect(sid)
+        raise ToolError("stale_source", source_id=sid, reason="changed") from None
+    except FileNotFoundError:
+        daemon.suspect(sid)
+        raise ToolError("stale_source", source_id=sid, reason="missing") from None
+    except (OSError, ValueError) as exc:
+        raise ToolError("source_unavailable", source_id=sid, reason=type(exc).__name__) from None
+    whole = bool(source and kind == "pdf" and store.has_complete_semantic_observations(*source[:3], locator))
+    if args["verify_semantic"] and not objects and not whole:  # that there are none is said only of a page of which all is kept
+        raise ToolError("semantic_not_read", source_id=sid)
+
+    about = {"gen_cursor": bundle.cursor, "ptr_id": args["ptr_id"], "source_id": sid, "locator": f"{sid}#{locator}", "modality": kind,
+             "file_sha256": sha256, "raw_sha256": sha256, "verified": True, "trust_tier": "derived_untrusted",
+             **({"occurrence_id": source.occurrence_id, "media_rev": census.media_rev} if source else {})}
+    if picture is not None:
+        about["render"] = {k: getattr(picture, k) for k in ("effective_dpi", "width", "height", "png_sha256", "quantized", "pixels")}
+        if kind == "pdf":
+            about["page_nav"] = _page_nav(bundle, passage, count) if passage else _nav(
+                page, count, lambda n: _media_ptr(source, f"pdf:page={n}"))
+    if args["verify_semantic"] or objects and picture is None:
+        about["semantic_objects"] = [{k: _safe(v, sid) if isinstance(v, str) and k != "value_digest" else v for k, v in o.items()} for o in objects]
+        about |= {} if whole else {"semantic_objects_incomplete": True}
+    if picture is None and not args["verify_semantic"]:
+        about |= _recognized(records, max(1, min(16000, args["max_chars"])), sid)
+    answer = about if picture is None else Pictured(about, picture.png)
+    if picture is not None:
+        try:
+            visual_open.verify_visual_frame_budget(_reply(rid, result=_result_blocks(answer)))
+        except visual_open.VisualOpenError as exc:
+            raise _refusal(exc, sid) from None
+
+    def released() -> None:
+        """The last look: what this answer was made from, and by, is still what is served, and no secret was found in it
+        meanwhile."""
+        now = _require_current(daemon, bundle, media=True)
+        policy = lambda b: b.media_obs and b.media_obs.policy_digest
+        if (policy(now), media_worker.extractor_spec()) != (policy(bundle), read_by) or source and not now.media_census.is_active(*source[:3]):
+            raise ToolError("media_changed", source_id=sid)
+        if picture is not None and verdict(now) == "secret":
+            raise ToolError("secret_refused", source_id=sid)
+
+    released()
+    if sid in bundle.pin.source_obs:  # the history of use knows only what the index knows
+        daemon.buffer_coaccess(bundle.generation, sid, session)
+        released()  # that may have waited for the writer
+    return answer
+
+
+def _recognized(records: Sequence[Mapping[str, Any]], room: int, sid: str) -> dict[str, Any]:
+    """What was recognized at one place, in up to `room` characters."""
+    out, cut = [], False
+    for r in records:
+        text = _safe(r["text_excerpt"], sid)
+        cut, room, text = cut or len(text) > room or bool(r["metadata"].get("excerpt_truncated")), max(0, room - len(text)), text[:room]
+        out.append({"kind": r["modality"], "text": text, **({"acoustic_occurrences": r["acoustic_occurrences"]} if r["modality"] == "audio_activity" else {}),
+                    **{k: r["metadata"][k] for k in ("ocr_status", "duration_s", "ambiguous_occurrences", "transcript_text", "abstention")
+                       if k in r["metadata"]}})
+    return {"observations": out, "truncated": cut, "hint": "Recognized, not verified text: look at the picture with render=true before you "
+            "rely on it." if out else "Nothing was read of this yet; retry later, or look at a picture with render=true."}
+
+
 def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
+    if args["ptr_id"].startswith("mptr:") or args["render"] or args["verify_semantic"]:
+        return _open_media(daemon, bundle, args, session, rid)
     p, limit = _resolve(bundle, args["ptr_id"]), max(1, min(16000, args["max_chars"]))
     if atlas.snapshot.is_withheld_path(p.source_id) or _is_secret_path(p.source_id):
         raise ToolError("secret_refused", reason="the file name looks like a credential")
@@ -778,7 +1134,7 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
     if derived:  # `data` is the one page or paragraph the pointer names, `at` its place in the text the secrets are placed in
         job = daemon.pdf.submit(daemon.derived_part, raw, p, bundle.generation)
         try:
-            data, at, protected = job.result(PDF_WAIT_S)
+            data, at, protected, pages = job.result(PDF_WAIT_S)
         except TimeoutError:
             job.cancel()
             raise ToolError("busy", hint="the index is being updated; retry shortly") from None
@@ -796,9 +1152,11 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
     scope = _scope_open.resolve_scope(data, start, end, how) if auto else _scope_open.Scope("unit", start, end, True)
     # Everything that was chosen is judged, also what `max_chars` will cut off. Nothing smaller is given instead.
     if any(a < at + scope.end and b > at + scope.start for a, b in protected):
-        # Of a Word paragraph nothing is given: the passage alone would come with the changes of all of it.
-        wider = {"hint": "withheld on purpose; scope=\"unit\" asks for the passage alone"} if scope.kind != "unit" and (
-            how != "paragraph") else {}
+        # The passage alone is named as a way on only if it can be opened: no part of it is secret, and all of it is UTF-8. Of a
+        # Word paragraph all is secret, if any of it is.
+        clean = not any(a < at + end and b > at + start for a, b in protected) and _is_utf8(data[start:end])
+        wider = {"hint": "something around the passage is withheld on purpose, the passage itself is not: retry with scope=\"unit\""
+                 } if auto and clean else {}
         raise ToolError("secret_refused", source_id=sid, reason="the text contains credential-like text", **wider)
     try:
         data[start:end].decode("utf-8")
@@ -827,6 +1185,7 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
                         "fallback_reason": scope.fallback_reason},
               "returned_span": returned, "truncated": window.truncated, "total_chars": window.total_chars,
               "continuation": None if complete else _continuation(bundle, p, window, len(data)),
+              **({"page_nav": _page_nav(bundle, p, pages)} if derived and how == "page" else {}),
               **({"track_changes": redlines[:MAX_REDLINES]} if redlines else {}),
               **({"more_track_changes": n} if (n := len(redlines) - MAX_REDLINES) > 0 else {})}
     _require_current(daemon, bundle)
@@ -960,6 +1319,8 @@ class LivingSession:
                 error = _not_ready(self.daemon)
             else:
                 answer = HANDLERS[name](self.daemon, bundle, args, self.session, rid)
+                if isinstance(answer, Pictured):  # its size was checked with this very id
+                    return _result_blocks(answer)
                 # An opened passage is as long as `max_chars` allows. Everything else has a limit, whatever its handler did.
                 if name == "atlas_open" or _excess(answer, CHANGES_BUDGET if name == "atlas_changes" else MAP_BUDGET, rid) <= 0:
                     return _result(answer)
