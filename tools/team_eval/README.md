@@ -125,6 +125,10 @@ schtasks /Create /SC MINUTE /MO 10 /TN AtlasTeamEval /TR "`"$PY`" `"$TOOL`" cycl
 - **Other models:** to use another OpenCode model, add `--model provider/model` to `cycle`. For example, OpenRouter's
   free models work once you have run `opencode auth login` with an OpenRouter key. They allow 50 requests a day, or
   1,000 a day once you have bought $10 of OpenRouter credit.
-- **Claude Code:** add `--agent claude --model sonnet` to use Claude Code instead. This uses your Claude account and
-  costs money.
+- **Claude subscription:** if Claude Code is signed in with a Claude plan (check with `claude auth status`), run
+  `$PY $TOOL setup --agent auto`. Each hour it then runs a round on Claude Code (Sonnet by default), and uses the
+  free OpenCode models in between. It uses your plan's included usage, never an API key. Before each Claude round it
+  checks your usage. It waits while your 5-hour usage is over 60% or your weekly usage is over 50%, so you keep the
+  rest for your own work. It stops a session at once if extra paid usage would start. To change these limits, edit
+  `claude_max_5h` and `claude_max_7d` in `~/.atlas-team-eval/config.json`.
 - **Windows and Linux:** this has so far been tested only on macOS. Please say in your issue how it goes.

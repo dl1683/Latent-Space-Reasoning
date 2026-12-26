@@ -19,9 +19,15 @@ Tasks (a JSON list in the tasks file, which never leaves your machine):
 "files" (optional) are the files a right answer or fix needs; logs mark them ★. Optional "difficulty"
 (easy/medium/hard) and "wording" (plain/code-terms) are shown in the log.
 
+Agents: "opencode" (free OpenCode models; the default), "claude" (Claude Code on the Claude subscription it is signed
+in with; never an API key unless "claude_auth" is "api"), or "auto" (Claude when a round is due, one every
+"claude_every_minutes", and the subscription's usage allows it; OpenCode otherwise). Before each Claude round a
+one-word call reads the subscription's usage: rounds wait while the 5-hour window is above "claude_max_5h" or the
+weekly window above "claude_max_7d", and a session is stopped at once if paid extra usage would start.
+
 usage (with the Python that has Atlas installed):
-  python tools/team_eval/team_eval.py setup --issue 123 --tasks ~/my-tasks.json [--post on|off]
-  python tools/team_eval/team_eval.py cycle [--agent opencode|claude] [--model M] [--ids Q01,T02] [--post|--no-post]
+  python tools/team_eval/team_eval.py setup --issue 123 --tasks ~/my-tasks.json [--post on|off] [--agent auto]
+  python tools/team_eval/team_eval.py cycle [--agent auto|opencode|claude] [--model M] [--ids Q01,T02] [--post|--no-post]
   python tools/team_eval/team_eval.py status
 Everything it writes is under ~/.atlas-team-eval (override with ATLAS_TEAM_EVAL_HOME).
 """
@@ -65,10 +71,12 @@ IGNORED_DIRS = {".git", ".claude", ".atlas", ".opencode"}
 FREE_LIMIT = "Free usage limit reached"  # OpenCode's reply once the free models' daily request limit is used up
 DEFAULTS = {"repo": "dl1683/Latent-Space-Reasoning", "issue": None, "tasks": None, "post": False,
             "update_minutes": 55, "limit_backoff_minutes": 60, "agent": "opencode", "tasks_per_round": 2, "claude_model": "sonnet",
-            "claude_budget_usd": "2", "arms": ["without", "with", "told"],
+            "claude_budget_usd": "2", "arms": ["without", "with", "told"], "claude_auth": "subscription",
+            "claude_every_minutes": 60, "claude_max_5h": 0.6, "claude_max_7d": 0.5,
             "opencode_models": ["nemotron-3.5-lightning-free", "big-pickle", "deepseek-v4.1-flash-free",
                                 "mimo-v2.6-flash-free", "glm-5.3-flash-free", "hy4-flash-free", "longcat-2.5-free",
                                 "beam-free"]}
+HARD_STOP = 0.9  # a session is stopped once any usage window passes this, so the subscription never runs out mid-task
 KIND_TITLES = {"fix": "bug fix", "question": "question"}
 OS_NAME = {"Darwin": "macOS"}.get(platform.system(), platform.system())
 
@@ -347,6 +355,162 @@ def pick_model(cfg: dict, state: dict) -> tuple[str | None, str]:
     return None, "down"
 
 
+# ---------------------------------------------------------------- Claude subscription: usage checks
+
+def fmt_epoch(x: float) -> str:
+    return dt.datetime.fromtimestamp(x).astimezone().strftime("%d %b %H:%M")
+
+
+def claude_bin() -> str:
+    return shutil.which("claude") or "claude"
+
+
+def claude_env(cfg: dict) -> dict:
+    """The agent's environment: none of a calling Claude Code session's variables; no auto-memory, so nothing one
+    session writes down reaches the next; and on a subscription no API key, so a run can never bill the API."""
+    keep = {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"}
+    drop = lambda k: k.startswith("CLAUDE") or (k.startswith("ANTHROPIC_") and cfg["claude_auth"] == "subscription")
+    env = {k: v for k, v in os.environ.items() if k in keep or not drop(k)}
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    return env
+
+
+def stream_events(path: Path, kind: str):
+    """The events of one type in a Claude event stream."""
+    if not path.exists():
+        return
+    for line in open(path, errors="replace", encoding="utf-8"):
+        if f'"{kind}"' in line:
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if e.get("type") == kind:
+                yield e
+
+
+def usage_of(path: Path) -> dict | None:
+    """The subscription usage reported by the last rate_limit_event in a Claude event stream."""
+    info = None
+    for e in stream_events(path, "rate_limit_event"):
+        info = e.get("rate_limit_info") or info
+    return info
+
+
+def windows(info: dict | None) -> dict[str, dict]:
+    """Usage window -> {"utilization": 0..1, "resetsAt": epoch seconds}, e.g. five_hour and seven_day."""
+    if not info:
+        return {}
+    w = info.get("unifiedWindows")
+    if isinstance(w, dict) and w:
+        return {k: v for k, v in w.items() if isinstance(v, dict)}
+    if info.get("rateLimitType") and info.get("utilization") is not None:
+        return {info["rateLimitType"]: {"utilization": info["utilization"], "resetsAt": info.get("resetsAt")}}
+    return {}
+
+
+def usage_text(info: dict | None) -> str:
+    names = {"five_hour": "5-hour window", "seven_day": "weekly window"}
+    return ", ".join(f"{names.get(k, k.replace('_', ' '))} {v['utilization']:.0%}" for k, v in windows(info).items()
+                     if v.get("utilization") is not None) or "usage not reported"
+
+
+def hard_limit(info: dict | None) -> bool:
+    """True once the subscription is out of included usage, or nearly so: the running session must stop."""
+    if not info:
+        return False
+    if info.get("isUsingOverage") or info.get("status") == "rejected":
+        return True
+    return any((v.get("utilization") or 0) >= HARD_STOP or v.get("status") == "rejected"
+               for v in windows(info).values())
+
+
+def usage_block(cfg: dict, info: dict | None) -> tuple[str, float] | None:
+    """Why Claude rounds must wait and until when (epoch seconds), or None when one may start."""
+    if not info:
+        return None  # no usage figures: the in-session checks still apply
+    w = windows(info)
+    resets = [v["resetsAt"] for v in w.values() if v.get("resetsAt")] + ([info["resetsAt"]] if info.get("resetsAt")
+                                                                       else [])
+    if info.get("isUsingOverage") or info.get("status") == "rejected":  # wait for the full window(s) to reset
+        full = [v["resetsAt"] for v in w.values()
+                if v.get("resetsAt") and ((v.get("utilization") or 0) >= 1 or v.get("status") == "rejected")]
+        until = max(full) if full else info.get("resetsAt") or max(resets, default=time.time() + 3600)
+        return "the subscription's included usage is used up", until
+    for k, v in w.items():
+        cap = cfg["claude_max_5h"] if k.startswith("five_hour") else cfg["claude_max_7d"]
+        if v.get("utilization") is not None and v["utilization"] >= cap:
+            return (f"{usage_text({'unifiedWindows': {k: v}})} used, and testing stops at {cap:.0%}",
+                    v.get("resetsAt") or time.time() + 3600)
+    return None
+
+
+def claude_probe(cfg: dict) -> tuple[str | None, dict | None, str]:
+    """A one-word call on the smallest model: how Claude Code is signed in (its key source) and the subscription's
+    usage. Returns (key source, usage, problem); problem is "" when the call worked."""
+    d = HOME / "work" / "probe"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    out = d / "probe.jsonl"
+    try:
+        with open(out, "w", encoding="utf-8") as fo:
+            r = subprocess.run([claude_bin(), "-p", "Reply with the single word ok.", "--model", "haiku",
+                                "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config",
+                                "--tools", "Read", "--no-session-persistence", "--max-budget-usd", "0.2"], cwd=d,
+                               env=claude_env(cfg), stdin=subprocess.DEVNULL, stdout=fo, stderr=subprocess.PIPE,
+                               text=True, timeout=180)
+        init = next((e for e in stream_events(out, "system") if e.get("subtype") == "init"), None)
+        res = None
+        for res in stream_events(out, "result"):
+            pass
+        problem = ""
+        if r.returncode != 0 or not res:
+            problem = f"exit {r.returncode}"
+        elif res.get("is_error"):
+            problem = "the call returned an error"
+        return (init or {}).get("apiKeySource"), usage_of(out), problem
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, None, type(e).__name__
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def claude_wait(cfg: dict, state: dict, paced: bool) -> str | None:
+    """None when a Claude round may start now, else why not: "paused" (usage or sign-in; the reason is in the state)
+    or "not due" (with --agent auto, rounds start at most once per claude_every_minutes)."""
+    if time.time() < (state.get("claude_paused_until") or 0):
+        return "paused"
+    last = state.get("claude_last_start")
+    if paced and last and now() - dt.datetime.fromisoformat(last) < dt.timedelta(minutes=cfg["claude_every_minutes"]):
+        return "not due"
+    source, info, problem = claude_probe(cfg)
+    subscription = source == "none" or "oauth" in (source or "").lower()
+    if cfg["claude_auth"] == "subscription" and not subscription:
+        block = (("Claude Code would bill an API key, not a subscription" if source else
+                  f"the Claude check call failed ({problem or 'no reply'}); is Claude Code installed and signed in?"),
+                 time.time() + 3600)
+    else:
+        block = usage_block(cfg, info) or ((f"the Claude check call failed ({problem})", time.time() + 1800)
+                                           if problem else None)
+    if block:
+        state["claude_paused_why"], state["claude_paused_until"] = block
+        log(f"Claude: {block[0]}; next try after {fmt_epoch(block[1])}")
+        return "paused"
+    state["claude_usage_before"] = info
+    return None
+
+
+def claude_model_id(run_dir: Path) -> str | None:
+    """The model the round's Claude sessions ran on, from their start events (an alias such as "sonnet" moves on)."""
+    ids = []
+    for f in run_dir.glob("*.jsonl"):
+        if ".attempt" not in f.name:
+            e = next((e for e in stream_events(f, "system") if e.get("subtype") == "init"), None)
+            if e and e.get("model"):
+                ids.append(e["model"])
+    return max(set(ids), key=ids.count) if ids else None
+
+
 def tree_diff(orig: Path, copied: list[str], work: Path) -> dict:
     """What the session changed, comparing its copy with the files it started from."""
     a = {rel: orig / rel for rel in copied}
@@ -372,20 +536,34 @@ def tree_diff(orig: Path, copied: list[str], work: Path) -> dict:
     return stats
 
 
-def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall: int):
+def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall: int, claude: bool = False):
     """Stop the agent if its event stream stays silent for `stall` seconds (the free tier sometimes hangs), it runs
-    past `limit`, or OpenCode reports the free daily limit. Returns the exit code, "stalled", "timeout" or "limit"."""
+    past `limit`, OpenCode reports the free daily limit, or (Claude) the subscription is out of included usage or
+    nearly so. Returns the exit code, "stalled", "timeout" or "limit"."""
     p = subprocess.Popen(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=env)
     err = Path(str(out) + ".err")
     try:
         t0 = last = time.time()
-        size = 0
+        size, pos, buf = 0, 0, b""
         while p.poll() is None:
             time.sleep(5)
             cur = out.stat().st_size if out.exists() else 0
             if cur != size:
                 size, last = cur, time.time()
-            if err.exists() and FREE_LIMIT in err.read_text(errors="replace"):
+            stop = err.exists() and FREE_LIMIT in err.read_text(errors="replace")
+            if claude and cur > pos:  # read only the new events
+                with open(out, "rb") as f:
+                    f.seek(pos)
+                    buf += f.read()
+                    pos = f.tell()
+                *lines, buf = buf.split(b"\n")
+                for line in lines:
+                    if b"rate_limit_event" in line:
+                        try:
+                            stop = stop or hard_limit(json.loads(line).get("rate_limit_info"))
+                        except (json.JSONDecodeError, AttributeError):
+                            pass
+            if stop:
                 p.terminate()
                 try:
                     p.wait(20)
@@ -459,19 +637,21 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
                    "--print-logs", "--log-level", "ERROR", prompt]
             limit, stall = 900, 300
         else:
-            exe = shutil.which("claude") or "claude"
-            cmd = [exe, "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
+            cmd = [claude_bin(), "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
                    "--restricted", "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": servers}),
                    "--tools", "Read,Grep,Glob,Edit,Write" if fix else "Read,Grep,Glob",
                    "--no-session-persistence", "--max-budget-usd", str(cfg["claude_budget_usd"])]
             cmd += ["--permission-mode", "acceptEdits"] if fix else []
             if servers:
                 cmd += ["--allowedTools", "mcp__atlas"]
+            env = claude_env(cfg)
             limit, stall = 2400, 900
         t0 = time.time()
         with open(out, "w", encoding="utf-8") as fo, open(str(out) + ".err", "w", encoding="utf-8") as fe:
-            meta["exit"] = run_watched(cmd, work, env, fo, fe, out, limit, stall)
+            meta["exit"] = run_watched(cmd, work, env, fo, fe, out, limit, stall, claude=agent == "claude")
         meta["wall_secs"] = round(time.time() - t0, 1)
+        if agent == "claude" and hard_limit(usage_of(out)):
+            meta["exit"] = "limit"
     finally:
         if arm != "without":
             stop_index(work)
@@ -634,6 +814,16 @@ def cycle(a: argparse.Namespace) -> int:
     post = cfg["post"] if a.post is None else a.post
     tasks = load_tasks(cfg)
     state = load_state()
+    if agent in ("auto", "claude"):  # Claude when a round is due and the subscription's usage allows it
+        why = claude_wait(cfg, state, paced=agent == "auto")
+        save_state(state)
+        if why is None:
+            agent = "claude"
+        elif agent == "claude":
+            log(f"skipped: {state.get('claude_paused_why') if why == 'paused' else why}")
+            return 0
+        else:
+            agent = "opencode"
     hit = state.get("free_limit_at")
     if agent == "opencode" and not a.model and hit and \
             now() - dt.datetime.fromisoformat(hit) < dt.timedelta(minutes=cfg["limit_backoff_minutes"]):
@@ -647,6 +837,9 @@ def cycle(a: argparse.Namespace) -> int:
         log(f"Atlas update failed: {type(e).__name__}")
         return 1
     model = a.model or (cfg["claude_model"] if agent == "claude" else None)
+    usage_before = usage_now = state.get("claude_usage_before")
+    if agent == "claude":
+        state["claude_last_start"] = when.isoformat(timespec="seconds")
     if agent == "opencode" and not model:
         model, why = pick_model(cfg, state)
         if not model:
@@ -660,7 +853,13 @@ def cycle(a: argparse.Namespace) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     log(f"{round_id}: Atlas {commit}, {model}, tasks {', '.join(picked)}")
     done, dropped, arms = [], [], cfg["arms"]
+    shown = model  # Claude: the model id the sessions report, not the alias
     for i, pid in enumerate(picked):
+        block = usage_block(cfg, usage_now) if agent == "claude" and i else None
+        if block:  # finish whole tasks only: check the usage before starting the next one
+            state["claude_paused_why"], state["claude_paused_until"] = block
+            log(f"{round_id}: {block[0]}; ending this round, next Claude round after {fmt_epoch(block[1])}")
+            break
         k = (len(state["cycles"]) + i) % len(arms)
         ok = True
         for arm in arms[k:] + arms[:k]:
@@ -672,29 +871,42 @@ def cycle(a: argparse.Namespace) -> int:
                 meta = run_arm(tasks[pid], pid, arm, agent, model, run_dir, commit, instr, cfg, attempt)
                 log(f"{round_id}: {pid} {arm} attempt {attempt}: ok={meta['ok']} exit={meta.get('exit')} "
                     f"{meta.get('wall_secs', 0):.0f} s{' ' + meta['error'] if meta.get('error') else ''}")
+                if agent == "claude":
+                    usage_now = usage_of(run_dir / f"{pid}.{arm}.jsonl") or usage_now
                 if meta["ok"] or meta.get("exit") == "limit":
                     break
                 time.sleep(30)
             if not meta.get("ok"):
                 ok = False
                 break
-        state["runs"].append({"round": round_id, "agent": agent, "model": model, "atlas": commit, "task": pid,
+        if agent == "claude":
+            shown = claude_model_id(run_dir) or model
+        state["runs"].append({"round": round_id, "agent": agent, "model": shown, "atlas": commit, "task": pid,
                               "complete": ok})
         (done if ok else dropped).append(pid)
         if meta.get("exit") == "limit":
-            log(f"{round_id}: OpenCode's free daily request limit is used up; ending this round")
-            state["free_limit_at"] = now().isoformat(timespec="seconds")
+            if agent == "opencode":
+                log(f"{round_id}: OpenCode's free daily request limit is used up; ending this round")
+                state["free_limit_at"] = now().isoformat(timespec="seconds")
+            else:
+                block = usage_block(cfg, usage_now) or ("the subscription is nearly out of included usage",
+                                                        time.time() + 3600)
+                state["claude_paused_why"], state["claude_paused_until"] = block
+                log(f"{round_id}: {block[0]}; session stopped, next Claude round after {fmt_epoch(block[1])}")
             break
-    text, sums = render_runs(run_dir, agent, model, commit, arms, done, dropped, when, tasks)
+    if agent == "claude":
+        log(f"{round_id}: Claude subscription usage before the round: {usage_text(usage_before)}; after: "
+            f"{usage_text(usage_now)}")
+    text, sums = render_runs(run_dir, agent, shown, commit, arms, done, dropped, when, tasks)
     (HOME / "posts").mkdir(exist_ok=True)
     draft = HOME / "posts" / f"{round_id}.md"
     draft.write_text(text, encoding="utf-8")
     (run_dir / "summary.json").write_text(json.dumps(sums, indent=1))
-    flagged = leakcheck.check(text, strip=model_strip([model]) + [OS_NAME])
+    flagged = leakcheck.check(text, strip=model_strip([model, shown]) + [OS_NAME])
     if flagged:
         (HOME / "posts" / f"{round_id}.flagged.txt").write_text("\n".join(flagged), encoding="utf-8")
         log(f"{round_id}: leak check flagged {len(flagged)} lines; it will not be posted")
-    state["cycles"].append({"when": when.isoformat(timespec="seconds"), "agent": agent, "model": model,
+    state["cycles"].append({"when": when.isoformat(timespec="seconds"), "agent": agent, "model": shown,
                             "atlas": commit, "tasks": picked, "complete": done, "draft": draft.name,
                             "pending_post": bool(post and sums and not flagged)})
     save_state(state)
@@ -713,11 +925,14 @@ def setup(a: argparse.Namespace) -> int:
         cfg["tasks"] = str(Path(a.tasks).expanduser().resolve())
     if a.post:
         cfg["post"] = a.post == "on"
+    if a.agent:
+        cfg["agent"] = a.agent
     save_config(cfg)
     tasks = load_tasks(cfg) if cfg.get("tasks") else {}
     missing = [p for p, t in tasks.items() if not t["orig"].is_dir()]
     print(f"Settings saved in {HOME / 'config.json'}")
-    print(f"  issue: {cfg.get('issue') or '(not set)'}   posting: {'on' if cfg['post'] else 'off'}")
+    print(f"  issue: {cfg.get('issue') or '(not set)'}   posting: {'on' if cfg['post'] else 'off'}   "
+          f"agent: {cfg['agent']}")
     print(f"  tasks: {len(tasks)} ({sum(t['kind'] == 'question' for t in tasks.values())} questions, "
           f"{sum(t['kind'] == 'fix' for t in tasks.values())} bug fixes)")
     if missing:
@@ -731,6 +946,8 @@ def status(_a) -> int:
         print(c["when"], c["agent"], c["atlas"], c["model"], "finished:", ", ".join(c["complete"]) or "none",
               "| posted" if c.get("posted") else "| waiting" if c.get("pending_post") else "| not posted")
     print("last update comment:", s.get("last_update") or "none")
+    if time.time() < (s.get("claude_paused_until") or 0):
+        print(f"Claude rounds paused until {fmt_epoch(s['claude_paused_until'])}: {s.get('claude_paused_why')}")
     return 0
 
 
@@ -743,8 +960,10 @@ def main() -> int:
     s.add_argument("--issue", type=int)
     s.add_argument("--tasks")
     s.add_argument("--post", choices=["on", "off"])
+    s.add_argument("--agent", choices=["auto", "opencode", "claude"],
+                   help="auto: Claude on your subscription when its usage allows, free OpenCode models otherwise")
     c = sub.add_parser("cycle", help="run one round")
-    c.add_argument("--agent", choices=["opencode", "claude"])
+    c.add_argument("--agent", choices=["auto", "opencode", "claude"])
     c.add_argument("--model", help="e.g. opencode/big-pickle, or a Claude model such as sonnet")
     c.add_argument("--tasks", type=int, help="tasks this round")
     c.add_argument("--ids", help="run exactly these tasks, e.g. Q01,T02")
