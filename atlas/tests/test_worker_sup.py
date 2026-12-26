@@ -391,6 +391,91 @@ def test_sharing_most_words_is_not_agreeing(a, b):
     assert texts(aligned_clause_pairs(a, b)) == [(a, b)]
 
 
+HEADER = "Document code   {0}\nDocument title   Site safety advisory {1}\nEffective date   {2}\nOwner   Works department"
+
+
+@pytest.mark.parametrize("a, b", [
+    ("Acme internal use - staff handbook      Page 1/2", "Acme internal use - staff handbook      Page 2/2"),
+    ("Acme internal use, staff handbook | Page 1/2", "Acme internal use, staff handbook | Page 2/2"),
+    ("Acme internal use - staff handbook      Page 1", "Acme internal use - staff handbook      Page 2"),
+    ("The office opens daily at nine.\n\nPage 1 of 5\n", "The shop opens daily at nine.\n\nPage 2 of 5\n"),
+    ("Acme internal use, staff handbook - page 1 of 5", "Acme internal use, staff handbook - page 2 of 5"),
+    ("Site safety monitoring advisory 003", "Site safety monitoring advisory 033"),
+    ("Transaction monitoring advisory 003", "Transaction monitoring advisory 033"),
+    ("Site safety advisory 003\n\n" + HEADER.format("A/3", "003", "4 May 2026"),
+     "Site safety advisory 033\n\n" + HEADER.format("A/33", "033", "9 June 2025") + "\n                    and all of its sites"),
+    ("  " + HEADER.format("ABC/ADV/ONE", "one", "4 May 2026").replace("\n", "\n  ") + "\n  Action     For immediate compliance",  # as a PDF gives it
+     "  " + HEADER.format("ABC/ADV/TWO", "two", "9 June 2025").replace("\n", "\n ") + "\n  Action     For immediate compliance"),
+    (HEADER.format("ABC/ADV/2026/003", "003", "4 May 2026"), HEADER.format("ABC/ADV/2025/033", "033", "9 June 2025"))])
+def test_page_numbers_and_the_names_of_two_documents_are_not_in_dispute(a, b):
+    pairs = texts(aligned_clause_pairs(a, b))
+    assert not any("Page" in s or "advisory" in s or "handbook" in s for p in pairs for s in p)
+
+
+def test_footer_masking_consumes_separators_and_preserves_crlf_offsets():
+    assert (split_clauses("Acme internal use, staff handbook | Page 1/2")[0].end, len(aligned_clause_pairs("Acme internal use, staff handbook |  Page 1/2", "Acme internal use, staff handbook |  Page 2/2"))) == (33, 0)
+    assert split_clauses("The office opens daily at nine.\r\n\r\nPage 1 of 5\r\n") == [nli_worker.Clause(0, 31, "The office opens daily at nine.")]
+
+
+@pytest.mark.parametrize("line, field", [
+    ("Version   1.0", True), ("Effective date   4 May 2026", True), ("Version", True), ("Owner   Retail Operations & Compliance Group", True),
+    ("Review cycle   Annual, or on change in applicable regulation", True),
+    ("Subject   Process change: Email Update routed through the centralised service desk", True),
+    ("Version   3.8 is required for all deployments", False), ("Version   3.8 for all deployments", False),
+    ("Version   3.8 IS REQUIRED", False), ("Version   3.8 ARE REQUIRED", False), ("Version   3.8 MUST APPLY", False),
+    ("Version   3.8 SHALL APPLY", False), ("Version   3.8 MAY APPLY", False),
+    ("Date   of issue must be shown", False), ("Owner   must approve every change", False), ("Version 1.0", False)])
+def test_a_field_is_a_label_and_a_value_without_a_verb(line, field):
+    assert nli_worker._is_field(line) is field
+
+
+@pytest.mark.parametrize("a, b", [
+    ("The upload limit is 100", "The upload limit is 50"), ("Session timeout is 30 seconds", "Session timeout is 120 seconds"),
+    ("The minimum balance is 10000", "The minimum balance is 25000"),
+    ("Managers approve travel above 500 EUR", "Managers approve travel above 300 EUR"),
+    ("Retain each document 7 years", "Retain each document 5 years"),
+    ("Review each policy 12 months after issue", "Review each policy 24 months after issue"),
+    ("Under advisory 003 the limit is 100", "Under advisory 033 the limit is 50"),
+    ("Staff must follow circular 12 at work.", "Staff must follow circular 14 at work."),
+    ("Policy number 10 allows 500 USD", "Policy number 20 allows 100 USD"),
+    ("Document code A/1\nRetention is 7 years", "Document code A/2\nRetention is 2 years"),
+    ("Document code   A/1\nRetention period   7 years", "Document code   A/2\nRetention period   2 years"),
+    ("Document code   A/1\nEffective date   4 May 2026", "Document code   A/1\nEffective date   9 June 2026"),
+    ("Requires runtime version 3.8", "Requires runtime version 3.11"),
+    ("This specification mandates revision 11", "This specification mandates revision 21"),
+    ("All staff must follow policy 12", "All staff must follow policy 14"),
+    ("Site contractors observe circular 12", "Site contractors observe circular 14"),
+    ("Vendors honour policy 12", "Vendors honour policy 14"),
+    ("Document code A/1\nVersion   3.8 is required for all deployments", "Version 3.11 is required for all deployments"),
+    ("Document code A/1\nVersion   3.8 is required for all deployments", "Document code A/2\nVersion   3.11 is required for all deployments"),
+    ("Document code A/1\nVersion   3.8 required for all deployments", "Document code A/2\nVersion   3.11 required for all deployments"),
+    ("Document code A/1\nOwner   Staff receive 5 days", "Document code A/2\nOwner   Staff receive 2 days"),
+    ("Staff receive 5 days under policy number 12", "Staff receive 2 days under policy number 14"),
+    ("Staff receive 5 days safety training advisory 12", "Staff receive 2 days safety training advisory 14"),
+    ("Site 5 safety advisory 12", "Site 2 safety advisory 14"),
+    ("Vendors track advisory 12", "Vendors track advisory 14"),
+    ("Vendors track safety advisory 12", "Vendors track safety advisory 14"),
+    ("Site fire safety advisory 003", "Site food safety advisory 033"),
+    ("Document code A/1\nVersion   3.8 IS REQUIRED", "Version 3.11 IS REQUIRED"),
+    ("Sign on Page 1/5", "Sign on Page 2/5"),
+    ("Sign on  Page 1/5", "Sign on  Page 2/5"),
+    ("Sign on\tPage 1/5", "Sign on\tPage 2/5"),
+    ("Sign on\nPage 1/5", "Sign on\nPage 2/5"),
+    ("Sign on page 1 of 5", "Sign on page 2 of 5")])
+def test_a_real_difference_in_a_number_is_still_compared(a, b):
+    assert texts(aligned_clause_pairs(a, b)) == [(" ".join(a.split()), " ".join(b.split()))]
+
+
+def test_a_header_does_not_keep_a_statement_from_being_compared():
+    a, b = "Site safety advisory 003", "Site safety advisory 033"
+    rule = "The site safety advisory applies for {} years."
+    assert texts(aligned_clause_pairs(f"{a}\n\n{rule.format(7)}", f"{b}\n\n{rule.format(2)}")) == [(rule.format(7), rule.format(2))]
+    assert texts(aligned_clause_pairs(a, f"{b}\n\n{rule.format(2)}")) == [(a, rule.format(2))]  # not settled by the other header
+    a, b = HEADER.format("A/3", "003", "4 May 2026"), HEADER.format("A/33", "033", "9 June 2025")
+    assert texts(aligned_clause_pairs(f"{a}\n\n{rule.format(7)}", f"{b}\n\n{rule.format(2)}")) == [(rule.format(7), rule.format(2))]
+    assert not aligned_clause_pairs(a, rule.format(2))  # nothing but a header: it states nothing about the subject
+
+
 def test_clause_pairs_are_about_one_subject_capped_and_the_worst_one_is_reported():
     names = ("invoice", "contract", "passport", "warranty", "payslip", "licence")
     a = "Every page has a number. " + " ".join(f"The {n} archive opens at {i + 1} daily." for i, n in enumerate(names))

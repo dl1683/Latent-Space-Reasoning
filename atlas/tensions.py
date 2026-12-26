@@ -37,7 +37,7 @@ from .chunk import _STOPWORDS_V2
 from ._open_guard import GUARD_VERSION
 from .traces import Generation, TraceError, _hex, _require, _Sidecar
 
-POLICY_VERSION = f"tensions-policy-4:{GUARD_VERSION}"  # raise it whenever an extractor changes what it would find
+POLICY_VERSION = f"tensions-policy-6:{GUARD_VERSION}"  # raise it whenever an extractor changes what it would find
 MAX_TENSIONS, MAX_PER_SOURCE, MAX_INLINE_DOCS, MAX_REVISIONS = 4096, 256, 32, 128
 MAX_TEXT_BYTES, MAX_PYTHON_BYTES, MAX_XML_ELEMENTS = 2 * 1024 * 1024, 512 * 1024, 1_000_000
 MAX_INLINE_PYTHON_BYTES = 64 * 1024
@@ -218,8 +218,11 @@ _LINK = re.compile(r'\]\(\s*(?:<([^<>\n]{1,400})>|([^()\s]{1,400}))|"([^"\n]{1,4
 _BARE = re.compile(r"""[^\s"'`<>()\[\]{}|,;*=“”‘’«»—–…]{3,400}""")
 _LINES = re.compile(r":\d+(?:[-:]\d+)*$")
 _IDENT = r"[A-Za-z][A-Za-z0-9]*(?:[-_/.][A-Za-z0-9]+)+"
-_MENTION = re.compile(rf"(?<![\w./\\-]){_IDENT}(?![\w/\\-])")
-_DECLARED = re.compile(rf"^\W{{0,40}}(?:document|doc)?[ _-]{{0,8}}(?:id|identifier|number|no\.?)\W{{0,8}}:\W{{0,8}}({_IDENT})(?![\w/\\-])",
+_MENTION = re.compile(rf"(?<![\w./\\-]){_IDENT}(?![\w/\\+@=$-]|\.\w)")
+_ID_LABEL = r"(?:id|identifier|number|no\.?)"
+# `Document ID: X-1`. After `Code:`, or without a colon, only when the identifier ends the line: `Document code   X-1`.
+_DECLARED = re.compile(rf"^\W{{0,40}}(?:(?:document|doc)?[ _-]{{0,8}}(?:{_ID_LABEL}|code(?=\W{{0,8}}:\W{{0,8}}{_IDENT}[ \t\r]*$))\W{{0,8}}:\W{{0,8}}"
+                       rf"|(?:document|doc)[ _-]{{1,8}}(?:{_ID_LABEL}|code)[ \t]{{1,80}}(?={_IDENT}[ \t\r]*$))({_IDENT})(?![\w/\\+@-]|\.\w)",
                        re.I | re.M)
 _TITLE = re.compile(r"^.*[^\W_].*$", re.M)
 
@@ -261,6 +264,7 @@ class _Ref(NamedTuple):
     target: str
     partial: bool = False  # it names a section or line, not the whole source
     declared: str = ""  # the identifier it names the source by, instead of a path
+    links: tuple[str, ...] = ()  # the targets, of no source yet, of the links and quotes that identifier stands in
 
 
 def _words(text: str) -> str:
@@ -288,7 +292,7 @@ def _resolve(token: str, linked: bool, citing: str, active: Mapping[str, str]) -
 
 def _find_refs(source: _Source, active: Mapping[str, str], declared: Mapping[str, str]) -> list[_Ref]:
     """Every path or declared identifier in the text that names one source, itself included, in text order."""
-    text, refs = source.text, []
+    text, refs, loose = source.text, [], []
 
     def matches(rule: re.Pattern) -> Iterator[re.Match]:
         for n, m in enumerate(rule.finditer(text)):
@@ -303,6 +307,8 @@ def _find_refs(source: _Source, active: Mapping[str, str], declared: Mapping[str
             outer = opened, m.end() + 1
         if hit := _resolve(m[group], group <= 2, source.source_id, active):
             refs.append(_Ref(start, start + hit[1], outer, hit[0], hit[2]))
+        elif declared:
+            loose.append((*outer, m[group]))
     held = sorted(r.outer for r in refs)
 
     def free(at: int) -> bool:
@@ -313,10 +319,15 @@ def _find_refs(source: _Source, active: Mapping[str, str], declared: Mapping[str
         if ("." in m[0] or "/" in m[0] or "\\" in m[0]) and free(m.start()) and (
                 hit := _resolve(m[0], False, source.source_id, active)):
             refs.append(_Ref(m.start(), m.start() + hit[1], (m.start(), m.start() + hit[1]), hit[0], hit[2]))
+    def around(at: int) -> tuple[str, ...]:
+        near = loose[bisect_left(loose, (at - 3 * MAX_WITNESS,)):bisect_right(loose, (at, len(text) + 1))]
+        return tuple(dict.fromkeys(target for _, end, target in near if at < end))
+
     if declared:
         held = sorted(r.outer for r in refs)
-        refs += [_Ref(*m.span(), m.span(), declared[m[0]], False, m[0]) for m in matches(_MENTION)
-                 if m[0] in declared and free(m.start())]
+        loose.sort()
+        refs += [_Ref(*m.span(), m.span(), declared[key], False, m[0], around(m.start())) for m in matches(_MENTION)
+                 if (key := _id_key(m[0])) in declared and free(m.start())]
     return sorted(refs)
 
 
@@ -480,7 +491,9 @@ def _text_edges(source: _Source, active: Mapping[str, str], declared: Mapping[st
         there = here and cited(target, text[ref.start:ref.end])
         if there:
             yield _edge(channel, kind, *((here, there) if newer else (there, here)), {
-                **detail, "ref": _clean(text[ref.start:ref.end], MAX_WITNESS), **({"declared": ref.declared} if ref.declared else {})})
+                **detail, "ref": _clean(text[ref.start:ref.end], MAX_WITNESS), **({"declared": ref.declared} if ref.declared else {}),
+                **({"links": links} if (links := [(s if len(s) <= MAX_WITNESS else s[:MAX_WITNESS - 1] + "…")
+                                                  for t in ref.links if t != ref.declared for s in (t.strip(),)]) else {})})
 
 
 # --- Word tracked changes ---
@@ -950,9 +963,16 @@ def _is_end(raw: Any) -> bool:
         return False
 
 
+def _id_key(name: str) -> str:
+    """What two spellings of one identifier share: `abc/sop/7` in a header is `ABC-SOP-7` in a file name."""
+    return name.upper().replace("/", "-")
+
+
 def _identifiers(text: str) -> tuple[str, ...]:
     """What the head of a source declares as its identifier."""
-    return tuple(dict.fromkeys(m[1] for m in _DECLARED.finditer(text[:HEAD_CHARS]) if any(map(str.isdigit, m[1])) and 4 <= len(m[1]) <= 64))
+    cut = text.rfind("\n", 0, HEAD_CHARS + 1) if len(text) > HEAD_CHARS else 0  # a line cut short may look like another
+    head = text[:cut] if cut > 0 else text[:HEAD_CHARS]
+    return tuple(dict.fromkeys(m[1] for m in _DECLARED.finditer(head) if any(map(str.isdigit, m[1])) and 4 <= len(m[1]) <= 64))
 
 
 def _paths_named(ref: str, citing: str) -> set[str]:
@@ -989,7 +1009,7 @@ class TensionStore(_Sidecar):
         self.edges: dict[str, dict[str, Any]] = {}  # oldest first
         self.source_index: dict[str, set[str]] = {}
         self.facts: dict[str, SourceFacts] = {}  # in memory only
-        self.id_defs: dict[str, set[str]] = {}  # identifier -> the sources in `facts` that declare it
+        self.id_defs: dict[str, set[str]] = {}  # `_id_key` of an identifier -> the sources in `facts` that declare it
         self.unreadable: set[str] = set()  # sources that no attempt can read as they are; in memory only
         self.failed_sources: set[str] = set()  # transient failures also block incoming edges until a clean read
         self.python_signatures: dict[str, dict[str, _Signature]] = {}  # known definitions for caller-only edits
@@ -1049,7 +1069,7 @@ class TensionStore(_Sidecar):
         self.facts, self.id_defs = dict(facts), {}
         for sid, known in self.facts.items():
             for name in known.identifiers:
-                self.id_defs.setdefault(name, set()).add(sid)
+                self.id_defs.setdefault(_id_key(name), set()).add(sid)
 
     def on_corpus_delta(self, changed_sources: Iterable[str], removed_sources: Iterable[str],
                         active_sources_sha: Mapping[str, str], *, generation: Generation | None = None,
@@ -1071,7 +1091,7 @@ class TensionStore(_Sidecar):
         if changed and any("declared" in e["detail"] for e in self.edges.values()):
             named = self._declared_by(changed, active_sources_sha, docs or {}, extracted_text or {})
             gone += self._drop([i for i, e in self.edges.items() if "declared" in e["detail"] and (
-                named is None or e["detail"]["declared"] in named)])
+                named is None or _id_key(e["detail"]["declared"]) in named)])
         self._keep_facts({s: f for s, f in self.facts.items() if s not in touched})
         self.unreadable -= touched
         for sid in touched:
@@ -1089,9 +1109,11 @@ class TensionStore(_Sidecar):
             if e["kind"].startswith("ast_"):
                 return _module_name(target) in modules or bool(packages) and not packages.isdisjoint(
                     {"", *(end[:i] for end in (caller, target) for i, c in enumerate(end) if c == "/")})
-            if "ref" not in detail or "declared" in detail:
+            if "ref" not in detail:
                 return False
-            return detail["ref"].endswith("…") or not new.isdisjoint(_paths_named(detail["ref"], detail.get("cited_by", caller)))
+            # A path wins over a declared identifier, also once it is the only one of two that is left, and so does a link around it.
+            moved, citing = new | removed if "declared" in detail else new, detail.get("cited_by", caller)
+            return any(r.endswith("…") or not moved.isdisjoint(_paths_named(r, citing)) for r in (detail["ref"], *detail.get("links", ())))
 
         return [i for i, e in self.edges.items() if doubtful(e)]
 
@@ -1112,7 +1134,7 @@ class TensionStore(_Sidecar):
                 source = _Source(sid, docs[sid] if sid in in_docs or kind is None else None, kind, extracted[sid] if kind else None)
                 if source.sha256 != active.get(sid):
                     return None
-                named.update(_identifiers(source.text))
+                named.update(map(_id_key, _identifiers(source.text)))
             except (*_UNREADABLE, RuntimeError) as exc:
                 _why(exc)
                 return None
@@ -1217,7 +1239,7 @@ class TensionStore(_Sidecar):
         # A declared identifier counts only while it is known to be the only one: every source was read.
         declared = {} if transient or not cited_names.keys() <= self.facts.keys() | failed | self.unreadable else {
             name: next(iter(owners)) for name, owners in self.id_defs.items() if len(owners) == 1 and (
-                known := self.facts[next(iter(owners))].declared) and known[0] == name}
+                known := self.facts[next(iter(owners))].declared) and _id_key(known[0]) == name}
         self.python_signatures.update({s: p.signatures for s, p in python.items()})
         signatures = self.python_signatures
 
@@ -1225,7 +1247,7 @@ class TensionStore(_Sidecar):
             facts = self.facts.get(target)
             if target in self.failed_sources or target in self.unreadable or facts is None and container_kind(target) != "pdf":
                 return None  # not read since this store was opened: left to the next full reconciliation
-            if facts and facts.declared and facts.declared[0] == ref:
+            if facts and facts.declared and _id_key(facts.declared[0]) == _id_key(ref):
                 return facts.declared[1]
             return (facts and facts.title) or _whole(target, active[target])
 

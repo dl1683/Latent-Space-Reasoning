@@ -105,6 +105,22 @@ _FENCE = re.compile(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1[^\n]*$|\Z)", re.M | re.S)
 _BREAK = re.compile(r"""[.!?]["')\]*_]*\s+(?![a-z\s])|;\s+|\n[ \t\r]*(?=\n)|\n(?=[ \t>]*(?:[-*+•|#]|\d+[.)]\s|\([a-z0-9]{1,4}\)\s))"""
                     r"""|(?P<own>^[ \t]*(?:\#[^\n]*|[^\n]*\n[ \t]*(?:={3,}|-{3,})[ \t]*|\w[\w -]{0,30}:[ \t][^\n.!?;]{1,80})(?:\n|\Z))""",
                     re.M)  # `own`: a heading or a `Name: value` line, which is a piece by itself
+# A footer's page number: alone on its line, or set apart from what is before it. In "Sign on page 1 of 5" it is neither.
+_PAGE = re.compile(r"(?:(?:\A|\r?\n[ \t]*\r?\n))[ \t]*page[ \t]+\d+(?:[ \t]*(?:of|/)[ \t]*\d+)?[ \t\r]*(?=\r?\n[ \t]*\r?\n|\r?\n?\Z)"
+                   r"|(?<= {4})page[ \t]+\d+(?:[ \t]*(?:of|/)[ \t]*\d+)?[ \t\r]*$"
+                   r"|[ \t]*[-–—|•][ \t]*page[ \t]+\d+[ \t]*(?:of|/)[ \t]*\d+[ \t\r]*$", re.I | re.M)
+_OWN_ID = re.compile(r"(?:^|(?<=\s))(?:(?:document|doc|circular|advisory|bulletin|memo|policy)"
+                     r"(?P<label>[ \t]+(?:id|identifier|code|number|no\.?))|circular|advisory|bulletin|memo):?[ \t]+(?P<id>[^\s.!?;]*[\d/](?:\S*[^\s.!?;])?)$", re.I)
+# A header line about the document itself, set in two columns: `Effective date    4 May 2026`.
+_FIELD = re.compile(r"(?:(?:document|doc)[ \t]+)?(?:title|subject|version|revision|owner|author|classification|review cycle|issuing institution"
+                    r"|(?:issued|approved|prepared) by|(?:(?:effective|issue|review|revision|approval)[ \t]+)?date)(?:[ \t]{2,}|\t|[ \t]*$)", re.I)
+_BRIEF = re.compile(r"version|revision|(?:[a-z]+[ \t]+)?date", re.I)  # labels of a number or a date, which is short
+_CLAUSE = frozenset("is are was were be been being has have had do does did must shall should will would can cannot could may might "
+                    "allow allows apply applies get gets mandate mandates need needs permit permits receive receives require requires".split())
+# How the word before "advisory 003" ends when it is part of a name; in "Vendors track advisory 12" it is a verb.
+_NAMING = re.compile(r"\w{4,}ing|\w+(?:[ts]ion|ty|cy|ment|[ae]nce)|branch|credit|health|travel")
+_CITES = re.compile(r"\b(?:accept|adopt|amend|appl[yi]|approv|breach|check|cit|compl[yi]|consult|enforc|follow|honou?r|implement|mandat|meet|need|obey|observ|read|refer"
+                    r"|repeal|replac|requir|respect|revok|satisf|see|sign|supersed|us|violat)(?:e|s|es|ed|d|ing|cable)?\b", re.I)
 _HEADING = re.compile(r"[ \t>]*\#|[^\n]*\n[ \t]*(?:={3,}|-{3,})\s*\Z")
 _MARKS = re.compile(r"(?:[\s>*_•|]|[-+](?=\s)|\d+[.)](?=\s))+(?=\S)")
 _WORD = re.compile(r"\w+(?:[-.,:/'’]\w+)*%?")
@@ -122,8 +138,9 @@ class Clause(NamedTuple):
 
 def split_clauses(text: str) -> list[Clause]:
     """The statements of `text`: sentences, list items and table rows. Headings, code blocks, lead-ins that end with a colon
-    and scraps of fewer than four words state nothing by themselves and are left out."""
-    text = _FENCE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
+    and scraps of fewer than four words state nothing by themselves and are left out, as is the page number of a footer."""
+    for rule in (_FENCE, _PAGE):
+        text = rule.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
     cuts, out = [0], []
     for m in _BREAK.finditer(text):
         cuts += [m.start(), m.end()] if m["own"] else [m.end()]
@@ -159,6 +176,48 @@ def _overlap(a: set[str], b: set[str]) -> float:
     return len(a & b) / min(len(a), len(b)) if a and b else 0.0
 
 
+def _is_field(line: str) -> bool:
+    """Is `line` a label and its value? "Version   3.8 is required" is a statement, however wide the gap in it."""
+    if not (m := _FIELD.match(line)):
+        return False
+    words = _WORD.findall(line[m.end():])
+    low = [w.lower() for w in words if w != "May"]  # the month is metadata; every other spelling is case-insensitive
+    return _CLAUSE.isdisjoint(low) and not (_BRIEF.match(m[0]) and (len(words) > 4 or not _STOP.isdisjoint(low)))
+
+
+class _Header(NamedTuple):
+    name: str  # the identifier of the document
+    title: str  # what a one-line title says before it; "" for a block
+    others: frozenset[str]  # its lines that are not about the document itself
+    bare: bool  # several lines, all of them about the document
+
+
+def _header(raw: str) -> _Header | None:
+    """What `raw` says when it is the header of a document: a title such as "Safety advisory 003", or a block with a line
+    `Document code X-1`."""
+    rows = map(str.strip, re.sub(r"\n[ \t]{12,}(?=\S)", " ", raw).strip().splitlines())  # a far indent goes on with the line above
+    lines = ["" if _is_field(s) else " ".join(s.split()) for s in rows]
+    found = [m for s in lines if (m := _OWN_ID.search(s))]
+    if own := next((m for m in found if m["label"] and not m.start()), None):
+        others = frozenset(s.lower() for s in lines if s and s != own.string)
+        return _Header(own["id"].lower(), "", others, len(lines) > 1 and not others)
+    if len(lines) != 1 or not found:
+        return None
+    title = lines[0][:found[0].start("id")].lower()  # a name: no verb, no "must", no "under policy 12", no number of its own
+    words = _WORD.findall(lines[0][:found[0].start()].lower())
+    sentence = (not words or len(words) > 6 or any(map(str.isdigit, title)) or not _NAMING.fullmatch(words[-1]) or _CITES.search(lines[0])
+                or set(words) & (_CLAUSE | _STOP - {"and", "of", "for"}) or any(re.search(r"[^s]s$", w) for w in words[:-1]))
+    return None if sentence else _Header(found[0]["id"].lower(), title, frozenset(), False)
+
+
+def _only_names_differ(a: _Header | None, b: _Header | None) -> bool:
+    """Is there nothing to compare but the names of two documents? "Advisory 003" does not contradict "Advisory 033", and a
+    header with nothing else in it does not contradict a statement. Two titles must be the same up to the name."""
+    if a and b:
+        return a.name != b.name and (not (a.title and b.title) or a.title == b.title) and (a.others <= b.others or b.others <= a.others)
+    return bool(a and a.bare or b and b.bare)
+
+
 def aligned_clause_pairs(text_a: str, text_b: str, *, limit: int = MAX_CLAUSE_PAIRS,
                          agreeing: float = AGREEING_OVERLAP) -> list[tuple[Clause, Clause]]:
     """Up to `limit` pairs of statements about the same thing, the most alike first, each statement used once.
@@ -166,12 +225,16 @@ def aligned_clause_pairs(text_a: str, text_b: str, *, limit: int = MAX_CLAUSE_PA
     A statement with an agreeing counterpart in the other text is not compared with anything: it is not in dispute, and
     beside some other statement it would only look like a contradiction. Counterparts agree when they share at least
     `agreeing` of their words, name the same numbers, are both negated or both not, and one of them adds or drops words but
-    does not swap one for another: "is open" and "is closed" share most words and still need the model."""
+    does not swap one for another: "is open" and "is closed" share most words and still need the model. Headers that
+    only name two documents are not compared, and keep nothing else from being compared."""
     parsed = [[(c, w := _WORD.findall(c.text), {x.lower() for x in w}, _content(w)) for c in split_clauses(t)] for t in (text_a, text_b)]
+    names = [[_header(t[row[0].start:row[0].end]) for row in rows] for t, rows in zip((text_a, text_b), parsed)]
     settled: tuple[set[int], set[int]] = set(), set()
     ranked = []
     for i, (_, wa, all_a, a) in enumerate(parsed[0]):
         for j, (_, wb, all_b, b) in enumerate(parsed[1]):
+            if _only_names_differ(names[0][i], names[1][j]):
+                continue
             shared = _overlap(all_a, all_b)
             if shared >= agreeing and _numbers(wa) == _numbers(wb) and _polarity(wa) == _polarity(wb) and (a <= b or b <= a):
                 settled[0].add(i)

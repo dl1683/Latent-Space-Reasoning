@@ -197,6 +197,49 @@ def test_a_reference_must_name_exactly_one_active_source():
         ("a/log.md", "a/b.md"), ("a/log.md", "a/third.md"), ("a/log.md", "z.md"), ("sp.md", "My Plan.md"), ("sp.md", "a/b.md")))
 
 
+@pytest.mark.parametrize("header", ["Document code ABC/SOP/2026-01", "  Document code              ABC/SOP/2026-01  ",
+                                    "Document code: ABC/SOP/2026-01", "Code: abc-sop-2026-01"])
+@pytest.mark.parametrize("cited", ["ABC/SOP/2026-01", "abc-sop-2026-01"])
+def test_a_document_code_is_found_without_a_colon_and_in_either_spelling(header, cited):
+    files = {"old.md": f"Leave procedure\n\n{header}\nVersion   1.0\n", "new.md": f"Leave 2027\n\nThis circular supersedes {cited}.\n",
+             "see.md": f"Notes\n\nRead it with {cited} at hand.\n"}
+    store = build(files)
+    assert found(store) == [("new.md", "old.md", "VERIFIED", "explicit_supersession"), ("see.md", "old.md", "VERIFIED", "explicit_reference")]
+    check_witnesses(store, files)
+    assert all(e["dst"]["quote"] == " ".join(header.split()) for e in store.query_edges())
+    files["twin.md"] = "Copy\n\nDocument code   Abc-Sop/2026-01\n"  # a second owner, however it is spelt, ends both claims
+    docs, active = corpus(files)
+    store.update_incremental({"twin.md": docs["twin.md"]}, [], active)
+    assert not found(store) and not found(build(files))
+
+
+@pytest.mark.parametrize("line", ["Document code review-2 is done by two people.", "Number of COVID-19 cases", "No COVID-19", "Code utf-8",
+                                  "Document code peer-review", "The document code ABC/SOP/2026-01", "Code: UTF-8 is required for text files",
+                                  "Document code ABC/1+X", "Document code ABC/1@archive", "Code: ABC/1+X", "Document code: ABC/1@archive",
+                                  "Document ID: ABC/1+X", "Document ID: ABC/1.2@archive"])
+def test_ordinary_words_declare_no_identifier(line):
+    assert tensions._identifiers(f"Title\n\n{line}\n") == ()
+
+
+@pytest.mark.parametrize("ending", ["+X", "@archive", " is required"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_an_identifier_is_not_read_from_a_line_that_the_head_cuts(ending, newline):
+    line = "Document code ABC/1"
+    for over in range(-2, len(line) + 3):  # where the head ends, counted from the end of `line`
+        text = "x" * (tensions.HEAD_CHARS - len(line) - len(newline) + over) + newline + line + ending + newline
+        assert tensions._identifiers(text) == ()
+    whole = "x" * (tensions.HEAD_CHARS - len(line) - len(newline)) + newline + line
+    assert tensions._identifiers(whole) == tensions._identifiers(whole + "\nMore\n") == ("ABC/1",)
+
+
+@pytest.mark.parametrize("cited, names", [
+    *((c, True) for c in ("ABC/1", "(ABC/1)", "ABC/1.", "[ABC/1](gone.md)", "`ABC/1`", "**ABC/1**", "“ABC/1”", "ABC/1's", "abc-1,", "ABC/1: it")),
+    *((c, False) for c in ("ABC/1+X", "ABC/1@archive", "ABC/1=X", "ABC/1$X", "ABC/1-X", "ABC/1/X", "ABC/1.2", "ABC/1.2+X", "ABC/1.2@archive", "ABC/12"))])
+def test_a_mention_is_the_whole_identifier(cited, names):
+    store = build({"old.md": "Old rules\n\nDocument code: ABC/1\n", "new.md": f"New rules\n\nRead it with {cited} at hand.\n"})
+    assert found(store) == [("new.md", "old.md", "VERIFIED", "explicit_reference")] * names
+
+
 def test_secrets_leave_no_quote_and_no_fingerprint():
     key = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
     store = build({"a.md": f"Notes\n\nToken {key} is used by b.md here.\n", "b.md": f"password: hunter2xyz {key}\n",
@@ -488,6 +531,69 @@ def test_an_edit_leaves_no_ghost_and_reconciling_equals_a_full_rebuild(name):
     assert not store.needs_reconcile and store._doc() == fresh._doc() and store.source_index == fresh.source_index
     assert store._doc()["edges"] and found(store) != before or name == "target edited"
     check_witnesses(store, after)
+
+
+@pytest.mark.parametrize("before, edits, removed, target", [
+    ({}, {"ABC/1.md": "The real one\n"}, (), "ABC/1.md"),  # a path wins over a declared identifier
+    ({}, {"docs/ABC/1.md": "The real one\n"}, (), "docs/ABC/1.md"),  # also one beside the citing file
+    ({"ABC/1.md": "One\n", "docs/ABC/1.md": "Two\n"}, {}, ("ABC/1.md",), "docs/ABC/1.md")])  # two paths name neither, one does
+def test_a_path_that_starts_to_match_ends_a_claim_by_declared_identifier(before, edits, removed, target):
+    files = {"old.md": "Old rules\n\nDocument code: abc-1.md\n", "docs/new.md": "New rules\n\nThis policy supersedes ABC/1.md.\n", **before}
+    store = build(files)
+    assert found(store) == [("docs/new.md", "old.md", "VERIFIED", "explicit_supersession")]
+    after = {s: d for s, d in {**files, **edits}.items() if s not in removed}
+    docs, active = corpus(after)
+    store.update_incremental({s: docs[s] for s in edits}, removed, active, generation=NEXT)
+    assert found(store) == [] and store.needs_reconcile  # docs/new.md was not read again
+    again = build(files)
+    again.update_incremental({s: docs[s] for s in (*edits, "docs/new.md")}, removed, active, generation=NEXT)
+    store.reconcile_full(docs, active)
+    fresh = build(after, NEXT)
+    assert found(fresh) == [("docs/new.md", target, "VERIFIED", "explicit_supersession")]
+    assert store._doc() == fresh._doc() and again.edges == fresh.edges
+
+
+@pytest.mark.parametrize("said, ends", [
+    ("This policy supersedes [ABC/1](<my  manual.md>).", ("docs/new.md", "old.md")),
+    ("This policy is superseded by [ABC/1](<my  manual.md>).", ("old.md", "docs/new.md"))])
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_double_spaces_in_a_link_target_invalidate_a_stale_supersession(tmp_path, said, ends, reloaded):
+    files = {"old.md": "Old rules\n\nDocument code: ABC/1\n", "docs/new.md": f"New rules\n\n{said}\n"}
+    store = build(files)
+    assert found(store) == [(*ends, "VERIFIED", "explicit_supersession")]
+    (edge,) = store.query_edges()
+    assert edge["detail"]["links"] == ["my  manual.md"]
+    if reloaded:
+        store.save(tmp_path)
+        store = TensionStore.load(tmp_path, GEN)
+        assert store.load_status == "ok" and store.query_edges() == [edge]
+    after = {**files, "docs/my  manual.md": "The manual\n"}
+    docs, active = corpus(after)
+    store.update_incremental({"docs/my  manual.md": docs["docs/my  manual.md"]}, [], active, generation=NEXT)
+    assert not found(store) and store.needs_reconcile
+
+
+@pytest.mark.parametrize("said", [
+    "Read [ABC/1]({}) first.", "Read [`ABC/1`]({}) first.", "Read [ABC/1](<{}#part>) first.", "This policy supersedes [ABC/1]({}).",
+    "This policy is superseded by [ABC/1]({}).", "Read " + "every one of the rules " * 6 + "in [ABC/1]({}) first.",  # the quote is cut
+    "Read " + "every one of the rules " * 30 + "in [ABC/1]({}) first."])  # the quote is the identifier alone
+@pytest.mark.parametrize("link, target", [("manual.md", "docs/manual.md"), ("../manual.md", "manual.md"), ("my%20manual.md", "docs/my manual.md")])
+def test_a_link_that_starts_to_work_ends_a_claim_by_the_identifier_in_it(said, link, target):
+    files = {"old.md": "Old rules\n\nDocument code: ABC/1\n", "docs/new.md": f"New rules\n\n{said.format(link)}\n"}
+    store = build(files)
+    (edge,) = store.query_edges()
+    assert tensions._ends(edge) == {"old.md", "docs/new.md"} and edge["channel"] == "VERIFIED"
+    after = {**files, "other.md": "Other\n"}
+    docs, active = corpus(after)
+    store.update_incremental({"other.md": docs["other.md"]}, [], active)
+    assert store.query_edges() == [edge]  # a file the link does not name changes nothing
+    after[target] = "The manual\n"
+    docs, active = corpus(after)
+    store.update_incremental({target: docs[target]}, [], active, generation=NEXT)
+    assert not found(store) and store.needs_reconcile  # docs/new.md was not read again
+    store.reconcile_full(docs, active)
+    fresh = build(after, NEXT)
+    assert store._doc() == fresh._doc() and [tensions._ends(e) for e in fresh.query_edges()] == [{target, "docs/new.md"}]
 
 
 def test_an_edge_between_unchanged_files_returns_when_its_target_does():
