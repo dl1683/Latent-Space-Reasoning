@@ -125,7 +125,7 @@ def test_index_serves_added_containers_and_forgets_removed_ones(tmp_path, capsys
     (corpus / "wool.pdf").write_bytes(pdf("Alpaca shearing season notes"))
     (corpus / "farm.docx").write_bytes(docx(run("Quarterly llama revenue grew")))
     atlas_main(["build", str(corpus), "--out", str(idx), "--encoder", "hash", "--dim", "64"])
-    ask = lambda q: Atlas.load(idx, HashingEncoder(dim=64)).orient(q, k=4, empty_seed_floor=0.0).pointers
+    ask = lambda q: Atlas.load(idx, HashingEncoder(dim=64, version=2)).orient(q, k=4, empty_seed_floor=0.0).pointers
     hit = next(p for p in ask("alpaca shearing season") if p.source_id == "wool.pdf")
     raw = (corpus / "wool.pdf").read_bytes()
     assert b"Alpaca" in verify_derived_span(raw, **{f: getattr(hit, f) for f in (

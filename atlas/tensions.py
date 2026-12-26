@@ -33,9 +33,11 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
+from .chunk import _STOPWORDS_V2
+from ._open_guard import GUARD_VERSION
 from .traces import Generation, TraceError, _hex, _require, _Sidecar
 
-POLICY_VERSION = "tensions-policy-3"  # raise it whenever an extractor changes what it would find
+POLICY_VERSION = f"tensions-policy-4:{GUARD_VERSION}"  # raise it whenever an extractor changes what it would find
 MAX_TENSIONS, MAX_PER_SOURCE, MAX_INLINE_DOCS, MAX_REVISIONS = 4096, 256, 32, 128
 MAX_TEXT_BYTES, MAX_PYTHON_BYTES, MAX_XML_ELEMENTS = 2 * 1024 * 1024, 512 * 1024, 1_000_000
 MAX_INLINE_PYTHON_BYTES = 64 * 1024
@@ -48,6 +50,24 @@ NLI_KINDS = ("nli_contradiction", "nli_entailment")
 CANDIDATE_KINDS = {*NLI_KINDS, "explicit_supersession", "ast_deprecation_witness", "ast_signature_mismatch"}
 _RETRY = ("changed_since_indexed", "not_supplied", "extracted_from_other_bytes")  # reasons that may be gone next time
 _UNREADABLE = (ValueError, SyntaxError, LookupError, OSError, RecursionError, MemoryError)
+_QUERY_WORD_RE = re.compile(r"\w+")
+_QUERY_CAMEL_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+
+
+def _query_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for match in _QUERY_WORD_RE.finditer(text):
+        word = match.group(0)
+        pieces = [word] if word.isalnum() else []
+        for snake in filter(None, word.split("_")):
+            if snake.isalnum():
+                pieces.append(snake)
+            pieces.extend(_QUERY_CAMEL_RE.findall(snake))
+        for piece in pieces:
+            low = piece.lower()
+            if (len(low) >= 2 or not low.isascii()) and low not in _STOPWORDS_V2:
+                tokens.add(low)
+    return tokens
 
 
 # --- one source and its witnesses ---
@@ -58,6 +78,7 @@ def _digest(data: bytes) -> str:
 
 def _clean(text: str, cap: int = MAX_QUOTE) -> str:
     """`text` on one line, redacted like every stored annotation, then shortened; empty when it looks like a credential."""
+    from ._open_guard import redact_text_for_delivery
     from .working_state import clean_annotation
 
     try:
@@ -65,6 +86,7 @@ def _clean(text: str, cap: int = MAX_QUOTE) -> str:
             pass
     except ValueError:
         return ""
+    text = redact_text_for_delivery(text)
     return text if len(text) <= cap else text[:cap - 1] + "…"
 
 
@@ -164,8 +186,14 @@ class _Source:
 
         size = limit or len(self.data)
         if size not in self._secrets:
+            from ._open_guard import scan_secret_char_intervals
+
             self.budget.check(size * SECRETS_S)
-            self._secrets[size] = redact_source_bytes_v3(self.data[:size])[1]
+            legacy = redact_source_bytes_v3(self.data[:size])[1]
+            visible = self.data[self.base:size].decode("utf-8")
+            delivery = tuple((self.byte(a), self.byte(b)) for a, b in scan_secret_char_intervals(
+                visible, source_id=self.source_id))
+            self._secrets[size] = (*legacy, *delivery)
         if any(a < end and start < b for a, b in self._secrets[size]):
             return None
         data = self.data[start:end]
@@ -1152,7 +1180,8 @@ class TensionStore(_Sidecar):
                 if source.container == "docx" and source.raw:
                     budget.check(len(source.raw) * PARSE_S)
                     revisions = list(_revision_edges(source, truncated))
-                names, limit = _identifiers(source.text), source.byte(min(HEAD_CHARS, len(source.text)))
+                source.witness(0, 0)  # judge the whole document before any head-only witness is cut
+                names, limit = _identifiers(source.text), len(source.data)
                 near = lambda a, b: source.witness(source.byte(a), source.byte(b), limit)
                 head, facts = source.text[:HEAD_CHARS], facts._replace(identifiers=names)
                 if m := _TITLE.search(head):
@@ -1318,20 +1347,31 @@ class TensionStore(_Sidecar):
 
     def query_edges(self, source_ids: Iterable[str] | None = None, query: str | None = None,
                     active_sources_sha: Mapping[str, str] | None = None, channel: str | None = None) -> list[dict[str, Any]]:
-        """Complete edges, both ends each: those touching any of `source_ids` (default: all) in one `channel` (default:
-        both), verified first. With a `query`, those that share its rarer words come first; none is left out for sharing
-        none. Given `active_sources_sha`, an edge with an end that is not active as it was read is never returned."""
+        """Complete matching edges, both ends each, verified first. A non-empty query keeps only edges whose
+        endpoint source ids or witness quotes share a non-stopword token, then puts rarer matches first.
+        Given `active_sources_sha`, an edge with an end that is not active as it was read is never returned."""
         _require(channel in (None, "VERIFIED", "CANDIDATE"), "invalid_channel")
         wanted = [source_ids] if isinstance(source_ids, str) else source_ids
         ids = None if wanted is None else {i for s in wanted for i in self.source_index.get(s, ())}
         edges = [e for i, e in self.edges.items() if (ids is None or i in ids) and channel in (None, e["channel"])
                  and (active_sources_sha is None or _is_active(e, active_sources_sha))]
         edges.sort(key=lambda e: (e["channel"] != "VERIFIED", -max(e["detail"].get("nli_contra", 0), e["detail"].get("nli_entail", 0))))
-        stems = lambda text: {word[:6] for word in re.findall(r"[^\W_]+", text.lower())}  # "superseded" finds "supersedes"
-        terms = stems(query or "")
+        filtering = bool(query and query.strip())
+        terms = _query_tokens(query or "") if filtering else set()
+        if filtering and not terms:
+            return []
         if terms:
-            shared = [terms & stems(" ".join((e["kind"], *(e[side][k] for side in ("src", "dst") for k in ("source_id", "quote")),
-                                              *(v for v in e["detail"].values() if isinstance(v, str))))) for e in edges]
+            edge_text = [" ".join(
+                e[side][k] for side in ("src", "dst") for k in ("source_id", "quote")
+            ) for e in edges]
+            shared = [terms & _query_tokens(text) for text in edge_text]
+            edges = [e for e, words in zip(edges, shared) if words]
+            edge_text = [text for text, words in zip(edge_text, shared) if words]
+            def stems(text: str) -> set[str]:
+                return {word[:6] for word in re.findall(r"[^\W_]+", text.lower())}
+
+            rank_terms = stems(query or "")
+            shared = [rank_terms & stems(text) for text in edge_text]
             common = Counter(t for words in shared for t in words)
             scores = [sum(math.log(1 + len(edges) / common[t]) for t in sorted(words)) for words in shared]
             edges = [edges[i] for i in sorted(range(len(edges)), key=lambda i: -scores[i])]

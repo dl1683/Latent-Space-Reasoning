@@ -158,7 +158,7 @@ def _make_encoder(name: str, dim: int = 256, *, device: str | None = None) -> En
         except ValueError as exc:
             raise SystemExit(f"Harrier encoder: {exc} (pass --dim 1024)") from exc
     if name == "hash":
-        return HashingEncoder(dim=dim)
+        return HashingEncoder(dim=dim, version=2)
     if name == "nomic":
         snap = discover_default_nomic_snapshot()
         if snap is None:
@@ -259,15 +259,19 @@ def _infer_encoder_from_manifest(
     if override == "qwen" or (override is None and "qwen" in enc_id.lower()):
         return _qwen_from_manifest(enc_id, dim, device)
     if override == "hash":  # restore the manifest's seed (never the default) and check id + dim
-        m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(-?\d+)", enc_id)
+        m_hash = re.fullmatch(r"hash-v([12]):d=(\d+):s=(-?\d+)", enc_id)
         if m_hash:
-            return _checked(HashingEncoder(dim=int(m_hash.group(1)), seed=int(m_hash.group(2))), enc_id, dim)
+            return _checked(HashingEncoder(
+                dim=int(m_hash.group(2)), seed=int(m_hash.group(3)), version=int(m_hash.group(1))
+            ), enc_id, dim)
         return _checked(HashingEncoder(dim=dim), enc_id, dim)
     if override:
         return _checked(_make_encoder(override, dim=dim, device=device), enc_id, dim)
-    m_hash = re.fullmatch(r"hash-v1:d=(\d+):s=(-?\d+)", enc_id)
+    m_hash = re.fullmatch(r"hash-v([12]):d=(\d+):s=(-?\d+)", enc_id)
     if m_hash:
-        return HashingEncoder(dim=int(m_hash.group(1)), seed=int(m_hash.group(2)))
+        return HashingEncoder(
+            dim=int(m_hash.group(2)), seed=int(m_hash.group(3)), version=int(m_hash.group(1))
+        )
     if enc_id == "hash-v1":
         return HashingEncoder(dim=dim)
     if "nomic" in enc_id.lower():

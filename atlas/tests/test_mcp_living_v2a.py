@@ -10,16 +10,19 @@ import re
 import threading
 import time
 import zipfile
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from atlas import embed, mcp_living, nli_worker
+from atlas import _scope_open, daemon as daemon_module, embed, mcp_living, nli_worker
 from atlas.daemon import Daemon
 from atlas.mcp_living import CHANGES_BUDGET, MAP_BUDGET, LivingSession, parse_place
 from atlas.mcp_orient import _reply_text
 from atlas.traces import ChangeJournal, Generation, UnitRef, make_ptr_id
 
 PATIENCE_S = 40.0  # a loaded machine is slow, not wrong
+TIGHT = 3500  # bytes: with this little room, what a small folder has to say must already be trimmed
 LONG_ID = "\u00e9" * 16 + "x" * 4  # 100 bytes once escaped, before its quotes
 VERIFIED_KINDS = {"supersedes", "superseded_by", "references", "track_changes", "deprecated_call"}
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -165,7 +168,10 @@ def test_a_search_shows_scope_preview_and_relations_with_leads_labelled(daemon, 
     assert "sixty days" in call(daemon, "atlas_open", ptr_id=redline["ptr_id"])[0]["text"]
     kinds = {r["kind"] for h in (*hits.values(), *code.values(), contract) for r in h.get("relations", ()) if r["channel"] == "VERIFIED"}
     assert kinds == VERIFIED_KINDS
-    assert (found["encoder_mode"], found["encoder_reason"]) == ("hash", "chosen explicitly")
+    assert found["encoder_mode"] == "hash" and not found.keys() & {"encoder_reason", "modality_counts", "watch_state"}
+    overview = call(daemon, "atlas_map")[0]  # what a search leaves out while there is nothing to say about it
+    assert overview["encoder_reason"] == "chosen explicitly" and overview["watch_state"]["state"] == "watching"
+    assert overview["modality_counts"] == {"text": 4, "code": 2}
 
 
 def test_a_relation_to_other_bytes_than_the_indexed_ones_is_never_shown(daemon):
@@ -197,7 +203,8 @@ def test_conflicts_are_separated_ordered_by_the_query_and_whole(daemon):
 
 
 @pytest.mark.parametrize("quote", ["Refunds take seven days. " * 4, "\u8fd4\u91d1\u306f\u4e03\u65e5\u4ee5\u5185" * 13], ids=["ascii", "escaped"])
-def test_a_conflict_is_trimmed_whole_or_not_at_all(daemon, quote):
+def test_a_conflict_is_trimmed_whole_or_not_at_all(daemon, monkeypatch, quote):
+    monkeypatch.setattr(mcp_living, "MAP_BUDGET", TIGHT)
     b = daemon.bundle
     texts = [s for s in SHOP if s.endswith(".md")]
     pairs = [(end(b, x, quote=f"{n} {quote}"), end(b, y, quote=f"{n} {quote}")) for n, (x, y) in enumerate(
@@ -210,7 +217,7 @@ def test_a_conflict_is_trimmed_whole_or_not_at_all(daemon, quote):
             assert call(daemon, "atlas_trace", kind="conflict", pointers=pointers, summary=f"They disagree, part {n}")[0]["status"]
         for k in (3, 20):
             found, size = call(daemon, "atlas_map", rid=LONG_ID, view="conflicts", k=k)
-            assert size <= MAP_BUDGET and found["truncated"] and found["verified"]
+            assert size <= TIGHT and found["truncated"] and found["verified"]
             assert found["totals"] == {"verified": 4, "candidates": len(pairs), "conflicts": 3}
             assert all(found["totals"][name] == len(found[name]) + found["omitted"].get(name, 0) for name in found["totals"])
             for item in (*found["verified"], *found["candidates"]):
@@ -221,7 +228,8 @@ def test_a_conflict_is_trimmed_whole_or_not_at_all(daemon, quote):
             traces.save(daemon.index)
 
 
-def test_a_conflict_that_does_not_fit_makes_way_for_those_behind_it(tmp_path):
+def test_a_conflict_that_does_not_fit_makes_way_for_those_behind_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_living, "MAP_BUDGET", TIGHT)
     put(tmp_path, {f"{'a-rather-long-folder-name/' * 4}statement-number-{i:02}.md": f"# Statement {i}\n\nIt is {i}.\n" for i in range(20)})
     with running(tmp_path) as daemon:
         until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed")
@@ -229,10 +237,10 @@ def test_a_conflict_that_does_not_fit_makes_way_for_those_behind_it(tmp_path):
         units = [int(u) for u in b.pin.active_ids]
         daemon.bundle = with_conflicts(b, ("two disagree", units[:2]), ("all of them disagree", units))  # the newest leads
         everything = mcp_living._recorded(daemon.bundle, {"view": "conflicts", "query": "", "modality": "all"})
-        assert [len(c["pointers"]) for c in everything] == [20, 2] and mcp_living._wire_bytes(everything[0]) > MAP_BUDGET
+        assert [len(c["pointers"]) for c in everything] == [20, 2] and mcp_living._wire_bytes(everything[0]) > TIGHT
         for rid in (1, LONG_ID):
             found, size = call(daemon, "atlas_map", rid=rid, view="conflicts")
-            assert size <= MAP_BUDGET and found["conflicts"] == everything[1:] and found["truncated"]
+            assert size <= TIGHT and found["conflicts"] == everything[1:] and found["truncated"]
             assert found["omitted"] == {"conflicts": 1} and found["totals"]["conflicts"] == 2
         assert all(call(daemon, "atlas_open", ptr_id=p["ptr_id"])[0]["verified"] for p in found["conflicts"][0]["pointers"])
         daemon.bundle = with_conflicts(b, ("two disagree", units[:2]), ("all of them disagree", units), ("so do these", units[2:4]))
@@ -244,7 +252,8 @@ def test_a_conflict_that_does_not_fit_makes_way_for_those_behind_it(tmp_path):
         daemon.bundle = b
 
 
-def test_verified_agent_reported_and_unverified_conflicts_all_get_a_place(daemon):
+def test_verified_agent_reported_and_unverified_conflicts_all_get_a_place(daemon, monkeypatch):
+    monkeypatch.setattr(mcp_living, "MAP_BUDGET", TIGHT)
     b = daemon.bundle
     texts = [s for s in SHOP if s.endswith(".md")]
     units = [int(u) for u in b.pin.active_ids if b.pin.pointers[int(u)].source_id in texts]
@@ -253,11 +262,12 @@ def test_verified_agent_reported_and_unverified_conflicts_all_get_a_place(daemon
         (x, y) for x in texts for y in SHOP if x < y and not y.endswith("docx"))]
     daemon.bundle = with_conflicts(with_candidates(b, pairs), *((f"They disagree, part {n}. " + "Look again. " * 20, units) for n in range(8)))
     found, size = call(daemon, "atlas_map", rid=LONG_ID, view="conflicts", k=20)
-    assert size <= MAP_BUDGET and all(found[name] for name in ("verified", "conflicts", "candidates"))
+    assert size <= TIGHT and all(found[name] for name in ("verified", "conflicts", "candidates"))
     assert found["omitted"]["conflicts"] == 8 - len(found["conflicts"])
 
 
-def test_leads_go_before_anything_verified_when_a_search_is_too_long(tmp_path):
+def test_leads_go_before_anything_verified_when_a_search_is_too_long(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_living, "MAP_BUDGET", TIGHT)
     names = [f"a-rather-long-folder-name/invoice-{i}.md" for i in range(8)]
     put(tmp_path, {name: f"# Invoice {i}\n\nThis document supersedes {names[i - 1].rpartition('/')[2]}. The invoice of part {i} is due.\n"
                    for i, name in enumerate(names)})
@@ -267,7 +277,7 @@ def test_leads_go_before_anything_verified_when_a_search_is_too_long(tmp_path):
         daemon.bundle = with_candidates(b, [(end(b, x), end(b, y)) for x in names for y in names if x < y])
         found, size = call(daemon, "atlas_map", query="invoice due", k=8)
         relations = [r for h in found["hits"] for r in h.get("relations", ())]
-        assert size <= MAP_BUDGET and found["truncated"] and any(h.get("more_candidates") for h in found["hits"])
+        assert size <= TIGHT and found["truncated"] and any(h.get("more_candidates") for h in found["hits"])
         assert {r["channel"] for r in relations} == {"VERIFIED"} and all("preview" in s for h in found["hits"][:3] for s in h["spans"])
         daemon.bundle = b
 
@@ -288,14 +298,15 @@ def test_the_overview_counts_conflicts_and_leads_apart_and_by_modality(daemon):
 
 
 @pytest.mark.parametrize("mode", ["hash", "onnx"])
-def test_a_search_shows_exactly_what_the_ranking_returned_in_its_order(daemon, mode):
+def test_a_search_keeps_the_order_of_the_ranking_and_spreads_over_files(daemon, mode):
+    """Up to `k` files in the order of their best passage; only the two leading ones may show a second passage."""
     b = daemon.bundle = daemon.bundle._replace(encoder_mode=mode)
     for query in ("fetch_invoice", "refund policy", "zebra", "days", "supplier contract payment"):
         for k in (1, 3, 8):
-            ranked = b.backend.orient(query, k=k, hop2_quota=0, max_per_source=2)[0].pointers
-            expected: dict = {}
-            for p in ranked:
-                expected.setdefault(p.source_id, []).append(make_ptr_id(b.cursor, p.unit_id))
+            ranked = b.backend.orient(query, k=2 * k, hop2_quota=0, max_per_source=2)[0].pointers
+            order = list(dict.fromkeys(p.source_id for p in ranked))[:k]
+            passages = {s: [make_ptr_id(b.cursor, p.unit_id) for p in ranked if p.source_id == s] for s in order}
+            expected = {s: found[:2 if n < 2 else 1] for n, (s, found) in enumerate(passages.items())}
             hits = mcp_living._search(b, {"query": query, "k": k, "modality": "all", "include_bridges": False}, b.pin._pos_safe_mask)["hits"]
             assert [(h["source_id"], [s["ptr_id"] for s in h["spans"]]) for h in hits] == [*expected.items()] and hits
 
@@ -315,9 +326,9 @@ def test_adjacent_tracked_changes_of_different_years_stay_apart(tmp_path):
     with running(tmp_path) as daemon:
         until(lambda: daemon.bundle and len(daemon.bundle.tensions.edges) == 3, "its changes are known")
         own = lambda item: {k: v for k, v in item.items() if k in ("author", "date", "part_idx", "deleted", "inserted")}
-        for query in ("", "sixty", "thirty", "Lee working"):  # the order of the answer never mixes them up
-            found = call(daemon, "atlas_map", view="conflicts", query=query)[0]["verified"]
-            assert sorted(map(own, found), key=lambda c: c["part_idx"]) == recorded
+        for query, parts in (("sixty", [1]), ("thirty", [0]), ("Lee working", [2]), ("contract", [0, 1, 2]), ("", [0, 1, 2])):
+            found = call(daemon, "atlas_map", view="conflicts", query=query)[0]["verified"]  # only what the query is about
+            assert sorted(map(own, found), key=lambda c: c["part_idx"]) == [recorded[n] for n in parts]
         [hit] = call(daemon, "atlas_map", query="payment invoice")[0]["hits"]
         assert [own(r) for r in hit["relations"]] == recorded
         opened = call(daemon, "atlas_open", ptr_id=found[0]["ptr_id"])[0]
@@ -337,11 +348,70 @@ def test_an_opened_paragraph_shows_what_was_deleted_from_it(daemon, monkeypatch)
     assert call(daemon, "atlas_open", ptr_id=redline["ptr_id"])[0]["more_track_changes"] == 2
 
 
+PASS, KEY = "hunter2-Correct-Horse-9", "AKIAIOSFODNN7EXAMPLE"
+
+
+def runs(*parts):
+    """A Word paragraph: ordinary text, and `("ins" or "del", text)` for tracked changes."""
+    def one(part):
+        op, text = part if isinstance(part, tuple) else ("", part)
+        tag = "delText" if op == "del" else "t"
+        run = f'<w:r><w:{tag} xml:space="preserve">{text}</w:{tag}></w:r>'
+        return f'<w:{op} w:author="Kim" w:date="2026-01-02T00:00:00Z">{run}</w:{op}>' if op else run
+    return f"<w:p>{''.join(map(one, parts))}</w:p>"
+
+
+@pytest.mark.parametrize("split, pieces", [
+    (["The vault password: ", ("ins", PASS), " applies."], [PASS]),
+    (["The vault password: ", ("del", PASS), ("ins", "changeme")], [PASS]),
+    (["The vault password: ", ("del", PASS[:9]), PASS[9:]], [PASS[:9], PASS[9:]]),
+    (["Use ", ("ins", KEY[:8]), KEY[8:], " today."], [KEY[:8], KEY[8:]]),
+    (["Use ", KEY[:8], ("ins", " or "), ("del", KEY[8:]), " today."], [KEY[:8], KEY[8:]]),
+    (["The vault pass", ("ins", "word: "), PASS], [PASS]),
+], ids=["inserted", "deleted", "half-deleted", "half-inserted", "only-before-the-changes", "name-inserted"])
+def test_a_credential_split_by_tracked_changes_is_never_told(tmp_path, split, pieces):
+    put(tmp_path, {"vault.docx": docx(runs("Vault notes for the northern region.") + runs(*split) + runs(
+        "Payment is due in ", ("del", "thirty"), ("ins", "sixty"), " days."))})
+    for _ in ("indexed", "read from the saved index"):
+        with running(tmp_path) as daemon:
+            until(lambda: daemon.bundle and len(daemon.bundle.tensions.edges) > 2 and daemon.state == "watching", "its changes are known")
+            told = [call(daemon, "atlas_map", **more)[0] for more in (
+                {"view": "conflicts"}, {"view": "conflicts", "query": "vault"}, {"query": "vault password northern payment"}, {})]
+            units = {daemon.bundle.pin.pointers[u].locator: make_ptr_id(daemon.bundle.cursor, u) for u in map(
+                int, daemon.bundle.pin._generation.source_to_units["vault.docx"])}
+            for scope in ("auto", "unit"):
+                refused, _ = call(daemon, "atlas_open", ptr_id=units["docx:para=1"], scope=scope)
+                assert refused["error"] == "secret_refused" and "track_changes" not in refused and "scope=" not in refused["hint"]
+                told.append(refused)
+            for piece in pieces:
+                assert piece not in json.dumps(told)
+            opened, _ = call(daemon, "atlas_open", ptr_id=units["docx:para=2"])  # another paragraph is not affected
+            assert [c.get("deleted", c.get("inserted")) for c in opened["track_changes"]] == ["thirty", "sixty"]
+            shown = {c.get("deleted", c.get("inserted")) for c in told[0]["verified"]}
+            assert {"thirty", "sixty", "[withheld]"} == shown
+
+
+def test_a_passage_that_is_all_secret_is_not_described_by_its_words(daemon):
+    b = daemon.bundle
+    cue = lambda: " ".join(s.get("cue", "") for h in call(daemon, "atlas_map", query="refund")[0]["hits"] for s in h["spans"])
+    daemon.bundle = b._replace(previews={})
+    assert "about:" in cue()  # not read yet
+    daemon.bundle = b._replace(previews=dict.fromkeys(b.previews, ""))
+    assert "about:" not in cue()
+
+
+def test_changes_of_a_document_that_was_not_judged_yet_are_withheld(daemon):
+    daemon.bundle = daemon.bundle._replace(withheld={})
+    shown = [v for v in call(daemon, "atlas_map", view="conflicts")[0]["verified"] if v["kind"] == "track_changes"]
+    assert [v.get("deleted", v.get("inserted")) for v in shown] == ["[withheld]"] * 2
+
+
 # --- the size and the identity of a reply ----------------------------------------------------
 
 def test_a_map_reply_with_a_long_id_fits_and_uses_the_room_it_has(tmp_path):
     word = "\u8acb\u6c42\u66f8"  # escaped, six bytes for every character
-    put(tmp_path, {f"{word}-folder/{word}-{i:02}.md": f"# {word} {i}\n\ninvoice {word * 30} number {i}\n" for i in range(30)})
+    assert MAP_BUDGET == 10_000
+    put(tmp_path, {f"{word}-folder/{word * 5}-{i:02}.md": f"# {word} {i}\n\ninvoice {word * 30} number {i}\n" for i in range(30)})
     with running(tmp_path) as daemon:
         until(lambda: daemon.state == "watching", "it is indexed")
         sizes = {}
@@ -351,7 +421,7 @@ def test_a_map_reply_with_a_long_id_fits_and_uses_the_room_it_has(tmp_path):
                                ("lost word", {"query": "invoice " + "\u8acb" * 1900})):
                 found, sizes[name, rid] = call(daemon, "atlas_map", rid=rid, **more)
                 assert sizes[name, rid] <= MAP_BUDGET and (found.get("hits") or found.get("landmarks")), (name, rid)
-                assert found["truncated"] and found["hint"]
+                assert found["hint"] and (found.get("truncated") or name in ("overview", "lost word"))
         assert min(sizes.values()) > MAP_BUDGET // 2
 
 
@@ -514,6 +584,48 @@ def test_only_a_verified_opening_counts_as_use(tmp_path):
         assert "guide.md" not in opened()
 
 
+@pytest.mark.parametrize("how", ["another generation", "being checked", "pointer gone", "pointer swapped", "derived file sha"])
+def test_an_opening_is_refused_when_the_index_changes_while_it_is_noted(tmp_path, monkeypatch, how):
+    put(tmp_path, SHOP)
+    with running(tmp_path) as daemon:
+        until(lambda: daemon.state == "watching", "it is indexed")
+        [pointer, *_] = pointers_of(daemon, "policy.md")
+        assert call(daemon, "atlas_open", ptr_id=pointer)[0]["verified"]
+        before, asked = daemon.bundle, []
+
+        def meanwhile(*_args, **_more):  # the writer is busy for as long as the opening waits for it, and publishes
+            asked.append(how)
+            if how == "another generation":
+                put(tmp_path, {"extra.txt": "Gift cards.\n"})
+                until(lambda: daemon.bundle.cursor != before.cursor, "a new generation is served")
+            elif how == "being checked":
+                monkeypatch.setattr(daemon, "current_bundle", lambda _wait: None if len(asked) == 1 else daemon.bundle)
+            elif how == "pointer gone":
+                gone = SimpleNamespace(active_set=frozenset(), pointers=before.pin.pointers)
+                monkeypatch.setattr(daemon, "current_bundle", lambda _wait: daemon.bundle._replace(pin=gone))
+            elif how == "derived file sha":
+                original = before.pin.pointers[int(pointer.rsplit("_", 1)[1])]
+                swapped = SimpleNamespace(**{k: getattr(original, k) for k in original.__dataclass_fields__}, file_sha256="0" * 64)
+                changed = SimpleNamespace(active_set=before.pin.active_set,
+                                          pointers={**before.pin.pointers, original.unit_id: swapped},
+                                          source_obs=before.pin.source_obs)
+                monkeypatch.setattr(daemon, "current_bundle", lambda _wait: daemon.bundle._replace(pin=changed))
+            else:
+                original = before.pin.pointers[int(pointer.rsplit("_", 1)[1])]
+                swapped = replace(original, source_id="copy.md", byte_start=original.byte_start + 1,
+                                  byte_end=original.byte_end + 1)
+                changed = SimpleNamespace(active_set=before.pin.active_set,
+                                          pointers={**before.pin.pointers, original.unit_id: swapped},
+                                          source_obs={**before.pin.source_obs, "copy.md": before.pin.source_obs[original.source_id]})
+                monkeypatch.setattr(daemon, "current_bundle", lambda _wait: daemon.bundle._replace(pin=changed))
+            return None
+
+        monkeypatch.setattr(daemon, "buffer_coaccess", meanwhile)
+        refused, _ = call(daemon, "atlas_open", ptr_id=pointer)
+        assert asked and refused["error"] == "stale_cursor" and "atlas_map" in refused["hint"]
+        assert "text" not in refused and "verified" not in refused
+
+
 def test_the_tools_say_where_to_start_and_what_to_do_next(daemon):
     listed = json.loads(_reply_text(LivingSession(daemon, "one"), '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'))["result"]["tools"]
     tools = {t["name"]: t for t in listed}
@@ -553,3 +665,279 @@ def test_media_that_was_not_read_is_not_reported_as_absent(daemon):
         assert "2 image file(s)" in call(daemon, "atlas_map", modality="image", **more)[0]["hint"]
         assert "media_not_indexed" not in call(daemon, "atlas_map", modality="audio", **more)[0]["hint"]
 
+
+# --- what is opened, how long files are, and what is held back ------------------------------------
+
+LEDGER = '''"""Books."""
+import functools
+
+
+RATE = 3
+
+
+@functools.lru_cache
+def post(entry,
+         rate=RATE):
+    """Post one entry."""
+    total = entry * rate
+    return total
+
+
+class Ledger:
+    def close(self):
+        async def drain():
+            return 1
+        return drain
+'''
+
+
+@pytest.fixture(scope="module")
+def books(tmp_path_factory):
+    """Files whose passages are smaller than the pieces they belong to, and some with secrets."""
+    root = tmp_path_factory.mktemp("books")
+    body = "".join(f"    step_{n} = 'the quarterly figure number {n} is added here'\n" for n in range(60))
+    prose = "".join(f"Paragraph {n} tells how invoices of region {n} are settled within the quarter.\n\n" for n in range(40))
+    put(root, {
+        "long.py": f"import os\n\n\n@staticmethod\ndef settle(region):\n{body}    return step_0\n\n\ndef other():\n    return None\n",
+        "guide.md": f"# Guide\n\nHello.\n\n## Settling\n\n{prose}## After\n\nBye.\n",
+        "leaky.py": f"def connect():\n{body}    password = 'hunter2-Correct-Horse-9'\n    return password\n",
+        "contract.docx": CONTRACT, "data.json": '{"a": 1}\n',
+        **{f"part-{n:02}.md": f"# Part {n}\n\nThe zebra number {n}.\n" for n in range(14)},
+    })
+    with running(root) as daemon:
+        until(lambda: daemon.bundle and not daemon.bundle.tensions.needs_reconcile, "it is indexed")
+        yield daemon
+
+
+def pointers_of(daemon, sid):
+    b = daemon.bundle
+    return [make_ptr_id(b.cursor, u) for u in sorted(map(int, b.pin._generation.source_to_units[sid]))]
+
+
+def test_a_passage_is_opened_with_the_whole_function_or_section_around_it(books):
+    raw = (books.root / "long.py").read_bytes()
+    pointers = pointers_of(books, "long.py")
+    assert len(pointers) > 2
+    opened, _ = call(books, "atlas_open", ptr_id=pointers[1], max_chars=16000)
+    whole = raw[raw.index(b"@staticmethod"):raw.index(b"\n\ndef other")].decode()
+    assert opened["text"] == whole and opened["scope"] == {
+        "mode": "auto", "kind": "function", "line_start": 4, "line_end": 66, "complete": True, "fallback_reason": None}
+    assert opened.keys() == {
+        "gen_cursor", "ptr_id", "source_id", "locator", "unit_locator", "file_sha256", "span_sha256", "unit_span_sha256",
+        "returned_span_sha256", "verified", "text", "scope", "returned_span", "truncated", "total_chars", "continuation"}
+    span = opened["returned_span"]
+    assert raw[span["byte_start"]:span["byte_end"]].decode() == whole and opened["locator"] == "long.py:L4-L66"
+    assert opened["returned_span_sha256"] == hashlib.sha256(whole.encode()).hexdigest() != opened["unit_span_sha256"]
+    assert not opened["truncated"] and opened["total_chars"] == len(whole) and opened["continuation"] is None
+
+    unit, _ = call(books, "atlas_open", ptr_id=pointers[1], scope="unit")
+    assert unit["scope"]["mode"] == unit["scope"]["kind"] == "unit" and len(unit["text"]) < len(whole) and unit["text"] in whole
+    assert unit["span_sha256"] == unit["unit_span_sha256"] == unit["returned_span_sha256"] == opened["unit_span_sha256"]
+    assert unit["locator"] == unit["unit_locator"] == opened["unit_locator"]
+
+    cut, _ = call(books, "atlas_open", ptr_id=pointers[1], max_chars=len(unit["text"]) + 200)  # the passage is never what is cut off
+    assert unit["text"] in cut["text"] and cut["truncated"] and not cut["scope"]["complete"] and cut["total_chars"] == len(whole)
+    goes_on = cut["continuation"]
+    assert goes_on["next_byte_start"] == cut["returned_span"]["byte_end"] and goes_on["previous_ptr_id"] == pointers[0]
+    assert call(books, "atlas_open", ptr_id=goes_on["next_ptr_id"])[0]["verified"]
+
+    text = (books.root / "guide.md").read_text(encoding="utf-8")
+    middle = pointers_of(books, "guide.md")[1]
+    section, _ = call(books, "atlas_open", ptr_id=middle, max_chars=16000)
+    assert section["scope"]["kind"] == "section" and section["text"] == text[text.index("## Settling"):text.index("## After")]
+    last = pointers_of(books, "contract.docx")[-1]
+    paragraph, _ = call(books, "atlas_open", ptr_id=last)
+    assert paragraph["scope"] == {"mode": "auto", "kind": "paragraph", "line_start": 0, "line_end": 0, "complete": True, "fallback_reason": None}
+    assert paragraph["returned_span"].keys() == {"locator", "utf8_start", "utf8_end", "extractor_spec_sha256"} and paragraph["track_changes"]
+    other, _ = call(books, "atlas_open", ptr_id=pointers_of(books, "data.json")[0])
+    assert (other["scope"]["kind"], other["scope"]["complete"], other["scope"]["fallback_reason"]) == ("unit", False, "no_enclosing_scope")
+    assert call(books, "atlas_open", ptr_id=last, scope="file")[0]["error"] == "invalid_arguments"
+
+
+def test_a_secret_anywhere_in_what_was_chosen_refuses_all_of_it(books):
+    first, *_ = pointers = pointers_of(books, "leaky.py")
+    for limit in (4000, 16000, 50):  # also where the secret would have been cut off
+        refused, _ = call(books, "atlas_open", ptr_id=first, max_chars=limit)
+        assert refused["error"] == "secret_refused" and 'scope="unit"' in refused["hint"]
+        assert refused.keys() <= {"error", "hint", "source_id", "reason"} and not re.search(r"hunter2|\d", json.dumps(refused))
+    assert call(books, "atlas_open", ptr_id=first, scope="unit")[0]["verified"]
+    refused, _ = call(books, "atlas_open", ptr_id=pointers[-1], scope="unit")
+    assert refused["error"] == "secret_refused" and "hunter2" not in json.dumps(refused)
+    for more in ({"query": "password connect"}, {"view": "conflicts"}, {}):
+        assert "hunter2" not in json.dumps(call(books, "atlas_map", **more)[0])
+
+
+@pytest.mark.parametrize("inside, kind, first, last", [
+    ("RATE = 3", None, 5, 5), ("total = entry", "function", 8, 13), ("rate=RATE", "function", 8, 13), ("lru_cache\n", "function", 8, 13),
+    ("return 1", "function", 18, 19), ("return drain", "function", 17, 20), ("class Ledger", "class", 16, 20)])
+def test_the_smallest_definition_is_found_by_its_tokens(inside, kind, first, last):
+    for text in (LEDGER, LEDGER.replace("\n", "\r\n"), "\ufeff" + LEDGER):
+        raw, inner = text.encode(), inside.replace("\n", "\r\n") if "\r\n" in text else inside
+        start = raw.index(inner.encode())
+        found = _scope_open.resolve_scope(raw, start, start + len(inner.encode()), "python")
+        assert (found.kind, found.complete, found.fallback_reason) == ((kind, True, None) if kind else ("unit", False, "no_enclosing_scope"))
+        if kind:
+            assert _scope_open.line_range(raw, found.start, found.end) == (first, last)
+
+
+SIBLINGS = """class Till:
+    \'\'\'Counts money.\'\'\'
+    limit = 3
+
+    def open(self):
+        return 1
+
+    @property
+    def total(self):
+        def add(a, b):
+            return a + b
+        return add(1, 2)
+
+    class Drawer:
+        def pull(self):
+            return 5
+
+        def push(self):
+            return 6
+"""
+
+
+@pytest.mark.parametrize("first, last, found", [
+    ("return 1", "@property", None), ("def open", "return add(1, 2)", None), ("return add", "def pull", None),
+    ("return 5", "def push", None), ("limit = 3", "def total", None), ("class Till", "def total", None),
+    ("class Till", "limit = 3", "class"), ("limit = 3", "limit = 3", "class"), ("limit = 3", "def open", "class"),
+    ("class Till", "return 6", "class"), ("class Drawer", "return 5", "class"), ("def add", "return add", "function")])
+def test_a_class_is_not_the_scope_of_a_passage_that_straddles_its_methods(first, last, found):
+    raw = SIBLINGS.encode()
+    start, end = raw.index(first.encode()), raw.index(last.encode()) + len(last)
+    scope = _scope_open.resolve_scope(raw, start, end, "python")
+    assert scope[3:] == ((True, None) if found else (False, "no_enclosing_scope")) and scope.kind == (found or "unit")
+    if not found:
+        assert (scope.start, scope.end) == (start, end)
+
+
+def test_a_straddling_function_local_class_never_falls_back_to_the_outer_function():
+    raw = b"def outer():\n    class Local:\n        def first(self):\n            return 1\n\n        def second(self):\n            return 2\n"
+    start, end = raw.index(b"return 1"), raw.index(b"return 2") + len(b"return 2")
+    assert _scope_open.resolve_scope(raw, start, end, "python") == ("unit", start, end, False, "no_enclosing_scope")
+
+
+@pytest.mark.parametrize("bad", ["x = $", "x = a ? b", "x = !a", "x = (1]", "x = 1)", "x = 'abc", "x = 1__0"])
+def test_python_that_does_not_tokenize_to_its_end_has_no_whole_scope(bad):
+    for text in (f"def f():\n    {bad}\n    return 1\n", f"def f():\n    return 1\n\n\n{bad}\n", f"{bad}\n\n\ndef f():\n    return 1\n"):
+        at = text.index("return 1")
+        assert _scope_open.resolve_scope(text.encode(), at, at + 8, "python") == ("unit", at, at + 8, False, "parse_error")
+    fine = 'def f(a):\n    return f"{a!r:>{10}} {{}} $?!"\n'
+    assert _scope_open.resolve_scope(fine.encode(), 14, 20, "python").complete
+
+
+def test_a_character_that_starts_no_token_ends_the_reading(monkeypatch):
+    """How older tokenizers report it; newer ones call it an operator or raise."""
+    real = _scope_open.tokenize.generate_tokens
+
+    def reported(readline):
+        for token in real(readline):
+            yield token._replace(type=_scope_open.tokenize.ERRORTOKEN) if token.string == "$" else token
+
+    monkeypatch.setattr(_scope_open.tokenize, "generate_tokens", reported)
+    assert _scope_open.resolve_scope(b"def f():\n    x = $\n", 0, 5, "python")[3:] == (False, "parse_error")
+
+
+def test_what_has_no_scope_says_why_and_is_the_passage(monkeypatch):
+    two = LEDGER.encode()
+    a, b = two.index(b"total = entry"), two.index(b"def close")
+    resolve = lambda raw, start, end, how="python": _scope_open.resolve_scope(raw, start, end, how)
+    assert resolve(two, a, b) == ("unit", a, b, False, "no_enclosing_scope")  # from one definition into the next
+    assert resolve(b"def f(:\n  '''never closed\n", 0, 5)[3:] == (False, "parse_error")
+    assert resolve(b"def f():\n    return '\xff'\n", 0, 5)[3:] == (False, "parse_error")
+    assert resolve(b"def f():\n    return '" + b"x" * _scope_open.MAX_LINE_BYTES + b"'\n", 0, 5)[3:] == (False, "size_limit")
+    assert resolve(b"def f():\n    return 1\n" + b"#\n" * (_scope_open.MAX_PY_BYTES // 2), 0, 5)[3:] == (False, "size_limit")
+    assert resolve(b"def f():\n    return [" + b"1," * _scope_open.MAX_TOKENS + b"]\n", 0, 5)[3:] == (False, "size_limit")
+    monkeypatch.setattr(_scope_open, "MAX_TOKENS", 10**9)
+    many = b"def f():\n" + b"    a = 1; b = 2; c = 3\n" * 9000
+    began = time.perf_counter()
+    assert resolve(many, 0, 5)[3:] == (False, "timeout") and time.perf_counter() - began < 1
+    fenced = b"# One\n\ntext\n\n```\n# not a heading\n\nmore\n```\n\nend\n\n# Two\n"
+    at = fenced.index(b"more")
+    assert fenced[slice(*resolve(fenced, at, at + 4, "prose")[1:3])] == fenced[:fenced.index(b"# Two")]
+
+
+def test_a_search_says_how_long_files_are_without_reading_them(books, monkeypatch):
+    for module, name in ((mcp_living.atlas.chunk, "_read_scanned_file"), (daemon_module, "_open_without_blocking")):
+        monkeypatch.setattr(module, name, lambda *a, **k: pytest.fail("a map read a file"))
+    hits = call(books, "atlas_map", query="zebra number", k=14)[0]["hits"]
+    assert len(hits) > 10 and [h.get("lines") for h in hits] == [3] * 10 + [None] * (len(hits) - 10)
+    assert all("lines" in h for h in hits[:10]) and not any("lines" in h for h in hits[10:])
+    [long, *_] = call(books, "atlas_map", query="quarterly figure settle region")[0]["hits"]
+    assert long["source_id"] == "long.py" and long["lines"] == 70
+    [contract] = [h for h in call(books, "atlas_map", query="supplier contract northern")[0]["hits"] if h["source_id"] == "contract.docx"]
+    assert contract["lines"] is None  # it has none
+    b = books.bundle
+    try:
+        books.bundle = b._replace(line_counts={("long.py", "0" * 64): 5})  # counted in other bytes
+        assert call(books, "atlas_map", query="quarterly figure settle region")[0]["hits"][0]["lines"] is None
+    finally:
+        books.bundle = b
+
+
+def test_conflicts_that_the_query_is_not_about_are_left_out_of_every_list(daemon):
+    b = daemon.bundle
+    units = {b.pin.pointers[int(u)].source_id: int(u) for u in b.pin.active_ids}
+    daemon.bundle = with_conflicts(with_candidates(b, [(end(b, "policy.md", quote="thirty days"), end(b, "guide.md", quote="the rules"))]),
+                                   ("Two texts disagree about shipping", [units["policy.md"], units["guide.md"]]))
+    lists = ("verified", "conflicts", "candidates")
+    everything = call(daemon, "atlas_map", view="conflicts")[0]
+    assert all(everything[name] for name in lists)
+    nothing = call(daemon, "atlas_map", view="conflicts", query="photosynthesis chlorophyll")[0]
+    assert [nothing[name] for name in lists] == [[], [], []] and set(nothing["totals"].values()) == {0}
+    assert "No known conflict matches" in nothing["hint"] and "omitted" not in nothing and "truncated" not in nothing
+    shipping = call(daemon, "atlas_map", view="conflicts", query="shipping")[0]
+    assert [len(shipping[name]) for name in lists] == [0, 1, 0] and shipping["totals"] == {"verified": 0, "conflicts": 1, "candidates": 0}
+    assert "Open both sides" in shipping["hint"]
+
+
+def test_a_conflict_is_found_by_what_it_says_and_never_by_what_it_is_called(daemon):
+    b = daemon.bundle
+    units = {b.pin.pointers[int(u)].source_id: int(u) for u in b.pin.active_ids}
+    pair = [units["policy.md"], units["guide.md"]]
+    lists = ("verified", "conflicts", "candidates")
+    daemon.bundle = with_conflicts(
+        with_candidates(b, [(end(b, "policy.md", quote="thirty days"), end(b, "guide.md", quote="\u8fd4\u91d1\u306f\u4e03\u65e5"))]),
+        ("Two texts disagree about shipping", pair), ("\u8fd4\u91d1\u306e\u671f\u9650\u304c\u9055\u3046", pair),
+        ("\u0421\u0440\u043e\u043a\u0438 \u0432\u043e\u0437\u0432\u0440\u0430\u0442\u0430", pair),
+        ("\u0927\u0928 \u0935\u093e\u092a\u0938\u0940 \u0915\u0940 \u0905\u0935\u0927\u093f", pair), ("The word conflict itself", pair))
+    ask = lambda query: call(daemon, "atlas_map", view="conflicts", query=query)[0]
+    assert all(ask("")["totals"].values())
+    for query in ("contradiction", "conflicts nli", "verified candidate", "explicit supersession", "ooxml ast witness", "Kim"):
+        found = ask(query)
+        assert [found[name] for name in lists] == [[], [], []] and not any(found["totals"].values()), query
+    found = ask("conflict")
+    assert found["totals"] == {"verified": 0, "conflicts": 1, "candidates": 0}
+    assert [c["summary"] for c in found["conflicts"]] == ["The word conflict itself"]
+    for query, summaries, leads in (
+            ("\u8fd4\u91d1", 1, 1), ("\u0412\u041e\u0417\u0412\u0420\u0410\u0422\u0410", 1, 0), ("\u0935\u093e\u092a\u0938\u0940", 1, 0),
+            ("\u0928", 0, 0), ("shipping", 1, 0), ("thirty", 0, 1)):
+        assert (len(ask(query)["conflicts"]), len(ask(query)["candidates"])) == (summaries, leads), query
+
+
+def test_bridges_come_only_when_asked_for_and_only_in_a_folder_of_modest_size(books, monkeypatch):
+    ask = lambda **more: call(books, "atlas_map", query="invoices settled within the quarter", **more)
+    assert not ask()[0].keys() & {"bridges", "bridges_skipped"}
+    found, size = ask(include_bridges=True, k=5)
+    assert found["bridges"] and "bridges_skipped" not in found and size <= MAP_BUDGET
+    assert max(len(h["spans"]) for h in found["hits"]) == 1
+    monkeypatch.setattr(mcp_living, "MAX_BRIDGE_UNITS", 1)
+    skipped = ask(include_bridges=True)[0]
+    assert skipped["bridges_skipped"] == "corpus_too_large" and "bridges" not in skipped and skipped["hits"]
+    monkeypatch.undo()
+    assert mcp_living.MAX_BRIDGE_UNITS == 20_000
+    monkeypatch.setattr(mcp_living, "MAP_BUDGET", TIGHT)  # room is kept for a few of them
+    tight, size = ask(include_bridges=True, k=14)
+    assert size <= TIGHT and tight["truncated"] and tight["bridges"] and tight["hits"]
+
+
+def test_what_every_session_is_told_stays_short():
+    told = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False) + mcp_living.INSTRUCTIONS
+    assert len(told) <= 1350 * 4  # at least four characters to a token of English
+    for word in ("Grep/Glob directly", "distinct facets with ';'", "lines <= 300", "PDF/DOCX", 'view=\\"conflicts\\"'):
+        assert word in told, word

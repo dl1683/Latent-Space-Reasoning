@@ -28,7 +28,9 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
-from .chunk import subspan_texts, tokenize_generic
+from .chunk import _STOPWORDS_V1, subspan_texts, tokenize_generic
+
+_CAMEL_PIECE_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 
 
 class Encoder(Protocol):
@@ -231,9 +233,12 @@ def resolve_encoder_prompts(model_path: Path) -> tuple[str, str]:
 class HashingEncoder:
     """Deterministic char-ngram + word-token signed random projection encoder (CPU, <1ms)."""
 
-    def __init__(self, dim: int = 256, seed: int = 20261202) -> None:
+    def __init__(self, dim: int = 256, seed: int = 20261202, *, version: int = 1) -> None:
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError(f"unsupported hashing version {version!r}; expected 1 or 2")
         self._dim = int(dim)
         self._seed = int(seed)
+        self._version = version
 
     @property
     def dim(self) -> int:
@@ -241,11 +246,31 @@ class HashingEncoder:
 
     @property
     def model_id(self) -> str:
-        return f"hash-v1:d={self._dim}:s={self._seed}"
+        return f"hash-v{self._version}:d={self._dim}:s={self._seed}"
+
+    @staticmethod
+    def _tokens_v2(text: str) -> list[str]:
+        toks: list[str] = []
+        for match in re.finditer(r"[A-Za-z0-9_]+", text):
+            original = match.group(0)
+            full = original.lower()
+            if len(full) <= 2 or full in _STOPWORDS_V1:
+                continue
+            toks.append(full)
+            pieces = [piece for snake in original.split("_") for piece in _CAMEL_PIECE_RE.findall(snake)]
+            if len(pieces) > 1 or "_" in original:
+                toks.extend(
+                    piece.lower() for piece in pieces
+                    if len(piece) > 2 and piece.lower() not in _STOPWORDS_V1
+                )
+        return toks
 
     def _embed_one(self, text: str) -> np.ndarray:
         vec = np.zeros(self._dim, dtype=np.float32)
-        toks = tokenize_generic(text, version=1)  # pinned: `hash-v1` vectors never change with the lexical tokenizer
+        if self._version == 1:
+            toks = tokenize_generic(text, version=1)  # pinned: `hash-v1` vectors never change with the lexical tokenizer
+        else:
+            toks = self._tokens_v2(text)
         if not toks:
             toks = [text.lower().strip()[:32] or "_empty_"]
         for t in toks:
@@ -256,7 +281,8 @@ class HashingEncoder:
             vec[idx] += sign
             # Also hash 4-char trigrams for morphology/symbol similarity
             if len(t) >= 4:
-                for k in range(0, min(len(t) - 3, 8)):
+                gram_cap = 8 if self._version == 1 else 48
+                for k in range(0, min(len(t) - 3, gram_cap)):
                     ng = t[k : k + 4]
                     h2 = hashlib.blake2b(
                         f"{self._seed}:g:{ng}".encode("utf-8"), digest_size=8
@@ -760,6 +786,17 @@ def _onnx_fingerprint_fields(enc: "OnnxCpuEncoder") -> dict[str, Any] | None:
     }
 
 
+def _wrapped_onnx_encoder(encoder: Any) -> OnnxCpuEncoder | None:
+    candidate = encoder
+    for _ in range(8):
+        if type(candidate) is OnnxCpuEncoder:
+            return candidate
+        candidate = getattr(candidate, "_encoder", None)
+        if candidate is None:
+            break
+    return None
+
+
 def _encoder_fingerprint(encoder: Any) -> str | None:
     """Content fingerprint of everything a unit vector depends on besides its input text, or None
     when reuse is unsupported for this encoder (only the exact built-in hashing class, the supported
@@ -770,15 +807,15 @@ def _encoder_fingerprint(encoder: Any) -> str | None:
         fields: dict[str, Any] | None = {
             "class": "HashingEncoder",
             "model_id": encoder.model_id,
-            "algorithm": "blake2b-8/word+4gram-0.35/l2",
-            "tokenizer_version": 1,
+            "algorithm": "blake2b-8/word+4gram-0.35/l2" if encoder._version == 1 else "blake2b-8/subword+4gram48-0.35/l2",
+            "tokenizer_version": encoder._version,
             "dim": encoder.dim,
             "seed": encoder._seed,
         }
     elif type(encoder) is LocalTransformerEncoder:
         fields = _transformer_fingerprint_fields(encoder)
-    elif type(encoder) is OnnxCpuEncoder:
-        fields = _onnx_fingerprint_fields(encoder)
+    elif (onnx := _wrapped_onnx_encoder(encoder)) is not None:
+        fields = _onnx_fingerprint_fields(onnx)
     else:
         fields = None
     if fields is None:
@@ -801,7 +838,7 @@ def _encoder_tx_state(
     an unstable capture never silently disables the drift check). The generation is never part of a
     persisted reuse key. `fingerprint` is injectable so callers keep resolving it through their own module
     global."""
-    if type(encoder) is not OnnxCpuEncoder:
+    if _wrapped_onnx_encoder(encoder) is None:
         return fingerprint(encoder), None
     gen = _encoder_batch_gen(encoder)
     fp = fingerprint(encoder)
@@ -816,10 +853,11 @@ _BATCH_GEN_DRIFT_MSG = "encoder batch_size changed concurrently during fingerpri
 def _encoder_batch_gen(encoder: Any) -> int | None:
     """The exact ONNX CPU class's runtime batch-size generation (read under `_load_lock`), else None.
     Snapshot transactions bracket every `encode_units` with it, reuse-eligible or not (INT8, keyless)."""
-    if type(encoder) is not OnnxCpuEncoder:
+    onnx = _wrapped_onnx_encoder(encoder)
+    if onnx is None:
         return None
-    with encoder._load_lock:
-        return encoder._batch_gen
+    with onnx._load_lock:
+        return onnx._batch_gen
 
 
 def discover_default_nomic_snapshot() -> Path | None:
@@ -1137,6 +1175,8 @@ class OnnxCpuEncoder:
         max_length: int = 512,
         batch_size: int = 16,
         threads: int | None = None,
+        max_batch_tokens: int | None = None,
+        on_batch: Callable[[int, int], None] | None = None,
         projection_seed: int = QR_PROJECTION_SEED,
         slug: str | None = None,
     ) -> None:
@@ -1158,7 +1198,14 @@ class OnnxCpuEncoder:
         self._doc_prefix = doc_prefix
         self._query_prefix = query_prefix
         self._max_length = int(max_length)
-        self._batch_size = min(max(1, int(batch_size)), ONNX_MAX_BATCH)
+        if max_batch_tokens is not None and (
+            isinstance(max_batch_tokens, bool) or not isinstance(max_batch_tokens, int) or max_batch_tokens < 1
+        ):
+            raise ValueError("max_batch_tokens must be a positive int or None")
+        batch_cap = 16 if max_batch_tokens is not None else ONNX_MAX_BATCH
+        self._batch_size = min(max(1, int(batch_size)), batch_cap)
+        self._max_batch_tokens = max_batch_tokens
+        self._on_batch = on_batch
         cap = default_onnx_threads()  # runtime-only: never part of `model_id`
         self._threads = cap if threads is None else min(max(1, int(threads)), cap)
         self._seed = int(projection_seed)
@@ -1182,6 +1229,11 @@ class OnnxCpuEncoder:
     @property
     def dim(self) -> int:
         return self._dim
+
+    @property
+    def reuse_fingerprint(self) -> str | None:
+        """Exact singleton reuse key; padded multi-row encoding intentionally has none."""
+        return _encoder_fingerprint(self)
 
     @property
     def model_id(self) -> str:
@@ -1218,8 +1270,9 @@ class OnnxCpuEncoder:
     def set_batch_size(self, batch_size: int) -> None:
         """Runtime mini-batch size (1..ONNX_MAX_BATCH). Never part of `model_id`; reuse requires exactly 1.
         Every call (even an unchanged value) bumps `_batch_gen`, so an in-flight encode transaction aborts."""
-        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or not 1 <= batch_size <= ONNX_MAX_BATCH:
-            raise ValueError(f"batch_size must be an int in 1..{ONNX_MAX_BATCH} (got {batch_size!r})")
+        batch_cap = 16 if self._max_batch_tokens is not None else ONNX_MAX_BATCH
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or not 1 <= batch_size <= batch_cap:
+            raise ValueError(f"batch_size must be an int in 1..{batch_cap} (got {batch_size!r})")
         with self._load_lock:
             self._batch_size = int(batch_size)
             self._batch_gen += 1
@@ -1335,7 +1388,9 @@ class OnnxCpuEncoder:
         except Exception:  # noqa: BLE001 - a check that cannot run never certifies reuse (fail-closed)
             return False
 
-    def _encode_raw(self, texts: Sequence[str], prefix: str) -> np.ndarray:
+    def _encode_raw(
+        self, texts: Sequence[str], prefix: str, *, on_batch: Callable[[int, int], None] | None = None,
+    ) -> np.ndarray:
         n = len(texts)
         if n == 0:
             return np.zeros((0, self._dim), dtype=np.float32)
@@ -1343,23 +1398,39 @@ class OnnxCpuEncoder:
             self._ensure_loaded_locked()
             sess, tok, inputs = self._sess, self._tok, self._inputs
             out_name, pad_id, batch_size = self._out_name, self._pad_id, self._batch_size
-        return self._run_batch_raw(sess, tok, inputs, out_name, pad_id, texts, prefix, batch_size)
+        callback = on_batch
+        if on_batch is not None and self._on_batch is not None:
+            def callback(done: int, total: int) -> None:
+                self._on_batch(done, total)
+                on_batch(done, total)
+        if callback is None:
+            return self._run_batch_raw(sess, tok, inputs, out_name, pad_id, texts, prefix, batch_size)
+        return self._run_batch_raw(
+            sess, tok, inputs, out_name, pad_id, texts, prefix, batch_size, on_batch=callback)
 
     def _run_batch_raw(
         self, sess: Any, tok: Any, inputs: frozenset[str], out_name: str, pad_id: int,
         texts: Sequence[str], prefix: str, batch_size: int,
+        on_batch: Callable[[int, int], None] | None = None,
     ) -> np.ndarray:
         """Pure forward over explicit session references (never takes `_load_lock`): length-sorted
         mini-batches of `batch_size`, exact input order restored, projected + L2-normalized `[N, dim]`."""
         n = len(texts)
         if n == 0:
             return np.zeros((0, self._dim), dtype=np.float32)
+        if on_batch is None:
+            on_batch = self._on_batch
         encs = tok.encode_batch([prefix + t for t in texts])
         lens = np.fromiter((len(e.ids) for e in encs), dtype=np.int64, count=n)
         order = np.argsort(-lens, kind="stable")  # longest first: minimal padding per batch
         raw = np.empty((n, self._native_dim), dtype=np.float32)
-        for b0 in range(0, n, batch_size):
-            sel = order[b0 : b0 + batch_size]
+        b0 = 0
+        while b0 < n:
+            seq = int(lens[order[b0]])
+            allowed = batch_size
+            if self._max_batch_tokens is not None:
+                allowed = min(allowed, max(1, self._max_batch_tokens // seq))
+            sel = order[b0 : b0 + allowed]
             seq = int(lens[sel].max())
             ids = np.full((sel.size, seq), pad_id, dtype=np.int64)
             mask = np.zeros((sel.size, seq), dtype=np.int64)
@@ -1374,6 +1445,8 @@ class OnnxCpuEncoder:
                 k: v for k, v in (("input_ids", ids), ("attention_mask", mask), ("token_type_ids", tt))
                 if k in inputs
             }
+            if on_batch is not None:
+                on_batch(b0, n)
             out = np.asarray(sess.run([out_name], feed)[0], dtype=np.float32)
             # Fail closed on any shape but [B, H] or [B, T>=1, H]: a [1, H] row would otherwise broadcast
             # into every row of the batch.
@@ -1387,6 +1460,7 @@ class OnnxCpuEncoder:
                 raise ValueError(f"ONNX output shape {out.shape} != expected {(sel.size, self._native_dim)} "
                                  "(fail-closed)")
             raw[sel] = out  # scatter back: exact original input order
+            b0 += len(sel)
         return _l2_normalize(raw @ self._proj if self._proj is not None else raw)
 
     def encode_units(
@@ -1400,6 +1474,12 @@ class OnnxCpuEncoder:
     def encode(self, texts: Sequence[str]) -> np.ndarray:
         """Document routing vectors `[N, dim]` (alias of `encode_units(...)[0]` without sub-spans)."""
         return self._encode_raw(list(texts), self._doc_prefix)
+
+    def encode_texts(
+        self, texts: Sequence[str], *, on_batch: Callable[[int, int], None] | None = None,
+    ) -> np.ndarray:
+        """Encode documents, reporting `(completed, total)` immediately before each inference."""
+        return self._encode_raw(list(texts), self._doc_prefix, on_batch=on_batch)
 
     def encode_query(self, text: str) -> np.ndarray:
         return self.encode_queries([text])[0]
@@ -1441,6 +1521,8 @@ def make_bge_onnx_encoder(
     tokenizer_path: str | Path | None = None,
     batch_size: int = 16,
     threads: int | None = None,
+    max_batch_tokens: int | None = None,
+    on_batch: Callable[[int, int], None] | None = None,
 ) -> OnnxCpuEncoder:
     """BGE-small ONNX CPU encoder (native 384-d by default; `dim` in 1..384 selects the legacy QR
     projection); tokenizer from `tokenizer_path`, a sibling `tokenizer.json`, or the cached bge-small
@@ -1459,6 +1541,8 @@ def make_bge_onnx_encoder(
         slug="bge-small-en-v1.5",
         batch_size=batch_size,
         threads=threads,
+        max_batch_tokens=max_batch_tokens,
+        on_batch=on_batch,
     )
 
 
@@ -1554,7 +1638,7 @@ class LivingEncoderSpec:
     encoder_mode: str
     dim: int
     reason: str
-    encoder_id: str | None = None  # an existing index's exact recorded id; None for a fresh index
+    encoder_id: str | None = None  # exact recorded or fresh-index hash id; None for a fresh ONNX index
     onnx_model: Path | None = None
 
     @property
@@ -1562,11 +1646,57 @@ class LivingEncoderSpec:
         return self.encoder_mode == "lexical"
 
 
-def make_living_onnx_encoder(spec: LivingEncoderSpec) -> OnnxCpuEncoder:
+def make_living_onnx_encoder(
+    spec: LivingEncoderSpec, *, on_batch: Callable[[int, int], None] | None = None,
+) -> OnnxCpuEncoder:
     """The encoder of an "onnx" spec. It encodes one text at a time, for the first build too: only vectors made that
     way can be reused, so an edit re-encodes just the passages that changed."""
     assert spec.onnx_model is not None
-    return make_bge_onnx_encoder(spec.onnx_model, dim=spec.dim, batch_size=1)
+    return make_bge_onnx_encoder(spec.onnx_model, dim=spec.dim, batch_size=1, on_batch=on_batch)
+
+
+def make_interruptible_onnx_encoder(
+    model_path: str | Path,
+    *,
+    dim: int = BGE_NATIVE_DIM,
+    tokenizer_path: str | Path | None = None,
+    threads: int | None = None,
+    on_batch: Callable[[int, int], None] | None = None,
+) -> OnnxCpuEncoder:
+    """A reuse-bearing singleton encoder that checks before every inference."""
+    return make_bge_onnx_encoder(
+        model_path, dim=dim, tokenizer_path=tokenizer_path, batch_size=1, threads=threads, on_batch=on_batch)
+
+
+def make_bulk_onnx_encoder(
+    model_path: str | Path,
+    *,
+    dim: int = BGE_NATIVE_DIM,
+    tokenizer_path: str | Path | None = None,
+    max_batch_size: int = 16,
+    max_batch_tokens: int = 4096,
+    threads: int | None = None,
+    on_batch: Callable[[int, int], None] | None = None,
+) -> OnnxCpuEncoder:
+    """A length-bucketed full-corpus encoder with bounded padded batches and no retained CPU arena."""
+    if isinstance(max_batch_size, bool) or not isinstance(max_batch_size, int) or not 1 <= max_batch_size <= 16:
+        raise ValueError("max_batch_size must be an int in 1..16")
+    if (
+        isinstance(max_batch_tokens, bool)
+        or not isinstance(max_batch_tokens, int)
+        or not 512 <= max_batch_tokens <= 4096
+    ):
+        raise ValueError("max_batch_tokens must be an int in 512..4096")
+    return make_bge_onnx_encoder(
+        model_path,
+        dim=dim,
+        tokenizer_path=tokenizer_path,
+        batch_size=max_batch_size,
+        threads=threads,
+        # Attention activations dominate bulk-session RSS, so keep headroom below the hard padded-token ceiling.
+        max_batch_tokens=min(max_batch_tokens, 2048),
+        on_batch=on_batch,
+    )
 
 
 def resolve_living_encoder_spec(
@@ -1591,7 +1721,7 @@ def resolve_living_encoder_spec(
     if existing_manifest_encoder is not None:
         return _existing_encoder_spec(existing_manifest_encoder, wanted, named)
     if wanted == "hash":
-        return LivingEncoderSpec("hash", 256, "chosen explicitly")
+        return LivingEncoderSpec("hash", 256, "chosen explicitly", HashingEncoder(version=2).model_id)
     if wanted == "onnx":
         model, why = (Path(named), "") if named else usable_local_bge_onnx()
         if model is None or not model.is_file():
@@ -1599,7 +1729,7 @@ def resolve_living_encoder_spec(
         return LivingEncoderSpec("onnx", BGE_NATIVE_DIM, "chosen explicitly", onnx_model=model)
     model, why = usable_local_bge_onnx()
     if model is None:
-        return LivingEncoderSpec("hash", 256, why)
+        return LivingEncoderSpec("hash", 256, why, HashingEncoder(version=2).model_id)
     return LivingEncoderSpec("onnx", BGE_NATIVE_DIM, "local bge_small_int8 model found", onnx_model=model)
 
 
@@ -1612,7 +1742,7 @@ def _existing_encoder_spec(manifest: Mapping[str, Any], wanted: str | None, name
         return LivingEncoderSpec("lexical", dim, reason, encoder_id)
 
     kind = encoder_id.split(":")[0]
-    if kind == "hash-v1":
+    if kind in ("hash-v1", "hash-v2"):
         reason = "built without an ONNX model, so none is used" if wanted == "onnx" else "recorded in the index"
         return LivingEncoderSpec("hash", dim, reason, encoder_id)
     if kind != "onnx":

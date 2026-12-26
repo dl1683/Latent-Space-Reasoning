@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import fitz
 import pytest
 
-from atlas import chunk, daemon as daemon_module, embed, extract, mcp_living, nli_worker, ram_guard, snapshot, traces
+from atlas import _open_guard, chunk, daemon as daemon_module, embed, extract, mcp_living, nli_worker, ram_guard, snapshot, traces
 from atlas.daemon import PREVIEW_CHARS, SCOPE_CHARS, Daemon
 from atlas.embed import HashingEncoder
 from atlas.engine import Atlas
@@ -32,6 +32,7 @@ from atlas.worker_sup import WorkerResult
 REPO = Path(__file__).resolve().parents[2]
 PATIENCE_S = 40.0  # a loaded machine is slow, not wrong
 REAL_MODEL = os.environ.get(nli_worker.MODEL_DIR_ENV) and os.path.abspath(os.environ[nli_worker.MODEL_DIR_ENV])
+REAL_ENCODER = (found := embed.local_bge_onnx()) and os.path.abspath(found)  # not where the tests look: see `shop`
 SECRET = "AKIAIOSFODNN7EXAMPLE"
 SHOP = {
     "policy.md": "# Refund policy\n\nCustomers receive a full refund within thirty days of purchase.\n",
@@ -864,6 +865,454 @@ def test_readiness_is_known_at_once_and_a_missing_named_model_is_never_replaced(
         bundle = indexed(daemon)
         assert (bundle.encoder_mode, bundle.encoder_reason) == ("hash", "chosen explicitly")
         assert daemon.readiness_status()["ready"] and daemon.status()["encoder"]["mode"] == "hash"
+
+
+# --- words first, then meaning -----------------------------------------------------------------
+
+class StandIn(HashingEncoder):
+    """In place of the ONNX encoder. While an index is built it waits before each text for as long as `go` is not set."""
+    model_id = "onnx:stand-in:d=64"
+
+    def __init__(self, go=None, began=None):
+        super().__init__(dim=64)
+        self.model_id, self.go, self.began = StandIn.model_id, go, began
+
+    def encode_texts(self, texts, *, on_batch):
+        for done in range(len(texts)):
+            on_batch(done, len(texts))
+            self.began.set()
+            assert self.go.wait(PATIENCE_S)
+        return self.encode_units(texts, max_subspans=1)[0]
+
+
+@pytest.fixture
+def onnx(shop, tmp_path, monkeypatch):
+    """A computer with a model; `go` lets the building of the ONNX index run, `began` says that it reached its first batch."""
+    model = tmp_path / "local/model.onnx"
+    put(model.parent, {"model.onnx": "model"})
+    here = SimpleNamespace(go=threading.Event(), began=threading.Event(), saved=[], model=model)
+    monkeypatch.setattr(embed, "usable_local_bge_onnx", lambda: (model, "") if model.exists() else (None, "no model here"))
+    monkeypatch.setattr(embed, "local_bge_onnx", lambda: model if model.exists() else None)
+    monkeypatch.setattr(embed, "make_bge_onnx_encoder", lambda *a, **k: StandIn(here.go, here.began))
+    save = Atlas.save
+
+    def saving(self, *args, **more):
+        done = save(self, *args, **more)
+        here.saved.append(self.snapshot.encoder_id.split(":")[0])
+        return done
+
+    monkeypatch.setattr(Atlas, "save", saving)
+    yield here
+    here.go.set()
+
+
+def ask(daemon, tool, bundle=None, **arguments):
+    return mcp_living.HANDLERS[tool](daemon, bundle or daemon.bundle, mcp_living._args(arguments, tool), "one")
+
+
+def recorded_intent(root):
+    return json.loads((root / ".atlas/living.v1.json").read_bytes()).get("provisional_onnx_target")
+
+
+def by_meaning(daemon):
+    return until(lambda: (b := daemon.bundle) and b.encoder_mode == "onnx" and daemon.encoding is None and b, "the ONNX index is served")
+
+
+def test_words_answer_at_once_and_the_onnx_index_replaces_them_whole(shop, onnx):
+    with running(shop) as daemon:
+        first = until(lambda: daemon.current_bundle(0.1), "it answers")
+        assert onnx.began.wait(PATIENCE_S)
+        assert first.encoder_mode == "hash" and first.pin._generation.encoder_id.startswith("hash-v2:")
+        assert daemon.watch_state()["state"] == "enriching"
+        assert daemon.watch_state()["detail"] == f"ready (lexical); encoding ONNX 0/{len(first.pin.active_ids)} units"
+        found = ask(daemon, "atlas_map", query="refund within thirty days")
+        assert found["hits"] and found["encoder_mode"] == "hash" and found["watch_state"]["state"] == "enriching"
+        pointer = found["hits"][0]["spans"][0]["ptr_id"]
+        assert ask(daemon, "atlas_open", ptr_id=pointer)["verified"]
+        assert recorded_intent(shop)["lineage_id"] == first.generation.lineage
+        daemon.record_trace(first.cursor, "note", [ref_of(first, "policy.md")], "n1", "Thirty days", session="one")
+        served, reader = daemon.bundle, daemon.bundle.backend
+
+        onnx.go.set()
+        now = by_meaning(daemon)
+        assert onnx.saved == ["hash-v2", "onnx"] and now is not served and now.backend is not reader
+        assert served.encoder_mode == "hash" and served.backend is reader and served.pin.pointers  # whoever holds it is not disturbed
+        assert reader.orient("refund", k=2, hop2_quota=0, max_per_source=1)[0].pointers
+        assert now.pin._generation.encoder_id == daemon.encoder.model_id == StandIn.model_id
+        assert now.generation.lineage != first.generation.lineage and recorded_intent(shop) is None
+        assert now.previews.keys() == set(map(int, now.pin.active_ids)) and now.scopes == first.scopes
+        assert daemon.watch_state()["state"] == "watching" and "detail" not in daemon.watch_state()
+        with pytest.raises(mcp_living.ToolError):  # a pointer of the index that is gone never opens something else
+            ask(daemon, "atlas_open", ptr_id=pointer)
+        assert ask(daemon, "atlas_changes", since=first.cursor)["history_status"] == "history_unavailable"
+        assert ask(daemon, "atlas_changes")["history_status"] == "ok"  # nothing has changed since the folder was first read
+        assert not now.traces.agent_notes and any("1 notes" in n for n in daemon.notices)  # said, not passed over in silence
+        put(shop, {"notes.md": "# Notes\n\nRewritten.\n"})
+        later = until(lambda: daemon.bundle.generation != now.generation and daemon.bundle, "an edit is followed")
+        assert later.encoder_mode == "onnx" and later.generation.lineage == now.generation.lineage
+    onnx.began.clear()
+    with running(shop) as daemon:  # finished is finished
+        assert indexed(daemon).encoder_mode == "onnx" and not onnx.began.is_set()
+
+
+@pytest.mark.parametrize("change", [{"policy.md": "# Refund policy\n\nWithin sixty days.\n"}, {"notes.md": None}, {"new.md": "# New\n"}],
+                         ids=["edited", "deleted", "added"])
+def test_a_change_while_the_onnx_index_is_built_is_served_first_and_built_in(shop, onnx, change):
+    with running(shop) as daemon:
+        first = until(lambda: daemon.current_bundle(0.1), "it answers")
+        assert onnx.began.wait(PATIENCE_S)
+        job = daemon.encoding
+        for name, text in change.items():
+            put(shop, {name: text}) if text else (shop / name).unlink()
+        now = until(lambda: daemon.bundle.generation != first.generation and daemon.bundle, "the change is served meanwhile")
+        assert now.encoder_mode == "hash" and now.generation.lineage == first.generation.lineage
+        until(job.cancelled.is_set, "what was begun is given up")
+        assert ask(daemon, "atlas_changes", since=first.cursor)["history_status"] == "ok"
+        onnx.go.set()
+        last = by_meaning(daemon)
+        assert job.result is None and onnx.saved.count("onnx") == 1
+        assert ask(daemon, "atlas_changes")["history_status"] == "history_unavailable"  # what changed before is not known to it
+        digests = {s: e["content_sha256"] for s, e in last.pin.source_obs.items() if last.pin._generation.source_to_units.get(s)}
+        assert digests == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in shop.glob("*.md")}
+
+
+def test_an_edit_in_the_last_moment_keeps_the_onnx_index_from_being_saved(shop, onnx, monkeypatch):
+    save, edits = Atlas.save, [{"policy.md": "# Refund policy\n\nWithin ninety days.\n"}]
+
+    def edited_during_the_save(self, path, *, before_replace=None, **more):
+        def late(token):
+            if self.snapshot.encoder_id.startswith("onnx") and edits:
+                put(shop, edits.pop())
+            if before_replace is not None:
+                before_replace(token)
+        return save(self, path, before_replace=late, **more)
+
+    monkeypatch.setattr(Atlas, "save", edited_during_the_save)
+    onnx.go.set()
+    with running(shop) as daemon:
+        last = by_meaning(daemon)
+        assert not edits and onnx.saved.count("onnx") == 1  # the first one was never published
+        assert last.pin.source_obs["policy.md"]["content_sha256"] == hashlib.sha256((shop / "policy.md").read_bytes()).hexdigest()
+
+
+def in_the_last_moment(monkeypatch, act):
+    """Calls `act` when an ONNX index is about to be published, and returns the files of each one that is."""
+    save, published = Atlas.save, []
+
+    def saving(self, path, *, before_replace=None, **more):
+        meant = self.snapshot.encoder_id.startswith("onnx")
+
+        def late(token):
+            if meant:
+                act()
+            if before_replace is not None:
+                before_replace(token)
+
+        done = save(self, path, before_replace=late, **more)
+        if meant:
+            published.append({s: e["content_sha256"] for s, e in self.snapshot.source_census.items()})
+        return done
+
+    monkeypatch.setattr(Atlas, "save", saving)
+    return published
+
+
+def on_disk(root):
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*.*")
+            if ".atlas" not in p.parts and p.suffix != ".bin"}
+
+
+@pytest.mark.parametrize("change", ["added", "added empty", "added in a folder", "same size and time", "removed", "now ignored"])
+def test_an_index_of_other_files_than_those_that_are_there_is_never_published(shop, onnx, monkeypatch, change):
+    put(shop, {"blob.bin": b"\0" * 64, "empty.txt": b""})  # what is not indexed, or has no text, is no reason to begin again
+    policy, times = shop / "policy.md", []
+
+    def act():
+        times.append(change)
+        if len(times) > 1:
+            return
+        if change == "same size and time":
+            was = policy.stat()
+            policy.write_bytes(policy.read_bytes().replace(b"thirty", b"eighty"))
+            os.utime(policy, ns=(was.st_atime_ns, was.st_mtime_ns))
+            assert (policy.stat().st_mtime_ns, policy.stat().st_size) == (was.st_mtime_ns, was.st_size)
+        elif change == "removed":
+            (shop / "notes.md").unlink()
+        else:
+            put(shop, {"added": {"new.md": "# Delivery\n\nParcels leave on Mondays.\n"}, "added empty": {"new.md": ""},
+                       "added in a folder": {"sub/new.md": "# Delivery\n"}, "now ignored": {".gitignore": "notes.md\n"}}[change])
+
+    published = in_the_last_moment(monkeypatch, act)
+    onnx.go.set()
+    with running(shop, "--reconcile-every", "100000") as daemon:  # only the comparison can see what size and time do not show
+        last = by_meaning(daemon)
+        assert len(times) == 2 and len(published) == 1  # the first one was thrown away, and the change was indexed before the next
+        expected = on_disk(shop)
+        if change == "now ignored":
+            del expected["notes.md"]
+        assert published[0] == expected == {s: e["content_sha256"] for s, e in last.pin.source_obs.items()}
+
+
+@pytest.mark.parametrize("what", ["reading", "examining"])
+@pytest.mark.parametrize("name", ["policy.md", "never-indexed.md"])
+def test_nothing_is_published_while_a_file_cannot_be_read(shop, onnx, monkeypatch, what, name):
+    locked, read, look = threading.Event(), chunk._read_scanned_file, Daemon._stat
+
+    def reading(path, *args, **more):
+        if locked.is_set() and what == "reading" and path.name == name:
+            raise PermissionError(13, "in use", str(path))
+        return read(path, *args, **more)
+
+    def lock():
+        if not published and not locked.is_set() and not onnx.unlocked:
+            if name != "policy.md":
+                put(shop, {name: "# Another\n"})
+            locked.set()
+
+    onnx.unlocked = False
+    monkeypatch.setattr(chunk, "_read_scanned_file", reading)
+    monkeypatch.setattr(Daemon, "_stat", lambda self, path: None if (
+        locked.is_set() and what == "examining" and str(path) == name) else look(self, path))
+    published = in_the_last_moment(monkeypatch, lock)
+    onnx.go.set()
+    with running(shop) as daemon:
+        until(locked.is_set, "the first one is about to be published")
+        until(lambda: "cannot be read" in daemon.watch_state().get("detail", ""), "it says what it waits for")
+        time.sleep(1.0)  # some more checks of the folder
+        assert not published and daemon.bundle.encoder_mode == "hash" and ask(daemon, "atlas_map", query="refund")["hits"]
+        onnx.unlocked = True
+        locked.clear()
+        by_meaning(daemon)
+        assert published == [on_disk(shop)]
+
+
+def test_an_index_of_another_model_than_the_one_that_is_there_is_never_published(shop, onnx, monkeypatch):
+    was = StandIn.model_id
+    in_the_last_moment(monkeypatch, lambda: monkeypatch.setattr(StandIn, "model_id", "onnx:another:d=64"))
+    onnx.go.set()
+    with running(shop) as daemon:
+        assert by_meaning(daemon).pin._generation.encoder_id == "onnx:another:d=64" != was and onnx.saved.count("onnx") == 1
+
+
+def test_every_run_of_the_model_is_preceded_by_a_look_at_whether_to_go_on():
+    class Counted(StandIn):
+        reuse_fingerprint = "f" * 64
+
+        def encode_texts(self, texts, *, on_batch):
+            for n in range(0, len(texts), 5):  # an encoder may split what it is given
+                on_batch(n, len(texts))
+                log.append("run")
+            return self.encode_units(texts, max_subspans=1)[0]
+
+    log, texts = [], [f"passage {n} " * (n % 7 + 1) for n in range(40)]
+    wrapped = daemon_module._Interruptible(Counted(), lambda: log.append("look"), lambda n: log.append(n))
+    rows, _ = wrapped.encode_units(texts, max_subspans=1)
+    assert (rows == Counted().encode_units(texts, max_subspans=1)[0]).all()
+    assert all(log[i - 1] == "look" for i, what in enumerate(log) if what == "run") and log.count("run") == 10
+    assert sum(n for n in log if isinstance(n, int)) == 40
+    assert (wrapped.dim, wrapped.model_id, wrapped.reuse_fingerprint) == (64, StandIn.model_id, "f" * 64)
+    assert daemon_module._Interruptible(HashingEncoder(dim=64), None, None).reuse_fingerprint is None
+
+    def refuse():
+        if log.count("run") == 2:
+            raise InterruptedError("cancelled")
+
+    log.clear()
+    with pytest.raises(InterruptedError):
+        daemon_module._Interruptible(Counted(), refuse, log.append).encode_units(texts, max_subspans=1)
+    assert log == ["run", "run"]  # not one more, within the texts that were handed over together
+
+
+@pytest.mark.skipif(REAL_ENCODER is None, reason=f"no local bge_small_int8 model (set {embed.BGE_ONNX_ENV})")
+def test_an_edit_of_the_promoted_index_encodes_only_the_passage_that_changed(shop, monkeypatch):
+    words = "Storage keeps every record until the retention policy removes it. " * 12
+    manual = lambda edit: "\n\n".join(f"## Section {n}\n\nRevision {edit if n == 3 else 0} of part {n}. {words}" for n in range(8))
+    put(shop, {"manual.md": manual(0)})
+    monkeypatch.setenv(embed.BGE_ONNX_ENV, REAL_ENCODER)
+    runs, looks, run, go_on = [], [], embed.OnnxCpuEncoder._run_batch_raw, Daemon._go_on
+    monkeypatch.setattr(embed.OnnxCpuEncoder, "_run_batch_raw", lambda self, *a, **k: runs.append(len(a[5])) or run(self, *a, **k))
+    monkeypatch.setattr(Daemon, "_go_on", lambda self, job: looks.append(job.done) or go_on(self, job))
+    with running(shop) as daemon:
+        first = by_meaning(daemon)
+        units = len(first.pin.active_ids)
+        assert units > 8 and len(looks) > units  # one before each passage, and more
+        assert daemon.atlas.snapshot._reuse_keys is not None and daemon.atlas.snapshot._reuse_keys.any(axis=1).all()
+        assert daemon.encoder.reuse_fingerprint
+        until(lambda: daemon.state == "watching", "it is quiet")
+        runs.clear()
+        put(shop, {"manual.md": manual(1)})
+        until(lambda: daemon.bundle.generation != first.generation and daemon.state == "watching", "the edit is indexed")
+        assert runs == [1]
+
+
+def test_stopping_ends_the_building_first_and_the_next_start_finishes_it(shop, onnx, monkeypatch):
+    order, flush, unlock = [], Daemon._keep_coaccess, Daemon._end_encoding
+    encoding = lambda: any(t.name == "atlas-encode" for t in threading.enumerate())
+    monkeypatch.setattr(Daemon, "_keep_coaccess", lambda self: order.append(("flush", encoding())) or flush(self))
+    monkeypatch.setattr(Daemon, "_end_encoding", lambda self: order.append(("end", encoding())) or unlock(self))
+    with running(shop) as daemon:
+        first = until(lambda: daemon.current_bundle(0.1), "it answers")
+        assert onnx.began.wait(PATIENCE_S)
+        daemon.stop()
+        until(lambda: order, "the writer is ending")
+        assert not lock_is_free(shop)  # while a batch is still under way
+        onnx.go.set()
+    assert order == [("end", True), ("flush", False)] and lock_is_free(shop) and onnx.saved == ["hash-v2"]
+    assert recorded_intent(shop)["lineage_id"] == first.generation.lineage
+    with running(shop) as daemon:
+        assert by_meaning(daemon) and recorded_intent(shop) is None
+
+
+def test_only_an_index_that_was_meant_to_be_replaced_is(shop, onnx, monkeypatch):
+    built_with(shop, None)
+    (shop / ".atlas/living.v1.json").write_text(json.dumps({"provisional_onnx_target": {"lineage_id": "of another index"}}))
+    onnx.go.set()
+    aims, opened = [], Daemon._open_index
+    monkeypatch.setattr(Daemon, "_open_index", lambda self: opened(self) or aims.append(self.target))
+    with running(shop) as daemon:
+        bundle = indexed(daemon)
+        assert aims == [None]  # refused when the index is opened, before anything could be begun
+        time.sleep(0.5)  # some more checks of the folder
+        assert daemon.bundle.generation == bundle.generation and daemon.bundle.encoder_mode == "hash"
+        assert not onnx.began.is_set() and recorded_intent(shop) is None
+
+
+def test_cancellation_is_checked_immediately_before_readiness(shop, onnx, monkeypatch):
+    onnx.go.set()
+    events, go_on, identities = [], Daemon._go_on, daemon_module._identities
+
+    def checked(self, job):
+        events.append("check")
+        return go_on(self, job)
+
+    def identified(census):
+        events.append("identities")
+        return identities(census)
+
+    def ready(self, texts):
+        events.append("ready")
+        return HashingEncoder.encode_queries(self, texts)
+
+    monkeypatch.setattr(Daemon, "_go_on", checked)
+    monkeypatch.setattr(daemon_module, "_identities", identified)
+    monkeypatch.setattr(StandIn, "encode_queries", ready)
+    with running(shop) as daemon:
+        assert by_meaning(daemon)
+    at = events.index("ready")
+    assert events[at - 2:at + 1] == ["identities", "check", "ready"]
+
+
+def test_without_enough_memory_words_go_on_answering(shop, onnx, monkeypatch):
+    admit = ram_guard.admit_host_ram_allocation
+
+    def refuse(size, what, *args, **more):
+        if what == "encoding passages":
+            raise RuntimeError("not enough free memory")
+        return admit(size, what, *args, **more)
+
+    monkeypatch.setattr(ram_guard, "admit_host_ram_allocation", refuse)
+    onnx.go.set()
+    with running(shop) as daemon:
+        until(lambda: "not enough free memory" in daemon.watch_state().get("detail", ""), "it says why it waits")
+        assert daemon.bundle.encoder_mode == "hash" and ask(daemon, "atlas_map", query="refund")["hits"] and onnx.saved == ["hash-v2"]
+        put(shop, {"policy.md": "# Refund policy\n\nWithin sixty days.\n"})
+        until(lambda: "sixty" in repr(daemon.bundle.previews), "edits are followed")
+
+
+# --- what is kept of files, and what is said of those left out -----------------------------------
+
+def test_a_document_is_extracted_once_for_many_openings_and_again_when_it_changed(shop, onnx, monkeypatch):
+    onnx.model.unlink()  # by words only
+    put(shop, {"review.pdf": pdf("The first page covers vendors.", "The second page covers invoices.")})
+    with running(shop) as daemon:
+        first = indexed(daemon)
+        extracted, made = extract.extract_pdf, []
+        monkeypatch.setattr(extract, "extract_pdf", lambda raw: made.append(1) or extracted(raw))
+        pages = lambda b: [make_ptr_id(b.cursor, int(u)) for u in b.pin._generation.source_to_units["review.pdf"]]
+        one, two = pages(first)
+        assert "vendors" in ask(daemon, "atlas_open", ptr_id=one)["text"] and "invoices" in ask(daemon, "atlas_open", ptr_id=two)["text"]
+        assert len(made) == 1 and len(daemon.extracts) == 1
+        [(key, kept)] = daemon.extracts._kept.items()  # what is kept is checked as if it had just been read
+        daemon.extracts._kept[key] = kept._replace(joined=kept.joined.replace(b"vendors", b"VENDORS"))
+        with pytest.raises(mcp_living.ToolError) as refused:
+            ask(daemon, "atlas_open", ptr_id=one)
+        assert refused.value.payload["error"] == "verification_failed" and "VENDORS" not in repr(refused.value.payload)
+        p = first.pin.pointers[int(first.pin._generation.source_to_units["review.pdf"][0])]
+        with pytest.raises(extract.SpanVerificationError):  # refused where it is kept, not only by the tool that asked
+            daemon.pdf.submit(daemon.derived_part, (shop / "review.pdf").read_bytes(), p, first.generation).result(PATIENCE_S)
+        daemon.extracts._kept[key] = kept
+        put(shop, {"review.pdf": pdf("The first page covers regions.")})
+        with pytest.raises(mcp_living.ToolError):  # also before the edit is indexed
+            ask(daemon, "atlas_open", bundle=first, ptr_id=one)
+        now = until(lambda: daemon.bundle.generation != first.generation and daemon.bundle, "the edit is served")
+        made.clear()
+        assert "regions" in ask(daemon, "atlas_open", ptr_id=pages(now)[0])["text"] and len(made) == 1
+        daemon.extracts.clear()
+        with pytest.raises(extract.SpanVerificationError):  # the old file's bytes, read just before it changed
+            put(shop, {})
+            daemon.pdf.submit(daemon.derived_part, (shop / "review.pdf").read_bytes(), p, first.generation).result(PATIENCE_S)
+        assert len(daemon.extracts) == 0
+    assert len(daemon.extracts) == 0 and daemon.extracts.size == 0
+
+
+def test_the_documents_kept_have_limits():
+    kept, text = daemon_module._Extracts(), lambda size: daemon_module._Extract(b"x" * size, (), ())
+    kept.put(("huge", "", ""), text(daemon_module.MAX_ONE_EXTRACT + 1))
+    assert len(kept) == 0
+    for n in range(40):
+        kept.put((f"{n}", "", ""), text(10))
+    assert len(kept) == daemon_module.MAX_EXTRACTS == 32 and kept.size == 320
+    assert kept.get(("7", "", "")) is None and kept.get(("8", "", "")) is not None  # now the one used last
+    kept.put(("40", "", ""), text(10))
+    assert kept.get(("9", "", "")) is None and kept.get(("8", "", "")) is not None
+    for n in range(5):
+        kept.put((f"large {n}", "", ""), text(daemon_module.MAX_ONE_EXTRACT))
+        assert kept.size <= daemon_module.MAX_EXTRACT_BYTES == 8 * 1024 * 1024
+    assert kept.size == sum(e.size for e in kept._kept.values())
+
+
+def test_files_left_out_are_counted_and_only_harmless_names_are_told(shop):
+    put(shop, {".gitignore": "drafts/\n*.log\n", "drafts/a.txt": "a", "drafts/b.txt": "b", "x.log": "x", "y.log": "y",
+               "big.csv": b"1,2\n" * 600_000, "credentials.json": b" " * 2_100_000})
+    with running(shop, "--encoder", "hash") as daemon:
+        told = indexed(daemon).coverage
+        assert told["gitignored_files_skipped"] == 3 and told["gitignored_skipped_incomplete"] is True  # a folder counts once
+        assert told["oversized_files_skipped"] == 2 and told["oversized_samples"] == ["big.csv"]
+        assert "credentials.json" not in json.dumps(told)
+        put(shop, {".gitignore": "*.log\n"})
+        until(lambda: daemon.bundle.coverage.get("gitignored_files_skipped") == 2, "the new rules are followed")
+        assert not daemon.bundle.coverage.get("gitignored_skipped_incomplete")
+
+
+def test_previews_made_by_older_rules_are_made_again(shop, monkeypatch):
+    with monkeypatch.context() as older:
+        older.setattr(_open_guard, "GUARD_VERSION", "older")
+        older.setattr(daemon_module, "_one_line", lambda texts, *_: ["OUTDATED" for _ in texts])
+        with running(shop, "--encoder", "hash") as daemon:
+            assert set(indexed(daemon).previews.values()) == {"OUTDATED"}
+    saved = shop / ".atlas" / daemon_module.PreviewTable.FILENAME
+    version = lambda: json.loads(saved.read_bytes())["payload"]["preview_guard_version"]
+    assert version() == "older" and b"OUTDATED" in saved.read_bytes()
+    with running(shop, "--encoder", "hash") as daemon:
+        assert "OUTDATED" not in repr((indexed(daemon).previews, daemon.bundle.scopes)) and daemon.sidecars["previews"] == "guard_mismatch"
+        until(lambda: len(daemon.bundle.previews) == len(SHOP), "they are made again")
+        assert " ".join(SHOP["policy.md"].split()) in daemon.bundle.previews.values()
+    assert version() == _open_guard.GUARD_VERSION and b"OUTDATED" not in saved.read_bytes()
+
+
+def test_a_large_first_index_answers_before_its_previews_are_made(shop, monkeypatch):
+    monkeypatch.setattr(daemon_module, "FIRST_PREVIEW_BYTES", len(SHOP["handbook.md"]))
+    quiet, go = Daemon._quiet, threading.Event()
+    monkeypatch.setattr(Daemon, "_quiet", lambda self: go.is_set() and quiet(self))
+    with running(shop, "--encoder", "hash") as daemon:
+        first = indexed(daemon)
+        assert len(first.previews) == 1 and "policy.md" in first.scopes
+        lengths = {s: first.line_count(s, first.pin.source_obs[s]["content_sha256"]) for s in SHOP}
+        assert lengths == {s: t.count("\n") for s, t in SHOP.items()}
+        assert len(ask(daemon, "atlas_map", query="refund policy")["hits"]) == 3
+        go.set()
+        now = until(lambda: len(daemon.bundle.previews) == 3 and daemon.bundle, "quiet time makes the others")
+        assert now.generation == first.generation and now.scopes["policy.md"] == "Refund policy"
 
 
 if __name__ == "__main__":

@@ -1,10 +1,13 @@
 """Encoder choice for a living index, and the ONNX session's memory and vector-reuse behaviour on CPU."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from atlas import embed
@@ -90,6 +93,34 @@ def test_looking_for_a_model_imports_no_other_runtime_and_opens_no_connection(tm
                               env={**environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)})
         assert done.stdout.strip() == ("False hash ['onnxruntime']" if installed else "False hash []"), done.stderr
 
+
+def test_hash_v1_is_byte_identical_and_v2_splits_identifier_subwords():
+    texts = ["Session token validation", "fun validateSessionToken(jwt: String)", "snake_case and 0.010000000000000000208"]
+    legacy = HashingEncoder(dim=64, seed=7)
+    vectors = legacy.encode_queries(texts)
+    assert legacy.model_id == "hash-v1:d=64:s=7"
+    assert hashlib.sha256(vectors.tobytes()).hexdigest() == "cdd1be22ddef0949b81de0920a263ed72a39776405413a27f423c7b9dd20f4b2"
+    assert HashingEncoder(dim=64, seed=7, version=1).model_id == legacy.model_id
+
+    modern = HashingEncoder(dim=64, seed=7, version=2)
+    assert modern.model_id == "hash-v2:d=64:s=7"
+    query, document = modern.encode_queries(["session token", "fun validateSessionToken(jwt: String)"])
+    assert float(query @ document) > 0.25
+
+
+def test_living_hash_specs_and_manifest_restoration_cover_both_versions(home):
+    fresh = resolve_living_encoder_spec(None, {"encoder": "hash"})
+    assert fresh.encoder_id == HashingEncoder(version=2).model_id
+    from atlas.__main__ import _infer_encoder_from_manifest
+
+    for version in (1, 2):
+        expected = HashingEncoder(dim=64, seed=7, version=version)
+        manifest = {"encoder_id": expected.model_id, "dim": 64}
+        assert resolve_living_encoder_spec(manifest).encoder_id == expected.model_id
+        for override in (None, "hash"):
+            restored = _infer_encoder_from_manifest(home, override, meta=manifest)
+            assert restored.model_id == expected.model_id
+            assert np.array_equal(restored.encode_queries(["SessionToken"]), expected.encode_queries(["SessionToken"]))
 
 def test_a_model_that_does_not_load_is_checked_once_and_never_chosen(home, monkeypatch):
     path, made, make = install(home, model=b"\x08"), [], embed.make_bge_onnx_encoder
@@ -233,3 +264,125 @@ def test_an_index_built_in_batches_encodes_the_whole_file_on_every_edit(bge_mode
     units, seen = edits_after_a_cold_build(encoder, tmp_path / "index", monkeypatch)
     assert units == 8 and seen == [[(1, units)], [(1, units)]]
     assert _encoder_fingerprint(encoder) is not None
+
+def test_callbacks_run_before_every_actual_bulk_inference(bge_model, monkeypatch):
+    events = []
+    encoder = embed.make_bulk_onnx_encoder(
+        bge_model, max_batch_size=2, on_batch=lambda done, total: events.append(("batch", done, total)))
+    encoder.encode_texts(["warm up"])
+    events.clear()
+    original = encoder._sess.run
+
+    def run(*args, **kwargs):
+        events.append(("run",))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(encoder._sess, "run", run)
+    vectors = encoder.encode_texts(["one", "two", "three", "four"])
+    assert vectors.shape == (4, 384)
+    assert events == [("batch", 0, 4), ("run",), ("batch", 2, 4), ("run",)]
+
+    per_call = []
+    encoder.encode_texts(["one", "two"], on_batch=lambda done, total: per_call.append((done, total)))
+    assert per_call == [(0, 2)]
+
+
+def test_ram_refusal_before_the_singleton_probe_runs_no_inference(bge_model, monkeypatch):
+    import onnxruntime as ort
+
+    checks, runs = [], []
+    real_session = ort.InferenceSession
+
+    def recording_session(*args, **kwargs):
+        session = real_session(*args, **kwargs)
+        run = session.run
+        return SimpleNamespace(run=lambda *a, **k: runs.append(1) or run(*a, **k),
+                               get_inputs=session.get_inputs, get_outputs=session.get_outputs)
+
+    def refuse(_done, _total):
+        checks.append(1)
+        raise RuntimeError("RAM admission refused")
+
+    monkeypatch.setattr(ort, "InferenceSession", recording_session)
+    encoder = embed.make_living_onnx_encoder(
+        resolve_living_encoder_spec(None, {"onnx_model": str(bge_model)}), on_batch=refuse)
+    with pytest.raises(RuntimeError, match="RAM admission refused"):
+        encoder.encode_queries(["ready"])
+    assert checks and not runs
+
+
+def test_interruptible_singleton_and_its_wrapper_forward_the_reuse_fingerprint(bge_model):
+    encoder = embed.make_interruptible_onnx_encoder(bge_model, on_batch=lambda _done, _total: None)
+    fingerprint = _encoder_fingerprint(encoder)
+    assert fingerprint is not None and encoder.reuse_fingerprint == fingerprint
+
+    class Wrapper:
+        def __init__(self, wrapped):
+            self._encoder = wrapped
+
+    assert _encoder_fingerprint(Wrapper(encoder)) == fingerprint
+    assert embed.make_bulk_onnx_encoder(bge_model, max_batch_size=2).reuse_fingerprint is None
+
+
+def test_fresh_cli_hashing_maintenance_writes_hash_v2(tmp_path, capsys):
+    from atlas import cli
+
+    corpus, index = tmp_path / "corpus", tmp_path / "index"
+    corpus.mkdir()
+    (corpus / "policy.md").write_text("Session tokens rotate hourly.\n", encoding="utf-8")
+    assert cli.main(["maintain", str(corpus), "--index", str(index), "--encoder", "hashing"]) == 0
+    manifest = json.loads((index / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["encoder_id"] == HashingEncoder(dim=256, version=2).model_id
+    assert HashingEncoder(dim=256).model_id.startswith("hash-v1:")
+
+
+def test_bulk_onnx_encoding_stays_below_the_phase2_peak_rss_budget(bge_model):
+    code = r'''
+import ctypes
+import os
+import sys
+from ctypes import wintypes
+from atlas import embed
+
+encoder = embed.make_bulk_onnx_encoder(sys.argv[1], max_batch_size=16, max_batch_tokens=4096)
+texts = [f"Record {n}: " + "retention policy and session validation " * (20 + n % 30) for n in range(192)]
+vectors = encoder.encode(texts)
+assert vectors.shape == (192, 384)
+assert not encoder.session_options.enable_cpu_mem_arena
+assert not encoder.session_options.enable_mem_pattern
+if os.name == "nt":
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+            )
+        ]
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+    ok = psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), ctypes.sizeof(counters))
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error())
+    peak = counters.PeakWorkingSetSize
+else:
+    import resource
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform != "darwin":
+        peak *= 1024
+print(int(peak))
+'''
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(bge_model)],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "-1", embed.BGE_ONNX_ENV: str(bge_model)},
+    )
+    assert done.returncode == 0, done.stderr
+    peak_mib = int(done.stdout.strip().splitlines()[-1]) / 2**20
+    assert peak_mib < 250, f"bulk ONNX peak RSS: {peak_mib:.2f} MiB"

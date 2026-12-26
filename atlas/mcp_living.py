@@ -8,12 +8,13 @@ Every answer is computed from one published bundle, so it describes exactly one 
 """
 from __future__ import annotations
 
-import argparse, functools, hashlib, json, os, re, socket, subprocess, sys, time
+import argparse, functools, hashlib, itertools, json, math, os, re, socket, subprocess, sys, time, unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator, Mapping, NamedTuple, Sequence
 
 import atlas  # its submodules load on first use: the proxy never touches them
+from . import _scope_open
 from .mcp_orient import AUTH_TIMEOUT_S, PROTOCOLS, RpcError, _encode_frame, _read_line, pump_stdio
 from .traces import UnitRef, make_ptr_id
 
@@ -21,13 +22,15 @@ READY_TIMEOUT_S, PDF_WAIT_S = 15.0, 30.0
 FIRST_INDEX_WAIT_S = 1.2  # a call is answered within 1.5 s: the rest is for waking up and writing the reply
 LOCK_HELD_EXIT = 3  # exit code of a daemon that found another one already serving the folder
 MAX_TEXT_BYTES = 2_000_000  # the corpus scanner's own limit for a text file
-MAP_BUDGET, CHANGES_BUDGET, MAX_QUERY_CHARS = 3500, 16000, 2000  # bytes of one whole reply line; query characters
+MAP_BUDGET, CHANGES_BUDGET, MAX_QUERY_CHARS = 10_000, 16000, 2000  # bytes of one whole reply line; query characters
 MAX_ID_BYTES = 128  # of a request id as it is written into the reply
 LONGEST_ID = "0" * (MAX_ID_BYTES - 2)  # what a reply is measured with when its request id is not known
 MAX_RELATIONS, MAX_LEADS = 3, 2  # witnessed and unverified relationships shown with one file
 MAX_TERM_CHARS, MAX_REASON_CHARS = 40, 120  # per word of a cue; of the encoder's reason
 MAX_TRIED, HEADER_ROOM, LEAST_RECORD = 256, 1500, 100  # records of one list tried for room; bytes the header leaves; of a record
 MAX_REDLINES = 16  # tracked changes shown with one opened paragraph
+MAX_LINED_FILES, LEADING_FILES = 10, 2  # files of a search told with their length; those that may show a second passage
+MAX_BRIDGE_UNITS, KEPT_BRIDGES = 20_000, 3  # passages in an index whose bridges are looked for; bridges given up last
 MODALITIES = ("all", "text", "code", "pdf", "image", "audio", "video")
 _SUFFIXES = {
     "pdf": "pdf",
@@ -40,12 +43,32 @@ _SUFFIXES = {
 }
 _MODALITY = {suffix: kind for kind, names in _SUFFIXES.items() for suffix in names.split()}
 _LANDMARK = re.compile(r"(?i)(readme|overview|architecture|design|index|main|summary|pyproject|package|contributing)\b")
-_secret_ranges = functools.lru_cache(8)(lambda raw: atlas.chunk.redact_source_bytes_v3(raw)[1])  # about 1 s for 600 KB
 _PTR = re.compile(r"p_[0-9a-f]{12}_(0|[1-9][0-9]{0,15})")
 
 
 def modality_of(source_id: str) -> str:
     return _MODALITY.get(re.split(r"[/.]", source_id.lower())[-1], "text")
+
+
+# The guard loads the engine's rules, so nothing here may import it before a tool is called.
+@functools.lru_cache(8)
+def _secret_ranges(raw: bytes, source_id: str) -> tuple[tuple[int, int], ...]:
+    from ._open_guard import scan_secret_byte_intervals
+
+    return scan_secret_byte_intervals(raw, source_id=source_id)
+
+
+def _is_secret_path(source_id: str) -> bool:
+    from ._open_guard import is_secret_path
+
+    return is_secret_path(source_id)
+
+
+def _safe(text: str, source_id: str = "") -> str:
+    """An excerpt as it may be shown."""
+    from ._open_guard import redact_text_for_delivery
+
+    return redact_text_for_delivery(text, source_id=source_id)
 
 
 # ---------------------------------------------------------------------- client side: standard library only
@@ -176,6 +199,7 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "verification_failed": "do not cite this pointer; call atlas_map again",
     "internal_error": "retry once; if it fails again, read the files directly",
     "stale_generation": "call atlas_map again",
+    "stale_cursor": "the index changed while this was being read, so nothing was returned; call atlas_map again",
     "invalid_unit_count": "pass 1 to 20 different ptr_ids in `pointers`, and at least 2 for kind=\"conflict\"",
     "invalid_summary": "kind=\"note\" needs a `summary` of up to 300 characters",
     "unverified": "nothing was recorded: open each of `unopened` with atlas_open in this session, then send the same call again",
@@ -201,24 +225,27 @@ def _tool(name: str, description: str, required: Sequence[str] = (), **propertie
 
 _STR = {"type": "string"}
 TOOLS = [
-    _tool("atlas_map", "START HERE, before grep or glob: finds the files and passages (ptr_id) that match a query, gives an "
-          "overview without one, and with view=\"conflicts\" lists supersessions, contradictions and tracked changes. Previews "
-          "are cut short, so call atlas_open(ptr_id=...) before you cite or answer.",
-          query={**_STR, "default": "", "description": "What to look for. Empty: overview. In other views: what to list first."},
+    _tool("atlas_map", "START HERE for plain-language or conceptual questions, cross-file flows, PDF/DOCX libraries and unfamiliar "
+          "bugs (separate distinct facets with ';'): finds matching files and passages (ptr_id), gives an overview without a query, "
+          "and with view=\"conflicts\" lists supersessions, contradictions and tracked changes. If the task already names a "
+          "specific unique symbol or exact file path, Grep/Glob directly.",
+          query={**_STR, "default": "", "description": "What to look for. Empty: overview. In view conflicts: only what matches."},
           modality={**_STR, "enum": list(MODALITIES), "default": "all",
                     "description": "Only files of this kind. Images (except SVG), audio and video are not read yet, only counted in "
                                    "coverage_gaps.media_not_indexed."},
-          k={"type": "integer", "default": 8, "description": "Number of results, 1 to 20."},
+          k={"type": "integer", "default": 8, "description": "Number of files, 1 to 20."},
           view={**_STR, "enum": ["search", "conflicts", "notes"], "default": "search",
                 "description": "conflicts: `verified` is witnessed in the files, `candidates` are unverified leads, `conflicts` "
                                "were reported by agents. notes: what agents recorded."},
           include_bridges={"type": "boolean", "default": False,
-                           "description": "Also return related passages that may not match the query words."}),
+                           "description": "Also return related passages that may not match the query words (smaller folders only)."}),
     _tool("atlas_open", "Returns the exact text behind one ptr_id, verified against the file as it is now, with any tracked "
-          "changes of a Word paragraph. Call it before you cite or rely on anything atlas_map showed; page and paragraph "
+          "changes of a Word paragraph. Use it for PDF/DOCX containers or when you have no local file reader; page and paragraph "
           "numbers count from 0.",
           ["ptr_id"], ptr_id={**_STR, "description": "A ptr_id from atlas_map."},
-          max_chars={"type": "integer", "default": 4000, "description": "1 to 16000."}),
+          max_chars={"type": "integer", "default": 4000, "description": "1 to 16000."},
+          scope={**_STR, "enum": ["auto", "unit"], "default": "auto",
+                 "description": "auto: the whole function, class, section, page or paragraph around the passage. unit: the passage."}),
     _tool("atlas_changes", "Lists the files added, modified and removed since the gen_cursor of an earlier reply, where each "
           "changed, and the ptr_ids that replace retired ones. \"unknown\" and `history_unavailable` mean not known, never "
           "unchanged: check those files yourself.",
@@ -232,11 +259,14 @@ TOOLS = [
           summary={**_STR, "default": "", "description": "Up to 300 characters. Required for a note."}),
 ]
 INSTRUCTIONS = (
-    "Atlas keeps a current index of this folder. 1. atlas_map(query=...) finds where something is; "
-    "atlas_map(view=\"conflicts\", query=...) lists contradictions, supersessions and tracked changes. "
-    "2. atlas_open(ptr_id=...) returns the verified exact text: always do this before you cite or answer. "
-    "3. atlas_changes(since=gen_cursor) shows what changed since an earlier reply. "
-    "4. atlas_trace leaves findings for later sessions. An error or an `indexing` reply says in `hint` what to do next.")
+    "Atlas keeps a current index of this folder. 1. Use atlas_map(query=...) first for plain-language/conceptual questions, "
+    "cross-file flows, PDF/DOCX libraries, or unfamiliar bugs (separate distinct facets with ';'). If the task already names a "
+    "specific unique symbol or exact file path, Grep/Glob directly. atlas_map(view=\"conflicts\", query=...) lists contradictions, "
+    "supersessions and tracked changes. 2. For non-secret code/text files when you have local Read access, open source_id directly "
+    "with Read (read the whole file if lines <= 300; otherwise read a generous window around :Lstart-Lend). Use "
+    "atlas_open(ptr_id=...) for PDF/DOCX containers (pages/tracked changes), or when you have no local file reader. Previews are "
+    "cut short: read the source before you cite or answer. 3. atlas_changes(since=gen_cursor) shows what changed since an earlier "
+    "reply. 4. atlas_trace leaves findings for later sessions. An error or an `indexing` reply says in `hint` what to do next.")
 
 
 def _result(payload: Mapping[str, Any], *, is_error: bool = False) -> dict[str, Any]:
@@ -319,13 +349,19 @@ def _where(p: Any) -> str:
                           f":L{p.line_start}-L{p.line_end}" if p.line_start else f":bytes={p.byte_start}-{p.byte_end}")
 
 
+def _open_identity(p: Any, file_sha256: str) -> tuple[Any, ...]:
+    return (p.source_id, getattr(p, "byte_start", None), getattr(p, "byte_end", None), getattr(p, "locator", None),
+            getattr(p, "utf8_start", None), getattr(p, "utf8_end", None), file_sha256, getattr(p, "file_sha256", None),
+            getattr(p, "sha256", None), getattr(p, "derived_span_sha256", None), getattr(p, "extractor_spec_sha256", None))
+
+
 def _entry(bundle: Any, p: Any, **more: Any) -> dict[str, Any]:
     return {"ptr_id": make_ptr_id(bundle.cursor, p.unit_id), "locator": _where(p), **more}
 
 
 def _preview(bundle: Any, p: Any) -> dict[str, str]:
     text = bundle.previews.get(int(p.unit_id))  # made while indexing: a map never reads a file
-    return {"preview": text} if text else {}
+    return {"preview": _safe(text, p.source_id)} if text else {}
 
 
 # What each kind of relationship is called for the source at either end of it; None: not worth telling there.
@@ -337,13 +373,27 @@ _RANK = {kind: n for n, kind in enumerate(_RELATIONS)}
 _NOT_A_CONFLICT = ("explicit_reference", "nli_entailment")
 
 
-def _edges(bundle: Any, channel: str, source_ids: Sequence[str] | None = None, query: str = "") -> list[dict[str, Any]]:
-    """Relationships of one channel, only those whose files at both ends are indexed exactly as they were read. Those that
-    match `query` come first."""
+def _edges(bundle: Any, channel: str, source_ids: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    """Relationships of one channel, only those whose files at both ends are indexed exactly as they were read."""
     if bundle.tensions is None:
         return []
     active = {s: e["content_sha256"] for s, e in bundle.pin.source_obs.items() if e.get("content_sha256")}
-    return bundle.tensions.query_edges(source_ids, query or None, active, channel)
+    return bundle.tensions.query_edges(source_ids, None, active, channel)
+
+
+def _matching(bundle: Any, edges: Sequence[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    """Those of `edges` that share a word with `query`, the rarest words first. Only the paths of the two files and what is
+    quoted from them count: not what the relationship is called here, nor who wrote it, nor anything that is withheld."""
+    wanted, shared = _words(query, asked=True), []
+    for e in edges:
+        said = [e[side][k] for side in ("src", "dst") for k in ("source_id", "quote")
+                if k == "source_id" or not _is_withheld(bundle, e[side], e["detail"])]
+        if e["kind"] == "ooxml_track_changes" and not _is_withheld(bundle, e["src"], e["detail"]):
+            said.append(e["detail"]["text"])
+        shared.append(sorted(wanted & _words(" ".join(said))))
+    common, found = Counter(w for words in shared for w in words), [i for i, words in enumerate(shared) if words]
+    weight = lambda i: sum(math.log(1 + len(found) / common[w]) for w in shared[i])
+    return [edges[i] for i in sorted(found, key=weight, reverse=True)]
 
 
 def _part(end: Mapping[str, Any], detail: Mapping[str, Any]) -> str:
@@ -367,22 +417,40 @@ def _end(bundle: Any, end: Mapping[str, Any], detail: Mapping[str, Any] = {}) ->
     return {"source_id": end["source_id"], **({"ptr_id": make_ptr_id(bundle.cursor, units[0].unit_id)} if units else {})}
 
 
-def _redline(e: Mapping[str, Any]) -> dict[str, Any]:
+def _is_withheld(bundle: Any, end: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
+    """Whether an end is in a paragraph of a Word file that holds a part of a credential, before or after its changes. A part
+    cannot be told by itself. So is every paragraph of a file that was not judged yet."""
+    if atlas.chunk.container_kind(end["source_id"]) != "docx":
+        return False
+    known = bundle.withheld.get(end["source_id"])
+    return known is None or _part(end, detail) in known
+
+
+def _quoted(bundle: Any, end: Mapping[str, Any], detail: Mapping[str, Any]) -> str:
+    return "[withheld]" if _is_withheld(bundle, end, detail) else _safe(end["quote"], end["source_id"])
+
+
+def _redline(bundle: Any, e: Mapping[str, Any]) -> dict[str, Any]:
     """One tracked change exactly as Word recorded it. Neighbours are never joined, whoever made them: `part_idx` counts
     the changes of the document in order, and only the reader can tell whether one replaced the other."""
-    d = e["detail"]
-    return {"locator": f"{e['src']['source_id']}#{_part(e['src'], d)}", **{k: d[k] for k in ("author", "date") if d[k]},
-            "part_idx": d["part_idx"], {"del": "deleted", "ins": "inserted"}[d["op"]]: d["text"] or "[withheld]"}
+    d, sid = e["detail"], e["src"]["source_id"]
+    text = "" if _is_withheld(bundle, e["src"], d) else _safe(d["text"], sid)
+    return {"locator": f"{sid}#{_part(e['src'], d)}", **{k: _safe(d[k], sid) for k in ("author", "date") if d[k]},
+            "part_idx": d["part_idx"], {"del": "deleted", "ins": "inserted"}[d["op"]]: text or "[withheld]"}
 
 
 def _relations(bundle: Any, source_ids: Sequence[str], query: str) -> dict[str, dict[str, Any]]:
     """The relationships of each source that has some, told from its side: what the files witness, the most telling kinds
-    first, then unverified leads, which say so in `channel` and are to be checked with `atlas_open`."""
+    first, then unverified leads, which say so in `channel` and are to be checked with `atlas_open`. Of one kind, those that
+    match the query lead."""
     out: dict[str, dict[str, Any]] = {}
     for channel, label, most, rest in (("VERIFIED", "VERIFIED", MAX_RELATIONS, "more_relations"),
                                        ("CANDIDATE", "candidate", MAX_LEADS, "more_candidates")):
         found: dict[str, list[tuple]] = {s: [] for s in source_ids}
-        for e in _edges(bundle, channel, source_ids, query):
+        edges = _edges(bundle, channel, source_ids)
+        matching = _matching(bundle, edges, query) if query.strip() else []
+        have = {e["id"] for e in matching}  # the others are still true of these files
+        for e in (*matching, *(e for e in edges if e["id"] not in have)):
             for (here, there), name in zip((("src", "dst"), ("dst", "src")), _RELATIONS.get(e["kind"], ())):
                 if name and (sid := e[here]["source_id"]) in found:
                     found[sid].append((_RANK[e["kind"]], name, e, there))
@@ -391,13 +459,14 @@ def _relations(bundle: Any, source_ids: Sequence[str], query: str) -> dict[str, 
             for _, name, e, there in rows[:most]:
                 d, item = e["detail"], {"kind": name, "channel": label, **_end(bundle, e[there], e["detail"])}
                 if e["kind"] == "ooxml_track_changes":
-                    item |= _redline(e)
+                    item |= _redline(bundle, e)
                 elif channel == "CANDIDATE":
                     item |= {k: d[k] for k in ("symbol", "reason") if d.get(k)}
                     item |= {"score": round(d["nli_contra"], 2)} if "nli_contra" in d else {}
                 elif name == "deprecated_call":
                     item["symbol"] = d["symbol"]
-                elif quote := next((e[side]["quote"] for side in ("src", "dst") if e[side]["source_id"] == d.get("cited_by")), ""):
+                elif quote := next((_quoted(bundle, e[side], d) for side in ("src", "dst")
+                                   if e[side]["quote"] and e[side]["source_id"] == d.get("cited_by")), ""):
                     item["witness"] = quote
                 out.setdefault(sid, {}).setdefault("relations", []).append(item)
             if len(rows) > most:
@@ -406,10 +475,11 @@ def _relations(bundle: Any, source_ids: Sequence[str], query: str) -> dict[str, 
 
 
 def _disputes(bundle: Any, channel: str, args: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The relationships of one channel that are conflicts and touch a file of the kind asked for, in the order to show them."""
-    edges = [e for e in _edges(bundle, channel, None, args["query"]) if e["kind"] not in _NOT_A_CONFLICT and (
+    """The relationships of one channel that are conflicts, touch a file of the kind asked for and match the query if there is
+    one, in the order to show them."""
+    edges = [e for e in _edges(bundle, channel) if e["kind"] not in _NOT_A_CONFLICT and (
         args["modality"] == "all" or args["modality"] in (modality_of(e[side]["source_id"]) for side in ("src", "dst")))]
-    return edges if args["query"].strip() else sorted(edges, key=lambda e: _RANK[e["kind"]])
+    return _matching(bundle, edges, args["query"]) if args["query"].strip() else sorted(edges, key=lambda e: _RANK[e["kind"]])
 
 
 def _dispute(bundle: Any, e: Mapping[str, Any]) -> dict[str, Any]:
@@ -418,47 +488,71 @@ def _dispute(bundle: Any, e: Mapping[str, Any]) -> dict[str, Any]:
     if e["channel"] == "CANDIDATE":
         item["label"] = "unverified lead; verify via atlas_open"
     if e["kind"] == "ooxml_track_changes":
-        return {**item, **_end(bundle, e["src"], d), **_redline(e)}
+        return {**item, **_end(bundle, e["src"], d), **_redline(bundle, e)}
     for side in ("src", "dst"):
-        item[side] = {**_end(bundle, e[side], d), **({"quote": e[side]["quote"]} if e[side]["quote"] else {})}
+        item[side] = {**_end(bundle, e[side], d), **({"quote": _quoted(bundle, e[side], d)} if e[side]["quote"] else {})}
     item |= {k: d[k] for k in ("symbol", "reason") if d.get(k)}
     return item | ({"score": round(d["nli_contra"], 2)} if "nli_contra" in d else {})
 
 
+def _spread(pointers: Sequence[Any], k: int) -> dict[str, list[Any]]:
+    """The passages of up to `k` files, both in the order they were ranked: the best one of each, and of the leading files the
+    second best too. More from a few files would leave no room for the others."""
+    files: dict[str, list[Any]] = {}
+    for p in pointers:
+        if (mine := files.get(p.source_id)) is None:
+            if len(files) < k:
+                files[p.source_id] = [p]
+        elif len(mine) < 2 and p.source_id in itertools.islice(files, LEADING_FILES):
+            mine.append(p)
+    return files
+
+
 def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
-    k, bridged = args["k"], args["include_bridges"] and bundle.bridge_backend is not None
-    pin, backend = bundle.pin, bundle.bridge_backend if bridged else bundle.backend
-    found, _ = backend.orient(args["query"], k=k if args["modality"] == "all" else min(160, 8 * k), hop2_quota=0, max_per_source=2)
-    kept = lambda p: bool(mask[int(pin.id_to_pos[p.unit_id])])
+    k, pin = args["k"], bundle.pin
+    skipped = "" if not args["include_bridges"] else "word_search_only" if bundle.bridge_backend is None else (
+        "corpus_too_large" if len(pin.active_ids) > MAX_BRIDGE_UNITS else "")
+    bridged = args["include_bridges"] and not skipped
+    # Asking for more passages leaves the order of the first ones as it is. Bridges leave out every passage asked for, so
+    # with them it is only the best one of each file.
+    found, _ = (bundle.bridge_backend if bridged else bundle.backend).orient(
+        args["query"], k=min(160, 8 * k) if args["modality"] != "all" else k if bridged else 2 * k, hop2_quota=0,
+        max_per_source=1 if bridged else 2)
+    withheld = functools.lru_cache(None)(_is_secret_path)  # what no reader may open is no hint where to look
+    kept = lambda p: bool(mask[int(pin.id_to_pos[p.unit_id])]) and not withheld(p.source_id)
     bm25 = (reader := bundle.backend.atlas)._bm25_for(pin)
     ids, groups = [p.unit_id for p in found.pointers], {}
     matched, about = dict(zip(ids, found.pointer_matched_terms)), dict(zip(ids, found.pointer_terms))
-    pointers = [p for p in found.pointers if kept(p)][:k]
-    if len(pointers) < k and args["modality"] != "all":  # the filter left room: add the best word matches it allows
-        have = {p.unit_id for p in pointers}
+    pointers = [p for p in found.pointers if kept(p)]
+    if len(files := _spread(pointers, k)) < k and args["modality"] != "all":  # the filter left room: add the best word matches
         more = bm25.top_with_scores(args["query"], 2 * k, distinct=True, safe_mask=mask)[0]
-        pointers += [pin.pointers[u] for u in more if u not in have][:k - len(pointers)]
+        files = _spread([*pointers, *(p for u in more if u not in ids and kept(p := pin.pointers[u]))], k)
     short = lambda terms: [t[:MAX_TERM_CHARS] for t in terms]
-    for p in pointers:
-        words, shown = list(matched.get(p.unit_id, ())), _preview(bundle, p)
-        cues = {"matches": words[:6]}
-        if not shown:  # the preview says better what the passage is about
-            terms = about.get(p.unit_id) or reader._signature_terms(pin, bm25, p.unit_id, 4)
-            cues["about"] = [t for t in terms if t not in words][:4]
-        cue = "; ".join(f"{label}: {', '.join(short(terms))}" for label, terms in cues.items() if terms)
-        group = groups.setdefault(p.source_id, {"source_id": p.source_id, "scope": bundle.scopes.get(p.source_id, ""),
-                                                "modality": modality_of(p.source_id), "changed": p.source_id in bundle.changed,
-                                                "spans": []})
-        group["spans"].append(_entry(bundle, p, **shown, **({"cue": cue} if cue else {})))
+    for n, (sid, passages) in enumerate(files.items()):
+        group = groups[sid] = {"source_id": sid, "scope": bundle.scopes.get(sid, ""), "modality": modality_of(sid),
+                               "changed": sid in bundle.changed, "spans": []}
+        if n < MAX_LINED_FILES:  # how much there is to read, known since the file was indexed
+            group["lines"] = bundle.line_count(sid, pin.source_obs[sid]["content_sha256"])
+        for p in passages:
+            words, shown = list(matched.get(p.unit_id, ())), _preview(bundle, p)
+            cues = {"matches": words[:6]} if p is passages[0] else {}  # a second passage is kept short
+            if p.unit_id not in bundle.previews:  # else the preview says it better, or all of the passage is withheld
+                terms = about.get(p.unit_id) or reader._signature_terms(pin, bm25, p.unit_id, 4)
+                cues["about"] = [t for t in terms if t not in words][:4]
+            cue = _safe("; ".join(f"{label}: {', '.join(short(terms))}" for label, terms in cues.items() if terms), sid)
+            group["spans"].append(_entry(bundle, p, **shown, **({"cue": cue} if cue else {})))
     for sid, relations in _relations(bundle, list(groups), args["query"]).items():
         groups[sid].update(relations)
     lost = {"terms_found_nowhere": short(found.zero_hit_terms)[:6]} if found.zero_hit_terms else {}
     out: dict[str, Any] = {"hits": list(groups.values()), **lost}
-    out["hint"] = "Previews are cut short; verify with atlas_open(ptr_id=...) before citing." if groups else (
+    out["hint"] = ("Previews are cut short. Code/text: Read source_id (whole if lines <= 300, else around :Lstart-Lend). PDF/DOCX, or "
+                   "no file reader: atlas_open(ptr_id=...).") if groups else (
         "Nothing matched. Try other words, or call atlas_map without a query for an overview.")
     if bridged:
         out["bridges"] = [_entry(bundle, p, **_preview(bundle, p), near=[_entry(bundle, pin.pointers[u])["ptr_id"] for u in via])
                           for p, via in zip(found.bridge_pointers, found.bridge_via) if kept(p)]
+    elif skipped:
+        out["bridges_skipped"] = skipped
     return out
 
 
@@ -475,22 +569,48 @@ def _landscape(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any
     return {"files": len(counts), "spans": counts.total(),
             "top_dirs": [{"dir": d, "files": n} for d, n in folders.most_common(12)],
             "landmarks": [_entry(bundle, first(i), scope=bundle.scopes.get(names[i], ""), spans=counts[i])
-                          for i in sorted(counts, key=rank)[:args["k"]]],
+                          for i in itertools.islice((i for i in sorted(counts, key=rank) if not _is_secret_path(names[i])), args["k"])],
             "active_conflicts": len(_disputes(bundle, "VERIFIED", args)) + len(_recorded(bundle, {**args, "view": "conflicts"})),
             "candidate_conflicts": len(_disputes(bundle, "CANDIDATE", args)),  # unverified leads
             "active_notes": len(_recorded(bundle, {**args, "view": "notes"})),
             "hint": "Search with atlas_map(query=...), or list what disagrees with atlas_map(view=\"conflicts\")."}
 
 
+# Scripts that put no space between words: Thai, Lao, Burmese, Khmer, kana and Chinese characters.
+_UNSPACED = re.compile("[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]+")
+
+
+def _words(text: str, *, asked: bool = False) -> set[str]:
+    """What a query (`asked`) and a record are compared by: words of any language and the parts of identifiers. Where no space
+    separates words, every two neighbouring characters stand for one; a query of a single one is looked for as it is."""
+    from .tensions import _query_tokens
+
+    if text.isascii():
+        return _query_tokens(text)
+    # A vowel sign or an accent of its own is a part of the word it is in.
+    spelled = "".join(c if c.isalnum() or c == "_" or unicodedata.category(c)[0] == "M" else " "
+                      for c in unicodedata.normalize("NFKC", text))
+    words: set[str] = set()
+    for run in _UNSPACED.findall(spelled):
+        for size in (min(2, len(run)),) if asked else (1, 2):
+            words.update(run[i:i + size] for i in range(len(run) - size + 1))
+    for word in _UNSPACED.sub(" ", spelled).split():
+        words |= _query_tokens(word) if word.isascii() else {w for w in word.casefold().split("_") if len(w) > 1}
+    return words
+
+
 def _recorded(bundle: Any, args: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Notes or conflicts that agents recorded: those that share the most words with the query first, then the newest."""
-    words = lambda *texts: set(re.findall(r"[^\W_]+", " ".join(texts).lower()))
-    records = bundle.traces.agent_notes if args["view"] == "notes" else bundle.traces.conflict_trails
-    wanted = words(args["query"])
-    return [{"id": r["id"], "label": r.get("label", r.get("channel")), "summary": r["summary"], "recorded_utc": r["wall_utc"],
-             "pointers": [_entry(bundle, bundle.pin.pointers[u[1]]) for u in r["units"]]}
-            for r in sorted(records[::-1], key=lambda r: -len(wanted & words(r["summary"], *(u[0] for u in r["units"]))))
-            if args["modality"] == "all" or any(modality_of(u[0]) == args["modality"] for u in r["units"])]
+    """Notes or conflicts that agents recorded: those that share the most words with the query first, then the newest. A
+    conflict that shares none is left out when there is a query."""
+    conflicts = args["view"] != "notes"
+    records = [r for r in (bundle.traces.conflict_trails if conflicts else bundle.traces.agent_notes)[::-1]
+               if args["modality"] == "all" or any(modality_of(u[0]) == args["modality"] for u in r["units"])]
+    if args["query"].strip():
+        wanted = _words(args["query"], asked=True)
+        shared = {r["id"]: len(wanted & _words(" ".join((r["summary"], *(u[0] for u in r["units"]))))) for r in records}
+        records = sorted((r for r in records if shared[r["id"]] or not conflicts), key=lambda r: -shared[r["id"]])
+    return [{"id": r["id"], "label": r.get("label", r.get("channel")), "summary": _safe(r["summary"]), "recorded_utc": r["wall_utc"],
+             "pointers": [_entry(bundle, bundle.pin.pointers[u[1]]) for u in r["units"]]} for r in records]
 
 
 def _pack(payload: dict[str, Any], lists: Mapping[str, tuple[Sequence[Any], Any]], k: int, rid: Any) -> None:
@@ -531,6 +651,8 @@ def _shed(payload: dict[str, Any]) -> Iterator[None]:
         while len(items := payload.get(name, ())) > keep:
             part = {"hits": "spans", "notes": "pointers"}.get(name)  # the only entries that may lose a part
             (items[-1][part] if part and len(items[-1][part]) > 1 else items).pop()
+            if name == "bridges":
+                payload["bridges_omitted"] = payload.get("bridges_omitted", 0) + 1
             yield
 
     def strip(items: Sequence[dict[str, Any]], *names: str) -> Iterator[None]:
@@ -546,7 +668,6 @@ def _shed(payload: dict[str, Any]) -> Iterator[None]:
             if not relations:
                 del hit["relations"]
             yield
-    yield from drop("bridges", 3)
     for hit in hits[::-1]:
         if len(relations := hit.get("relations", ())) > 1:
             hit["more_relations"] = hit.get("more_relations", 0) + len(relations) - 1
@@ -554,7 +675,8 @@ def _shed(payload: dict[str, Any]) -> Iterator[None]:
             yield
     yield from strip(bridges, "preview")
     yield from strip(spans[3:], "preview")  # a pointer without a preview is still worth more than no pointer
-    for name, keep in (("top_dirs", 0), ("landmarks", 0), ("hits", 1), ("bridges", 0)):
+    for name, keep in (("top_dirs", 0), ("landmarks", 0), ("bridges", 2 * KEPT_BRIDGES), ("hits", 4),
+                       ("bridges", KEPT_BRIDGES), ("hits", 1), ("bridges", 0)):
         yield from drop(name, keep)
     yield from strip(hits, "relations", "scope")
     yield from strip(spans[:1], "preview", "cue")
@@ -574,6 +696,10 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
     header = {"gen_cursor": bundle.cursor, "watch_state": daemon.watch_state(), "encoder_mode": bundle.encoder_mode,
               "encoder_reason": bundle.encoder_reason[:MAX_REASON_CHARS], "modality_counts": bundle.modalities,
               "coverage_gaps": bundle.coverage}
+    if asked := bool(args["query"].strip()):  # the overview tells the rest; a search says only what is out of the ordinary
+        unremarkable = {"encoder_reason": True, "modality_counts": True, "coverage_gaps": not any(bundle.coverage.values()),
+                        "watch_state": header["watch_state"]["state"] == "watching"}
+        header = {name: value for name, value in header.items() if not unremarkable.get(name)}
     if view == "conflicts":  # what the files themselves witness first, then what agents reported, then guesses
         payload = {**header, "hint": "Open both sides with atlas_open(ptr_id=...) before you report a conflict."}
         if bundle.tensions is not None and bundle.tensions.needs_reconcile:
@@ -581,13 +707,15 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         show = functools.partial(_dispute, bundle)
         _pack(payload, {"verified": (_disputes(bundle, "VERIFIED", args), show), "conflicts": (_recorded(bundle, args), dict),
                         "candidates": (_disputes(bundle, "CANDIDATE", args), show)}, args["k"], rid)
+        if asked and not any(payload["totals"].values()):
+            payload["hint"] = "No known conflict matches this query. Try other words, or leave out the query to list all of them."
         _require_current(daemon, bundle)
         return payload
     if view == "search":
         mask = pin._pos_safe_mask
         if args["modality"] != "all":
             mask = mask & np.array([modality_of(s) == args["modality"] for s in pin._src_names] or [False])[pin._pos_src_idx]
-        body = (_search if args["query"].strip() else _landscape)(bundle, args, mask)
+        body = (_search if asked else _landscape)(bundle, args, mask)
         unread = bundle.coverage.get("media_not_indexed", {}).get(args["modality"], 0) - bundle.modalities.get(args["modality"], 0)
         if unread > 0 and not (body.get("hits") or body.get("landmarks")):
             body["hint"] = (f"media_not_indexed: this folder has {unread} {args['modality']} file(s) that Atlas has not read, so "
@@ -606,9 +734,26 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
     return payload
 
 
+def _continuation(bundle: Any, p: Any, window: Any, size: int) -> dict[str, Any]:
+    """Where to go on from a text that is not whole: the nearest passages of the file that hold something before and after it,
+    and where in the file or page the text after it begins."""
+    derived = atlas.snapshot.is_derived_pointer(p)
+    place = lambda q: (q.utf8_start, q.utf8_end) if derived else (q.byte_start, q.byte_end)
+    units = [bundle.pin.pointers[u] for u in sorted(map(int, bundle.pin._generation.source_to_units[p.source_id]))]
+    if not derived:
+        units.sort(key=place)
+    here = next(i for i, q in enumerate(units) if q.unit_id == p.unit_id)
+    elsewhere = lambda q: derived and q.locator != p.locator
+    before = next((q for q in units[:here][::-1] if elsewhere(q) or place(q)[0] < window.start), None)
+    after = next((q for q in units[here + 1:] if elsewhere(q) or place(q)[1] > window.end), None)
+    name = lambda q: q and make_ptr_id(bundle.cursor, q.unit_id)
+    return {"previous_ptr_id": name(before), "next_ptr_id": name(after),
+            "next_utf8_start" if derived else "next_byte_start": window.end if window.end < size else None}
+
+
 def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
     p, limit = _resolve(bundle, args["ptr_id"]), max(1, min(16000, args["max_chars"]))
-    if atlas.snapshot.is_withheld_path(p.source_id):
+    if atlas.snapshot.is_withheld_path(p.source_id) or _is_secret_path(p.source_id):
         raise ToolError("secret_refused", reason="the file name looks like a credential")
     derived, sid = atlas.snapshot.is_derived_pointer(p), p.source_id
 
@@ -630,36 +775,71 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
     file_sha256 = (bundle.pin.source_obs.get(sid) or {}).get("content_sha256")
     if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != file_sha256:
         raise stale("changed")
-    if derived:
-        job = daemon.pdf.submit(daemon.derived_span, raw, p)
+    if derived:  # `data` is the one page or paragraph the pointer names, `at` its place in the text the secrets are placed in
+        job = daemon.pdf.submit(daemon.derived_part, raw, p, bundle.generation)
         try:
-            span, start, protected = job.result(PDF_WAIT_S)
+            data, at, protected = job.result(PDF_WAIT_S)
         except TimeoutError:
             job.cancel()
             raise ToolError("busy", hint="the index is being updated; retry shortly") from None
         except Exception as exc:  # any failure to reproduce the span refuses it
+            _require_current(daemon, bundle)
             raise ToolError("verification_failed", source_id=sid, reason=getattr(exc, "reason", type(exc).__name__)) from None
+        start, end, how = p.utf8_start, p.utf8_end, "page" if p.locator.startswith("pdf:") else "paragraph"
     else:
-        span, start, protected = raw[p.byte_start:p.byte_end], p.byte_start, _secret_ranges(raw)
-        if hashlib.sha256(span).hexdigest() != p.sha256:
-            raise ToolError("verification_failed", source_id=sid, reason="span_sha256_mismatch")
-    if any(a < start + len(span) and b > start for a, b in protected):
-        raise ToolError("secret_refused", source_id=sid, reason="the passage contains credential-like text")
+        data, at, protected, start, end = raw, 0, _secret_ranges(raw, sid), p.byte_start, p.byte_end
+        how = "python" if sid.lower().endswith(".py") else "prose" if modality_of(sid) == "text" else "unit"
+    unit_sha256 = hashlib.sha256(data[start:end]).hexdigest()
+    if unit_sha256 != atlas.snapshot.pointer_content_sha256(p):
+        raise ToolError("verification_failed", source_id=sid, reason="span_sha256_mismatch")
+    auto = args["scope"] == "auto"
+    scope = _scope_open.resolve_scope(data, start, end, how) if auto else _scope_open.Scope("unit", start, end, True)
+    # Everything that was chosen is judged, also what `max_chars` will cut off. Nothing smaller is given instead.
+    if any(a < at + scope.end and b > at + scope.start for a, b in protected):
+        # Of a Word paragraph nothing is given: the passage alone would come with the changes of all of it.
+        wider = {"hint": "withheld on purpose; scope=\"unit\" asks for the passage alone"} if scope.kind != "unit" and (
+            how != "paragraph") else {}
+        raise ToolError("secret_refused", source_id=sid, reason="the text contains credential-like text", **wider)
     try:
-        text = span.decode("utf-8")
+        data[start:end].decode("utf-8")
+        try:
+            window = _scope_open.clip(data, scope, start, end, limit)
+        except UnicodeDecodeError:  # only something around the passage is in another encoding
+            scope = _scope_open.Scope("unit", start, end, False, "parse_error")
+            window = _scope_open.clip(data, scope, start, end, limit)
     except UnicodeDecodeError:  # a decoded copy would not be the file's exact text
         raise ToolError("non_utf8_span", source_id=sid, locator=_where(p), hint="read the file directly") from None
+    lines = lambda a, b: (0, 0) if derived else _scope_open.line_range(data, a, b)
+    first, last = lines(window.start, window.end)
+    top, bottom = lines(scope.start, scope.end)
+    complete = scope.complete and not window.truncated
+    returned = {"locator": p.locator, "utf8_start": window.start, "utf8_end": window.end,
+                "extractor_spec_sha256": p.extractor_spec_sha256} if derived else {"byte_start": window.start, "byte_end": window.end}
     changes = [e for e in _edges(bundle, "VERIFIED", (sid,)) if e["kind"] == "ooxml_track_changes"
                and _part(e["src"], e["detail"]) == p.locator] if derived else []
-    redlines = [{k: v for k, v in _redline(e).items() if k != "locator"}
+    redlines = [{k: v for k, v in _redline(bundle, e).items() if k != "locator"}
                 for e in sorted(changes, key=lambda e: e["detail"]["part_idx"])]
+    answer = {"gen_cursor": bundle.cursor, "ptr_id": args["ptr_id"], "source_id": sid,
+              "locator": _where(p) if derived else f"{sid}:L{first}-L{last}", "unit_locator": _where(p), "file_sha256": file_sha256,
+              "span_sha256": unit_sha256, "unit_span_sha256": unit_sha256,  # the first is its former name
+              "returned_span_sha256": hashlib.sha256(window.text.encode("utf-8")).hexdigest(), "verified": True, "text": window.text,
+              "scope": {"mode": args["scope"], "kind": scope.kind, "line_start": top, "line_end": bottom, "complete": complete,
+                        "fallback_reason": scope.fallback_reason},
+              "returned_span": returned, "truncated": window.truncated, "total_chars": window.total_chars,
+              "continuation": None if complete else _continuation(bundle, p, window, len(data)),
+              **({"track_changes": redlines[:MAX_REDLINES]} if redlines else {}),
+              **({"more_track_changes": n} if (n := len(redlines) - MAX_REDLINES) > 0 else {})}
     _require_current(daemon, bundle)
     daemon.buffer_coaccess(bundle.generation, sid, session)  # only what was opened and verified counts as used
-    return {"gen_cursor": bundle.cursor, "ptr_id": args["ptr_id"], "source_id": sid, "locator": _where(p),
-            "file_sha256": file_sha256, "span_sha256": hashlib.sha256(span).hexdigest(), "verified": True,
-            "text": text[:limit], **({"truncated": True, "total_chars": len(text)} if len(text) > limit else {}),
-            **({"track_changes": redlines[:MAX_REDLINES]} if redlines else {}),
-            **({"more_track_changes": n} if (n := len(redlines) - MAX_REDLINES) > 0 else {})}
+    # That may have waited for the writer, and the writer may have published. Nothing comes between this and the reply.
+    now = daemon.current_bundle(0.0)
+    if now is None or now.cursor != bundle.cursor or p.unit_id not in now.pin.active_set:
+        raise ToolError("stale_cursor", current_cursor=now and now.cursor)
+    current = now.pin.pointers[p.unit_id]
+    current_file = (now.pin.source_obs.get(current.source_id) or {}).get("content_sha256")
+    if current_file is None or _open_identity(current, current_file) != _open_identity(p, file_sha256):
+        raise ToolError("stale_cursor", current_cursor=now.cursor)
+    return answer
 
 
 def atlas_changes(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:

@@ -109,9 +109,10 @@ class Agent:
         return answer
 
     def map(self, query="", **more):
-        """`atlas_map`, once the index is ready and holds still for one call."""
+        """`atlas_map`, once the index is ready, holds still for one call and is not about to be replaced by the ONNX one."""
         passing = ("index_not_ready", "stale_generation")
-        return until(lambda: (a := self("atlas_map", query=query, **more)).get("error") not in passing and a, "indexed")
+        return until(lambda: (a := self("atlas_map", query=query, **more)).get("error") not in passing
+                     and a.get("watch_state", {}).get("state") != "enriching" and a, "indexed")
 
     def pointer(self, source_id, query):
         """The ptr_id of the best span of one file, or None if the file is not found."""
@@ -453,7 +454,7 @@ def test_a_failed_attempt_is_explained_and_tried_again(shop, monkeypatch):
 
 def test_a_file_that_moves_while_it_is_read_keeps_its_indexed_version(shop, monkeypatch):
     with daemon_here(shop) as daemon:
-        until(lambda: daemon.state == "watching", "it is indexed")
+        indexed(daemon)
         policy, stat, moving = shop / "docs/policy.txt", daemon._stat, threading.Event()
         steps = iter(range(10**9))
         digest = lambda: daemon.bundle.pin.source_obs["docs/policy.txt"]["content_sha256"]
@@ -482,7 +483,8 @@ def ask(daemon, bundle, tool, **arguments):
 
 
 def indexed(daemon):
-    return until(lambda: daemon.state == "watching" and daemon.current_bundle(0.1), "it is indexed")
+    """The bundle being served once it holds still: with a model, the index by words is soon replaced by the ONNX one."""
+    return until(lambda: daemon.watch_state()["state"] == "watching" and daemon.current_bundle(0.1), "it is indexed")
 
 
 def test_a_restored_index_answers_only_after_it_matches_the_folder(shop, monkeypatch):
@@ -687,12 +689,13 @@ def test_a_committed_index_that_cannot_be_reopened_is_opened_again_and_never_reb
     monkeypatch.setattr(AtlasSnapshot, "build_from_sources", lambda *a, **k: builds.append(1) or build(*a, **k))
     with daemon_here(shop) as daemon:
         before = indexed(daemon).cursor
-        assert not fail and len(builds) == 1
+        assert not fail and len(builds) == (2 if daemon.encoder_mode == "onnx" else 1)  # by words first, then by meaning
+        built = len(builds)
         fail.append(True)
         put(shop, {"docs/new.txt": "Gift cards.\n"})
         bundle = until(lambda: daemon.bundle.cursor != before and daemon.bundle, "the change is indexed")
         found = ask(daemon, bundle, "atlas_changes", since=before)
-        assert not fail and len(builds) == 1 and daemon.mapped
+        assert not fail and len(builds) == built and daemon.mapped
         assert found["history_status"] == "ok" and found["summary"]["added"] == ["docs/new.txt"]
 
 
@@ -891,7 +894,7 @@ def test_replies_stay_small_and_an_empty_folder_can_grow(tmp_path, request):
     until(lambda: agent.map()["files"] == 120, "every file is indexed")
     for arguments in ({}, {"query": "supplier invoice due", "k": 20}, {"query": "invoice", "k": 20, "include_bridges": True}):
         answer = agent.map(**arguments)
-        assert len(agent.last_frame) <= 3500 and (answer.get("hits") or answer.get("landmarks"))
+        assert len(agent.last_frame) <= mcp_living.MAP_BUDGET and (answer.get("hits") or answer.get("landmarks"))
         assert not arguments.get("include_bridges") or answer["bridges"]  # asked for, so never the first thing cut
     before = agent.map()["gen_cursor"]
     shutil.rmtree(root / folder)

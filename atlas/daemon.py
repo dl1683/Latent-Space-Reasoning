@@ -10,31 +10,43 @@ done. PyMuPDF only ever runs on the thread of `self.pdf`.
 While the folder is quiet the same thread enriches the generation being served: it re-reads all files for relationships
 and scores pairs of passages in a short-lived child process. It gives way as soon as a file changes, and publishes what
 it found only if that exact generation is still the latest. None of this can delay or fail an index update.
+
+A new index that is to use an ONNX model is first built with the hashing encoder, which takes seconds, and served. One
+background thread then builds the ONNX index in memory from the very same files. The writer publishes it, if nothing it was
+made from has changed: HASH_READY -> ENRICHING -> COMMITTING -> ONNX_READY. An edit throws it away and it is begun again.
 """
 from __future__ import annotations
 
-import collections, contextlib, copy, gc, hashlib, itertools, json, os, queue, re, socket, socketserver, subprocess, sys
+import bisect, collections, contextlib, copy, gc, hashlib, itertools, json, os, queue, re, socket, socketserver, subprocess, sys
 import threading, time, traceback, uuid
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, NamedTuple
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Iterator, Mapping, NamedTuple
+from xml.etree import ElementTree
 
 import atlas  # its submodules load on first use, so `atlas status` and `atlas stop` never import NumPy
 from . import nli_worker
 from .mcp_living import (LOCK_HELD_EXIT, MAX_TEXT_BYTES, LivingSession, Place, absolute_model_paths, connect_daemon,
                          ensure_daemon, modality_of, parse_place, read_descriptor)
 from .mcp_orient import AtlasBackend, LoopbackServer, _NoEncoder, read_hello, serve_frames
-from .tensions import MAX_INLINE_DOCS, TensionStore, _Source
 from .traces import MAX_LOCATORS, ChangeJournal, Generation, TraceStore, _require, _Sidecar, make_ptr_id
 from .worker_sup import WorkerSupervisor
 
+if TYPE_CHECKING:  # it loads NumPy: the functions that need it import it
+    from .tensions import TensionStore, _Source
+
 DRAIN_S, QUIET_EVERY_S, MIN_SIGNAL, UTC = 10.0, 3600.0, 1e-3, "%Y-%m-%dT%H:%M:%SZ"
 MAX_INLINE_BYTES = 512 * 1024  # of changed files searched for relationships before they are published; about a second
+FIRST_PREVIEW_BYTES = 256 * 1024  # of text files whose previews a first index waits for
 TRACE_WAIT_S, OPENED_WAIT_S = 30.0, 0.25  # for the writer to record a trace, and to note that a source was opened
 REST = 10  # after re-reading every file, leave that alone for this many times as long as it took
 PREVIEW_CHARS, SCOPE_CHARS = 108, 48
 NLI_MODULE = "atlas.nli_worker"
 BATCH_PAIRS, BATCH_CHARS, PASSAGE_BYTES = 16, 40_000, 4096  # one scoring job; the most sent of one passage
+MAX_EXTRACTS, MAX_EXTRACT_BYTES, MAX_ONE_EXTRACT = 32, 8 * 1024 * 1024, 2 * 1024 * 1024  # opened documents kept as text
+MAX_SAMPLES = 5  # names of files that are too large, in the overview
+ENCODE_BATCH, ENCODE_ROOM = 16, 64 * 1024 * 1024  # texts handed to the encoder together; memory that must be free before each run
+RETRY_ENCODING_S = 60.0, 3600.0  # after an ONNX index could not be built: the first wait, and the longest
 MAX_SEEDS, MAX_SCORED, MIN_SIMILARITY, MIN_SCORE = 256, 64, 0.5, 0.5  # pairs looked for and scored per generation
 
 
@@ -55,6 +67,11 @@ class Bundle(NamedTuple):
     scopes: Mapping[str, str] = {}  # source id -> its title, else its path
     encoder_mode: str = ""  # "onnx", "hash" or "lexical"
     encoder_reason: str = ""
+    line_counts: Mapping[tuple[str, str], int] = {}  # (source id, file sha256) -> lines, counted when the file was read
+    withheld: Mapping[str, frozenset] = {}  # Word file -> its paragraphs with a part of a credential; without one not judged yet
+
+    def line_count(self, source_id: str, file_sha256: str) -> int | None:
+        return self.line_counts.get((source_id, file_sha256))
 
 
 _SPACE = re.compile(r"[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+")  # and invisible controls
@@ -62,13 +79,18 @@ _TITLE = re.compile(r"^(?:#{1,6}[ \t]+|title:[ \t]*)([^\n]*\w[^\n]*)", re.I | re
 _FIRST_LINE = re.compile(r"^([^\n]*[^\W\d_]{3}[^\n]*)", re.M)
 
 
-def _one_line(texts: Iterable[str], cap: int) -> list[str]:
+def _one_line(texts: Iterable[str], cap: int, source_id: str = "") -> list[str]:
     """Each text on one line of at most `cap` characters, redacted again: joining lines can complete a credential."""
-    full = [_SPACE.sub(" ", t).strip() for t in texts]
-    lines = [t if len(t) <= cap else t[:cap - 1].rstrip() for t in full]
-    while lines and (clean := atlas.chunk.redact_source_bytes_v3("\n".join(lines).encode())[0].decode().split("\n")) != lines:
-        lines = [_SPACE.sub(" ", t).strip() for t in clean]
-    return [t if len(f) <= cap else t + "\u2026" for t, f in zip(lines, full)]
+    from ._open_guard import redact_text_for_delivery
+
+    line = lambda t: redact_text_for_delivery(_SPACE.sub(" ", t).strip(), source_id=source_id)
+    cut = lambda t: t if len(t) <= cap else t[:cap - 1].rstrip()
+    full = [line(t) for t in texts]
+    lines = [cut(t) for t in full]
+    while lines and (clean := [cut(line(t)) for t in atlas.chunk.redact_source_bytes_v3("\n".join(lines).encode())[0].decode().split(
+            "\n")]) != lines:
+        lines = clean
+    return [t if len(f) <= cap else t[:cap - 1] + "\u2026" for t, f in zip(lines, full)]
 
 
 def _path_scope(source_id: str) -> str:
@@ -77,17 +99,26 @@ def _path_scope(source_id: str) -> str:
 
 class PreviewTable(_Sidecar):
     """What `Bundle.previews` and `Bundle.scopes` are made from, saved so that a restart does not read every file again.
-    `sources` maps a source to [file sha256, extractor spec, first unit id, title, one preview per unit]."""
-    FILENAME, SCHEMA, _SAVED = "previews.v1.json", "atlas.previews.v1", ("sources",)
+    `sources` maps a source to [file sha256, extractor spec, first unit id, title, one preview per unit, lines or None, of a
+    Word file the locators in `Bundle.withheld`, else None]. Previews that another version of the guard let through are not
+    used: their files are read again."""
+    FILENAME, SCHEMA, _SAVED = "previews.v1.json", "atlas.previews.v2", ("sources", "preview_guard_version")
 
     def __init__(self, generation: Generation):
+        from ._open_guard import GUARD_VERSION
+
         super().__init__(generation)
         self.sources: dict[str, list[Any]] = {}
+        self.preview_guard_version = GUARD_VERSION
 
     def _restore(self, doc: Mapping[str, Any]) -> None:
-        for sha, spec, first, title, texts in doc["sources"].values():
+        _require(doc.get("preview_guard_version") == self.preview_guard_version, "guard_mismatch")
+        for sid, (sha, spec, first, title, texts, lines, withheld) in doc["sources"].items():
             _require(all(isinstance(t, str) for t in (sha, spec, title, *texts)) and type(first) is int
-                     and len(title) <= SCOPE_CHARS and all(len(t) <= PREVIEW_CHARS for t in texts), "damaged")
+                     and len(title) <= SCOPE_CHARS and all(len(t) <= PREVIEW_CHARS for t in texts)
+                     and (lines is None or type(lines) is int and lines >= 0)
+                     and (type(withheld) is list and all(isinstance(at, str) for at in withheld)
+                          if atlas.chunk.container_kind(sid) == "docx" else withheld is None), "damaged")
         super()._restore(doc)
 
     def save(self, index_dir: str | Path) -> None:
@@ -98,6 +129,95 @@ class PreviewTable(_Sidecar):
     def _shed(self) -> None:
         for sid in list(self.sources)[:len(self.sources) // 8 + 1]:
             del self.sources[sid]
+
+
+class _Extract(NamedTuple):
+    """The verified text of one PDF or Word file: its parts joined as they were when it was searched for secrets."""
+    joined: bytes
+    parts: tuple[tuple[str, int, int], ...]  # (locator, start, end) in `joined`
+    secrets: tuple[tuple[int, int], ...]
+    withheld: frozenset = frozenset()  # the parts of which nothing is given
+
+    @property
+    def size(self) -> int:
+        """Bytes it is counted as: its text, and about what Python needs for the rest."""
+        return len(self.joined) + sum(len(at) + 200 for at, _, _ in self.parts) + 120 * (
+            len(self.secrets) + len(self.withheld))
+
+
+class _Extracts:
+    """The documents opened last, in memory only. The limits are on what is kept here, not on what the process uses. Only the
+    PDF thread touches it, and what it returns is checked again each time: see `Daemon.derived_part`."""
+
+    def __init__(self) -> None:
+        self._kept: collections.OrderedDict[tuple[str, str, str], _Extract] = collections.OrderedDict()
+        self.size = 0
+
+    def __len__(self) -> int:
+        return len(self._kept)
+
+    def get(self, key: tuple[str, str, str]) -> _Extract | None:
+        if (found := self._kept.get(key)) is not None:
+            self._kept.move_to_end(key)
+        return found
+
+    def put(self, key: tuple[str, str, str], extract: _Extract) -> None:
+        if extract.size > MAX_ONE_EXTRACT or key in self._kept:
+            return
+        while self._kept and (len(self._kept) >= MAX_EXTRACTS or self.size + extract.size > MAX_EXTRACT_BYTES):
+            self.size -= self._kept.popitem(last=False)[1].size
+        self._kept[key], self.size = extract, self.size + extract.size
+
+    def clear(self) -> None:
+        self._kept.clear()
+        self.size = 0
+
+
+class _Encoding:
+    """One attempt to build the ONNX index of a generation. The writer thread starts it, may cancel it, and takes its result;
+    its own thread only fills in `done`, then `result` or `error`, then `over`."""
+
+    def __init__(self, seen: Bundle, census: Mapping[str, Any], policy: bool, target: Any, manifest_stat: Any):
+        self.generation, self.census, self.policy, self.target = seen.generation, census, policy, target
+        self.manifest_stat, self.token = manifest_stat, f"sha256:{seen.generation.manifest_sha256}"
+        self.encoder_id, self.total, self.done = "", len(seen.pin.active_ids), 0
+        self.cancelled, self.over = threading.Event(), threading.Event()
+        self.result: tuple[Any, Any] | None = None  # the index, not saved yet, and the encoder that is to serve it
+        self.error: Exception | None = None
+        self.thread: threading.Thread | None = None
+
+
+class _Interruptible:
+    """An encoder that asks `check` before every single run of the model whether to go on. Texts of like length are encoded
+    together. What it makes is what the encoder inside makes, so it has the same identity and vectors can be reused alike."""
+
+    def __init__(self, encoder: Any, check: Callable[[], None], encoded: Callable[[int], None]):
+        self._encoder, self._check, self._encoded = encoder, check, encoded
+
+    @property
+    def dim(self) -> int:
+        return self._encoder.dim
+
+    @property
+    def model_id(self) -> str:
+        return self._encoder.model_id
+
+    @property
+    def reuse_fingerprint(self) -> str | None:
+        return getattr(self._encoder, "reuse_fingerprint", None)
+
+    def encode_units(self, texts: Any, *, max_subspans: int) -> tuple[Any, list[Any]]:
+        import numpy as np
+
+        if max_subspans != 1:
+            raise ValueError("only whole passages are encoded here")
+        order, rows = sorted(range(len(texts)), key=lambda i: -len(texts[i])), np.empty((len(texts), self.dim), np.float32)
+        for start in range(0, len(order), ENCODE_BATCH):
+            batch = order[start:start + ENCODE_BATCH]
+            self._check()
+            rows[batch] = self._encoder.encode_texts([texts[i] for i in batch], on_batch=lambda _done, _total: self._check())
+            self._encoded(len(batch))
+        return rows, [rows[i:i + 1] for i in range(len(texts))]
 
 
 def _open_without_blocking(path: Path) -> BinaryIO:
@@ -157,6 +277,119 @@ def _extract(sid: str, raw: bytes) -> Any:
     return (e.extract_pdf if atlas.chunk.container_kind(sid) == "pdf" else e.extract_docx)(raw)
 
 
+_REVISION = re.compile(r"<(?:[^\s<>/:]+:)?(?:ins|del)[\s/>]")  # a tag that may record a change
+
+
+class _Run(NamedTuple):
+    """A stretch of the text of a Word file."""
+    paragraph: int  # it is in
+    begun: int  # the paragraph begun last, by which a change is placed: another one if a text box came between
+    change: int  # the number of the change it belongs to, else 0
+    inserted: bool
+    deleted: bool
+    extracted: bool  # does `extract_docx` give it
+    text: str
+
+
+class _RunReader:
+    """An XML parser target: all text of a Word file, also what was deleted, and never a tree."""
+
+    def __init__(self) -> None:
+        self.runs: list[_Run] = []
+        self.path: list[str] = []
+        self.paragraphs: list[int] = []  # those that are open
+        self.changes: list[tuple[str, int]] = []  # those that are open: (what, number)
+        self.begun, self.changed, self.text = -1, 0, ""
+
+    @staticmethod
+    def _name(tag: str) -> str:
+        from .tensions import _W_SPACES
+
+        return next((tag[len(space):] for space in _W_SPACES if tag.startswith(space)), "")
+
+    def start(self, tag: str, _attrs: Mapping[str, str]) -> None:
+        self.path.append(tag)
+        self.text, name = "", self._name(tag)
+        if name == "p":
+            self.begun += 1
+            self.paragraphs.append(self.begun)
+        elif name in ("ins", "del"):
+            self.changed += 1
+            self.changes.append((name, self.changed))
+
+    def data(self, data: str) -> None:
+        self.text += data
+
+    def end(self, tag: str) -> None:
+        self.path.pop()
+        name = self._name(tag)
+        if name == "p":
+            self.paragraphs.pop()
+        elif name in ("ins", "del"):
+            self.changes.pop()
+        elif text := {"t": self.text, "delText": self.text, "tab": "\t", "br": "\n"}.get(name, ""):
+            kinds, last = {kind for kind, _ in self.changes}, max(self.begun, 0)
+            extracted = bool(name != "delText" and "del" not in kinds and self.paragraphs and self.path[-1] == atlas.extract._W + "r")
+            if extracted or name in ("t", "delText"):  # a tab stop of a paragraph's layout is no text
+                self.runs.append(_Run(self.paragraphs[-1] if self.paragraphs else last, last, self.changes[-1][1] if self.changes else 0,
+                                      "ins" in kinds, "del" in kinds, extracted, text))
+        self.text = ""
+
+
+class _Judged(NamedTuple):
+    joined: bytes  # the text of a document as it is searched for secrets
+    begins: Mapping[str, int]  # locator of a part -> where it begins there
+    secrets: tuple[tuple[int, int], ...]
+    withheld: frozenset  # the locators of the parts of which nothing is given
+
+
+def _judge(sid: str, raw: bytes, segments: Any) -> _Judged:
+    """Find the secrets of a document. Every change of a Word file is told by itself, so a credential must not be told in parts
+    either: one that is whole only before the changes, or only when what was deleted is read together with what is there. All
+    of a paragraph that has a part of a credential is withheld."""
+    from ._open_guard import _coalesce, scan_secret_byte_intervals, scan_secret_char_intervals
+
+    joined, offsets = atlas.chunk.derived_logical_document(segments)
+    begins, secrets = {part.locator: at for part, at in zip(segments, offsets)}, scan_secret_byte_intervals(joined, source_id=sid)
+    if atlas.chunk.container_kind(sid) != "docx":
+        return _Judged(joined, begins, secrets, frozenset())
+    withheld = {part.locator for part, at in zip(segments, offsets) if any(a < at + len(part.utf8_bytes) and at < b for a, b in secrets)}
+    text = atlas.extract._decode_docx_xml(atlas.extract._read_docx_part(raw)[0])
+    if not _REVISION.search(text):
+        return _Judged(joined, begins, secrets, frozenset(withheld))
+    parser = ElementTree.XMLParser(target=(reader := _RunReader()))
+    parser.feed(text)
+    parser.close()
+    runs = sorted(reader.runs, key=lambda run: run.paragraph)  # one paragraph after the other, as they are extracted
+    found, size, places = list(secrets), collections.Counter(), {}  # size: of the extracted text of a paragraph so far
+    for n, run in enumerate(runs):
+        if run.extracted and (at := begins.get(f"docx:para={run.paragraph}")) is not None:
+            places[n] = at + size[run.paragraph]
+            size[run.paragraph] += len(run.text.encode())
+    if any(size[int(part.locator.rpartition("=")[2])] != len(part.utf8_bytes) for part in segments):
+        raise ValueError("the changes cannot be placed in the extracted text")
+    for reads, apart in ((lambda run: True, False), (lambda run: not run.inserted, False), (lambda run: run.change, True)):
+        chosen, starts, pieces, length = [n for n, run in enumerate(runs) if reads(run)], [], [], 0
+        for before, n in zip([None, *chosen], chosen):  # `apart`: every change by itself, as it is told
+            if before is not None:
+                pieces.append("\n\n" if runs[n].paragraph != runs[before].paragraph else
+                              "\n" if apart and runs[n].change != runs[before].change else "")
+                length += len(pieces[-1])
+            starts.append(length)
+            pieces.append(runs[n].text)
+            length += len(pieces[-1])
+        for a, b in scan_secret_char_intervals("".join(pieces), source_id=sid):
+            for i in range(max(bisect.bisect_right(starts, a) - 1, 0), bisect.bisect_left(starts, b)):
+                n, run = chosen[i], runs[chosen[i]]
+                first, last = max(a - starts[i], 0), min(b - starts[i], len(run.text))
+                if first < last:  # else it only touches what separates two of them
+                    withheld |= {f"docx:para={run.paragraph}", f"docx:para={run.begun}"}
+                    if n in places:
+                        start = places[n] + len(run.text[:first].encode())
+                        found.append((start, start + len(run.text[first:last].encode())))
+    return _Judged(joined, begins, _coalesce(found), frozenset(withheld))
+
+
 class _Texts(_Files):
     """The text of the PDF and Word files among the indexed files, each read and extracted when it is asked for."""
 
@@ -169,6 +402,11 @@ class _Texts(_Files):
 
 def _active(census: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
     return {s: e["content_sha256"] for s, e in census.items() if len(e["content_sha256"]) == 64}
+
+
+def _identities(census: Mapping[str, Mapping[str, Any]]) -> dict[str, tuple]:
+    """What each source was read as: its bytes, and what made text of them."""
+    return {s: tuple(e.get(k) for k in ("content_sha256", "byte_len", "kind", "extractor_spec_sha256")) for s, e in census.items()}
 
 
 def _changed(before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[set[str], set[str]]:
@@ -327,15 +565,20 @@ class Daemon:
         self.steps: list[tuple] = []  # the published generation, then every one since: (generation, census, active units)
         self.mapped, self.built = True, False  # does the index serve from its files; was it first built by this process
         self.atlas = self.encoder = self.manifest_stat = self.last_quiet = None
-        self.policy, self.read_only, self.notices, self.sidecars, self.protected = True, False, [], {}, {}
+        self.policy, self.read_only, self.notices, self.sidecars = True, False, [], {}
+        self.extracts = _Extracts()
+        self.line_counts: dict[tuple[str, str], int] = {}  # of the files being served, and of those read since
+        self.skipped: dict[str, Any] = {}  # what the last look at the folder left out
         self.state, self.detail, self.last_sync, self.last_tick = "starting", "", "", 0.0
         self.stats: dict[str, tuple[int, int]] = {}  # source_id -> (mtime_ns, size) when last read
         self.retry: set[str] = set()  # sources to read again whatever their stat says
         self.encoder_mode, self.encoder_reason, self.looked = "", "the index has not been opened yet", 0.0
         # Read while indexing and used by the next bundle, so that no file is read twice.
-        self.fresh: dict[str, tuple] = {}  # source_id -> (file sha256, title, [(span sha256, preview) per unit])
+        self.fresh: dict[str, tuple] = {}  # source_id -> (file sha256, title, [(span sha256, preview) per unit], withheld)
         self.docs: dict[str, bytes] | None = {}  # changed files to search for relationships; None: too many, do it later
         self.texts: dict[str, Any] = {}  # the extracted text of the PDF and Word files among them
+        self.search: tuple[ThreadPoolExecutor, Future] | None = None  # its thread tries a local model during a first build
+        self.first_bytes = 0  # of the text files read for a first index
         self.room = MAX_INLINE_BYTES  # how much more of both may be held
         self.staging: bytes | None = None  # the file the engine is reading now, and its text if it is a PDF
         self.staged: tuple | None = None  # (the extractor, its result)
@@ -349,6 +592,12 @@ class Daemon:
         self.asked = 0  # how many sources were waiting to be read again when quiet work began
         self.job: tuple | None = None  # (its future, what it was given to vouch for, edge id -> (pair, its two ends))
         self._worker_sup = WorkerSupervisor()
+        # The ONNX index that is to replace the one being served, which was built to answer sooner.
+        self.chosen: dict[str, Any] = {}  # the content of living.v1.json
+        self.target: Any = None  # the encoder it is to have; None when there is nothing to replace
+        self.encoding: _Encoding | None = None
+        self.replacement: Generation | None = None  # the generation that it became
+        self.encode_after, self.encode_wait, self.encode_note = 0.0, RETRY_ENCODING_S[0], ""
         self.final_flush_done, self.final_flush_error = False, ""
 
     def current_bundle(self, wait_s: float) -> Bundle | None:
@@ -360,7 +609,13 @@ class Daemon:
         return self.bundle if ready else None
 
     def watch_state(self) -> dict[str, Any]:
-        return {"state": self.state, "last_sync_utc": self.last_sync, **({"detail": self.detail} if self.detail else {})}
+        state, detail, job, served = self.state, self.detail, self.encoding, self.bundle
+        if state == "watching" and served is not None and served.encoder_mode == "hash":  # else the ONNX index is served already
+            if job is not None:
+                state, detail = "enriching", f"ready (lexical); encoding ONNX {job.done}/{job.total} units"
+            elif self.target is not None:  # between two attempts, or about to begin
+                state, detail = "enriching", self.encode_note or "ready (lexical); the ONNX index comes next"
+        return {"state": state, "last_sync_utc": self.last_sync, **({"detail": detail} if detail else {})}
 
     def status(self) -> dict[str, Any]:
         b = self.bundle
@@ -376,6 +631,7 @@ class Daemon:
 
     def suspect(self, source_id: str) -> None:  # a tool saw this source differ from the index: read it again now
         self.retry.add(source_id)
+        self._cancel_encoding()
         self.wake.set()
 
     def stop(self) -> None:
@@ -451,17 +707,37 @@ class Daemon:
             if traces.flush_coaccess(self.bundle.generation, self.bundle.pin.source_obs):
                 traces.save(self.index)
 
-    def derived_span(self, raw: bytes, p: Any) -> tuple[bytes, int, tuple]:
-        """Runs on `self.pdf`. A container pointer's verified span, its offset in the extracted text, and that text's secrets."""
-        span = atlas.extract.verify_derived_span(raw, **{name: getattr(p, name) for name in (
-            "file_sha256", "extractor_spec_sha256", "locator", "utf8_start", "utf8_end", "derived_span_sha256")})
-        if (key := (p.file_sha256, p.extractor_spec_sha256)) not in self.protected:
-            read = atlas.extract.extract_pdf if p.locator.startswith("pdf:") else atlas.extract.extract_docx
-            segments = read(raw).segments
-            text, offsets = atlas.chunk.derived_logical_document(segments)
-            entry = {s.locator: o for s, o in zip(segments, offsets)}, atlas.chunk.redact_source_bytes_v3(text)[1]
-            self.protected = {**dict(list(self.protected.items())[-31:]), key: entry}
-        return span, self.protected[key][0][p.locator] + p.utf8_start, self.protected[key][1]
+    def derived_part(self, raw: bytes, p: Any, generation: Generation) -> tuple[bytes, int, tuple]:
+        """Runs on `self.pdf`. The whole page or paragraph that a pointer of `generation` is in, where it begins in the text of
+        its document, and the secrets of that text; a part that is withheld is one from end to end. A document read lately is not
+        extracted again, but everything the pointer says of it is checked again, against the bytes just read."""
+        e, refuse = atlas.extract, atlas.extract.SpanVerificationError
+        raw, container, _ = e._check_identity(raw, p.file_sha256, p.locator)
+        spec = e.spec_sha256(e.pdf_extractor_spec() if container == "pdf" else e.docx_extractor_spec())
+        if p.extractor_spec_sha256 != spec:
+            raise refuse("extractor_spec_mismatch")
+        served = lambda: self.bundle is not None and self.bundle.generation == generation
+        key = p.source_id, p.file_sha256, spec
+        if (found := self.extracts.get(key)) is not None:
+            if not served():
+                raise refuse("stale_generation")
+        else:
+            try:
+                extracted = (e.extract_pdf if container == "pdf" else e.extract_docx)(raw)
+            except e.ContainerExtractionError as exc:
+                raise refuse("extraction_failed", exc.reason) from exc
+            if (extracted.file_sha256, extracted.extractor_spec_sha256) != key[1:]:
+                raise refuse("extraction_failed", "re-extraction identity drifted")
+            text = _judge(p.source_id, raw, extracted.segments)
+            found = _Extract(text.joined, tuple((part.locator, at, at + len(part.utf8_bytes)) for part in extracted.segments
+                                                for at in [text.begins[part.locator]]), text.secrets, text.withheld)
+            if served():  # else what was read may already be out of date
+                self.extracts.put(key, found)
+        if len(places := [(start, end) for at, start, end in found.parts if at == p.locator]) != 1:
+            raise refuse("locator_duplicate" if places else "locator_missing")
+        [(start, end)] = places
+        e._check_span(part := found.joined[start:end], p.utf8_start, p.utf8_end, p.derived_span_sha256)
+        return part, start, ((start, end),) if p.locator in found.withheld else found.secrets
 
     def _open_index(self) -> None:
         from . import __main__ as cli
@@ -470,23 +746,75 @@ class Daemon:
         chosen.update({k: v for k in ("containers", "encoder", "onnx_model") if (v := self.options[k]) is not None})
         if chosen.get("onnx_model"):
             chosen.setdefault("encoder", "onnx")
-        atlas.snapshot.write_sidecar_atomic(saved, json.dumps(chosen).encode())
         meta = json.loads(manifest.read_bytes()) if manifest.exists() else None
+        # An index that was only built to answer sooner says which one it is: any other hash index stays what it is.
+        intent = chosen.pop("provisional_onnx_target", None)
+        provisional = (meta is not None and isinstance(intent, dict) and chosen.get("encoder") != "hash"
+                       and str(meta.get("encoder_id")).startswith("hash-") and intent.get("lineage_id") == meta.get("lineage_id"))
+        self.chosen, self.target = {**chosen, **({"provisional_onnx_target": intent} if provisional else {})}, None
+        self._save_chosen()
         self.policy, _ = cli.resolve_container_policy(chosen.get("containers"), meta, fresh_default=True)
+        if meta is None and not chosen.get("encoder"):  # words come first either way: a model is looked for and tried meanwhile
+            self.encoder_mode, self.encoder_reason, self.read_only = "hash", "a local model is being looked for", False
+            if self.search is None:
+                search = ThreadPoolExecutor(1, "atlas-model")
+                self.search = search, search.submit(atlas.embed.resolve_living_encoder_spec, None, dict(chosen))
+            self.encoder = atlas.HashingEncoder(dim=256, version=2)
+            return
         spec = atlas.embed.resolve_living_encoder_spec(meta, chosen)
         self.encoder_mode, self.encoder_reason, self.read_only = spec.encoder_mode, spec.reason, spec.read_only
         if meta is None:
-            self.encoder = atlas.embed.make_living_onnx_encoder(spec) if spec.onnx_model else atlas.HashingEncoder(dim=spec.dim)
+            self._aim(spec)
+            self.encoder = atlas.HashingEncoder(dim=256, version=2)
             return
         if self.read_only:  # never load PyTorch, or change an index's encoder, behind the user's back
             self.notices = [f"This older index is served read-only by word search: {spec.reason}. To keep it current, use a new"
                             " --index folder" + " or --onnx-model" * str(spec.encoder_id).startswith("onnx:")]
+        elif provisional:
+            try:
+                wanted, why = atlas.embed.resolve_living_encoder_spec(None, chosen), "no usable model"
+            except (OSError, ValueError) as exc:
+                wanted, why = None, f"{exc}"
+            if wanted is not None and wanted.onnx_model:
+                self.target, self.encoder_reason = wanted, "until the ONNX index is built"
+            else:  # it is built once the model is back
+                self.notices = [f"The ONNX index was not finished and its model is missing ({why[:200]}). Search is by words."]
         elif spec.encoder_mode == "hash" and chosen.get("encoder") == "onnx":
             self.notices = ["Built without the ONNX model, so it is not used. To search by meaning, use a new --index."]
         encoder = _NoEncoder() if self.read_only else atlas.embed.make_living_onnx_encoder(spec) if spec.onnx_model else (
             cli._infer_encoder_from_manifest(self.index, None, device="cpu", meta=meta))
         self.atlas = atlas.Atlas.load(self.index, encoder, mmap=True, load_dense=not self.read_only)
         self.encoder = encoder
+
+    def _aim(self, spec: Any) -> None:
+        """Of a fresh index: it is made of words first, and `_encode` then builds the one that `spec` asks for."""
+        self.encoder_mode, self.encoder_reason = "hash", spec.reason
+        if spec.onnx_model:
+            self.target, self.encoder_reason = spec, "until the ONNX index is built"
+
+    def _await_model(self) -> None:
+        if self.search is not None:
+            (search, found), self.search = self.search, None
+            search.shutdown()
+            try:
+                self._aim(found.result())
+            except Exception:
+                self.encoder = None  # the next attempt looks again
+                raise
+
+    def _save_chosen(self) -> None:
+        atlas.snapshot.write_sidecar_atomic(self.index / "living.v1.json", json.dumps(self.chosen).encode())
+
+    def _promise(self, built: Any) -> Callable[[str], None] | None:
+        """Called just before the first index is published: writes down that the ONNX index is still to replace it."""
+        if self.target is None:
+            return None
+
+        def write(_token: str) -> None:
+            self.chosen["provisional_onnx_target"] = {"lineage_id": str(built.snapshot.lineage_id), "dim": self.target.dim,
+                                                      "onnx_model": str(self.target.onnx_model)}
+            self._save_chosen()
+        return write
 
     def _note(self) -> None:
         """Remember the current generation as a step of its own, so that two commits never become one history entry."""
@@ -585,6 +913,8 @@ class Daemon:
 
     def _keep(self, sid: str, raw: bytes) -> None:
         """Keep of a file that was just indexed what its bundle will need."""
+        from .tensions import MAX_INLINE_DOCS
+
         if self.docs is not None and len(self.docs.keys() | self.texts.keys() | {sid}) > MAX_INLINE_DOCS:
             self.docs, self.texts = None, {}
         elif self.docs is not None:
@@ -601,21 +931,62 @@ class Daemon:
                     self.docs[sid] = raw
                 if text is not None:
                     self.texts[sid] = text
+        if self.atlas is None and atlas.chunk.container_kind(sid) is None:
+            self.first_bytes += len(raw)
+            if self.first_bytes > FIRST_PREVIEW_BYTES:  # a large first index answers sooner: quiet time adds these previews
+                self._count_lines(sid, raw)
+                return
         self._preview(sid, raw)
+
+    def _count_lines(self, sid: str, raw: bytes) -> str:
+        sha = hashlib.sha256(raw).hexdigest()
+        if atlas.chunk.container_kind(sid) is None:
+            self.line_counts[sid, sha] = raw.count(b"\n") + (not raw.endswith(b"\n"))
+        return sha
 
     def _preview(self, sid: str, raw: bytes) -> None:
         """Cut the file as the engine does and keep the start of each redacted unit; `_table` matches them by digest."""
-        if atlas.snapshot.is_withheld_path(sid):
+        from ._open_guard import is_secret_path
+
+        if atlas.snapshot.is_withheld_path(sid) or is_secret_path(sid):
             return
         sizes = {k: getattr(self.atlas.snapshot, k) if self.atlas else atlas.snapshot._CHUNK_CONFIG_DEFAULTS[k]
                  for k in ("min_bytes", "max_bytes", "overlap_bytes")}
         units = atlas.snapshot._stage_source(sid, raw, tokenizer_version=atlas.chunk.TOKENIZER_VERSION_V3,
                                              include_containers=self.policy, previously_indexed=False, **sizes)[0]
+        (texts, withheld), sha = self._guarded(sid, raw, units), self._count_lines(sid, raw)
         rule = _FIRST_LINE if atlas.chunk.container_kind(sid) else _TITLE if modality_of(sid) == "text" else None
-        found = rule.search(units[0].text) if rule and units else None
-        title = _one_line([found[1].rstrip("# \t\r\"'")] if found else [""], SCOPE_CHARS)[0]
-        self.fresh[sid] = hashlib.sha256(raw).hexdigest(), title, list(
-            zip((u.sha256 for u in units), _one_line((u.text for u in units), PREVIEW_CHARS)))
+        found = rule.search(texts[0]) if rule and units else None
+        title = _one_line([found[1].rstrip("# \t\r\"'")] if found else [""], SCOPE_CHARS, sid)[0]
+        self.fresh[sid] = sha, title, list(zip((u.sha256 for u in units), _one_line(texts, PREVIEW_CHARS, sid))), withheld
+
+    def _guarded(self, sid: str, raw: bytes, units: list[Any]) -> tuple[list[str], list[str] | None]:
+        """The text of each unit without what the guard finds in the whole file, or in the whole text of a document; and of a
+        Word file the paragraphs that are withheld."""
+        from ._open_guard import scan_secret_byte_intervals
+
+        base, withheld = {"": 0}, None
+        if units and units[0].kind == "derived":
+            if (text := self.texts.get(sid)) is None or text.file_sha256 != units[0].file_sha256:
+                text = _extract(sid, raw)
+            _, base, secrets, found = _judge(sid, raw, text.segments)
+            withheld = sorted(found) if atlas.chunk.container_kind(sid) == "docx" else None
+        else:
+            secrets = scan_secret_byte_intervals(raw, source_id=sid)
+        if not secrets:
+            return [u.text for u in units], withheld
+        ends, texts = [b for _, b in secrets], []
+        for u in units:
+            start = base[u.locator] + u.byte_start
+            size, text = u.byte_end - u.byte_start, bytearray(u.text.encode("utf-8", "surrogatepass"))
+            for a, b in itertools.takewhile(lambda s: s[0] < start + size, secrets[bisect.bisect_right(ends, start):]):
+                if len(text) != size:  # not UTF-8: where in the text it is cannot be told
+                    text = bytearray()
+                    break
+                a, b = max(a - start, 0), min(b - start, size)
+                text[a:b] = b" " * (b - a)
+            texts.append(text.decode("utf-8", "replace"))
+        return texts, withheld
 
     def _sync(self, stats: dict[str, tuple[int, int]], failed: list[str], only: set[str], tried: set[str]) -> None:
         census = {} if self.atlas is None else self.atlas.snapshot.source_census
@@ -626,11 +997,13 @@ class Daemon:
         unread = {s for s in (*dict(scan.sources), *scan.empty, *refused) if self._stat(s) != stats[s]}
         unread |= {s for s, _ in scan.errors}
         payloads = self._payloads(scan, stats, unread)  # adds the containers it could not read whole
+        self.first_bytes = 0
         if self.atlas is None:  # the stored graph and sub-spans serve no route used here
             built = atlas.Atlas(atlas.AtlasSnapshot.build_from_sources(
                 payloads, self.encoder, empty_sources=[s for s in scan.empty if s not in unread],
                 include_containers=self.policy, max_degree=0, max_subspans=1), self.encoder)
-            built.save(self.index, expected_manifest_token=atlas.engine._ABSENT_MANIFEST_TOKEN)
+            self._await_model()
+            built.save(self.index, expected_manifest_token=atlas.engine._ABSENT_MANIFEST_TOKEN, before_replace=self._promise(built))
             self.atlas, self.built = built, True
             self._committed()
         else:
@@ -655,15 +1028,24 @@ class Daemon:
     def _coverage(self, census: Mapping[str, Any], stats: Mapping[str, Any]) -> dict[str, Any]:
         derived = [e for e in census.values() if e.get("kind") == "derived"]
         off = 0 if self.policy else sum(atlas.chunk.container_kind(s) is not None for s in stats)
+        from ._open_guard import is_secret_path
+
+        c = atlas.chunk
+        large = sorted(s for s, (_, size) in stats.items() if modality_of(s) not in ("image", "audio", "video") and size > (
+            MAX_TEXT_BYTES if c.container_kind(s) is None else c._MAX_CONTAINER_BYTES if self.policy else size))
+        named = (s for s in large if not is_secret_path(s) and not atlas.snapshot.is_withheld_path(s))
         switch = ["PDF and Word files are switched off here. To add them: `atlas stop`, then `atlas start --containers`."]
         more = {"unextractable_documents": sum(e["container_status"] not in ("ok", "empty_container") for e in derived),
-                "unreadable_files": len(self.retry), "notices": self.notices + switch * bool(off),
+                "unreadable_files": len(self.retry), **self.skipped, "oversized_files_skipped": len(large),
+                "oversized_samples": list(itertools.islice(named, MAX_SAMPLES)), "notices": self.notices + switch * bool(off),
                 "media_not_indexed": dict(collections.Counter(m for s in stats if (m := modality_of(s)) in ("image", "audio", "video")))}
         return {**{name: sum(e.get(name) or 0 for e in derived) for name in ("uncovered_pages", "ocr_candidates")},
                 "legacy_containers_disabled": off, **{k: v for k, v in more.items() if v}}
 
     def _table(self, known: PreviewTable, generation: Generation, pin: Any) -> PreviewTable:
         """The previews of `pin`: those `known` has of the same units, and those of files read since. Names the rest."""
+        from ._open_guard import is_secret_path
+
         table, units, self.unread = PreviewTable(generation), pin._generation.source_to_units, []
         for sid, e in pin.source_obs.items():
             if not (uids := units.get(sid)):
@@ -672,16 +1054,21 @@ class Daemon:
             if (entry := known.sources.get(sid)) and entry[:3] == same and len(entry[4]) == len(uids):
                 table.sources[sid] = entry
                 continue
-            sha, title, cut = self.fresh.get(sid, ("", "", ()))
+            sha, title, cut, withheld = self.fresh.get(sid, ("", "", (), None))
             if sha == same[0] and [d.encode() for d, _ in cut] == pin.p_sha[uids].tolist():
-                table.sources[sid] = [*same, title, [text for _, text in cut]]
-            elif not atlas.snapshot.is_withheld_path(sid):
+                table.sources[sid] = [*same, title, [text for _, text in cut], self.line_counts.get((sid, sha)), withheld]
+            elif not atlas.snapshot.is_withheld_path(sid) and not is_secret_path(sid):
                 self.unread.append(sid)
+        self.line_counts.update({(sid, e[0]): e[5] for sid, e in table.sources.items() if e[5] is not None})
+        self.line_counts = {(s, sha): n for (s, sha), n in self.line_counts.items() if (e := pin.source_obs.get(s)) and e[
+            "content_sha256"] == sha}  # only of the files being served
         return table
 
     def _shown(self, table: PreviewTable, pin: Any) -> dict[str, Any]:
         units, sources = pin._generation.source_to_units, table.sources
-        return {"previews": {int(u): text for sid, entry in sources.items() for u, text in zip(units[sid], entry[4])},
+        return {"line_counts": self.line_counts,
+                "withheld": {sid: frozenset(entry[6]) for sid, entry in sources.items() if entry[6] is not None},
+                "previews": {int(u): text for sid, entry in sources.items() for u, text in zip(units[sid], entry[4])},
                 "scopes": {sid: sources[sid][3] if sid in sources and sources[sid][3] else _path_scope(sid)
                            for sid in pin.source_obs if sid in sources or not atlas.snapshot.is_withheld_path(sid)}}
 
@@ -694,6 +1081,8 @@ class Daemon:
                                      extracted_text=self.texts, generation=generation)
             return store
         except Exception:  # noqa: BLE001 - the edit is published without them; quiet time finds them again
+            from .tensions import TensionStore
+
             traceback.print_exc()
             return TensionStore(generation)
 
@@ -701,6 +1090,8 @@ class Daemon:
         """The pointer ids a step retired and made current, and the changed pages or paragraphs of documents, for what can
         still be looked up: the bundle being replaced and the generation about to be served. A pointer opens only with the
         cursor being served, so those of an edit that a rotation followed are the ones that hold after the rotation."""
+        from .tensions import MAX_INLINE_DOCS
+
         (from_, before, _), (_, after, _), old = was, now, self.bundle
         changed, removed = _changed(before, after)
         if len(changed) + len(removed) > MAX_INLINE_DOCS:
@@ -728,6 +1119,8 @@ class Daemon:
 
     def _publish(self, stats: Mapping[str, Any]) -> None:
         """Make the engine's committed generation visible, after the traces and history of every step to it are on disk."""
+        from .tensions import TensionStore
+
         head, old = self.atlas.head(), self.bundle
         pin, census = head.payload, head.payload.source_obs
         coverage = self._coverage(census, stats)
@@ -768,6 +1161,8 @@ class Daemon:
                     journal.record_gap(first)
             else:
                 traces, journal = copy.deepcopy((self.bundle.traces, self.bundle.journal))
+                if generation == self.replacement and not journal.transitions:  # nothing has changed since the first index
+                    journal = ChangeJournal(generation)
                 traces.flush_coaccess(old.generation, old.pin.source_obs)  # it names sources of the old generation
             for ((_, before, _), (step, after, active)), more in zip(itertools.pairwise(self.steps), details):
                 report = traces.on_corpus_delta(step, after, policy_digest=digest, active_unit_ids=active)
@@ -797,6 +1192,16 @@ class Daemon:
         stats: dict[str, tuple[int, int]] = {}
         policy = atlas.chunk._ScanPolicy(self.root, ignore_dirs=atlas.chunk.DEFAULT_EXCLUDE_DIRS, exclude_paths=(self.index,))
         note = lambda exc, path: failed.append(os.path.relpath(path, self.root).replace(os.sep, "/"))
+        excluded, ignored, folders = policy.excluded, 0, 0
+
+        def counting(parts: tuple[str, ...], is_dir: bool, stack: Any) -> bool:
+            nonlocal ignored, folders
+            out = excluded(parts, is_dir, stack)
+            if out and stack and not excluded(parts, is_dir, ()):  # nothing but a .gitignore leaves it out
+                ignored, folders = ignored + 1, folders + is_dir
+            return out
+
+        policy.excluded = counting  # an ignored folder counts once: what is in it is not looked at
         for sid, _ in atlas.chunk._walk_policy_files(policy, self.root, note):
             if (seen := self._stat(sid)) is None:
                 failed.append(sid)
@@ -805,6 +1210,7 @@ class Daemon:
         unseen = atlas.__main__._error_protected(self.stats.keys() - stats.keys(), failed)
         stats.update({s: self.stats[s] for s in unseen})  # what could not be examined is not a deletion
         self.looked = time.monotonic()
+        self.skipped = {"gitignored_files_skipped": ignored, "gitignored_skipped_incomplete": folders > 0}
         return stats, failed
 
     def _give_way(self) -> None:
@@ -837,6 +1243,8 @@ class Daemon:
             self.state = "syncing" if self.bundle else "indexing"
             if diff:
                 self._cancel_scoring()
+                if self.encoding and diff & self.encoding.census.keys():
+                    self._cancel_encoding()
             self._sync(stats, failed, set(stats) if full or self.atlas is None else (diff | tried) & stats.keys(), tried)
         if not self.mapped and not self._reopen():
             self.ready.clear()  # nobody is answered until the check that follows at once matches it to the folder
@@ -884,11 +1292,14 @@ class Daemon:
         for sid in files:
             if sid not in self.fresh:
                 try:
-                    self._preview(sid, files[sid])
+                    self.staging = files[sid]
+                    self._preview(sid, self.staging)
                 except InterruptedError:
                     raise  # what was read so far is kept for the next bundle
                 except Exception:  # noqa: BLE001 - unreadable, or no longer what was indexed
                     continue
+                finally:
+                    self.staging = self.staged = None
         table = self._table(self.table, seen.generation, seen.pin)
         self.backfilled = seen.generation
         if self._enrich(seen, table, **self._shown(table, seen.pin)):
@@ -927,8 +1338,10 @@ class Daemon:
 
     def _start_scoring(self) -> None:
         """Hand the next few similar pairs of passages to the scoring process, without waiting for it."""
+        from .tensions import _Source
+
         seen = self.bundle
-        if self.job or self.read_only or seen.tensions.needs_reconcile or self.pairs == (seen.generation, []):
+        if self.job or self.encoding or self.read_only or seen.tensions.needs_reconcile or self.pairs == (seen.generation, []):
             return
         fresh = self.pairs[0] != seen.generation
         if fresh:
@@ -1008,6 +1421,194 @@ class Daemon:
                 self.bundle = now._replace(tensions=tensions)
             self.scored.update(pair for pair, _ in batch.values())  # also those without comparable statements
 
+    # --- replacing the index that was built to answer sooner ---
+
+    def _cancel_encoding(self) -> None:
+        if (job := self.encoding) is not None:
+            job.cancelled.set()
+
+    def _go_on(self, job: _Encoding) -> None:
+        """Raise if `job` should end: before every file it reads, before every run of the model and before it is saved. The
+        writer looks at the folder all the while and cancels it for an edit, a deletion or a file to read again."""
+        now = self.bundle
+        if (self.stopping.is_set() or job.cancelled.is_set() or now is None or now.generation != job.generation
+                or self.policy != job.policy or self._stat(self.index / "manifest.json") != job.manifest_stat):
+            raise InterruptedError("what it was made from has changed")
+        atlas.ram_guard.admit_host_ram_allocation(ENCODE_ROOM, "encoding passages")
+
+    def _encode(self, job: _Encoding) -> None:
+        """The thread of `job`: build the index from the files of its generation, and nothing else. It publishes nothing."""
+        def files() -> Iterator[tuple[str, bytes]]:
+            for sid, entry in sorted(job.census.items()):
+                if entry["byte_len"] == 0:
+                    continue
+                self._go_on(job)
+                raw = atlas.chunk._read_scanned_file(self.root / sid, self.root, (self.index,), MAX_TEXT_BYTES,
+                                                     container=job.policy and atlas.chunk.container_kind(sid) is not None)
+                if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != entry["content_sha256"]:
+                    self.suspect(sid)
+                    raise InterruptedError("a file changed")
+                yield sid, raw
+
+        def encoded(n: int) -> None:
+            job.done += n
+
+        try:
+            # The one that is to serve: only vectors made as an edit will make them, one text at a time, can be reused then.
+            encoder = atlas.embed.make_living_onnx_encoder(job.target, on_batch=lambda _done, _total: self._go_on(job))
+            job.encoder_id = encoder.model_id
+            snap = atlas.AtlasSnapshot.build_from_sources(
+                files(), _Interruptible(encoder, lambda: self._go_on(job), encoded), include_containers=job.policy, max_degree=0,
+                empty_sources=[s for s, e in job.census.items() if e["byte_len"] == 0], max_subspans=1)
+            self._go_on(job)
+            if _identities(snap.source_census) != _identities(job.census):
+                raise InterruptedError("a file changed")
+            self._go_on(job)
+            encoder.encode_queries(["ready"])  # loaded here, so that the first question need not wait for it
+            encoder._on_batch = None  # the promoted encoder outlives this build job
+            job.result = atlas.Atlas(snap, encoder), encoder
+        except InterruptedError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - the index being served is not affected
+            job.error = exc
+        finally:
+            job.over.set()
+            self.wake.set()
+
+    def _differing(self, census: Mapping[str, Any]) -> set[str]:
+        """Compare the whole folder with `census` by reading every file: what was added, removed or changed, whatever its size
+        and time say, and every file or folder that cannot be read, of which nothing is assumed. Nobody is served meanwhile,
+        since what was recorded now would be lost with the index that is being replaced."""
+        c, (stats, failed) = atlas.chunk, self._look()
+        differing = {*failed, *(census.keys() - stats.keys())}
+        for sid in stats.keys() - differing:
+            if self.stopping.is_set():
+                raise InterruptedError("stopping")
+            entry, container = census.get(sid), c.container_kind(sid) is not None
+            if container and not self.policy:  # switched off: never read
+                same = entry is None
+            else:
+                try:
+                    found = c._read_scanned_file(self.root / sid, self.root, (self.index,), MAX_TEXT_BYTES,
+                                                 entry["content_sha256"] if entry else "0" * 64, container=container)
+                except OSError:
+                    found, same = None, False
+                else:  # a file that is not indexed must be one that never is: not text, or too large
+                    same = found is c._UNCHANGED or (entry is None if not isinstance(found, bytes) else
+                                                     entry is not None and not found and entry["byte_len"] == 0)
+            if not same:
+                differing.add(sid)
+        after, failed = self._look()  # nor has anything come or gone while the others were read
+        return differing | set(failed) | {s for s in stats.keys() | after.keys() if stats.get(s) != after.get(s)}
+
+    def _advance_encoding(self) -> None:
+        """After a check of the folder: publish the index that is ready, begin one, or end one whose files are no longer right."""
+        if (job := self.encoding) is not None:
+            if self.bundle.generation != job.generation or self.retry:  # or a file or folder cannot be read now
+                self._cancel_encoding()
+            if not job.over.is_set():
+                return
+            job.thread.join()
+            try:
+                if job.error is not None:
+                    raise job.error
+                if job.result is None:
+                    raise InterruptedError("cancelled")
+                self._commit_encoding(job)
+                return
+            except InterruptedError:  # begun again after the next check that finds nothing new
+                self.encode_after, self.encode_note = time.monotonic() + self.poll_s, "ready (lexical); the ONNX index is begun again"
+            except Exception as exc:  # noqa: BLE001 - search by words goes on; it is tried again, ever more rarely
+                traceback.print_exception(exc)
+                self.encode_after, self.encode_wait = time.monotonic() + self.encode_wait, min(2 * self.encode_wait, RETRY_ENCODING_S[1])
+                why = f"{exc}" if isinstance(exc, (OSError, RuntimeError)) else type(exc).__name__
+                self.encode_note = f"ready (lexical); the ONNX index has to wait: {why}"[:200]
+                if self.encoder is None:  # it failed after the swap: open what was saved at once
+                    self.wake.set()
+            finally:
+                job.result, self.encoding = None, None
+        if self.target is None or time.monotonic() < self.encode_after:
+            return
+        snap, promise = self.atlas.snapshot, self.chosen.get("provisional_onnx_target", {})
+        if promise.get("lineage_id") != snap.lineage_id:  # another program put an index of its own here: it stays as it is
+            self._nothing_to_replace("recorded in the index")
+            return
+        if self.retry:  # it could not be published: nobody knows what those files say
+            self.encode_note = "ready (lexical); the ONNX index has to wait for files that cannot be read now"
+            return
+        job = _Encoding(self.bundle, dict(snap.source_census), self.policy, self.target, self.manifest_stat)
+        job.thread = threading.Thread(target=self._encode, args=(job,), name="atlas-encode", daemon=True)
+        self.encoding = job
+        try:
+            job.thread.start()
+        except RuntimeError:  # no thread is available
+            self.encoding, self.encode_after = None, time.monotonic() + self.encode_wait
+
+    def _nothing_to_replace(self, reason: str) -> None:
+        """There is nothing left to replace."""
+        self.target, self.encoder_reason, self.encode_note = None, reason, ""
+        self.chosen.pop("provisional_onnx_target", None)
+        self._save_chosen()
+
+    def _commit_encoding(self, job: _Encoding) -> None:
+        """Save the index `job` built in place of the one it was made from, and serve it from its files like any other commit.
+        It has a history of its own: pointers and cursors of the old one are refused, its traces end, and if anything changed
+        before, its journal says that this is not known."""
+        (built, encoder), job.result = job.result, None
+        encoded_with = {built.snapshot.encoder_id, encoder.model_id}
+
+        def recheck(_token: str) -> None:
+            """The last thing before the manifest is replaced, under its lock."""
+            if differing := self._differing(job.census):
+                self.retry |= differing  # read again now, also what looks the same by its size and time
+                self.wake.set()
+                raise InterruptedError("the folder is not what was encoded")
+            now = atlas.embed.make_living_onnx_encoder(job.target)  # by the bytes of the model that are there
+            if self.target != job.target or encoded_with | {now.model_id} != {job.encoder_id}:
+                raise InterruptedError("the model is not the one that encoded")
+            self._go_on(job)
+
+        self._go_on(job)
+        self._cancel_scoring()
+        old, saved = self.bundle, False
+        try:
+            built.save(self.index, expected_manifest_token=job.token, before_replace=recheck)
+            saved = True
+        except atlas.snapshot.SnapshotConflict as exc:  # another process has saved: the next check looks at what is there
+            self.manifest_stat = None
+            raise InterruptedError("the index was replaced") from exc
+        finally:
+            if not saved and self._stat(self.index / "manifest.json") != job.manifest_stat:
+                self.atlas = self.encoder = self.manifest_stat = None  # whatever is there now is opened afresh
+        self.atlas, self.encoder = built, encoder
+        del built
+        self.encoder_mode = "onnx"
+        self._nothing_to_replace(job.target.reason)
+        if lost := len(old.traces.agent_notes) + len(old.traces.conflict_trails):
+            self.notices = [f"{lost} notes and conflicts recorded before the ONNX index was ready were cleared with the old index."]
+        units = old.pin._generation.source_to_units  # the previews are of the same passages, which `_table` checks
+        self.fresh = {**{s: (e[0], e[3], list(zip((d.decode() for d in old.pin.p_sha[units[s]].tolist()), e[4])), e[6])
+                         for s, e in self.table.sources.items()}, **self.fresh}
+        self._committed()
+        self.replacement = self.steps[-1][0]
+        if not self._reopen():
+            self.ready.clear()
+            self.manifest_stat = None
+            self.wake.set()
+            return
+        self._publish(self.stats)
+
+    def _end_encoding(self) -> None:
+        """Before the last things are saved: the thread is gone, and so is what it made."""
+        if self.search is not None:
+            self.search[0].shutdown()
+        if (job := self.encoding) is not None:
+            job.cancelled.set()
+            while not job.over.is_set():
+                self._serve(0.05)
+            job.thread.join()
+            job.result, self.encoding = None, None
+
     def _fade(self) -> None:
         """Old signals fade, negligible ones go, memory is returned. The stores' caps keep it fast."""
         self.last_quiet = time.monotonic()
@@ -1031,6 +1632,8 @@ class Daemon:
             changed = False
             try:
                 changed = self._tick(full=ticks % self.reconcile_every == 0)
+                if self.bundle is not None and self.encoder is not None:
+                    self._advance_encoding()
                 if not changed and self.bundle is not None:
                     self._quiet()
             except (Exception, SystemExit) as exc:  # keep serving the last good generation and try again
@@ -1040,12 +1643,13 @@ class Daemon:
                 if self.bundle is not None:
                     self.ready.set()
             ticks, self.last_tick = ticks + 1, time.monotonic()
-            wait = self.poll_s if changed or not wait else min(2 * wait, 12 * self.poll_s)  # 5 s -> 10 -> 20 -> 40 -> 60
+            wait = self.poll_s if changed or self.encoding or not wait else min(2 * wait, 12 * self.poll_s)  # 5 s -> 10 -> 20 -> 40 -> 60
             due = time.monotonic() + wait
             while not self.wake.is_set() and (left := due - time.monotonic()) > 0:
                 self._serve(left)
             self.wake.clear()
             self._serve_all()
+        self._end_encoding()
         while self.accepting or not self.requests.empty():  # requests under way are answered until `run` has seen the last
             self._serve(1.0)
         try:
@@ -1110,6 +1714,7 @@ class Daemon:
             finally:
                 try:
                     self.pdf.close()
+                    self.extracts.clear()  # nothing can add to it any more
                     atlas.extract.pdf_worker = None
                     self._hang_up()
                     server.server_close()

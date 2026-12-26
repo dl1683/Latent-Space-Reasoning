@@ -780,14 +780,79 @@ def test_queries_filter_order_and_return_whole_pairs():
     store = build(FILES)
     _, active = corpus(FILES)
     first = store.query_edges(query="which travel policy superseded the old one")[0]
-    assert first["kind"] == "explicit_supersession" and len(store.query_edges(query="load")) == len(store.edges)
+    assert first["kind"] == "explicit_supersession"
+    load_matches = store.query_edges(query="load")
+    assert 0 < len(load_matches) < len(store.edges)
+    assert store.query_edges(query="completely unrelated zebra") == []
+    assert store.query_edges(query="the and which") == []
     assert store.query_edges(query="who calls load")[0]["kind"] == "ast_deprecation_witness"
+    assert store.query_edges(query="pkg_old_load")
     assert {e["src"]["source_id"] for e in store.query_edges(["docs/guide.md"])} == {"docs/guide.md", "docs/new.md"}
     assert store.query_edges([]) == [] == store.query_edges(channel="CANDIDATE")
     gone = {s: h for s, h in active.items() if s != "docs/old.md"}
     assert all("docs/old.md" not in (e["src"]["source_id"], e["dst"]["source_id"]) for e in store.query_edges(active_sources_sha=gone))
     first["src"]["quote"] = "changed by a caller"
     assert store.query_edges(query="travel policy superseded")[0]["src"]["quote"] != "changed by a caller"
+
+
+def test_query_filtering_also_applies_to_candidate_edges():
+    files = {"SessionPolicy.md": "Alpha\n", "Billing.md": "Beta\n", "Gamma.md": "Gamma\n", "Delta.md": "Delta\n"}
+    store, (_, active) = build(files), corpus(files)
+    rows = [pair(active, "SessionPolicy.md", "Billing.md"), pair(active, "Gamma.md", "Delta.md")]
+    assert store.merge_nli_results(rows, GEN, active, store.policy_version, "onnx:nli:1")["merged"] == 2
+    matches = store.query_edges(query="validateSessionToken", channel="CANDIDATE")
+    assert [(e["src"]["source_id"], e["dst"]["source_id"]) for e in matches] == [("SessionPolicy.md", "Billing.md")]
+    assert store.query_edges(query="off_topic_miss", channel="CANDIDATE") == []
+    assert store.query_edges(query="contradiction", channel="CANDIDATE") == []
+
+
+def test_queries_use_only_unicode_endpoints_and_witness_text():
+    files = {"旅行方針.md": "Alpha\n", "会計記録.md": "Beta\n"}
+    store, (_, active) = build(files), corpus(files)
+    row = pair(active, "旅行方針.md", "会計記録.md")
+    row["src"]["quote"] = "セッション認証"
+    assert store.merge_nli_results([row], GEN, active, store.policy_version, "m")["merged"] == 1
+    assert len(store.query_edges(query="旅行方針")) == 1
+    assert len(store.query_edges(query="セッション認証")) == 1
+    assert tensions._query_tokens("秘密_文書") == {"秘密", "文書"}
+    revisions = build({"contract.docx": FILES["contract.docx"]})
+    assert revisions.query_edges(query="track") == []
+    assert revisions.query_edges(query="para") == []
+
+
+def test_delivery_guard_redacts_witnesses_before_excerpt_slicing():
+    secret = "sk-abcdefghijklmnop"
+    store = build({"a.md": f"This policy supersedes b.md. {secret}\n", "b.md": "Old\n"})
+    assert store.query_edges() == []
+    assert secret.encode() not in store._encode()
+    revision = f'<w:p><w:ins w:author="Kim"><w:r><w:t>{secret}</w:t></w:r></w:ins></w:p>'
+    (edge,) = build({"change.docx": docx(revision)}).query_edges()
+    assert edge["detail"]["text"] in ("", "[REDACTED]")
+    assert edge["detail"]["text_sha256"] == ""
+    assert secret.encode() not in build({"change.docx": docx(revision)})._encode()
+
+
+def test_full_document_guard_covers_a_declared_witness_straddling_the_head_boundary():
+    secret = "sk-a1bcdefghijklmnop"
+    prefix = "Title\n" + "\n" * (tensions.HEAD_CHARS - len("Title\n") - len("Document ID: ") - 8)
+    text = prefix + "Document ID: " + secret + "\n"
+    assert text.index(secret) + 8 == tensions.HEAD_CHARS
+    store = build({"a.md": text})
+    assert store.facts["a.md"].declared is None and not store.query_edges()
+    assert secret.encode() not in store._encode()
+
+
+def test_a_pre_guard_sidecar_fails_policy_and_is_rebuilt_from_every_document(tmp_path):
+    assert tensions.GUARD_VERSION in tensions.POLICY_VERSION
+    store, (docs, active) = build(FILES), corpus(FILES)
+    doc = json.loads(store._encode())["payload"]
+    doc["policy_version"] = doc["policy_digest"] = "tensions-policy-3"
+    text = json.dumps(doc, sort_keys=True, separators=(",", ":"))
+    (tmp_path / store.FILENAME).write_text(f'{{"payload":{text},"sha256":"{sha(text.encode())}"}}\n', "ascii", newline="\n")
+    restored = TensionStore.load(tmp_path, GEN)
+    assert restored.load_status == "policy_mismatch" and restored.needs_reconcile and not restored.edges
+    restored.reconcile_full(docs, active)
+    assert not restored.needs_reconcile and found(restored) == found(store)
 
 
 def test_capacity_evicts_the_weakest_candidates_first(monkeypatch, tmp_path):
