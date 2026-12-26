@@ -23,6 +23,7 @@ Living index (stays up to date in the background):
                                 add Atlas to your agent's settings for this folder
   atlas mcp [DIR]               MCP server over stdio (your agent runs this)
   atlas daemon --dir DIR        run the background process in the foreground
+  atlas selftest                verify Living Atlas MCP end-to-end on this machine
 
 Standard index commands (`atlas <command> --help` for options):
   atlas build CORPUS --out INDEX
@@ -39,6 +40,7 @@ COMMANDS = {
     "daemon": ("atlas.daemon", "cmd_daemon"),
     "mcp": ("atlas.mcp_living", "cmd_mcp"),
     "connect": ("atlas.connect", "cmd_connect"),
+    "selftest": ("atlas.selftest", "main"),
 }
 STANDARD_COMMANDS = ("build", "orient", "maintain", "info")
 

@@ -716,6 +716,10 @@ def _protected_ids(active: set[str], scan_root: Path, protected: tuple[Path, ...
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:1] == ["selftest"]:
+        from . import selftest
+        return int(selftest.main(raw_argv[1:]) or 0)
     parser = argparse.ArgumentParser(prog="python -m atlas", description="Free-flowing Latent Atlas CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
