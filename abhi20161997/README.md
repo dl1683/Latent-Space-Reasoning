@@ -8,7 +8,7 @@ Cells read without / with / told; medians per session. Graded right counts tasks
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
-| `7be8df3` | OpenCode | 2 bug fixes, 1 questions | 2 / 2 / 2 of 3 | 2 of 3 | 3 of 3 | 10 / 4 / 8 | 5 / 2 / 2 | 163,176 / 35,955 / 99,757 |
+| `7be8df3` | OpenCode | 3 bug fixes, 2 questions | 2 / 2 / 2 of 5 | 4 of 5 | 5 of 5 | 10 / 9 / 8 | 5 / 2 / 2 | 163,176 / 110,926 / 99,757 |
 | `7be8df3` | Claude Code | 1 bug fixes, 0 questions | 1 / 1 / 1 of 1 | 0 of 1 | 1 of 1 | 13 / 14 / 10 | 4 / 6 / 3 | $0.60 / $0.64 / $0.41 |
 | `8e73347` | OpenCode | 1 bug fixes, 1 questions | 0 / 0 / 0 of 2 | 2 of 2 | 2 of 2 | 35.5 / 31 / 11.5 | 11.5 / 15.5 / 3 | 726,276 / 933,055 / 223,496 |
 | `8e73347` | Claude Code | 1 bug fixes, 1 questions | 2 / 2 / 2 of 2 | 1 of 2 | 1 of 2 | 8 / 7 / 6.5 | 4 / 2.5 / 2 | $0.30 / $0.21 / $0.22 |
@@ -18,6 +18,7 @@ Cells read without / with / told; medians per session. Graded right counts tasks
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 28 Dec 00:33 | `7be8df3` | OpenCode, nemotron-3.5-lightning-free | T02, Q049 | [log](7be8df3/20261228-0033-opencode.md) |
 | 28 Dec 00:10 | `7be8df3` | OpenCode, nemotron-3.5-lightning-free | T18 | [log](7be8df3/20261228-0010-opencode.md) |
 | 27 Dec 23:55 | `7be8df3` | Claude Code, claude-opus-5-6 | T18 | [log](7be8df3/20261227-2355-claude.md) |
 | 27 Dec 23:23 | `7be8df3` | OpenCode, nemotron-3.5-lightning-free | T10, Q044 | [log](7be8df3/20261227-2323-opencode.md) |
