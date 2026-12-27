@@ -4,17 +4,19 @@ Each round runs tasks three ways in fresh copies of the same folder: without Atl
 
 ## Totals per Atlas version
 
-Cells read without / with / told; medians per session.
+Cells read without / with / told; medians per session. Graded right counts tasks graded blind against the answer key or the real fix.
 
-| Atlas | agent | tasks finished | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
-|---|---|---|---|---|---|---|---|
-| `8e73347` | Claude Code | 1 bug fixes, 1 questions | 1 of 2 | 1 of 2 | 8 / 7 / 6.5 | 4 / 2.5 / 2 | $0.30 / $0.21 / $0.22 |
-| `fb5855a` | Claude Code | 2 bug fixes, 2 questions | 4 of 4 | 4 of 4 | 18 / 19 / 15 | 6.5 / 7.5 / 5 | $0.75 / $0.60 / $0.53 |
+| Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
+|---|---|---|---|---|---|---|---|---|
+| `8e73347` | OpenCode | 1 bug fixes, 1 questions | 0 / 0 / 0 of 2 | 2 of 2 | 2 of 2 | 35.5 / 31 / 11.5 | 11.5 / 15.5 / 3 | 726,276 / 933,055 / 223,496 |
+| `8e73347` | Claude Code | 1 bug fixes, 1 questions | 2 / 2 / 2 of 2 | 1 of 2 | 1 of 2 | 8 / 7 / 6.5 | 4 / 2.5 / 2 | $0.30 / $0.21 / $0.22 |
+| `fb5855a` | Claude Code | 2 bug fixes, 2 questions | - | 4 of 4 | 4 of 4 | 18 / 19 / 15 | 6.5 / 7.5 / 5 | $0.75 / $0.60 / $0.53 |
 
 ## Rounds
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 27 Dec 22:52 | `8e73347` | OpenCode, nemotron-3.5-lightning-free | T09, Q163 | [log](8e73347/20261227-2252-opencode.md) |
 | 27 Dec 22:40 | `8e73347` | Claude Code, claude-opus-5-6 | T10, Q044 | [log](8e73347/20261227-2240-claude.md) |
 | 27 Dec 01:37 | `fb5855a` | Claude Code, claude-opus-5-6 | T09, Q163 | [log](fb5855a/20261227-0137-claude.md) |
 | 27 Dec 00:31 | `fb5855a` | Claude Code, claude-opus-5-6 | T01, Q195 | [log](fb5855a/20261227-0031-claude.md) |
