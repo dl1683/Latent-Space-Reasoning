@@ -11,8 +11,9 @@ of a pair is its most contradictory pair of statements, with their character ran
 statements has no scores: it is listed in `unscored` instead.
 
 The model is an INT8 ONNX DeBERTa-v3-xsmall NLI export that must already be on this computer: the folder named by
-ATLAS_NLI_MODEL_DIR if that is set, else the Hugging Face cache. Nothing is downloaded; without a model the status is
-`unavailable`. Until something is scored only the standard library is imported.
+ATLAS_NLI_MODEL_DIR if that is set, else the Hugging Face cache. Nothing is downloaded, and a network path, or a link to
+one, is refused before anything looks at it; without a model the status is `unavailable`. Until something is scored only
+the standard library is imported.
 """
 from __future__ import annotations
 
@@ -23,6 +24,8 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
+
+from ._moonshine import _safe_local_path
 
 MAX_BYTES, MAX_PAIRS, MAX_TOKENS, THREADS = 4 * 1024 * 1024, 64, 256, 2
 MAX_CLAUSE_PAIRS, MAX_CLAUSES, MAX_CLAUSE_CHARS, AGREEING_OVERLAP = 4, 64, 600, 0.65
@@ -38,6 +41,13 @@ class Model(NamedTuple):
     fields: tuple[str, ...]  # the answer field of each output column
 
 
+def _local(path: Path) -> Path:
+    """The safe local target of `path`; else `OSError`, before anything looks at it."""
+    if (local := _safe_local_path(path)) is None:
+        raise PermissionError("the model is on another computer")
+    return local
+
+
 def _folders() -> Iterator[Path]:
     if chosen := os.environ.get(MODEL_DIR_ENV):
         yield Path(chosen)
@@ -45,12 +55,15 @@ def _folders() -> Iterator[Path]:
     home = os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface"
     hub = Path(os.environ.get("HF_HUB_CACHE") or Path(home) / "hub")
     for repo in REPOS:
-        yield from sorted((hub / f"models--{repo.replace('/', '--')}" / "snapshots").glob("*"))
+        try:
+            yield from sorted(_local(hub / f"models--{repo.replace('/', '--')}" / "snapshots").glob("*"))
+        except OSError:
+            continue
 
 
 def _label_fields(folder: Path) -> tuple[str, ...]:
     """The answer field of each output column, as the model's own config names them; an error unless all three are there."""
-    labels = json.loads((folder / "config.json").read_text("utf-8"))["id2label"]
+    labels = json.loads(_local(folder / "config.json").read_text("utf-8"))["id2label"]
     fields = tuple(FIELDS[str(labels[str(i)]).lower()] for i in range(len(labels)))
     if sorted(fields) != sorted(FIELDS.values()):
         raise ValueError("the model config does not name contradiction, neutral and entailment once each")
@@ -61,8 +74,9 @@ def find_model() -> Model | None:
     """The first folder with an INT8 model, a tokenizer and a config that names all three output columns."""
     for folder in _folders():
         try:
-            found = [p for name in INT8_NAMES for sub in (folder, folder / "onnx") for p in sorted(sub.glob(name))]
-            fields, tokenizer = _label_fields(folder), folder / "tokenizer.json"
+            places = _local(folder), _local(folder / "onnx")
+            found = [_local(p) for name in INT8_NAMES for sub in places for p in sorted(sub.glob(name))]
+            fields, tokenizer = _label_fields(folder), _local(folder / "tokenizer.json")
             if found and tokenizer.is_file():
                 return Model(found[0], tokenizer, fields)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -81,6 +95,8 @@ def _model_spec(onnx_sha256: str, tokenizer_sha256: str, fields: Sequence[str], 
 
 
 def _file_sha256(path: str | Path) -> str:
+    if (path := _safe_local_path(path)) is None:
+        raise ValueError("network path not allowed")
     with open(path, "rb") as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
@@ -93,7 +109,12 @@ def compute_nli_model_spec(model_path: str | Path, tokenizer_path: str | Path, *
 
     `labels` is `Model.fields`; by default it is read from the `config.json` beside the tokenizer. OSError or ValueError
     (or KeyError) when a file is missing or the labels are not the three expected ones."""
-    fields = _label_fields(Path(tokenizer_path).parent) if labels is None else tuple(labels)
+    if labels is None:
+        if (config := _safe_local_path(Path(tokenizer_path).parent / "config.json")) is None:
+            raise ValueError("network path not allowed")
+        fields = _label_fields(config.parent)
+    else:
+        fields = tuple(labels)
     if sorted(fields) != sorted(FIELDS.values()):
         raise ValueError("labels must name each of the three answer fields once")
     return _model_spec(_file_sha256(model_path), _file_sha256(tokenizer_path), fields, max_length, threads)

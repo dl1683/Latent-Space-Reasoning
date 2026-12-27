@@ -1,6 +1,6 @@
 # Latent Atlas Design
 
-> **Active architecture:** Living Atlas V2b at `6ba3de28` on `research-review`.
+> **Active architecture:** Living Atlas V2c.1 at `6a751053` on `research-review`.
 >
 > [GOAL.md](GOAL.md) defines the mission. [ARCHITECTURE.md](ARCHITECTURE.md) is the normative description of exact shipped behavior and custody. This document explains the active design, measured boundaries, and what must still be proved.
 
@@ -18,18 +18,18 @@ The active system favors simple, inspectable state:
 
 Standalone large-model and GPU KV-cache research is retired and archived. It is not part of the active path.
 
-## 2. V2b shipped boundary and what is open
+## 2. V2c.1 shipped boundary and what is open
 
-| Area | V2b: shipped at `6ba3de28` | Open |
+| Area | V2c.1: shipped at `6a751053` | Open |
 |---|---|---|
-| Corpus modalities | Text, code, PDF, and DOCX passages; observations of PDF pages, images, WAV sound activity, and video keyframes | Charts and pictures without readable text; speech |
+| Corpus modalities | Text, code, PDF, and DOCX passages; observations of PDF pages, images, WAV sound activity and speech, and video keyframes | Charts and pictures without readable text; speech in other formats and in video |
 | MCP tools | `atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace` | Same four-tool surface; no parallel replacement API |
-| Evidence opening | Enclosing Python function/class, prose section, page, or paragraph, with explicit completeness and continuations; PDF `page_nav`; `atlas_open(render=True)` | Enclosing scopes in other languages; region-level opening |
+| Evidence opening | Enclosing Python function/class, prose section, page, or paragraph, with explicit completeness and continuations; PDF `page_nav`; `atlas_open(render=True)`; timed `mptr:<hex>#audio:t=<start_ms>-<end_ms>` pointers | Enclosing scopes in other languages; region-level opening of images |
 | Relational state | Witnessed tensions, candidate NLI leads, bounded traces, change journal, versioned media-observation sidecar | Region/time-linked relations |
-| Compute | CPU-only hash or local ONNX service; bounded NLI and media subprocesses | Resource receipts for V2b |
+| Compute | CPU-only hash or local ONNX service; bounded NLI and media subprocesses | Resource receipts for V2c.1 |
 | Evaluation | Mechanical and custody tests; `atlas selftest` | Paired real-user cost and quality on OpenCode and Claude Code: active, no result yet |
 
-Recognized media text is an untrusted observation, not source text.
+Recognized media text is an untrusted observation, not source text. `atlas_open` returns audio transcripts with `trust_tier="derived_untrusted"` and `transcript_verified=false`, while `atlas_map` carries the enclosing `trust_tier="derived_untrusted"`.
 
 ## 3. Working state
 
@@ -54,12 +54,13 @@ Temporary query-time ranking and fusion operate on the current published bundle.
 | `atlas/embed.py` | Hash and local ONNX encoders, singleton reuse, CPU thread bounds, and disabled ONNX CPU arena/memory-pattern retention |
 | `atlas/ram_guard.py` | Cross-platform admission and memory guards for bounded consumer-CPU work |
 | `atlas/_filelock.py` | Small standard-library lock primitive shared by cooperating writers |
-| `atlas/tensions.py` | Generation-bound witnessed references, supersessions, OOXML revisions, Python witnesses, and clearly labeled candidates |
+| `atlas/tensions.py` | Generation-bound witnessed references, supersessions, document codes with or without a colon, OOXML revisions, Python witnesses, and clearly labeled candidates |
 | `atlas/traces.py` | Bounded-decay traces, verified-open semantics, and locator-aware change history |
 | `atlas/worker_sup.py` | One bounded heavy subprocess at a time, with timeouts, cancellation, and process-tree reaping |
-| `atlas/nli_worker.py` | Optional local CPU NLI scoring with cached model artifacts and isolated native memory |
+| `atlas/nli_worker.py` | Optional local CPU NLI scoring with cached model artifacts and isolated native memory; page numbers and document headers are left out of the comparison |
 | `atlas/_scope_open.py` | Bounded enclosing scopes and exact verbatim windows for `atlas_open` |
 | `atlas/media_obs.py`, `atlas/media_worker.py` | Census of media files, observations bound to their exact bytes, and the isolated CPU process that makes them |
+| `atlas/_moonshine.py` | Offline speech-to-text with one SHA-256-pinned model, `moonshine_tiny_hybrid_onnx` (FP32 encoder, UINT8 decoder), and the check that keeps speech model lookups off network paths |
 | `atlas/visual_open.py` | Bounded page and image rendering, refused when a credential is found |
 | `atlas/daemon.py` | Folder watcher, single writer, quiet-time reconciliation, sidecar persistence, and atomic bundle publication |
 | `atlas/mcp_living.py` | Standard-library stdio proxy, four tool handlers, bounded replies, and actionable errors |
@@ -77,7 +78,7 @@ Searches the active generation or returns an overview, notes, and conflict leads
 
 Accepts a pointer issued for the current generation, not an arbitrary path or byte range. Before releasing text it checks source admission, generation identity, whole-file SHA-256, and exact span identity. Derived PDF/DOCX text is re-derived under the pinned extractor contract.
 
-By default (`scope="auto"`) it returns the enclosing scope, and `scope.complete` and `continuation` say what is missing; `scope="unit"` returns only the indexed passage. PDF pages add `page_nav`, and `render=true` returns a picture of a page or image. A successful call proves the returned bytes, not that they are all the context an answer needs.
+By default (`scope="auto"`) it returns the enclosing scope, and `scope.complete` and `continuation` say what is missing; `scope="unit"` returns only the indexed passage. PDF pages add `page_nav`, and `render=true` returns a picture of a page or image. For a recording it returns the transcript windows with their times, and `transcription` says how much was read and lists the `gaps`. Windows that did not pass the acoustic gate were not transcribed and are not proof of silence. A successful call proves the returned bytes, not that they are all the context an answer needs.
 
 ### `atlas_changes`
 
@@ -107,6 +108,7 @@ An operating-system lock permits one daemon per folder. `atlas connect` uses a s
 
 - **No PyTorch requirement.** The default install uses NumPy, SciPy, ONNX Runtime, tokenizers, PyMuPDF, and Pillow.
 - **Offline encoder choice.** Explicit options win. Existing manifests keep their encoder identity. Fresh indexes use a valid local `bge_small_int8` model when present and deterministic hashing otherwise. Missing models do not cause a silent download or dimension change.
+- **Offline speech model.** The speech model is used only if it is already on the computer and its bytes match the pinned digests. Without it, Atlas reports only where there is sound. `ATLAS_STT=off` switches transcription off.
 - **Bounded ONNX retention.** `enable_cpu_mem_arena=False` and `enable_mem_pattern=False` avoid retaining the largest batch arena. The isolated comparison measured about `85%` lower RSS with byte-identical embeddings.
 - **Fresh-process receipts.** Serving `httpx` measured `48 MiB` RSS with hashing and `173 MiB` with `bge_small_int8`.
 - **Subprocess isolation.** Four cached DeBERTa INT8 NLI cycles left `0.0234 MiB` residual RSS growth in the daemon parent.
@@ -134,6 +136,6 @@ The detailed decisions and controls are retained in [LESSONS.md](LESSONS.md) and
 
 ## 10. Promotion gates
 
-V2b shipped the media-observation sidecar and scope-coherent opening. What remains before any quality or cost claim is **paired real-user evaluation**, now active on OpenCode and Claude Code. Match instructions, models, task order, and budgets; record tool traces, grounded quality, tokens, dollars, wall time, build/maintenance cost, and failures.
+V2b shipped the media-observation sidecar and scope-coherent opening, and V2c.1 added local speech-to-text. What remains before any quality or cost claim is **paired real-user evaluation**, now active on OpenCode and Claude Code. Match instructions, models, task order, and budgets; record tool traces, grounded quality, tokens, dollars, wall time, build/maintenance cost, and failures.
 
 A candidate is promoted only when it preserves custody and unrelated answers, handles edits and withdrawals causally, improves grounded completion or cost against ordinary search under matched conditions, and stays within its measured consumer-CPU budget. A mechanism that fails its control is retired rather than retained as another production path.

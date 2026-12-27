@@ -78,25 +78,43 @@ def is_network_path(path: str) -> bool:
     return re.match(r"[\\/](?:[\\/]|\?\?[\\/])", path) is not None
 
 
-def _local_path(path: str | Path) -> Path:
-    """The lexical target of at most eight links, rejected before a network target can be resolved or inspected."""
-    current = Path(os.path.abspath(os.fspath(path)))
+def _safe_local_path(path: str | Path) -> Path | None:
+    """The absolute lexical target of at most eight links, or None if any raw component leads to another computer.
+
+    Components are inspected from left to right. A local link is substituted before a following `..` is applied.
+    """
+    raw = os.fspath(path)
+    if is_network_path(raw):
+        return None
+    current = Path(raw)
+    if not current.is_absolute():
+        current = Path.cwd() / current
     if is_network_path(str(current)):
-        raise PermissionError("the path is on another computer")
+        return None
     for _ in range(9):
         parts = current.parts
         at = Path(parts[0])
         for i, part in enumerate(parts[1:], 1):
+            if part == "..":
+                at = at.parent
+                continue
             at /= part
             if os.path.islink(at):
-                target = os.readlink(at)
+                target = re.sub(r"^\\\\\?\\(?=[A-Za-z]:)", "", os.readlink(at))  # Windows spells a place on this computer so
                 if is_network_path(target):
-                    raise PermissionError("a link leads to another computer")
-                current = Path(os.path.abspath(os.path.join(at.parent, target, *parts[i + 1:])))
+                    return None
+                current = Path(os.path.join(at.parent, target, *parts[i + 1:]))
                 break
         else:
-            return current
+            return at
     raise PermissionError("too many links")
+
+
+def _local_path(path: str | Path) -> Path:
+    """The safe local target, with unsafe paths refused by `PermissionError`."""
+    if (local := _safe_local_path(path)) is None:
+        raise PermissionError("the path is on another computer")
+    return local
 
 
 def _folders() -> Iterator[Path]:
@@ -113,7 +131,9 @@ def _place(folder: Path, name: str) -> Path:
         raise PermissionError("the model is on another computer")
     hub = not os.environ.get(MODEL_DIR_ENV) and folder.parts[-3:] == (f"models--{REPO.replace('/', '--')}", "snapshots", REVISION)
     root = folder.parents[1] if hub else folder
-    home, real = _local_path(root), _local_path(folder / name)
+    home, real = _safe_local_path(root), _safe_local_path(folder / name)
+    if home is None or real is None:
+        raise PermissionError("the model is on another computer")
     if home != real and home not in real.parents:
         raise PermissionError("a link leads out of the folder of the model")
     home, real = home.resolve(strict=True), real.resolve(strict=True)

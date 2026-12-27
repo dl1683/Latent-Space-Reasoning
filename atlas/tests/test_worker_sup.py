@@ -1,5 +1,7 @@
 """The worker supervisor against real child processes: one at a time, bounded, and gone when it says so."""
+import builtins
 import ctypes
+import io
 import json
 import os
 import subprocess
@@ -10,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from atlas import nli_worker, worker_sup
+from atlas import _moonshine, nli_worker, worker_sup
 from atlas.nli_worker import MAX_TOKENS, THREADS, aligned_clause_pairs, compute_nli_model_spec, score_clause_pairs, split_clauses
 from atlas.worker_sup import WorkerSupervisor
 
@@ -325,6 +327,127 @@ def model_files(folder, model=b"model", tokenizer=b"{}", labels=("contradiction"
     (folder / "tokenizer.json").write_bytes(tokenizer)
     (folder / "config.json").write_text(json.dumps({"id2label": {str(i): name for i, name in enumerate(labels)}}))
     return folder / "model_int8.onnx", folder / "tokenizer.json"
+
+
+@pytest.fixture
+def looked(monkeypatch):
+    """`looked(place)` makes every look at a path that holds `place` an error, and returns the list of such looks."""
+    def watch(place):
+        seen = []
+
+        def guard(where, name):
+            real = getattr(where, name)
+
+            def call(at=".", *args, **kwargs):
+                if isinstance(at, (str, Path)) and place in str(at):
+                    seen.append((name, str(at)))
+                    raise AssertionError(f"{name} was asked about {at}")
+                return real(at, *args, **kwargs)
+            monkeypatch.setattr(where, name, call)
+
+        for where, names in ((os, "stat lstat scandir listdir readlink"), (os.path, "realpath"), (builtins, "open"), (io, "open"),
+                             (Path, "glob stat exists is_file is_dir resolve open read_text read_bytes")):
+            for name in names.split():
+                guard(where, name)
+        return seen
+    return watch
+
+
+@pytest.fixture
+def hub(tmp_path, monkeypatch):
+    """A Hugging Face cache with a model, which nothing names yet. Returns its snapshot."""
+    for name in (nli_worker.MODEL_DIR_ENV, "ATLAS_STT_MODEL_DIR", "ATLAS_BGE_ONNX", "HF_HOME", "HF_HUB_CACHE"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "home"))
+    folder = tmp_path / "hub" / "models--cross-encoder--nli-deberta-v3-xsmall" / "snapshots" / "rev"
+    folder.parent.mkdir(parents=True)
+    model_files(folder)
+    return folder
+
+
+@pytest.mark.parametrize("path", [r"\\server\share\m", "//server/share/m", r"\/server/share/m", r"\\?\UNC\server\share\m", r"\??\UNC\server\share\m"])
+def test_a_model_on_another_computer_is_never_looked_at(lab, hub, looked, monkeypatch, path):
+    names = nli_worker.MODEL_DIR_ENV, "HF_HUB_CACHE", "HF_HOME", "ATLAS_STT_MODEL_DIR"
+    (lab / "w_env.py").write_text(f"import json, os\nprint(json.dumps({{'ok': True, **{{k: os.environ[k] for k in {names}}}}}))")
+    seen = looked("server")
+    for name in names[:3]:
+        with monkeypatch.context() as only:
+            only.setenv(name, path)
+            assert nli_worker.find_model() is None
+            assert nli_worker.answer(json.dumps({"custody": CUSTODY, "pairs": PAIRS}).encode())["status"] == "unavailable"
+    for name in names:
+        monkeypatch.setenv(name, path)
+    done = WorkerSupervisor().run_job("w_env", {})  # the parent hands them on as they are, for the worker to refuse
+    assert done.ok and all(done.payload[name] == path for name in names), done
+    assert seen == []
+
+
+@pytest.mark.parametrize("target", [r"\\server\share\m", r"\\?\UNC\server\share\m"])  # the second is how Windows spells it
+@pytest.mark.parametrize("name", ["", "../..", "../../..", "onnx", "config.json", "tokenizer.json", "model_int8.onnx"])
+def test_a_link_to_another_computer_is_never_followed(hub, looked, monkeypatch, name, target):
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub.parents[2]))
+    assert nli_worker.find_model().onnx == hub / "model_int8.onnx"
+    linked = os.path.abspath(hub / name)
+    monkeypatch.setattr(os.path, "islink", lambda at: str(at) == linked)
+    seen = looked(linked)
+    monkeypatch.setattr(os, "readlink", lambda at: target)
+    assert nli_worker.find_model() is None and seen == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows spells the target of a link like this")
+def test_a_link_to_another_place_on_this_computer_is_followed(hub, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub.parents[2]))
+    target = tmp_path / "elsewhere"
+    resolved = target / hub.relative_to(hub.parents[2])
+    resolved.parent.mkdir(parents=True)
+    model_files(resolved)
+    monkeypatch.setattr(os.path, "islink", lambda at: Path(at) == hub.parents[2])
+    monkeypatch.setattr(os, "readlink", lambda at: "\\\\?\\" + str(target))
+    assert nli_worker.find_model().onnx == resolved / "model_int8.onnx"
+
+
+def test_a_network_link_is_refused_before_dotdot_collapse_or_file_access(tmp_path, monkeypatch):
+    raw = tmp_path / "link_to_unc" / ".." / "safe"
+    linked = tmp_path / "link_to_unc"
+    monkeypatch.setenv(nli_worker.MODEL_DIR_ENV, str(raw))
+    monkeypatch.setattr(os.path, "islink", lambda at: Path(at) == linked)
+    monkeypatch.setattr(os, "readlink", lambda at: r"\\server\share\model")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the path was normalized or inspected before the link was refused")
+
+    for where, names in ((os.path, "abspath normpath realpath"), (os, "stat lstat"), (builtins, "open"), (io, "open"),
+                         (Path, "glob stat resolve open read_text read_bytes")):
+        for name in names.split():
+            monkeypatch.setattr(where, name, refuse)
+    assert _moonshine._safe_local_path(raw) is None
+    assert nli_worker.find_model() is None
+
+
+def test_model_spec_refuses_a_network_link_before_open(tmp_path, monkeypatch):
+    raw = tmp_path / "link_to_unc" / ".." / "safe"
+    linked = tmp_path / "link_to_unc"
+    monkeypatch.setattr(os.path, "islink", lambda at: Path(at) == linked)
+    monkeypatch.setattr(os, "readlink", lambda at: r"\\server\share\model")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("open() was called before the network link was refused")
+
+    monkeypatch.setattr(builtins, "open", refuse)
+    monkeypatch.setattr(io, "open", refuse)
+    for labels in (None, tuple(nli_worker.FIELDS.values())):
+        with pytest.raises(ValueError, match="^network path not allowed$"):
+            compute_nli_model_spec(raw, raw, labels=labels)
+
+
+def test_dotdot_after_a_local_link_applies_to_its_target(tmp_path, monkeypatch):
+    raw = tmp_path / "model" / "link" / ".." / "safe"
+    linked = tmp_path / "model" / "link"
+    target = tmp_path / "elsewhere" / "inner"
+    monkeypatch.setattr(os.path, "islink", lambda at: Path(at) == linked)
+    monkeypatch.setattr(os, "readlink", lambda at: str(target))
+    assert nli_worker._local(raw) == target.parent / "safe"
 
 
 def test_the_model_spec_covers_everything_that_decides_a_score(tmp_path):

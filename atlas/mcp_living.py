@@ -762,7 +762,8 @@ def _spoken_at(record: Mapping[str, Any]) -> str:
 
 
 def _transcription(daemon: Any, store: Any, source: Any) -> dict[str, Any]:
-    """How much of a recording was transcribed. `stt_status` is `complete`, `partial` when that left out some of it, `pending`,
+    """How much of a recording was transcribed. `stt_status` is `complete` (to its end, but what the acoustic gate skipped was
+    not transcribed, and is no proof of silence), `partial` when that left out some of what passed the gate, `pending`,
     or why there is no more to come: `disabled`, `model_missing`, `model_invalid`, or `failed` for a `reason` of this file."""
     from . import _moonshine
 
@@ -1169,7 +1170,8 @@ def _heard(daemon: Any, store: Any, source: Any, told: Sequence[Mapping[str, Any
     about, spoken = _transcription(daemon, store, source), any(o["kind"] == "audio_transcript" for o in told)
     hint = ("Transcribed by a small model, not verified: names and numbers may be misheard. Listen to the file at the time shown "
             "before you rely on it.") if spoken else {
-        "complete": "No speech was recognized in this recording.",
+        "complete": "No speech passed the acoustic gate in this recording (gate-skipped or quiet/mixed channels are not assessed by "
+                    "STT; inspect the original recording if speech may be present).",
         "partial": "No usable transcript could be made of this recording; `gaps` tells why.",
         "pending": "This recording is still being transcribed; retry later.",
         "failed": "This recording is not being transcribed; `reason` tells why. One that could not be opened is tried again now and "

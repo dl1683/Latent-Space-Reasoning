@@ -1031,6 +1031,17 @@ def test_a_recording_for_which_there_is_no_room_is_named_and_begun_once_there_is
               "the other one is transcribed")
 
 
+def test_a_recording_that_never_passed_the_gate_is_not_called_silent(speaking, tmp_path):
+    root = tmp_path / "calls"
+    put(root, {"hum.wav": wav(0.3 * np.sin(2 * np.pi * 440 * np.arange(RATE * 5) / RATE)), "readme.md": "# Calls\n"})
+    with running(root) as daemon:
+        read_all(daemon)
+        about = ask(daemon, "atlas_open", ptr_id=pointer(daemon, "hum.wav", "audio"))
+        assert about["transcription"] == {"stt_status": "complete", "done_ms": 5000, "total_ms": 5000}
+        assert [o["kind"] for o in about["observations"]] == ["audio_activity"] and about["transcript_verified"] is False
+        assert about["hint"].startswith("No speech passed the acoustic gate") and "inspect the original recording" in about["hint"]
+
+
 def test_a_model_that_is_added_later_is_used_without_reading_anything_else_again(speaking, tmp_path, monkeypatch):
     root, status = tmp_path / "calls", ["model_missing", None]
     monkeypatch.setattr(_moonshine, "find_model", lambda: tuple(status))
