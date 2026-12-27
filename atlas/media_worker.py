@@ -3,13 +3,17 @@
 Run as `python -m atlas.media_worker`: one JSON request on stdin, one JSON answer on stdout, exit code 0 for every answer.
     {"custody": {"generation": ..., "media_rev": ..., "policy_digest": ...},
      "pdf_pages": [{"source_id", "occurrence_id", "raw_sha256", "path", "pages": [0, 1], "signatures": false}],
-     "images": [{"source_id", "occurrence_id", "raw_sha256", "path"}], "audio_wavs": [...], "videos": [...]}
+     "images": [{"source_id", "occurrence_id", "raw_sha256", "path"}], "videos": [...],
+     "audio_wavs": [{..., "start_sample": 0, "context_sample": null, "windows": 3}]}
 `custody` comes back unchanged. `results` holds one entry per source with its own `status`; a source whose bytes no
 longer hash to `raw_sha256` is `stale_source`. Each of its `observations` holds the keyword arguments of
 `MediaObservationStore.add`. All of it is untrusted data: secrets are blanked before any text leaves, and no link is
 ever followed. Text recognition runs last and stops in time to answer; what it did not reach is `deferred`.
 It reads whole pages and images. Only one whose every line was read has `pixels_inspected` and `full_page_inspected`; one
 with a line that was found but not read is `partial`.
+An audio file is first asked for without `start_sample`: that tells where there is sound, and needs no model. Each later
+request with one transcribes the next few windows, and says in `next_sample` where to go on. So nothing that goes wrong with
+speech can cost what is known of the sound.
 RapidOCR (as `rapidocr` or `rapidocr-onnxruntime`) and PyAV are optional: without them the status is `unavailable`.
 """
 from __future__ import annotations
@@ -34,7 +38,7 @@ from typing import Any, Iterator, NamedTuple
 
 import numpy as np
 
-from . import extract
+from . import _moonshine, extract
 from .extract import canonical_json
 from .media_obs import (MAX_EXCERPT_CHARS, MAX_ITEMS, MIN_LINE_SCORE, OCR_PACKAGES, TRUST_TIER, canonical_rect,
                         canonicalize_pdf_link, ocr_backend)
@@ -59,6 +63,11 @@ N_FFT, HOP, EPS, BLOCK_FRAMES = 512, 256, 1e-20, 65_536
 FLATNESS_MAX, NCC_MIN, FLUX_MIN, PEAK_RATIO, PEAK_GAP_S = 0.74, 0.26, 0.02, 0.85, 0.5
 MIN_FRAMES = 3  # shorter runs are chance: about 0.3% of white-noise frames pass both the flatness and coherence gates
 MAX_QUERY_FRAMES = 4096
+# One request transcribes up to `STT_WINDOWS` windows, and reads the one before and the one after them to find secrets that
+# run across. A window ends in the longest pause of its last `STT_SEEK_S`, if there is one.
+STT_WINDOW_S, STT_SEEK_S, STT_WINDOWS, STT_LEAST_S = 25.0, 2.0, 3, 0.1
+SCANNED = ("ok", "no_speech")  # windows of which all that was said is known; one that gave no text for its sound is not
+UNFINISHED = ("deadline", "inference_error")  # those that another try may read
 
 TASKS = ("pdf_pages", "images", "audio_wavs", "videos")
 CUSTODY = ("generation", "media_rev", "policy_digest")
@@ -84,7 +93,12 @@ def extractor_spec() -> str:
               MAX_ITEMS, MAX_FIELD, MAX_OBJECT_BYTES, MAX_KEYFRAMES, KEYFRAME_EDGE, KEYFRAME_EXCERPT, MIN_LINE_SCORE,
               MAX_XOBJ_DEPTH, MAX_XOBJ_COUNT, MAX_XOBJ_STREAM_BYTES]
     audio = [N_FFT, HOP, EPS, FLATNESS_MAX, NCC_MIN, FLUX_MIN, PEAK_RATIO, PEAK_GAP_S, MIN_FRAMES]
-    return f"media.v2:{hashlib.sha256(canonical_json([limits, audio, versions])).hexdigest()[:16]}"
+    return f"media.v3:{hashlib.sha256(canonical_json([limits, audio, versions])).hexdigest()[:16]}"
+
+
+def stt_spec() -> str:
+    """Identifies what a transcript depends on, apart from `extractor_spec`: another model makes only transcripts obsolete."""
+    return _moonshine.stt_spec(STT_WINDOW_S, STT_SEEK_S, STT_LEAST_S, SCANNED, N_FFT, HOP, EPS, FLATNESS_MAX, NCC_MIN, FLUX_MIN, MIN_FRAMES)
 
 
 def _sha(data: bytes) -> str:
@@ -530,18 +544,23 @@ class Wav(NamedTuple):
     def frames(self) -> int:
         return 1 + (self.samples - N_FFT) // HOP if self.samples >= N_FFT else 0
 
-    def mono(self, start: int, stop: int) -> np.ndarray:
-        step = self.channels * self.width
-        raw = np.frombuffer(self.pcm[start * step:stop * step], np.uint8)
-        if self.width == 1:
-            x = (raw.astype(np.float32) - 128.0) / 128.0
-        elif self.width == 3:  # the three bytes become the top of a 32-bit integer
-            wide = np.zeros((raw.size // 3, 4), np.uint8)
-            wide[:, 1:] = raw.reshape(-1, 3)
-            x = wide.view("<i4").ravel().astype(np.float32) / 2.0**31
-        else:
-            x = raw.view(f"<i{self.width}").astype(np.float32) / 2.0 ** (8 * self.width - 1)
-        return x.reshape(-1, self.channels).mean(axis=1)
+    def mono_slice(self, start: int, stop: int) -> np.ndarray:
+        """The samples from `start` to `stop` as one channel. Of all the channels no more than `BLOCK_FRAMES` samples are held
+        at a time: many channels at a high rate would take hundreds of MiB."""
+        step, out = self.channels * self.width, np.empty(max(0, min(stop, self.samples) - start), np.float32)
+        for at in range(0, out.size, BLOCK_FRAMES):
+            some = out[at:at + BLOCK_FRAMES]
+            raw = np.frombuffer(self.pcm[(start + at) * step:(start + at + some.size) * step], np.uint8)
+            if self.width == 1:
+                x = (raw.astype(np.float32) - 128.0) / 128.0
+            elif self.width == 3:  # the three bytes become the top of a 32-bit integer
+                wide = np.zeros((raw.size // 3, 4), np.uint8)
+                wide[:, 1:] = raw.reshape(-1, 3)
+                x = wide.view("<i4").ravel().astype(np.float32) / 2.0**31
+            else:
+                x = raw.view(f"<i{self.width}").astype(np.float32) / 2.0 ** (8 * self.width - 1)
+            some[:] = x.reshape(-1, self.channels).mean(axis=1)
+        return out
 
 
 def parse_wav(raw: bytes) -> Wav:
@@ -586,7 +605,7 @@ def _spectra(wav: Wav) -> Iterator[tuple[int, np.ndarray, np.ndarray, np.ndarray
     window, step = np.hanning(N_FFT), (BLOCK_FRAMES - N_FFT) // HOP + 1
     for first in range(0, wav.frames, step):
         last = min(first + step, wav.frames) - 1
-        x = wav.mono(first * HOP, last * HOP + N_FFT)
+        x = wav.mono_slice(first * HOP, last * HOP + N_FFT)
         power = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(x, N_FFT)[::HOP] * window, axis=1)) ** 2 + EPS
         mean = power.mean(axis=1)
         flatness = np.exp(np.log(power).mean(axis=1)) / mean
@@ -694,9 +713,119 @@ def match_audio_query_clip(query_wav_bytes: bytes, target_wav_bytes: bytes) -> d
     return _heard("matched" if found else "no_match", found, target.rate)
 
 
-def read_audio(raw: bytes, task: dict[str, Any], result: dict[str, Any], _ocr: Recognizer) -> None:
+def speech_window(wav: Wav, start: int) -> tuple[int, bool]:
+    """`(end, whether it holds structured, changing sound)` of the window that begins at sample `start`."""
+    def part(stop: int) -> Wav:
+        step = wav.channels * wav.width
+        return wav._replace(pcm=wav.pcm[start * step:stop * step])
+
+    end = min(start + int(STT_WINDOW_S * wav.rate), wav.samples)
+    if end < wav.samples:
+        whole = part(end)
+        first = max(0, whole.frames - int(STT_SEEK_S * wav.rate / HOP))
+        quiet = np.ones(whole.frames, np.int8)
+        for a, b in _active(*_frame_track(whole))[0]:
+            quiet[a:b] = 0
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], quiet[first:], [0]])))
+        if edges.size:
+            a, b = max(zip(edges[::2], edges[1::2]), key=lambda run: run[1] - run[0])
+            end = start + (first + int(a + b) // 2) * HOP + N_FFT // 2
+    return end, audio_activity(part(end))["activity_status"] == "active"
+
+
+def _speech_input(wav: Wav, start: int, end: int) -> np.ndarray:
+    sound = wav.mono_slice(start, end)
+    if wav.rate != _moonshine.RATE:
+        from scipy.signal import resample_poly
+        common = math.gcd(wav.rate, _moonshine.RATE)
+        sound = resample_poly(sound, _moonshine.RATE // common, wav.rate // common)
+    return np.clip(sound, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+class Heard(NamedTuple):
+    start: int
+    end: int
+    status: str
+    text: str = ""
+
+
+def read_speech(wav: Wav, task: dict[str, Any], result: dict[str, Any], deadline: float) -> None:
+    """Transcribe from `start_sample` on. A window is released only once both of its neighbours were read too, because half
+    of a secret may be in either; next to one that could not be read it is withheld. Silence keeps nothing apart: what was said
+    before it still counts as the neighbour. So `context_sample` is where the last window with words before `start_sample`
+    begins, or the last one if there were none yet, and None if what was last said there was not read. `gaps` lists the windows without a transcript that may
+    hold speech. If `next_sample` is `start_sample`, nothing was achieved."""
+    start, before, most = task["start_sample"], task.get("context_sample"), task.get("windows", STT_WINDOWS)
+    status, folder = _moonshine.find_model()
+    result.update(stt_status=status, stt_spec=stt_spec(), next_sample=start, context_sample=before,
+                  complete=start >= wav.samples, gaps=[])
+    if folder is None:
+        return
+
+    def hear(at: int) -> Heard:
+        end, lively = speech_window(wav, at)
+        if not lively or end - at < STT_LEAST_S * wav.rate:
+            return Heard(at, end, "no_speech")
+        try:
+            text = _moonshine.load(folder).transcribe(_speech_input(wav, at, end), deadline)
+            return Heard(at, end, "ok", unicodedata.normalize("NFKC", text))
+        except _moonshine.Abstained as exc:
+            return Heard(at, end, exc.reason)
+        except (OSError, _moonshine.NotPinned):  # its files changed since they were looked for
+            result["stt_status"] = "model_invalid"
+            return Heard(at, end, "inference_error")
+        except Exception:  # noqa: BLE001 - e.g. no memory for the model
+            return Heard(at, end, "inference_error")
+
+    windows = []
+    if before is not None and before < start:  # only the last words, not every silent window since
+        windows.append(hear(before))
+        if windows[-1].status in UNFINISHED:
+            return
+    first = len(windows)
+    spoken = any(w.status == "ok" for w in windows)
+    clear = (first > 0 or start == 0) and all(w.status in SCANNED for w in windows)
+    at = start
+    while at < wav.samples and len(windows) - first <= most:  # one more than are released
+        if time.monotonic() >= deadline:
+            break
+        windows.append(hear(at))
+        if windows[-1].status in UNFINISHED:
+            break
+        at = windows[-1].end
+    said = [i for i, w in enumerate(windows) if w.text]
+    # All of them, before any is cut or leaves this process.
+    texts = dict(zip(said, redact_together([windows[i].text for i in said])))
+    ms = lambda sample: sample * 1000 // wav.rate
+    for i, w in list(enumerate(windows))[first:first + most]:
+        last = w.end >= wav.samples
+        if w.status in UNFINISHED or not last and (i + 1 == len(windows) or windows[i + 1].status in UNFINISHED):
+            break
+        if w.status == "ok" and clear and (last or windows[i + 1].status in SCANNED):
+            text, hits = texts[i]
+            result["observations"].append(_observation(
+                "audio_transcript", f"audio:t={ms(w.start)}-{ms(w.end)}", extractor_spec=result["stt_spec"],
+                text_excerpt=text[:MAX_EXCERPT_CHARS],
+                metadata={"start_ms": ms(w.start), "end_ms": ms(w.end), "stt_status": "ok", "secret_hits": hits,
+                          "excerpt_truncated": len(text) > MAX_EXCERPT_CHARS}))
+        elif w.status != "no_speech":
+            result["gaps"].append([ms(w.start), ms(w.end), "context_unscanned" if w.status == "ok" else w.status])
+        if w.status == "ok":
+            clear, spoken, before = True, True, w.start
+        elif w.status != "no_speech":
+            clear, spoken, before = False, False, None
+        elif clear and not spoken:
+            before = w.start
+        result.update(next_sample=w.end, context_sample=before, complete=last)
+
+
+def read_audio(raw: bytes, task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) -> None:
     wav = parse_wav(raw)
+    if task.get("start_sample") is not None:
+        read_speech(wav, task, result, ocr.deadline)
+        return
     heard = audio_activity(wav)
+    result.update(sample_rate=wav.rate, samples=wav.samples)
     result["observations"].append(_observation(
         "audio_activity", "audio", acoustic_occurrences=heard.pop("acoustic_occurrences"),
         metadata={"source_occurrence_id": task["occurrence_id"], "sample_rate": wav.rate, "channels": wav.channels,
@@ -735,6 +864,13 @@ def parse_request(raw: bytes) -> tuple[dict[str, Any], list[tuple[str, dict[str,
                 if not (isinstance(pages, list) and all(type(p) is int and p >= 0 for p in pages)
                         and len(set(pages)) == len(pages) and (pages or task.get("signatures"))):
                     raise ValueError("pages must be a list of distinct page numbers from 0, empty only with signatures")
+            if kind == "audio_wavs":
+                start, before = task.get("start_sample"), task.get("context_sample")
+                if any(at is not None and not (type(at) is int and at >= 0) for at in (start, before)) or (
+                        before is not None and (start is None or before >= start)):
+                    raise ValueError("start_sample must be a sample number from 0, and context_sample one before it")
+                if task.get("windows", 1) not in range(1, STT_WINDOWS + 1):
+                    raise ValueError(f"windows must be from 1 to {STT_WINDOWS}")
             units += max(1, len(task["pages"])) if kind == "pdf_pages" else 1
             tasks.append((kind, task))
     if units > MAX_UNITS:

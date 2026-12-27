@@ -1,8 +1,8 @@
 """Which media files are current, and what was derived from them: two sidecars bound to one snapshot generation.
 
 The text index holds neither binary media nor PDF pages without text. `MediaCensus` lists those sources and gives each
-an opaque pointer. `MediaObservationStore` keeps what was derived from them (recognized text, notes and links, sound
-activity) as untrusted data, never as source text. An observation counts only while the census still lists the exact
+an opaque pointer. `MediaObservationStore` keeps what was derived from them (recognized text and speech, notes and links,
+sound activity) as untrusted data, never as source text. An observation counts only while the census still lists the exact
 file it was made from. Neither class locks: the owner serializes writes and publishes copies.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ import re
 import time
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Iterable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 from .extract import canonical_json
 from .traces import MAX_SIDECAR_BYTES, Generation, _count, _hex, _require, _Sidecar
@@ -23,6 +23,7 @@ from .traces import MAX_SIDECAR_BYTES, Generation, _count, _hex, _require, _Side
 MEDIA_SUFFIXES = {**dict.fromkeys(("png", "jpg", "jpeg", "webp"), "image"), "wav": "audio",
                   **dict.fromkeys(("mp4", "mkv", "webm"), "video"), "pdf": "pdf"}
 OCR_PACKAGES = ("rapidocr", "rapidocr-onnxruntime")  # the current name of the package first, then its earlier one
+MEDIA_POLICY_VERSION = "media_obs.v3"
 MIN_LINE_SCORE = 0.5  # a line recognized with less confidence counts as not read
 
 
@@ -38,7 +39,7 @@ def ocr_backend() -> tuple[str, str] | None:
 
 def inspection_policy(backend: tuple[str, str] | None) -> dict[str, Any]:
     """Everything a stored verdict depends on. A store saved under another policy keeps only its `secret` verdicts."""
-    return {"schema_ver": "media_obs.v2", "max_dpi": 150, "max_edge": 2048, "max_pixels": 3000000,
+    return {"schema_ver": MEDIA_POLICY_VERSION, "max_dpi": 150, "max_edge": 2048, "max_pixels": 3000000,
             "max_input_pixels": 16000000, "max_png_bytes": 737280, "max_wav_bytes": 67108864,
             "audio_params": {"n_fft": 512, "hop": 256, "wiener_max": 0.74, "ncc_min": 0.26, "flux_min": 0.02,
                              "peak_ratio": 0.85}, "secret_policy_ver": "v2b.2", "pixel_coverage": "full_page",
@@ -50,10 +51,26 @@ POLICY_DIGEST = hashlib.sha256(canonical_json(POLICY)).hexdigest()
 TRUST_TIER = "derived_untrusted"
 HEAD_BYTES = 8192  # room kept in the census file for everything but its rows
 MAX_EXCERPT_CHARS, MAX_ITEMS, MAX_RECORD_BYTES, MAX_RESULTS, MAX_QUERY_TERMS = 2000, 64, 64 * 1024, 50, 32
+# How far recordings were transcribed is never shed, or they would be transcribed again and again. So room is set aside for each
+# at its largest, and one that comes when there is none left is not begun. Its first gaps are kept, the others only counted.
+MAX_STT_PROGRESS, MAX_STT_PROGRESS_BYTES, STT_ENTRY_BYTES, MAX_STT_GAPS = 4096, MAX_SIDECAR_BYTES * 3 // 4, 800, 8
 _SHED_FIRST = {"video_keyframe": 0, "pdf_page_ocr": 0, "audio_activity": 2, "pdf_annot_link": 2}  # any other: 1
+_TIMED = re.compile(r"audio:t=(?:0|[1-9][0-9]*)-[1-9][0-9]*")
 _NAME, _POINTER = re.compile(r"[a-z][a-z0-9_]{0,31}"), re.compile(r"mptr:[0-9a-f]{32}")
 _DERIVED = ("modality", "locator", "text_excerpt", "semantic_objects", "acoustic_occurrences", "render_png_sha256")
 _IDENTITY = ("source_id", "occurrence_id", "raw_sha256", "modality", "locator", "extractor_spec", "derived_digest")
+
+
+def _with_gaps(state: Mapping[str, Any], more: Iterable[Sequence[Any]]) -> dict[str, Any]:
+    """`state` with `more` gaps. Those that follow one another for the same reason become one."""
+    gaps: list[list[Any]] = []
+    for start, end, reason in sorted([*state["gaps"], *map(list, more)]):
+        if gaps and gaps[-1][1:] == [start, reason]:
+            gaps[-1][1] = end
+        else:
+            gaps.append([start, end, reason])
+    omitted = state.get("gaps_omitted", 0) + max(0, len(gaps) - MAX_STT_GAPS)
+    return {**state, "gaps": gaps[:MAX_STT_GAPS], **({"gaps_omitted": omitted} if omitted else {})}
 
 
 def _digest(value: Any) -> str:
@@ -180,10 +197,11 @@ class MediaObservationStore(_Sidecar):
 
     `page_sig_hints` keeps the last known signature of each PDF page. It only decides which pages of a changed PDF are
     read again first: `page_progress`, which is bound to the exact file, decides which still have to be. `pixel_verdicts`
-    says what was found in the pixels of the exact file, and outlives the observations that said so."""
+    says what was found in the pixels of the exact file, and outlives the observations that said so. `transcript_progress`
+    says how far an audio file was transcribed, and by what: another `stt_spec` begins again, and changes nothing else."""
     FILENAME, SCHEMA = "media_obs.v1.json", "atlas.media_obs.v1"
     _SAVED = ("observations", "page_sig_hints", "page_progress", "pixel_verdicts", "next_seq",
-              "shed_records")
+              "shed_records", "transcript_progress")
 
     def __init__(self, generation: Generation, *, policy_digest: str = POLICY_DIGEST):
         super().__init__(generation)
@@ -192,6 +210,8 @@ class MediaObservationStore(_Sidecar):
         self.page_sig_hints: dict[str, dict[str, str]] = {}  # source_id -> {page: signature}
         self.page_progress: dict[str, list[Any]] = {}  # source_id -> [occurrence_id, raw_sha256, pages done]
         self.pixel_verdicts: dict[str, list[Any]] = {}  # source_id -> [occurrence_id or None, raw_sha256, {locator: verdict}]
+        # source_id -> [occurrence_id, raw_sha256, {stt_spec, rate, samples, next_sample, context_sample, gaps, gaps_omitted?}]
+        self.transcript_progress: dict[str, list[Any]] = {}
         self.source_index: dict[str, set[str]] = {}  # source_id -> obs_ids; rebuilt on load, never saved
 
     @classmethod
@@ -241,7 +261,8 @@ class MediaObservationStore(_Sidecar):
         self._check(census, source)
         _require(all(isinstance(v, str) for v in (modality, locator, extractor_spec, text_excerpt))
                  and _NAME.fullmatch(modality) and 0 < len(locator) <= 200 and 0 < len(extractor_spec) <= 200
-                 and (render_png_sha256 is None or _hex(render_png_sha256)), "invalid_observation")
+                 and (render_png_sha256 is None or _hex(render_png_sha256))
+                 and (modality != "audio_transcript" or _TIMED.fullmatch(locator)), "invalid_observation")
         meta = dict(metadata or {})
         text, hits = _clean(text_excerpt)
         objects, more = _clean(list(semantic_objects))
@@ -278,7 +299,7 @@ class MediaObservationStore(_Sidecar):
         self.source_index.setdefault(source.source_id, set()).add(record["obs_id"])
         hits = meta.get("secret_hits")
         whole = meta.get("pixels_inspected") is True and meta.get("full_page_inspected") is True
-        if hits or hits == 0 and whole:
+        if source.modality != "audio" and (hits or hits == 0 and whole):  # a sound has no pixels
             verdicts = self.pixel_verdicts.get(source.source_id)
             if verdicts is None or verdicts[1] != source.raw_sha256 or verdicts[0] not in (None, source.occurrence_id):
                 verdicts = self.pixel_verdicts[source.source_id] = [*source[1:3], {}]
@@ -298,6 +319,7 @@ class MediaObservationStore(_Sidecar):
         gone = sorted(i for i, r in self.observations.items() if not census.is_active(*(r[n] for n in _IDENTITY[:3])))
         self._drop(gone)
         self.page_progress = {s: p for s, p in self.page_progress.items() if census.is_active(s, *p[:2])}
+        self.transcript_progress = {s: p for s, p in self.transcript_progress.items() if census.is_active(s, *p[:2])}
         verdicts, preserved = {}, set(preserved)
         for sid, entry in self.pixel_verdicts.items():
             current = census.sources.get(sid)
@@ -330,6 +352,55 @@ class MediaObservationStore(_Sidecar):
         self.page_progress[source.source_id] = [*source[1:3], sorted({*done, page})]
         self.page_sig_hints.setdefault(source.source_id, {})[str(page)] = sig[:16]
 
+    def transcript_state(self, source: MediaSource) -> dict[str, Any] | None:
+        """How far exactly these bytes were transcribed; None until their sound was located. Not to be changed."""
+        entry = self.transcript_progress.get(source.source_id)
+        return entry[2] if entry and tuple(entry[:2]) == source[1:3] else None
+
+    def stt_overflow(self, source: MediaSource) -> bool:
+        """Whether the retained cursors leave no room for this recording, independently of shed page markers."""
+        return source.source_id not in self.transcript_progress and self.stt_progress_capped
+
+    @property
+    def stt_progress_capped(self) -> bool:
+        """Whether there is no room to follow another recording. Those already followed go on."""
+        return len(self.transcript_progress) >= MAX_STT_PROGRESS or sum(
+            len(json.dumps(sid)) + STT_ENTRY_BYTES for sid in self.transcript_progress) >= MAX_STT_PROGRESS_BYTES
+
+    def begin_transcript(self, census: MediaCensus, source: MediaSource, stt_spec: str, *, rate: int, samples: int) -> None:
+        """Note that a current recording of `samples` samples may be transcribed, from its beginning. One that was begun already
+        goes on where it is, and a new one is not begun while `stt_progress_capped`."""
+        self._check(census, source)
+        _require(isinstance(stt_spec, str) and _count(rate) and rate and _count(samples), "invalid_progress")
+        now = self.transcript_state(source)
+        if now and (now["stt_spec"], now["rate"], now["samples"]) == (stt_spec, rate, samples) or (
+                source.source_id not in self.transcript_progress and self.stt_progress_capped):
+            return
+        self.transcript_progress[source.source_id] = [*source[1:3], {
+            "stt_spec": stt_spec, "rate": rate, "samples": samples, "next_sample": 0, "context_sample": None, "gaps": []}]
+
+    def advance_transcript(self, census: MediaCensus, source: MediaSource, stt_spec: str, *, next_sample: int,
+                           context_sample: int | None, gaps: Sequence[Sequence[Any]] = ()) -> None:
+        """Note that everything before `next_sample` is done; `gaps` are the `[start_ms, end_ms, reason]` that have no
+        transcript. It only ever moves on, so that no part is transcribed twice."""
+        self._check(census, source)
+        now = self.transcript_state(source)
+        _require(now and now["stt_spec"] == stt_spec and _count(next_sample) and now["next_sample"] < next_sample <= now["samples"]
+                 and (context_sample is None or _count(context_sample) and context_sample < next_sample)
+                 and all(len(g) == 3 and _count(g[0]) and _count(g[1]) and _NAME.fullmatch(g[2]) for g in gaps), "invalid_progress")
+        self.transcript_progress[source.source_id] = [*source[1:3], {
+            **_with_gaps(now, gaps), "next_sample": next_sample, "context_sample": context_sample}]
+
+    def retire_transcripts(self, stt_spec: str) -> None:
+        """Forget every transcript that was not made by `stt_spec`, so that those recordings are transcribed again."""
+        self._drop([i for i, r in self.observations.items()
+                    if r["modality"] == "audio_transcript" and r["extractor_spec"] != stt_spec])
+        self.transcript_progress = {
+            sid: entry if entry[2]["stt_spec"] == stt_spec else
+            [*entry[:2], {"stt_spec": stt_spec, "rate": entry[2]["rate"], "samples": entry[2]["samples"], "next_sample": 0,
+                          "context_sample": None, "gaps": []}]
+            for sid, entry in self.transcript_progress.items()}
+
     def has_complete_semantic_observations(self, source_id: str, occurrence_id: int, raw_sha256: str,
                                            locator: str) -> bool:
         """Whether this exact page was read completely enough to verify even an empty semantic result.
@@ -349,6 +420,7 @@ class MediaObservationStore(_Sidecar):
                 if about.get("truncated") or about.get("semantic_objects_omitted"):
                     return False
         return True
+
     def get(self, obs_id: str, active_census: MediaCensus) -> dict[str, Any]:
         """A copy of one observation, if the file it was made from is still current."""
         self._check(active_census)
@@ -374,16 +446,20 @@ class MediaObservationStore(_Sidecar):
             return "secret"
         return "clean" if exact and found and (locator is not None or media_modality(source_id) != "pdf") else None
 
-    def search(self, query: str, active_census: MediaCensus, k: int = 8) -> list[dict[str, Any]]:
+    def search(self, query: str, active_census: MediaCensus, k: int = 8,
+               admits: Callable[[MediaSource], bool] = lambda source: True) -> list[dict[str, Any]]:
         """The best `k` observations by weighted word match, oldest first among equals, each with its `score` and
         the `media_ptr` of its source.
-        Only observations of files that `active_census` still lists are considered."""
+        Only observations of files that `active_census` still lists, and that `admits` lets through, are considered. A window
+        of a recording is found by what was said in it; the name of the file finds the recording as a whole."""
         from .chunk import tokenize_generic
 
         self._check(active_census)
         terms = list(dict.fromkeys(tokenize_generic(query)))[:MAX_QUERY_TERMS]
-        texts = {i: "\n".join((r["source_id"], r["text_excerpt"], *_strings(r["semantic_objects"]))).lower()
-                 for i, r in self.observations.items() if active_census.is_active(*(r[n] for n in _IDENTITY[:3]))}
+        texts = {i: "\n".join(("" if r["modality"] == "audio_transcript" else r["source_id"], r["text_excerpt"],
+                               *_strings(r["semantic_objects"]))).lower()
+                 for i, r in self.observations.items() if active_census.is_active(*(r[n] for n in _IDENTITY[:3]))
+                 and admits(active_census.sources[r["source_id"]])}
         scores: dict[str, float] = {}
         for term in terms:
             word = re.compile(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])")
@@ -395,9 +471,20 @@ class MediaObservationStore(_Sidecar):
         return [{**copy.deepcopy(self.observations[i]), "score": round(scores[i], 6),
                  "media_ptr": active_census.sources[self.observations[i]["source_id"]].pointer} for i in best]
 
+    def _doc(self) -> dict[str, Any]:
+        """Without `transcript_progress` when that is empty, as in every file saved before it existed: such a file must still
+        check out byte for byte, or the secrets it knows of would be lost."""
+        return {name: value for name, value in super()._doc().items() if value or name != "transcript_progress"}
+
     def _restore(self, doc: Mapping[str, Any]) -> None:
         from .snapshot import is_withheld_path
 
+        doc = {"transcript_progress": {}, **doc}
+        for occurrence_id, sha, at in doc["transcript_progress"].values():
+            _require(_count(occurrence_id) and _hex(sha) and isinstance(at["stt_spec"], str) and isinstance(at["gaps"], list)
+                     and all(_count(at[n]) for n in ("rate", "samples", "next_sample")) and at["rate"] > 0
+                     and _count(at.get("gaps_omitted", 0))
+                     and (at["context_sample"] is None or _count(at["context_sample"])), "damaged")
         for obs_id, r in doc["observations"].items():
             _require(r["obs_id"] == obs_id == _digest([r[n] for n in _IDENTITY])[:24] and r["trust_tier"] == TRUST_TIER
                      and r["derived_digest"] == _digest({n: r[n] for n in _DERIVED}) and _count(r["seq"])
@@ -412,8 +499,9 @@ class MediaObservationStore(_Sidecar):
 
     def _shed(self) -> None:
         """Drop an eighth of the least valuable kind: page hints, then recognized page and frame text, oldest first, then
-        other observations; then notes, links and sound activity. A dropped record is counted, not read again. Last go the
-        progress and the `clean` verdicts, together, so that those pages are read again. A `secret` verdict never goes."""
+        other observations; then notes, links and sound activity. A dropped record is counted, not read again; that of a
+        transcript is also noted as a gap. Last go the progress of pages and the `clean` verdicts, together, so that those
+        pages are read again. A `secret` verdict never goes, nor how far a recording was transcribed."""
         if self.page_sig_hints:
             for sid in sorted(self.page_sig_hints)[:-(-len(self.page_sig_hints) // 8)]:
                 del self.page_sig_hints[sid]
@@ -433,6 +521,9 @@ class MediaObservationStore(_Sidecar):
                         progress[2] = left
                     else:
                         del self.page_progress[record["source_id"]]
+                if record["modality"] == "audio_transcript" and (entry := self.transcript_progress.get(record["source_id"])):
+                    span = [*map(int, record["locator"].partition("=")[2].split("-")), "not_kept"]
+                    self.transcript_progress[record["source_id"]] = [*entry[:2], _with_gaps(entry[2], [span])]
             self._drop(doomed)
             self.shed_records += count
         else:

@@ -38,6 +38,14 @@ Run `atlas selftest` to check the installation end to end on a small temporary f
 
 Optional extras: `pip install -e ".[vision]"` adds text recognition for images and scanned pages. `".[vision,audio]"` also reads text in video keyframes.
 
+Speech in WAV files is transcribed on the CPU if a small model (55 MB) is on this computer. Atlas never downloads it. To add it, run this once while online (needs `pip install huggingface-hub`):
+
+```bash
+hf download onnx-community/moonshine-tiny-ONNX onnx/encoder_model.onnx onnx/decoder_model_merged_uint8.onnx tokenizer.json config.json --revision a6da1241cd305dcd64eab1edbd615f2bb9aabb95
+```
+
+Atlas looks in the folder named by `ATLAS_STT_MODEL_DIR` if that is set, else in `~/.cache/latent-atlas/moonshine-tiny-hybrid` and then in the Hugging Face cache, and uses only files with the expected SHA-256. The folder must be on this computer: network paths, and links that lead out of it, are refused. `ATLAS_STT=off` switches transcription off.
+
 Use the same Python environment for every later command. If `atlas` is not on `PATH`, use its full path, such as `.venv/bin/atlas` or `.venv\Scripts\atlas.exe`.
 
 ## 2. Start the living index
@@ -221,7 +229,7 @@ Optional NLI enrichment likewise uses a locally cached model in a short-lived CP
 ## Current limits
 
 - **Scope:** `scope="auto"` finds enclosing functions and classes only in Python. Other code returns the indexed passage. `scope.complete` and `continuation` say when something is left out, and a carve-out elsewhere in the document can still be outside the returned scope.
-- **Media:** Text in images and scanned pages is found only with the `vision` extra, and in video keyframes only with `vision` and `audio`. WAV files report when there is sound, without a transcript. Charts and pictures without readable text are found by file name only. Pixels not yet checked for credentials are withheld unless you pass `allow_uninspected_visual=True`.
+- **Media:** Text in images and scanned pages is found only with the `vision` extra, and in video keyframes only with `vision` and `audio`. Speech in WAV files is found only with the speech model of step 1; without it they report when there is sound. A transcript is a guess of a small model: names and numbers may be wrong, and parts it could not transcribe are listed as gaps. Charts and pictures without readable text are found by file name only. Pixels not yet checked for credentials are withheld unless you pass `allow_uninspected_visual=True`.
 - **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Paired real-user evaluation on OpenCode and Claude Code is still running, so V2b makes no quality or cost claim yet.
 - **Platform coverage:** Project configuration supports all four named clients, but behavior and adoption must be evaluated separately in each client and model.
 

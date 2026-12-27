@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Iterator, M
 from xml.etree import ElementTree
 
 import atlas  # its submodules load on first use, so `atlas status` and `atlas stop` never import NumPy
-from . import media_obs, nli_worker
+from . import _moonshine, media_obs, nli_worker
 from .media_obs import MediaCensus, MediaObservationStore, MediaSource
 from .mcp_living import (LOCK_HELD_EXIT, MAX_TEXT_BYTES, LivingSession, Place, absolute_model_paths, connect_daemon,
                          daemon_options, ensure_daemon, modality_of, parse_place, read_descriptor)
@@ -51,6 +51,7 @@ MAX_MEDIA_BYTES = 64 * 1024 * 1024  # of one image, sound, video or PDF: larger 
 INLINE_MEDIA_BYTES, QUIET_MEDIA_BYTES = 64 * 1024 * 1024, 512 * 1024 * 1024  # digested before the list of them is published
 SIGN_S = 5.0  # for the drawings of a page that is shown before it was read
 MEDIA_TRIES, MAX_PDF_SCANS = 2, 32  # for a page or file that gave no result; PDFs whose search for secrets is remembered
+MEDIA_WAIT_S, MAX_MEDIA_WAIT_S = 60.0, 3600.0  # before a file that could not be opened `MEDIA_TRIES` times is tried again
 BATCH_PAIRS, BATCH_CHARS, PASSAGE_BYTES = 16, 40_000, 4096  # one scoring job; the most sent of one passage
 SCORE_TRIES = 3  # for a scoring job whose process fails
 MAX_EXTRACTS, MAX_EXTRACT_BYTES, MAX_ONE_EXTRACT = 32, 8 * 1024 * 1024, 2 * 1024 * 1024  # opened documents kept as text
@@ -58,6 +59,12 @@ MAX_SAMPLES = 5  # names of files that are too large, in the overview
 ENCODE_BATCH, ENCODE_ROOM = 16, 64 * 1024 * 1024  # texts handed to the encoder together; memory that must be free before each run
 RETRY_ENCODING_S = 60.0, 3600.0  # after an ONNX index could not be built: the first wait, and the longest
 MAX_SEEDS, MAX_SCORED, MIN_SIMILARITY, MIN_SCORE = 256, 64, 0.5, 0.5  # pairs looked for and scored per generation
+
+
+class Speech(NamedTuple):
+    """Where a recording is to be transcribed from, and where the window before that begins, if it was read."""
+    start_sample: int
+    context_sample: int | None
 
 
 class Bundle(NamedTuple):
@@ -489,6 +496,7 @@ def _own_copy(store: MediaObservationStore) -> MediaObservationStore:
     new = copy.copy(store)
     new.observations = dict(store.observations)
     new.page_progress = {sid: [*entry[:2], list(entry[2])] for sid, entry in store.page_progress.items()}
+    new.transcript_progress = dict(store.transcript_progress)  # its entries are replaced, never changed
     new.source_index = {sid: set(ids) for sid, ids in store.source_index.items()}
     new.page_sig_hints = {sid: dict(sigs) for sid, sigs in store.page_sig_hints.items()}
     new.pixel_verdicts = {sid: [*entry[:2], dict(entry[2])] for sid, entry in store.pixel_verdicts.items()}
@@ -620,14 +628,17 @@ class Daemon:
         self.score_fails = 0  # how often in a row the scoring process failed
         self.asked = 0  # how many sources were waiting to be read again when quiet work began
         self.job: tuple | None = None  # (its future, what it was given to vouch for, edge id -> (pair, its two ends))
-        self.media_job: tuple | None = None  # (its future, what it was given to vouch for, the source, its page or None)
+        self.media_job: tuple | None = None  # (its future, what it was given to vouch for, the source, its page, None or `Speech`)
+        self.spoke = False  # did the last media job transcribe; then others go first, so that neither waits for all of the other
         self.media_turn = False  # does the next free slot go to media; decided by what ran last
         self.media_due = True  # may the published list of media files differ from what is known of them
+        # source -> (how often in a row it could not be opened, or its model not used; when to try again; why). Not saved.
+        self.media_waits: dict[MediaSource, tuple[int, float, str]] = {}
         # source_id -> ((mtime_ns, size), sha256 or "" if it could not be read), the one digested last at the end
         self.media_seen: dict[str, tuple] = {}
         self.media_again: set[str] = set()  # those to digest again though they look the same
         self.media_rest, self.media_owed = 0.0, False  # when all of them may next be, and whether they are to be
-        self.media_tries: collections.Counter = collections.Counter()  # (source, page) -> how often it gave no result
+        self.media_tries: collections.Counter = collections.Counter()  # (source, page or `Speech`) -> how often it gave no result
         self.page_sigs: dict[MediaSource, list[str]] = {}  # PDF -> the signatures of all its pages
         self.pdf_scans: collections.OrderedDict[str, tuple] = collections.OrderedDict()  # only the PDF thread touches it
         self._worker_sup = WorkerSupervisor()
@@ -1276,6 +1287,7 @@ class Daemon:
         self.table, self.fresh, self.docs, self.texts, self.room = table, {}, {}, {}, MAX_INLINE_BYTES
         self.page_sigs = {s: sigs for s, sigs in self.page_sigs.items() if media.is_active(*s[:3])}
         self.media_tries = collections.Counter({task: n for task, n in self.media_tries.items() if media.is_active(*task[0][:3])})
+        self.media_waits = {s: wait for s, wait in self.media_waits.items() if media.is_active(*s[:3])}
         del self.steps[:-1], old
         gc.collect()
 
@@ -1614,7 +1626,9 @@ class Daemon:
                     self.media_rest = max(self.media_rest, time.monotonic()) + REST * (time.monotonic() - began)
                 if self._stat(sid) == self.stats[sid]:  # else the next check finds that it changed
                     before, self.media_seen[sid] = self.media_seen.pop(sid, None), (self.stats[sid], sha)
-                    self.media_due = self.media_due or self.media_seen[sid] != before
+                    if self.media_seen[sid] != before:
+                        self.media_due = True
+                        self.media_waits = {s: wait for s, wait in self.media_waits.items() if s.source_id != sid}
                     self.media_again.discard(sid)
             if not self.media_due and all(s.modality == "pdf" or self.stats.get(sid, (0, MAX_MEDIA_BYTES + 1))[1] <= MAX_MEDIA_BYTES
                                           for sid, s in seen.media_census.sources.items()):
@@ -1629,9 +1643,12 @@ class Daemon:
 
     def _moved_media(self, census: MediaCensus, store: MediaObservationStore, generation: Generation, sources: Mapping[str, Any],
                      stats: Mapping[str, Any], pending: Iterable[str] = ()) -> tuple[MediaCensus, MediaObservationStore]:
-        """Copies of both for `generation` and the files as they are now. What was read of a file goes with its bytes. A
-        secret found in a picture stays for as long as the very same bytes do, also when the index begins a new history, and
+        """Copies of both for `generation` and the files as they are now. What was read of a file goes with its bytes, and a
+        transcript also with the model that made it. A secret found in a picture stays for as long as the very same bytes do, also
+        when the index begins a new history, and
         while a file that is there is not listed yet: until it is digested, nobody knows that it is another one."""
+        from .media_worker import stt_spec
+
         census, store = copy.copy(census), _own_copy(store)  # `update` replaces what it changes
         pending = frozenset(pending)  # present but not stat-able yet: an unbound secret must wait for its hash
         secrets = store._secret_verdicts()
@@ -1650,6 +1667,7 @@ class Daemon:
                         unread.append(sid)
             census.update(generation, seen, unread=unread)
             store.on_corpus_delta(generation, census, preserved=pending)
+            store.retire_transcripts(stt_spec())
         except Exception:  # noqa: BLE001 - the index is served without them
             traceback.print_exc()
             census, store = MediaCensus(generation), MediaObservationStore(generation)
@@ -1683,8 +1701,48 @@ class Daemon:
         if self.media_job is not None:
             self._cancel_scoring()
 
-    def _media_task(self, seen: Bundle) -> tuple[MediaSource, int | None] | None:
-        """What to read next: a file, or a page of a PDF, where None asks for the signatures of all its pages. Files before
+    def _media_task(self, seen: Bundle) -> tuple[MediaSource, int | Speech | None] | None:
+        """What to read next. Transcribing takes turns with everything else, for either can go on for hours."""
+        speech, other = self._speech_task(seen), self._look_task(seen)
+        return (other or speech) if self.spoke else (speech or other)
+
+    def _postpone(self, source: MediaSource, reason: str) -> None:
+        """Leave `source` for later: right away at first, then after ever longer waits, or once the file was written again."""
+        times = self.media_waits.get(source, (0,))[0] + 1
+        wait = 0.0 if times < MEDIA_TRIES else min(MAX_MEDIA_WAIT_S, MEDIA_WAIT_S * 2 ** min(times - MEDIA_TRIES, 10))
+        self.media_waits[source] = times, time.monotonic() + wait, reason
+
+    def _waits(self, source: MediaSource) -> bool:
+        return source in self.media_waits and time.monotonic() < self.media_waits[source][1]
+
+    def transcription_blocked(self, source: MediaSource, state: Mapping[str, Any] | None) -> str | None:
+        """Why nothing is being done to transcribe a recording that got as far as `state`, None if it only has to wait its turn."""
+        if self.read_only:
+            return "read_only"
+        times, _, reason = self.media_waits.get(source, (0, 0.0, ""))
+        if times >= MEDIA_TRIES:
+            return reason
+        task = Speech(state["next_sample"], state["context_sample"]) if state else 0
+        return "no_result" if self.media_tries[source, task] >= MEDIA_TRIES else (
+            "excluded" if atlas.chunk.standalone_file_excluded(source.source_id) else None)
+
+    def _speech_task(self, seen: Bundle) -> tuple[MediaSource, Speech] | None:
+        """The next windows of a recording whose sound was located already, if there is a model to transcribe them."""
+        from .media_worker import stt_spec
+
+        census, store, spec = seen.media_census, seen.media_obs, stt_spec()
+        for sid in sorted(store.transcript_progress):
+            source = census.sources.get(sid)
+            if source is None or (state := store.transcript_state(source)) is None or state["stt_spec"] != spec:
+                continue
+            task = source, Speech(state["next_sample"], state["context_sample"])
+            if (state["next_sample"] < state["samples"] and self.media_tries[task] < MEDIA_TRIES and not self._waits(source)
+                    and not atlas.chunk.standalone_file_excluded(sid)):
+                return task if _moonshine.find_model()[0] == "ready" else None
+        return None
+
+    def _look_task(self, seen: Bundle) -> tuple[MediaSource, int | None] | None:
+        """The next file, or page of a PDF, where None asks for the signatures of all its pages. Files before
         PDFs, and PDFs with pages that hold hardly any text before the others."""
         census, store, listed = seen.media_census, seen.media_obs, seen.pin.source_obs
 
@@ -1692,10 +1750,15 @@ class Daemon:
             pdf = source.modality == "pdf"
             return pdf, pdf and not listed.get(source.source_id, {}).get("ocr_candidates"), source.modality == "video", source.source_id
 
+        capped = store.stt_progress_capped
         for source in sorted(census.sources.values(), key=rank):
             sid, progress = source.source_id, store.page_progress.get(source.source_id)
             done = progress[2] if progress and tuple(progress[:2]) == source[1:3] else ()
-            if source.modality != "pdf":
+            if self._waits(source):
+                continue
+            if source.modality == "audio":  # looked at once it is followed, or once it cannot be for want of room
+                pages = [] if store.transcript_state(source) or store.stt_overflow(source) or done and capped else [0]
+            elif source.modality != "pdf":
                 pages = [] if done else [0]
             elif (sigs := self.page_sigs.get(source)) is None:  # not asked for since this process began
                 pages = [] if done and len(done) >= self._page_count(seen.pin, sid) else [None]
@@ -1715,17 +1778,20 @@ class Daemon:
     def _start_media(self) -> bool | None:
         """Hand one file or one page to the process that reads media, without waiting for it. Only one, so that even a slow
         computer finishes it in time. False if there is none or it could not be started, None if it was turned away."""
-        from .media_worker import extractor_spec
+        from .media_worker import extractor_spec, stt_spec
 
         seen = self.bundle
         if self.media_job or self.encoding or self.read_only or (task := self._media_task(seen)) is None:
             return False
         source, page = task
         custody = {"generation": list(seen.generation), "media_rev": seen.media_census.media_rev,
-                   "policy_digest": seen.media_obs.policy_digest, "extractor_spec": extractor_spec()}
+                   "policy_digest": seen.media_obs.policy_digest, "extractor_spec": extractor_spec(), "stt_spec": stt_spec()}
         about = {**dict(zip(("source_id", "occurrence_id", "raw_sha256"), source)), "path": str(self.root / source.source_id)}
         if source.modality == "pdf":
             about |= {"pages": [], "signatures": True} if page is None else {"pages": [page]}
+        elif isinstance(page, Speech):
+            # After a failure only the next window, so that one that ends the process does not cost those before it.
+            about |= {**page._asdict(), **({"windows": 1} if self.media_tries[task] else {})}
         kind = {"pdf": "pdf_pages", "image": "images", "audio": "audio_wavs", "video": "videos"}[source.modality]
         future = self._worker_sup.try_start(MEDIA_MODULE, {"custody": custody, kind: [about]})
         if self._refused(future):
@@ -1733,13 +1799,13 @@ class Daemon:
         if future.done() and (result := future.result()).status == "start_failed":  # still due; meanwhile scoring may have the slot
             print(f"atlas: reading media could not be started: {result.error}", file=sys.stderr)
             return False
-        self.media_job = future, custody, source, page
+        self.media_job, self.spoke = (future, custody, source, page), isinstance(page, Speech)
         future.add_done_callback(self._wake_when_done)
         return True
 
     def _merge_media(self) -> None:
         """Keep what the finished job read, if everything it was given is still what is being served."""
-        from .media_worker import extractor_spec
+        from .media_worker import extractor_spec, stt_spec
 
         if self.media_job is None or not self.media_job[0].done():
             return
@@ -1750,18 +1816,29 @@ class Daemon:
             return  # it never ran to its end, which says nothing about the file: it is still due
         seen = self.bundle
         census, store = seen.media_census, seen.media_obs
-        if (custody["generation"], custody["media_rev"], custody["policy_digest"], custody["extractor_spec"]) != (
-                [*seen.generation], census.media_rev, store.policy_digest, extractor_spec()) or not census.is_active(*source[:3]):
+        if (custody["generation"], custody["media_rev"], custody["policy_digest"], custody["extractor_spec"], custody["stt_spec"]) != (
+                [*seen.generation], census.media_rev, store.policy_digest, extractor_spec(), stt_spec()) or (
+                not census.is_active(*source[:3])):
             print("atlas: the files changed meanwhile; what was read of one was discarded", file=sys.stderr)
             return
-        self.media_tries[source, page] += 1  # until it turns out to be done
         [found] = answer.get("results") or [{}]
-        if not result.ok or answer.get("custody") != custody or answer.get("extractor_spec") != custody["extractor_spec"] or tuple(
-                found.get(k) for k in ("source_id", "occurrence_id", "raw_sha256")) != source[:3]:
+        answered = result.ok and (answer.get("custody"), answer.get("extractor_spec")) == (custody, custody["extractor_spec"]) and tuple(
+            found.get(k) for k in ("source_id", "occurrence_id", "raw_sha256")) == source[:3]
+        if answered:
+            if found["status"] == "stale_source":
+                self.suspect(source.source_id)
+            model = found.get("stt_status", "ready")
+            if (why := found["status"] if found["status"] in ("stale_source", "unreadable") else model) != "ready":
+                self._postpone(source, why)  # neither the file nor the model can be read now: no fault of what is in it
+                return
+            self.media_waits.pop(source, None)
+        self.media_tries[source, page] += 1  # until it turns out to be done
+        if isinstance(page, Speech):
+            self._merge_speech(seen, result, custody, source, page, found if answered else {})
+            return
+        if not answered:
             print(f"atlas: reading media gave no result: {result.status} {result.error}", file=sys.stderr)
             return
-        if found["status"] == "stale_source":
-            self.suspect(source.source_id)
         if found["status"] != "ok":
             return
         if source.modality == "pdf" and page is None:
@@ -1775,10 +1852,36 @@ class Daemon:
                 traceback.print_exc()
         pages = found.get("pages", [{"page": 0, "status": "ok"}])
         late = any(o["metadata"].get("ocr_status") == "deferred" for o in found["observations"])
+        if source.modality == "audio":
+            store.begin_transcript(census, source, stt_spec(), rate=found["sample_rate"], samples=found["samples"])
         if not late and all(entry["status"] == "ok" for entry in pages):
             store.mark_page_extracted(census, source, page or 0, pages[0].get("v2_page_dep_sig", "unknown"))
         if self._publish_media(seen, census, store) and store.page_progress.get(source.source_id, [0, 0, ()])[2].count(page or 0):
             del self.media_tries[source, page]
+
+    def _merge_speech(self, seen: Bundle, result: WorkerResult, custody: Mapping[str, Any], source: MediaSource, task: Speech,
+                      found: Mapping[str, Any]) -> None:
+        """Keep the windows that were transcribed, and go on after them next time. One that `MEDIA_TRIES` jobs could not read
+        is left out and noted as a gap. `found` is empty if there was no valid answer."""
+        census, store, spec = seen.media_census, _own_copy(seen.media_obs), custody["stt_spec"]
+        state = store.transcript_state(source)
+        if state is None or (state["next_sample"], state["context_sample"]) != task:
+            return
+        if found.get("status") == "ok" and found["stt_spec"] == spec and found["next_sample"] > task.start_sample:
+            for observation in found["observations"]:
+                store.add(census, source, **observation)
+            onward = {k: found[k] for k in ("next_sample", "context_sample", "gaps")}
+        elif self.media_tries[source, task] < MEDIA_TRIES:
+            print(f"atlas: transcribing gave no result: {result.status} {result.error or found.get('status')}", file=sys.stderr)
+            return
+        else:
+            from .media_worker import STT_WINDOW_S
+            end = min(state["samples"], task.start_sample + int(STT_WINDOW_S * state["rate"]))
+            onward = {"next_sample": end, "context_sample": None,
+                      "gaps": [[at * 1000 // state["rate"] for at in (task.start_sample, end)] + ["failed"]]}
+        store.advance_transcript(census, source, spec, **onward)
+        if self._publish_media(seen, census, store):
+            del self.media_tries[source, task]
 
     # --- replacing the index that was built to answer sooner ---
 

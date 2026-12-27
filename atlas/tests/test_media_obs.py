@@ -169,7 +169,7 @@ def test_records_are_canonical_untrusted_and_redacted(world, tmp_path):
     spec = ('{"audio_params":{"flux_min":0.02,"hop":256,"n_fft":512,"ncc_min":0.26,"peak_ratio":0.85,"wiener_max":0.74},'
             '"max_dpi":150,"max_edge":2048,"max_input_pixels":16000000,"max_pixels":3000000,"max_png_bytes":737280,'
             f'"max_wav_bytes":67108864,"min_line_score":0.5,"ocr_backend":{backend},"pixel_coverage":"full_page",'
-            '"schema_ver":"media_obs.v2","secret_policy_ver":"v2b.2"}')
+            '"schema_ver":"media_obs.v3","secret_policy_ver":"v2b.2"}')
     assert store.policy_digest == hashlib.sha256(spec.encode()).hexdigest()
     note = {"kind": "annot", "content": "password=hunter2hunter2", "value_digest": "ab" * 32}
     obs_id = observe(store, census, text="Total 24/13.03.00/2024-2025 " + "x " * 2000 + "secret: s3cr3tvalue99", semantic_objects=[note])

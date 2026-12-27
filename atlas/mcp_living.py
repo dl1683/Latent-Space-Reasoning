@@ -32,6 +32,7 @@ MAX_REDLINES = 16  # tracked changes shown with one opened paragraph
 MAX_LINED_FILES, LEADING_FILES = 10, 2  # files of a search told with their length; those that may show a second passage
 MAX_BRIDGE_UNITS, KEPT_BRIDGES = 20_000, 3  # passages in an index whose bridges are looked for; bridges given up last
 MAX_MEDIA_FOUND, MEDIA_CHARS = 3, 200  # pictures, sounds and pages told beside the hits, and characters of each
+MAX_GAPS = 8  # parts of a recording without a transcript that are named
 MEDIA_LOOKS = 3  # at the list of media for one search, while it keeps changing
 MODALITIES = ("all", "text", "code", "pdf", "image", "audio", "video")
 _SUFFIXES = {
@@ -46,7 +47,8 @@ _SUFFIXES = {
 _MODALITY = {suffix: kind for kind, names in _SUFFIXES.items() for suffix in names.split()}
 _LANDMARK = re.compile(r"(?i)(readme|overview|architecture|design|index|main|summary|pyproject|package|contributing)\b")
 _PTR = re.compile(r"p_[0-9a-f]{12}_(0|[1-9][0-9]{0,15})")
-_MEDIA_PTR = re.compile(r"(mptr:[0-9a-f]{32})(?:#(pdf:page=(0|[1-9][0-9]{0,6})|video:t=[0-9]{1,9}\.[0-9]{3}))?")
+_MEDIA_PTR = re.compile(r"(mptr:[0-9a-f]{32})(?:#(pdf:page=(0|[1-9][0-9]{0,6})|video:t=[0-9]{1,9}\.[0-9]{3}|"
+                        r"audio:t=(?:0|[1-9][0-9]{0,7})-[1-9][0-9]{0,7}))?")
 _YEAR = re.compile(r"(?:19|20)\d{2}")
 
 
@@ -143,7 +145,9 @@ MODEL_PATHS = ("ATLAS_BGE_ONNX", "ATLAS_NLI_MODEL_DIR")  # environment variables
 
 def absolute_model_paths() -> dict[str, str]:
     """The model paths set in this environment, in full: the processes that read them run in another folder."""
-    return {name: os.path.abspath(path) for name in MODEL_PATHS if (path := os.environ.get(name))}
+    from ._moonshine import PATH_ENVS
+
+    return {name: os.path.abspath(os.path.expanduser(path)) for name in (*MODEL_PATHS, *PATH_ENVS) if (path := os.environ.get(name))}
 
 
 def daemon_options(args: argparse.Namespace) -> list[str]:
@@ -751,6 +755,36 @@ def _media_ptr(source: Any, locator: str) -> str:
     return source.pointer + (f"#{locator}" if ":" in locator else "")
 
 
+def _spoken_at(record: Mapping[str, Any]) -> str:
+    """When what a transcript tells was said, such as `[00:25.000\u201300:49.120]`."""
+    clock = lambda ms: f"{ms // 60000:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}"
+    return f"[{clock(record['metadata']['start_ms'])}\u2013{clock(record['metadata']['end_ms'])}]"
+
+
+def _transcription(daemon: Any, store: Any, source: Any) -> dict[str, Any]:
+    """How much of a recording was transcribed. `stt_status` is `complete`, `partial` when that left out some of it, `pending`,
+    or why there is no more to come: `disabled`, `model_missing`, `model_invalid`, or `failed` for a `reason` of this file."""
+    from . import _moonshine
+
+    state = store.transcript_state(source)
+    blocked = daemon.transcription_blocked(source, state)
+    if state is None:
+        looked = store.page_progress.get(source.source_id)
+        if blocked is None and (store.stt_overflow(source) or looked and tuple(looked[:2]) == source[1:3]
+                                and store.stt_progress_capped):
+            blocked = "too_many_recordings"
+        return {"stt_status": "failed", "blocked": True, "reason": blocked} if blocked else {"stt_status": "pending"}
+    ms = lambda sample: sample * 1000 // state["rate"]
+    if (whole := state["next_sample"] >= state["samples"]):
+        status = "partial" if state["gaps"] else "complete"
+    else:
+        status = ("failed" if blocked else "pending") if (status := _moonshine.find_model()[0]) == "ready" else status
+    return {"stt_status": status, **({"blocked": True, "reason": blocked} if status == "failed" else {}),
+            "done_ms": ms(state["samples"] if whole else state["next_sample"]), "total_ms": ms(state["samples"]),
+            **({"gaps": state["gaps"][:MAX_GAPS], "gap_count": len(state["gaps"]) + state.get("gaps_omitted", 0)}
+               if state["gaps"] else {})}
+
+
 def _media_text(record: Mapping[str, Any]) -> str:
     """What was recognized, on one line."""
     text = record["text_excerpt"] or "; ".join(
@@ -759,6 +793,8 @@ def _media_text(record: Mapping[str, Any]) -> str:
     if sounds := record["acoustic_occurrences"]:
         text = "sound at " + ", ".join(f"{o['start_s']:.1f}-{o['end_s']:.1f} s" for o in sounds[:4])
     text = _safe(" ".join(text.split()), record["source_id"])
+    if record["modality"] == "audio_transcript":
+        text = f"{_spoken_at(record)} {text}"
     return text if len(text) <= MEDIA_CHARS else text[:MEDIA_CHARS - 1] + "\u2026"
 
 
@@ -786,9 +822,8 @@ def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False
 
     place = lambda s: "pdf:page=0" if s.modality == "pdf" else "audio" if s.modality == "audio" else "image" if s.modality == "image" else "video"
     if query:
-        for r in store.search(query, census, k=50):
-            if asked(source := census.sources[r["source_id"]]):
-                tell(source, r["locator"], _media_text(r), r["modality"])
+        for r in store.search(query, census, k=50, admits=asked):
+            tell(census.sources[r["source_id"]], r["locator"], _media_text(r), r["modality"])
         terms, need = list(dict.fromkeys(tokenize_generic(query))), 2 if kind == "all" and matched_text_hits else 1
         named = [s for s in sources if s.modality != "pdf" and sum(t in s.source_id.lower() for t in terms) >= need]
     else:
@@ -821,8 +856,10 @@ def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], ri
         return
     payload["media"] = told
     if told["found"] and not (payload.get("hits") or payload.get("landmarks")):
-        hint, payload["hint"] = payload["hint"], ("No text matched, but `media` did. It is recognized, not verified: look at it with "
-                                                  "atlas_open(ptr_id=..., render=true).")
+        heard = {item["modality"] == "audio" for item in told["found"]}
+        hint, payload["hint"] = payload["hint"], "No text matched, but `media` did. It is recognized, not verified: " + (
+            "look at it with atlas_open(ptr_id=..., render=true)." if heard == {False} else
+            "open it with atlas_open(ptr_id=...)" + (", and a picture or page with render=true." if False in heard else "."))
         if _excess(payload, MAP_BUDGET, rid) > 0:
             payload["hint"] = hint
 
@@ -941,10 +978,11 @@ def _page_signature(store: Any, source: Any, page: int) -> str | None:
 
 def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str, rid: Any) -> dict[str, Any] | Pictured:
     """An image, a sound, a video or a page of a PDF: its picture, its notes and links as they are in the file now, or what was
-    recognized in it. Every answer is about exactly the bytes that the index or the list of media files names."""
+    recognized or said in it. Every answer is about exactly the bytes that the index or the list of media files names."""
     from . import media_worker, visual_open
 
-    census, store, passage, page, read_by = bundle.media_census, bundle.media_obs, None, None, media_worker.extractor_spec()
+    made_by = lambda: (media_worker.extractor_spec(), media_worker.stt_spec())
+    census, store, passage, page, read_by = bundle.media_census, bundle.media_obs, None, None, made_by()
     if args["ptr_id"].startswith("mptr:"):
         if (match := _MEDIA_PTR.fullmatch(args["ptr_id"])) is None or census is None:
             raise ToolError("invalid_pointer", hint="pass a ptr_id returned by atlas_map")
@@ -954,7 +992,8 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
             raise ToolError(getattr(exc, "reason", "invalid_pointer"), hint=HINTS["stale_media_pointer"]) from None
         sid, sha256, kind, page = source.source_id, source.raw_sha256, source.modality, match[3] and int(match[3])
         if match[2] and match[2].partition(":")[0] != kind or kind == "pdf" and page is None:
-            raise ToolError("invalid_pointer", source_id=sid, hint="name one page of a PDF: mptr:...#pdf:page=0")
+            raise ToolError("invalid_pointer", source_id=sid, hint="name one page of a PDF: mptr:...#pdf:page=0" if kind == "pdf" else
+                            "pass a ptr_id returned by atlas_map")
         locator = match[2] or kind
     else:
         passage = _resolve(bundle, args["ptr_id"])
@@ -995,9 +1034,14 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
                 pdf_job = job
             raise ToolError("busy", hint="the index is being updated; retry shortly") from None
 
-    at = lambda r: r["locator"] == locator or locator == "video" and r["modality"] == "video_keyframe"
+    parts, current = {"video": "video_keyframe", "audio": "audio_transcript"}, lambda r: (
+        r["modality"] != "audio_transcript" or r["extractor_spec"] == read_by[1])
+    at = lambda r: (r["locator"] == locator or r["modality"] == parts.get(locator)) and current(r)
+    when = lambda r: r["metadata"].get("time_s", r["metadata"].get("start_ms", 0) / 1000)
     records = sorted((r for i in store.source_index.get(sid, ()) if at(r := store.observations[i])),
-                     key=lambda r: (r["metadata"].get("time_s", 0), r["modality"])) if source else []
+                     key=lambda r: (when(r), r["modality"])) if source else []
+    if locator.startswith("audio:") and not records:  # a range nobody transcribed, or whose transcript was withdrawn
+        raise ToolError("stale_media_pointer", source_id=sid, reason="there is no current transcript of this range")
     objects = [o for r in records if r["modality"] == "pdf_annot_link" for o in r["semantic_objects"]]
     picture = count = None
 
@@ -1073,6 +1117,10 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
         about |= {} if whole else {"semantic_objects_incomplete": True}
     if picture is None and not args["verify_semantic"]:
         about |= _recognized(records, max(1, min(16000, args["max_chars"])), sid)
+        if kind == "audio":
+            about |= _heard(daemon, store, source, about["observations"])
+            if rest := records[len(about["observations"]):]:
+                about["next_ptr_id"] = _media_ptr(source, rest[0]["locator"])
     answer = about if picture is None else Pictured(about, picture.png)
     if picture is not None:
         try:
@@ -1085,7 +1133,8 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
         meanwhile."""
         now = _require_current(daemon, bundle, media=True)
         policy = lambda b: b.media_obs and b.media_obs.policy_digest
-        if (policy(now), media_worker.extractor_spec()) != (policy(bundle), read_by) or source and not now.media_census.is_active(*source[:3]):
+        if (policy(now), made_by()) != (policy(bundle), read_by) or source and not now.media_census.is_active(*source[:3]) or any(
+                r["obs_id"] not in now.media_obs.observations for r in records if r["modality"] == "audio_transcript"):
             raise ToolError("media_changed", source_id=sid)
         if picture is not None and verdict(now) == "secret":
             raise ToolError("secret_refused", source_id=sid)
@@ -1101,13 +1150,37 @@ def _recognized(records: Sequence[Mapping[str, Any]], room: int, sid: str) -> di
     """What was recognized at one place, in up to `room` characters."""
     out, cut = [], False
     for r in records:
+        spoken = r["modality"] == "audio_transcript"
+        if spoken and room <= 0:
+            cut = True
+            break
         text = _safe(r["text_excerpt"], sid)
         cut, room, text = cut or len(text) > room or bool(r["metadata"].get("excerpt_truncated")), max(0, room - len(text)), text[:room]
-        out.append({"kind": r["modality"], "text": text, **({"acoustic_occurrences": r["acoustic_occurrences"]} if r["modality"] == "audio_activity" else {}),
-                    **{k: r["metadata"][k] for k in ("ocr_status", "duration_s", "ambiguous_occurrences", "transcript_text", "abstention")
-                       if k in r["metadata"]}})
+        out.append({"kind": r["modality"], **({"locator": r["locator"], "time": _spoken_at(r)} if spoken else {}), "text": text,
+                    **({"acoustic_occurrences": r["acoustic_occurrences"]} if r["modality"] == "audio_activity" else {}),
+                    **{k: r["metadata"][k] for k in ("ocr_status", "duration_s", "ambiguous_occurrences", "transcript_text", "abstention",
+                                               "stt_status") if k in r["metadata"]}})
     return {"observations": out, "truncated": cut, "hint": "Recognized, not verified text: look at the picture with render=true before you "
             "rely on it." if out else "Nothing was read of this yet; retry later, or look at a picture with render=true."}
+
+
+def _heard(daemon: Any, store: Any, source: Any, told: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """What an answer about a recording says of its transcript. There is no picture of a sound to look at."""
+    about, spoken = _transcription(daemon, store, source), any(o["kind"] == "audio_transcript" for o in told)
+    hint = ("Transcribed by a small model, not verified: names and numbers may be misheard. Listen to the file at the time shown "
+            "before you rely on it.") if spoken else {
+        "complete": "No speech was recognized in this recording.",
+        "partial": "No usable transcript could be made of this recording; `gaps` tells why.",
+        "pending": "This recording is still being transcribed; retry later.",
+        "failed": "This recording is not being transcribed; `reason` tells why. One that could not be opened is tried again now and "
+                  "then, and as soon as the file changes.",
+        "disabled": "Transcription is switched off here (ATLAS_STT=off). Only where there is sound is known.",
+        "model_missing": "The speech model is not on this computer, so only where there is sound is known. docs/MCP_SETUP.md "
+                         "says how to add it.",
+        "model_invalid": "The files of the speech model are not the expected ones, or not in their own folder on this computer, so "
+                         "nothing is transcribed. docs/MCP_SETUP.md says how to add it.",
+    }[about["stt_status"]]
+    return {"transcription": about, "transcript_verified": False, "hint": hint}
 
 
 def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:

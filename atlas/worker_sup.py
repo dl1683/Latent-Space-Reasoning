@@ -13,6 +13,8 @@ from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple
 
+from ._moonshine import _local_path, is_network_path
+
 MAX_BYTES, MAX_TIMEOUT_S = 4 * 1024 * 1024, 60.0
 POLL_S, TERM_S, REAP_S, STDERR_TAIL = 0.02, 1.0, 10.0, 2000
 
@@ -146,9 +148,10 @@ class _Tree:
         if run is not None:
             run.tree = self
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": "-1", "PYTHONDONTWRITEBYTECODE": "1"}
-        for var in ("ATLAS_NLI_MODEL_DIR", "ATLAS_BGE_ONNX"):
-            if env.get(var):
-                env[var] = str(Path(env[var]).resolve())
+        for var in ("ATLAS_NLI_MODEL_DIR", "ATLAS_BGE_ONNX", "ATLAS_STT_MODEL_DIR", "HF_HOME", "HF_HUB_CACHE"):
+            if path := env.get(var):
+                path = os.path.expanduser(path)  # one on another computer is already whole, and is not even looked at here
+                env[var] = path if is_network_path(path) else str(_local_path(path).resolve())
         home = Path(__file__).resolve().parents[1]
         if home.name not in ("site-packages", "dist-packages"):  # a source checkout: `-P` alone would lose it
             env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(home), env.get("PYTHONPATH"))))
