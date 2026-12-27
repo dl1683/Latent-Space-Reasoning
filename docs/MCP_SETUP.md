@@ -215,7 +215,6 @@ Other useful calls:
 - An opened PDF page includes `page_nav` with the page count and the pointers of the pages before and after it. Page numbers count from 0.
 - `max_pages` (1 to 5, default 1) adds `following_pages` to an opened PDF page: the next pages, each with its own `ptr_id` and digest, as long as they fit whole into `max_chars` together. It stops at the first page that is blank, withheld, or too long, and never skips one. It cannot be combined with `render`, `verify_semantic`, or `scope="unit"`.
 - When no whole function or section is known, as in minified HTML or code other than Python, `atlas_open` returns the text around the passage up to `max_chars`: `scope.kind` is `context` and `scope.complete` is false. If something nearby is withheld, it returns the passage alone.
-- A PDF and a `.txt` file with the same name in the same folder share one place in a search: the text file is named in `same_stem_txt`. They stay apart if either has changed or has a relationship to report.
 - `media_omitted` counts recognized media that matched but did not fit into the reply. Ask again with `modality="audio"`, `"image"`, or `"pdf"`.
 - `atlas_open(ptr_id="...", verify_semantic=True)` returns a PDF page's notes and links, checked against the file.
 - `atlas_trace(kind="confirmed" | "dead_end" | "note" | "conflict", ...)` records different findings. A conflict trace is a candidate, not an adjudicated contradiction.

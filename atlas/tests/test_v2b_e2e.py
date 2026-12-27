@@ -790,7 +790,7 @@ def test_scoring_and_reading_take_turns_and_nothing_is_lost_while_the_slot_is_ta
         go.set()
         read_all(daemon)
         until(lambda: daemon.pairs == (daemon.bundle.generation, []) and daemon.job is None, "all pairs are scored")
-    [pairs] = wanted
+    [(pairs, _)] = wanted
     assert len(pairs) >= 4 and sorted(scored) == sorted(pairs) and len(turned_away) == 6  # each exactly once
     turns = asked[:2 * min(asked.count("stand_in_nli"), asked.count("stand_in_media"))]
     assert len(turns) >= 8 and all(a != b for a, b in zip(turns, turns[1:])), asked
@@ -887,12 +887,16 @@ def test_an_opened_page_names_its_neighbours(root):
     with running(root) as daemon:
         until(lambda: daemon.current_bundle(0.1), "it is served")
         first, second, fourth = text_pointers(daemon, "book.pdf")
+        blank = pointer(daemon, "book.pdf", "pdf:page=2")  # it has no text, only a picture
         nav = lambda ptr_id, **more: ask(daemon, "atlas_open", ptr_id=ptr_id, **more)
-        for index, ptr_id, before, after in ((0, first, None, second), (1, second, first, None), (3, fourth, None, None)):
+        for index, ptr_id, before, after in ((0, first, None, second), (1, second, first, blank), (3, fourth, blank, None)):
             for scope in ("auto", "unit"):
                 opened = nav(ptr_id, scope=scope)
                 assert opened["page_nav"] == {"page_index": index, "page_count": 4, "previous_page_ptr_id": before, "next_page_ptr_id": after}
                 assert opened["scope"]["complete"] and opened["continuation"] is None
+        page = shown(daemon, blank, allow_uninspected_visual=True)
+        assert page["locator"] == "book.pdf#pdf:page=2" and page["page_nav"]["page_index"] == 2
+        assert shown(daemon, second, allow_uninspected_visual=True)["page_nav"] == nav(second)["page_nav"]
         assert nav(first, max_chars=5)["page_nav"]["next_page_ptr_id"] == second and nav(first, max_chars=5)["continuation"]
         [alone] = text_pointers(daemon, "other.pdf")
         assert nav(alone)["page_nav"] == {"page_index": 0, "page_count": 1, "previous_page_ptr_id": None, "next_page_ptr_id": None}

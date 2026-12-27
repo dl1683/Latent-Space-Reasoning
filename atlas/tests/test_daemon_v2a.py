@@ -330,7 +330,7 @@ def test_pairs_whose_job_could_not_be_started_are_scored_later(shop, worker, mon
     monkeypatch.setattr(daemon_module, "_similar_pairs", lambda *args: wanted.append(find(*args)) or list(wanted[-1]))
     with running(shop) as daemon:
         until(lambda: daemon.bundle and scores(daemon.bundle), "they are scored after all")
-        assert len(wanted) == 1 and offered[0][0] == wanted[0] and all(o == offered[0] for o in offered[:daemon_module.SCORE_TRIES])
+        assert len(wanted) == 1 and offered[0][0] == wanted[0][0] and all(o == offered[0] for o in offered[:daemon_module.SCORE_TRIES])
 
 
 def test_async_process_creation_failures_do_not_use_the_payload_retry_cap(shop, worker, monkeypatch):
@@ -549,6 +549,264 @@ def measure_scoring_rounds(shop, folder):
         after, counted_rounds = resident(4), rounds[warm:]
         print(json.dumps({"before": before, "after": after, "rounds": len(counted_rounds),
                           "scored": sum(n for n, _ in counted_rounds), "models": sorted({m for _, m in counted_rounds})}))
+
+
+# --- whose turn it is to be scored -----------------------------------------------------------
+
+def by_hand(monkeypatch, *, once=False):
+    """Scoring starts only while `go` is set, with `once` a single time for each generation. `begun` has the generation of
+    every job and its pairs."""
+    go, begun, start = threading.Event(), [], Daemon._start_scoring
+
+    def starting(self):
+        if not go.is_set() or once and begun and begun[-1][0] == self.bundle.generation:
+            return False
+        if out := start(self):
+            begun.append((self.bundle.generation, [pair for pair, _ in self.job[2].values()]))
+        return out
+
+    monkeypatch.setattr(Daemon, "_start_scoring", starting)
+    return go, begun
+
+
+def units_of(daemon, *sids):
+    return {int(u) for sid in sids for u in daemon.bundle.pin._generation.source_to_units[sid]}
+
+
+def all_kept(daemon, begun):
+    return {pair for _, pairs in begun for pair in pairs} <= daemon.scored  # which is the last thing that happens to them
+
+
+def edited(daemon, root, files, unseen=contextlib.nullcontext()):
+    before = daemon.bundle.generation
+    with unseen:
+        put(root, files)
+    return until(lambda: daemon.bundle.generation != before and daemon.bundle, "the edit is served")
+
+
+CLAIM = "Customers receive a full refund within {} days of purchase, says part {}.\n"
+
+
+def test_an_amendment_is_scored_at_once_among_many_that_already_were(shop, worker, monkeypatch):
+    go, begun = by_hand(monkeypatch)
+    put(shop, {f"part{i:03}.md": CLAIM.format("thirty", i) for i in range(daemon_module.MAX_SEEDS)})
+    with running(shop, "--encoder", "hash") as daemon:
+        old = sorted(map(int, indexed(daemon).pin.active_ids))
+        assert len(old) > daemon_module.MAX_SEEDS
+        scored = {(a, b) for n, a in enumerate(old) for b in old[n + 1:]}
+        daemon.scored = set(scored)
+        go.set()
+        for days in ("forty", "ninety"):  # the second goes with passages that have had a pair of their own by then
+            jobs, now = len(begun), edited(daemon, shop, {"amendment.md": CLAIM.format(days, "of the amendment")})
+            until(lambda: len(begun) > jobs and daemon.pairs == (now.generation, []) and all_kept(daemon, begun[jobs:]), "all are scored")
+            [unit] = units_of(daemon, "amendment.md")
+            assert begun[jobs][0] == now.generation and unit in begun[jobs][1][0]
+            assert any("amendment.md" in (e["src"]["source_id"], e["dst"]["source_id"]) for e in scores(daemon.bundle))
+        given = [pair for _, pairs in begun for pair in pairs]
+        assert len(given) == len(set(given)) and not scored & set(given)
+
+
+def test_edits_without_end_do_not_keep_an_older_pair_waiting(shop, worker, monkeypatch):
+    monkeypatch.setattr(daemon_module, "BATCH_PAIRS", 2)
+    go, begun = by_hand(monkeypatch, once=True)
+    writing, look = threading.Lock(), Daemon._look
+
+    def looking(self):  # never at some of the files that belong together
+        with writing:
+            return look(self)
+
+    monkeypatch.setattr(Daemon, "_look", looking)
+    for sid in SHOP:
+        (shop / sid).unlink()
+    put(shop, {"a.md": "Berths are let by the harbour master for one season at a time.\n",
+               "b.md": "Berths are let by the harbour office for one season at most.\n",
+               **{f"part{i}.md": CLAIM.format(days, i) for i, days in enumerate(("thirty", "forty", "fifty", "sixty"))}})
+    with running(shop, "--encoder", "hash") as daemon:
+        waiting = len(indexed(daemon).pin.active_ids)
+        weak = tuple(sorted(units_of(daemon, "a.md", "b.md")))
+        assert waiting == 6
+        for n in range(waiting):  # one job, then the next files are there
+            now = edited(daemon, shop, {f"new{n}-{i}.md": f"Visitors park their cars behind the northern gate on day {n}{i}.\n"
+                                        for i in range(3)}, writing)
+            go.set()
+            until(lambda: daemon.wake.set() or len(begun) == n + 1 and all_kept(daemon, begun[-1:]), "one job is done")
+            go.clear()
+            generation, (first, second) = begun[-1]
+            fresh = units_of(daemon, *(f"new{n}-{i}.md" for i in range(3)))
+            assert generation == now.generation and set(first) <= fresh and not set(second) & fresh
+            assert second == weak or n == waiting - 1 or weak in daemon.pairs[1]  # it is left behind for as long as others go first
+            assert daemon.latest == {f"new{n}-{i}.md" for i in range(3)}
+        served = [pair for _, pairs in begun for pair in pairs]
+        assert weak in served and len(set(served)) == len(served) == 2 * waiting
+        assert {"a.md", "b.md"} in [{e["src"]["source_id"], e["dst"]["source_id"]} for e in scores(daemon.bundle)]
+
+
+def seen_as(vectors):
+    """What `_similar_pairs` reads of an index with one passage in each file, and the seeds that it looks at."""
+    import numpy as np
+
+    rows, seeds = np.asarray(vectors) / np.linalg.norm(vectors, axis=1, keepdims=True), []
+    return SimpleNamespace(
+        _src_names=[f"{n}.md" for n in range(len(rows))], _pos_src_idx=np.arange(len(rows)), _pos_safe_mask=np.ones(len(rows), bool),
+        active_ids=np.arange(len(rows)), p_sha=np.array([b"%064d" % n for n in range(len(rows))]), z_matrix=rows,
+        _generation=SimpleNamespace(_X=rows), score_dense=lambda q, pos_ids: seeds.append(1) or rows[pos_ids] @ q), seeds
+
+
+def test_an_older_pair_keeps_its_place_when_new_files_would_fill_both_limits():
+    import numpy as np
+
+    older, new, axis, pick = 40, 300, np.eye(64), np.random.default_rng(7)
+    first = [axis[n // 2] if n % 2 == 0 else 0.6 * axis[n // 2] + 0.8 * axis[20 + n // 2] for n in range(older)]  # weak pairs: 0.6
+    copies = [row + 0.1 * axis[62] for row in first]  # new, and nearer to each of the older ones than its own partner
+    crowd = [axis[60] + 0.05 * pick.standard_normal(64) for _ in range(new - older)]
+    pin, seeds = seen_as([*first, *copies, *crowd])
+    names, scored, below, served = pin._src_names, set(), None, []
+    most, touches = daemon_module.MAX_SCORED, lambda pair: max(pair) >= older
+    for turn in range(older // 2):
+        seeds.clear()
+        queue, (pair, below) = daemon_module._similar_pairs(pin, names[older:], scored, below)
+        assert len(seeds) == daemon_module.MAX_SEEDS and len(queue) == len(set(queue)) == most and not scored & set(queue)
+        assert touches(queue[0]) and queue[1] == pair and not touches(pair) and all(map(touches, queue[2:]))
+        served.append(pair)
+        scored |= {*queue[:2]} if turn else {*queue}  # those that were scored take no place from the others
+    assert served == [(n, n + 1) for n in range(older - 2, -1, -2)] and below == 1
+    seeds.clear()
+    _, (pair, below) = daemon_module._similar_pairs(pin, names[older:], scored, below)
+    assert pair is None and below == 1 and len(seeds) == daemon_module.MAX_SEEDS  # once around, and nothing is left
+
+    for latest, looked in ((names[:10], daemon_module.MAX_SEEDS), (names, daemon_module.MAX_SEEDS), ((), daemon_module.MAX_SEEDS)):
+        seeds.clear()  # what one kind of passage does not need goes to the other
+        queue, (pair, _) = daemon_module._similar_pairs(pin, latest, set(), None)
+        assert len(seeds) == looked and len(queue) == most and (pair is None) == (latest is names)
+
+
+def test_a_new_passage_waits_behind_the_older_ones_that_already_do():
+    import numpy as np
+
+    rows = [row for n in range(6) for row in (np.eye(32)[n], np.eye(32)[n] + 0.5 * np.eye(32)[16 + n])]
+    scored, below, served = set(), None, []
+    for _ in range(3):
+        pin, _ = seen_as(rows)
+        _, (pair, below) = daemon_module._similar_pairs(pin, (), scored, below)
+        scored.add(pair)
+        served.append(pair)
+        n = len(rows) // 2  # two more passages that belong together, with the highest ids so far
+        rows += [np.eye(32)[n], np.eye(32)[n] + 0.5 * np.eye(32)[16 + n]]
+    assert served == [(10, 11), (8, 9), (6, 7)]
+    for _ in range(3):
+        _, (pair, below) = daemon_module._similar_pairs(seen_as(rows)[0], (), scored, below)
+        scored.add(pair)
+        served.append(pair)
+    assert served[3:] == [(4, 5), (2, 3), (0, 1)]
+    assert daemon_module._similar_pairs(seen_as(rows)[0], (), scored, below)[1][0] == (16, 17)  # and from the top again
+
+
+def test_a_turn_ends_only_with_scores_that_count(shop, worker, monkeypatch):
+    go, begun = by_hand(monkeypatch)
+    put(shop, {f"part{i}.md": CLAIM.format(days, i) for i, days in enumerate(("thirty", "forty", "fifty"))} | {"zone.md": CLAIM.format("ninety", "of the zone")})
+    offered, late, start = [], Future(), daemon_module.WorkerSupervisor.try_start
+
+    def starting(self, module, request):
+        offered.append((list(daemon.pairs[1]), daemon.turn, daemon.below, request))
+        if len(offered) > 3:
+            return start(self, module, request)
+        if len(offered) < 3:
+            (future := Future()).set_result(WorkerResult(False, "busy" if len(offered) == 1 else "start_failed"))
+            daemon.wake.set()
+            return future
+        return late
+
+    monkeypatch.setattr(daemon_module.WorkerSupervisor, "try_start", starting)
+    with running(shop, "--encoder", "hash") as daemon:
+        old = indexed(daemon)
+        gone = units_of(daemon, "handbook.md")
+        go.set()
+        until(lambda: daemon.job, "a job has the pairs")
+        go.clear()
+        assert offered[0] == offered[1] == offered[2]  # turned away twice, and nothing was lost or moved on
+        queue, (pair, last), below, request = offered[0]
+        assert pair == queue[0] and last in pair and below is None and daemon.below is None and any(gone & set(p) for p in queue)
+        (shop / "handbook.md").unlink()
+        now = until(lambda: daemon.bundle.generation != old.generation and daemon.bundle, "the removal is served")
+        rows = [{"edge_id": p["edge_id"], "nli_contra": 0.9, "nli_entail": 0.05, "nli_neutral": 0.05, "premise_span": [0, len(p["premise"])],
+                 "hypothesis_span": [0, len(p["hypothesis"])]} for p in request["pairs"]]
+        late.set_result(WorkerResult(True, "ok", {"status": "ok", "custody": request["custody"], "results": rows, "unscored": [],
+                                                  "model_spec": request["custody"]["model_spec"]}))
+        until(lambda: daemon.job is None, "the late scores were looked at")
+        assert not scores(daemon.bundle) and not daemon.scored and daemon.below is None  # its pair still has its turn
+        go.set()
+        until(lambda: scores(daemon.bundle) and daemon.pairs == (now.generation, []) and all_kept(daemon, begun[1:]), "the others are scored")
+        assert offered[3][1][1] == last == daemon.below and offered[3][0] and not any(gone & set(p) for p in offered[3][0])
+        assert all("handbook.md" not in r["custody"]["endpoint_shas"] for *_, r in offered[3:])
+        assert daemon.scored and all(u in now.pin.active_set for p in daemon.scored for u in p)
+        assert copy.deepcopy(daemon.bundle.tensions).validate_endpoints(daemon_module._active(now.pin.source_obs)) == []
+
+        go.clear()  # another history: the same ids are other passages
+        was, jobs = set(daemon.scored), len(begun)
+        daemon.below, daemon.pairs = 1, (now.generation._replace(lineage="another"), [])
+        go.set()
+        until(lambda: len(begun) > jobs and daemon.pairs == (now.generation, []) and all_kept(daemon, begun[jobs:]), "they are scored again")
+        assert offered[-1][2] is None and {p for _, pairs in begun[jobs:] for p in pairs} == was == daemon.scored
+
+
+@pytest.mark.parametrize("how", ["crashed", "no answer", "other custody", "other model"])
+def test_a_batch_that_failed_or_was_rejected_leaves_the_turn_to_the_older_pair(shop, worker, monkeypatch, how):
+    go, begun = by_hand(monkeypatch)
+    put(shop, {f"part{i}.md": CLAIM.format(days, i) for i, days in enumerate(("thirty", "forty", "fifty", "sixty"))})
+    tries = daemon_module.SCORE_TRIES if how == "crashed" else 1
+    offered, after, start, merge = [], [], daemon_module.WorkerSupervisor.try_start, Daemon._merge_scores
+
+    def starting(self, module, request):
+        offered.append((daemon.turn, daemon.below))
+        if len(offered) > tries:
+            return start(self, module, request)
+        custody = request["custody"]
+        rows = [{"edge_id": p["edge_id"], "nli_contra": 0.9, "nli_entail": 0.05, "nli_neutral": 0.05, "premise_span": [0, len(p["premise"])],
+                 "hypothesis_span": [0, len(p["hypothesis"])]} for p in request["pairs"]]
+        answer = {"status": "ok", "custody": custody, "results": rows, "unscored": [], "model_spec": custody["model_spec"]}
+        answer |= {"no answer": {"status": "error"}, "other custody": {"custody": {**custody, "policy_version": "another"}},
+                   "other model": {"model_spec": {**custody["model_spec"], "fingerprint": "another"}}}.get(how, {})
+        (future := Future()).set_result(WorkerResult(False, "failed", error="exit code 1") if how == "crashed" else WorkerResult(True, "ok", answer))
+        return future
+
+    def merging(self):
+        had = self.job
+        merge(self)
+        if had and self.job is None:
+            after.append((self.turn, self.below))
+
+    monkeypatch.setattr(daemon_module.WorkerSupervisor, "try_start", starting)
+    monkeypatch.setattr(Daemon, "_merge_scores", merging)
+    with running(shop, "--encoder", "hash") as daemon:
+        indexed(daemon)
+        go.set()
+        until(lambda: len(after) == tries and daemon.pairs == (daemon.bundle.generation, []), "the batch is given up")
+        go.clear()
+        (pair, last), below = offered[0]
+        assert pair and last in pair and below is None and all(pair in pairs for _, pairs in begun)
+        assert offered == after == [((pair, last), None)] * tries  # neither a retry nor the end of the retries moved it on
+        assert not daemon.scored and not scores(daemon.bundle)
+        jobs, now = len(begun), edited(daemon, shop, {"new.md": "Visitors park their cars behind the northern gate.\n"})
+        go.set()
+        until(lambda: len(begun) > jobs and daemon.pairs == (now.generation, []) and all_kept(daemon, begun[jobs:]), "they are scored")
+        assert offered[tries] == ((pair, last), None) and pair in begun[jobs][1]  # the same pair has its turn again
+        assert daemon.below == last and daemon.turn == (None, last) and pair in daemon.scored  # and only now it is over
+
+
+def test_every_commit_of_one_publication_counts_as_new(shop, monkeypatch):
+    maintain, publish, noted = Atlas.maintain, Daemon._publish, []
+    monkeypatch.setattr(Atlas, "maintain", lambda self, **kw: dataclasses.replace(
+        maintain(self, **kw), recommend_rotate=not kw.get("rotate_epoch")))
+    monkeypatch.setattr(Daemon, "_publish", lambda self, stats: noted.append(len(self.steps)) or publish(self, stats))
+    with running(shop, "--encoder", "hash") as daemon:
+        indexed(daemon)
+        assert not daemon.latest and daemon.bundle.changed == frozenset()
+        now = edited(daemon, shop, {"policy.md": "# Refund policy\n\nNo refunds.\n"})
+        until(lambda: daemon.latest == {"policy.md"}, "it is new")
+        assert 3 in noted and now.journal.transitions  # the edit and the rotation after it, published together
+        edited(daemon, shop, {"new.md": "# New\n"})
+        until(lambda: daemon.latest == {"new.md"}, "only the last publication is")
+        assert daemon.bundle.changed == {"policy.md", "new.md"}  # what a search marks as changed is all of it
 
 
 # --- one writer ------------------------------------------------------------------------------

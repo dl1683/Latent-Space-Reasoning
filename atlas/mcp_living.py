@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse, base64, copy, functools, hashlib, itertools, json, math, os, re, socket, subprocess, sys, threading, time, unicodedata
 from collections import Counter
 from pathlib import Path
-from typing import Any, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import atlas  # its submodules load on first use: the proxy never touches them
 from . import _scope_open
@@ -595,26 +595,6 @@ def _spread(pointers: Sequence[Any], k: int) -> dict[str, list[Any]]:
     return files
 
 
-def _twins(bundle: Any, files: Mapping[str, Any], query: str, pointers: Sequence[Any]) -> dict[str, str]:
-    """Text file -> the PDF of the same name in the same folder, of those found. Not where either has changed or has a
-    relationship to tell of: then both are shown. Case-variant twins remain separate unless exactly one of each matches."""
-    pdfs: dict[str, list[str]] = {}
-    texts: dict[str, list[str]] = {}
-    for sid in files:
-        if sid.lower().endswith(".pdf"):
-            pdfs.setdefault(sid[:-4], []).append(sid)
-        elif sid.lower().endswith(".txt"):
-            texts.setdefault(sid[:-4], []).append(sid)
-    variants: dict[str, set[str]] = {}
-    for p in pointers:
-        if p.source_id.lower().endswith(".txt"):
-            variants.setdefault(p.source_id[:-4], set()).add(p.source_id)
-    pairs = {texts[stem][0]: pdfs[stem][0] for stem in texts.keys() & pdfs.keys()
-             if len(texts[stem]) == len(pdfs[stem]) == len(variants[stem]) == 1}
-    told = _relations(bundle, [*pairs, *pairs.values()], query) if pairs else {}
-    return {txt: pdf for txt, pdf in pairs.items() if not ({txt, pdf} & (bundle.changed | told.keys()))}
-
-
 def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     k, pin = args["k"], bundle.pin
     skipped = "" if not args["include_bridges"] else "word_search_only" if bundle.bridge_backend is None else (
@@ -634,11 +614,6 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     if len(files := _spread(pointers, k)) < k and args["modality"] != "all":  # the filter left room: add the best word matches
         more = bm25.top_with_scores(args["query"], 2 * k, distinct=True, safe_mask=mask)[0]
         files = _spread([*pointers, *(p for u in more if u not in ids and kept(p := pin.pointers[u]))], k)
-    twins = _twins(bundle, files, args["query"], pointers) if args["modality"] == "all" and not args["include_bridges"] else {}
-    copies = {twins[sid]: passages[0] for sid, passages in files.items() if sid in twins}  # PDF -> the passage of its text file
-    if twins:  # the PDF takes the better place of the two, and the next file in the ranking the one that is free
-        spread = _spread([p for p in pointers if p.source_id not in twins], k)
-        files = {sid: spread[sid] for sid in dict.fromkeys([*(twins.get(sid, sid) for sid in files), *spread])}
     short = lambda terms: [t[:MAX_TERM_CHARS] for t in terms]
     for n, (sid, passages) in enumerate(files.items()):
         group = groups[sid] = {"source_id": sid, "scope": bundle.scopes.get(sid, ""), "modality": modality_of(sid),
@@ -653,14 +628,12 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
                 cues["about"] = [t for t in terms if t not in words][:4]
             cue = _safe("; ".join(f"{label}: {', '.join(short(terms))}" for label, terms in cues.items() if terms), sid)
             group["spans"].append(_entry(bundle, p, **shown, **({"cue": cue} if cue else {})))
-        if sid in copies:
-            group["same_stem_txt"] = {"source_id": copies[sid].source_id, **_entry(bundle, copies[sid])}
     for sid, relations in _relations(bundle, list(groups), args["query"]).items():
         groups[sid].update(relations)
     lost = {"terms_found_nowhere": short(found.zero_hit_terms)[:6]} if found.zero_hit_terms else {}
     # `text_matched` is for `atlas_map` alone. Search by meaning finds something for any query, so passages alone say nothing.
     out: dict[str, Any] = {"hits": list(groups.values()), "text_matched": any(
-        matched.get(p.unit_id) for ps in (*files.values(), copies.values()) for p in ps), **lost}
+        matched.get(p.unit_id) for ps in files.values() for p in ps), **lost}
     out["hint"] = ("Previews are cut short. Code/text: Read source_id (whole if lines <= 300, else around :Lstart-Lend). PDF/DOCX, or "
                    "no file reader: atlas_open(ptr_id=...).") if groups else (
         "Nothing matched. Try other words, or call atlas_map without a query for an overview.")
@@ -1034,10 +1007,40 @@ def _on_page(bundle: Any, source_id: str, page: int) -> list[Any]:
     return [q for q in units if q.locator == f"pdf:page={page}"]
 
 
+def _page_picture(bundle: Any, sid: str, page: int) -> str | None:
+    """The media pointer of a page of an indexed PDF. None unless the list of media files is of this generation and names
+    exactly the bytes that were indexed, and if the file is withheld or a secret was found in the picture of that page."""
+    census, store, locator = bundle.media_census, bundle.media_obs, f"pdf:page={page}"
+    source = census and census.sources.get(sid)
+    if not source or store is None or atlas.snapshot.is_withheld_path(sid) or _is_secret_path(sid):
+        return None
+    if (source.source_id, source.modality, source.raw_sha256, census.generation) != (
+            sid, "pdf", (bundle.pin.source_obs.get(sid) or {}).get("content_sha256"), bundle.generation):
+        return None
+    try:
+        if census.resolve(source.pointer) != source or store.pixel_inspection(census, sid, locator) == "secret":
+            return None
+    except ValueError:  # not current any more, or what was read is of another generation
+        return None
+    return _media_ptr(source, locator)
+
+
 def _page_nav(bundle: Any, p: Any, count: int) -> dict[str, Any]:
-    """As `_nav`, with the first passage of each neighbour."""
-    first = lambda n: next((make_ptr_id(bundle.cursor, q.unit_id) for q in _on_page(bundle, p.source_id, n)), None)
-    return _nav(atlas.extract.parse_locator(p.locator)[1], count, first)
+    """As `_nav`, with the first passage of each neighbour, or the picture of one that has no text."""
+    def lead(n: int) -> str | None:
+        passage = next(iter(_on_page(bundle, p.source_id, n)), None)
+        return make_ptr_id(bundle.cursor, passage.unit_id) if passage else _page_picture(bundle, p.source_id, n)
+
+    return _nav(atlas.extract.parse_locator(p.locator)[1], count, lead)
+
+
+def _recheck_pictures(now: Any, told: Iterable[tuple[Any, Mapping[str, Any]]]) -> None:
+    """Refuse an answer that leads to a page by its picture unless `now`, what is served at the end, leads there in the same way:
+    the file, its place in the list of media and what was found on the page are all looked at again. `told` has each passage
+    with its `page_nav`. A change of other media does not matter, nor does any to an answer that names only passages."""
+    for p, nav in told:
+        if any(str(ptr_id).startswith("mptr:") for ptr_id in nav.values()) and _page_nav(now, p, nav["page_count"]) != nav:
+            raise ToolError("media_changed", source_id=p.source_id)
 
 
 def _following(bundle: Any, args: Mapping[str, Any], p: Any) -> list[list[Any]]:
@@ -1233,6 +1236,8 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
             raise ToolError("media_changed", source_id=sid)
         if picture is not None and verdict(now) == "secret":
             raise ToolError("secret_refused", source_id=sid)
+        if passage and "page_nav" in about:
+            _recheck_pictures(now, [(passage, about["page_nav"])])
 
     released()
     if sid in bundle.pin.source_obs:  # the history of use knows only what the index knows
@@ -1382,7 +1387,8 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
             "extractor_spec_sha256": q.extractor_spec_sha256, "derived_span_sha256": hashlib.sha256(text).hexdigest(),
             "text": told, "page_nav": _page_nav(bundle, q, pages)})
         opened, room = [*opened, q], room - len(told)
-    _require_current(daemon, bundle)
+    told = [(q, page["page_nav"]) for q, page in zip(opened, (answer, *answer.get("following_pages", ()))) if "page_nav" in page]
+    _recheck_pictures(_require_current(daemon, bundle), told)  # an answer that is refused here was never used
     daemon.buffer_coaccess(bundle.generation, sid, session)  # only what was opened and verified counts as used
     # That may have waited for the writer, and the writer may have published. Nothing comes between this and the reply.
     now = daemon.current_bundle(0.0)
@@ -1393,11 +1399,12 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         current_file = (now.pin.source_obs.get(current.source_id) or {}).get("content_sha256")
         if current_file is None or _open_identity(current, current_file) != _open_identity(q, file_sha256):
             raise ToolError("stale_cursor", current_cursor=now.cursor)
+    _recheck_pictures(now, told)
     return answer
 
 
 def _is_current(bundle: Any, item: Mapping[str, Any]) -> bool:
-    """Whether the pointers that the history gives for a file are the ones that open it now."""
+    """Whether the pointers that the history gives for a file match the current generation's active units."""
     active = [u for u in map(int, bundle.pin._generation.source_to_units.get(item["source_id"], ())) if u in bundle.pin.active_set]
     return bool(active) and item["ptr_ids"] != "unknown" and set(item["ptr_ids"]) == {make_ptr_id(bundle.cursor, u) for u in active}
 
@@ -1423,16 +1430,18 @@ def atlas_changes(daemon: Any, bundle: Any, args: dict[str, Any], session: str, 
     if current := [item for step in steps if step["current_ptr_ids"] != "unknown" for item in step["current_ptr_ids"]
                    if deliverable(item["source_id"]) and _is_current(bundle, item)]:
         plain = payload["hint"]
-        payload["hint"] = ("Next time pass to_cursor as `since`. Open the listed current_ptr_ids with atlas_open(ptr_id=...), or Read "
-                           "only those text files by source_id. Older pointers are retired.")
-        for item in current:  # how much there is to read, counted in exactly the bytes that are served
+        payload["hint"] = ("Next time pass to_cursor as `since`. Open only entries marked current=true with atlas_open(ptr_id=...), or "
+                           "Read those text files by source_id. Other pointers may be retired.")
+        for item in current:  # and how much there is to read, counted in exactly the bytes that are served
+            item["current"] = True
             sha256 = bundle.pin.source_obs[item["source_id"]]["content_sha256"]
             if atlas.chunk.container_kind(item["source_id"]) is None and (lines := bundle.line_count(item["source_id"], sha256)) is not None:
                 item["lines"] = lines
         if _excess(payload, CHANGES_BUDGET, rid) > 0:  # none of this may cost a part of the history its place
             payload["hint"] = plain
             for item in current:
-                item.pop("lines", None)
+                for name in ("current", "lines"):
+                    item.pop(name, None)
     if (over := _excess(payload, CHANGES_BUDGET, rid)) > 0:  # the newest steps stay; the summary covers all of them
         recent = steps[-16:]
         payload |= {"transitions": recent, "transitions_omitted": len(steps) - len(recent), "truncated": True, "hint":

@@ -1,5 +1,5 @@
-"""V2d: what is around a passage, several pages at once, a search model that is loaded ahead, PDFs with a text copy, media that did
-not fit, changes that can be acted on, printed guides, and embedding models that are never looked for on another computer."""
+"""V2d: what is around a passage, several pages at once, pages without text, a search model that is loaded ahead, PDFs with a text
+copy, media that did not fit, changes that can be acted on, printed guides, and embedding models that are never looked for on another computer."""
 import builtins
 import contextlib
 import copy
@@ -101,7 +101,7 @@ def shelf(tmp_path_factory):
         root = tmp_path_factory.mktemp("shelf")
         put(root, FILES)
         with running(root, "--encoder", "hash") as daemon:
-            until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed")
+            until(lambda: daemon.state == "watching" and not daemon.bundle.tensions.needs_reconcile, "it is indexed and has read all files")
             yield daemon
 
 
@@ -201,6 +201,14 @@ def test_no_page_is_told_behind_one_that_is_left_out(shelf):
     told = lambda sid, at=0: [p["locator"].rpartition("=")[2] for p in call(
         shelf, "atlas_open", ptr_id=pointers_of(shelf, sid)[at], max_pages=5)[0].get("following_pages", ())]
     assert told("gap.pdf") == ["1"] and told("gap.pdf", 1) == []  # the third is blank
+    first, second, fourth = pointers_of(shelf, "gap.pdf")
+    blank = mcp_living._media_ptr(shelf.bundle.media_census.sources["gap.pdf"], "pdf:page=2")
+    got = call(shelf, "atlas_open", ptr_id=first, max_pages=5)[0]  # it is not told, but named
+    assert (got["page_nav"]["previous_page_ptr_id"], got["page_nav"]["next_page_ptr_id"]) == (None, second)
+    [page] = got["following_pages"]
+    assert (page["page_nav"]["previous_page_ptr_id"], page["page_nav"]["next_page_ptr_id"]) == (first, blank)
+    last = call(shelf, "atlas_open", ptr_id=fourth)[0]["page_nav"]
+    assert (last["previous_page_ptr_id"], last["next_page_ptr_id"]) == (blank, None)
     assert told("withheld.pdf") == []
     assert told("book.pdf") == ["1", "2", "3", "4"]
     [key] = [k for k in shelf.extracts._kept if k[0] == "book.pdf"]
@@ -210,6 +218,91 @@ def test_no_page_is_told_behind_one_that_is_left_out(shelf):
         assert told("book.pdf") == ["1"]
     finally:
         shelf.extracts._kept[key] = kept
+
+
+def test_a_page_without_text_is_named_only_while_its_custody_is_certain(shelf, monkeypatch):
+    first, second, fourth = pointers_of(shelf, "gap.pdf")
+    before = shelf.bundle
+    census, store, source = before.media_census, before.media_obs, before.media_census.sources["gap.pdf"]
+    around = lambda: [call(shelf, "atlas_open", ptr_id=p)[0]["page_nav"][f"{side}_page_ptr_id"] for p, side in ((second, "next"), (fourth, "previous"))]
+
+    def listed(**changes):
+        other = copy.copy(census)
+        other.sources = {**census.sources, "gap.pdf": source._replace(**changes)}
+        other._by_pointer = {s.pointer: s for s in other.sources.values()}
+        return other
+
+    def found(locator, verdict, sha256=source.raw_sha256):
+        other = copy.copy(store)
+        other.pixel_verdicts = {"gap.pdf": [source.occurrence_id, sha256, {locator: verdict}]}
+        return other
+
+    gone, moved, retired = copy.copy(census), copy.copy(census), copy.copy(census)
+    gone.sources, moved.generation = {}, census.generation._replace(data_version=10**6)
+    retired._by_pointer = {}
+    blank, again = f"{source.pointer}#pdf:page=2", listed(occurrence_id=source.occurrence_id + 1)
+    try:
+        assert around() == [blank, blank]
+        for changes, named in (
+                ({"media_census": None}, None), ({"media_obs": None}, None), ({"media_census": gone}, None), ({"media_census": moved}, None),
+                ({"media_census": retired}, None), ({"media_census": listed(raw_sha256="0" * 64)}, None), ({"media_census": listed(modality="image")}, None),
+                ({"media_obs": found("pdf:page=2", "secret")}, None), ({"media_obs": found("pdf:page=2", "clean")}, blank),
+                ({"media_obs": found("pdf:page=1", "secret")}, blank), ({"media_obs": found("pdf:page=2", "secret", "0" * 64)}, blank),
+                ({"media_census": again}, f"{again.sources['gap.pdf'].pointer}#pdf:page=2")):  # the same bytes in another life of the file
+            shelf.bundle = before._replace(**changes)
+            assert around() == [named, named], changes
+            assert call(shelf, "atlas_open", ptr_id=first)[0]["page_nav"]["next_page_ptr_id"] == second
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_living, "_is_secret_path", lambda sid: True)
+            assert mcp_living._page_picture(before, "gap.pdf", 2) is None
+
+        # What changes while the use of the file is noted: an answer that names a picture is not given, any other is.
+        note, newer = Daemon.buffer_coaccess, listed()
+        newer.media_rev += 1  # another picture was listed, which is no reason to refuse this text
+        for changes, refused in (({"media_census": newer}, False), ({"media_census": gone}, True), ({"media_obs": found("pdf:page=2", "secret")}, True), ({"media_census": again}, True),
+                                 ({"media_obs": found("pdf:page=2", "clean")}, False)):
+            def noted(self, *args, changes=changes):
+                note(self, *args)
+                self.bundle = before._replace(**changes)
+
+            for ptr_id, more, names in ((second, {}, True), (fourth, {}, True), (first, {"max_pages": 2}, True), (first, {}, False)):
+                shelf.bundle = before
+                with monkeypatch.context() as patch:
+                    patch.setattr(Daemon, "buffer_coaccess", noted)
+                    got = call(shelf, "atlas_open", ptr_id=ptr_id, **more)[0]
+                assert got.get("error") == ("media_changed" if refused and names else None), (changes, more)
+                assert not refused or not names or "text" not in got
+    finally:
+        shelf.bundle = before
+
+
+def test_an_answer_refused_for_its_picture_never_counts_as_use(shelf, monkeypatch):
+    first, second, fourth = pointers_of(shelf, "gap.pdf")
+    before, current, note, noted = shelf.bundle, mcp_living._require_current, Daemon.buffer_coaccess, []
+    gone, newer, secret = copy.copy(before.media_census), copy.copy(before.media_census), copy.copy(before.media_obs)
+    gone.sources = {}
+    newer.media_rev += 1  # another picture was listed
+    source = before.media_census.sources["gap.pdf"]
+    secret.pixel_verdicts = {"gap.pdf": [source.occurrence_id, source.raw_sha256, {"pdf:page=2": "secret"}]}
+    monkeypatch.setattr(Daemon, "buffer_coaccess", lambda self, *args: noted.append(args) or note(self, *args))
+    try:
+        for changes, refused in (({"media_census": gone}, True), ({"media_obs": secret}, True), ({"media_census": newer}, False)):
+            def meanwhile(daemon, bundle, changes=changes, **more):  # the list of media is replaced just before the last checks
+                daemon.bundle = before._replace(**changes)
+                return current(daemon, bundle, **more)
+
+            for ptr_id, more, names in ((second, {}, True), (fourth, {}, True), (first, {"max_pages": 2}, True), (first, {}, False)):
+                shelf.bundle = before
+                noted.clear()
+                with monkeypatch.context() as patch:
+                    patch.setattr(mcp_living, "_require_current", meanwhile)
+                    got = call(shelf, "atlas_open", ptr_id=ptr_id, **more)[0]
+                if refused and names:
+                    assert got["error"] == "media_changed" and "text" not in got and not noted, (changes, more)
+                else:
+                    assert got["verified"] and [args[1] for args in noted] == ["gap.pdf"], (changes, more)
+    finally:
+        shelf.bundle = before
 
 
 @pytest.mark.parametrize("kind", ["protected", "budget"])
@@ -366,63 +459,21 @@ def test_a_model_that_is_not_loaded_ahead_costs_nothing(reopened, tmp_path, monk
 
 # --- a PDF and its text copy ---
 
-def test_a_pdf_and_its_text_copy_share_a_place_unless_there_is_more_to_tell(tmp_path, monkeypatch):
+def test_a_pdf_and_a_text_file_of_the_same_name_are_two_results(tmp_path, monkeypatch):
     for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
         monkeypatch.setenv(name, str(tmp_path / "none"))
     monkeypatch.setattr(Daemon, "_start_media", lambda self: False)
-    root, text = tmp_path / "shop", "Harbour tariff for heavy cranes."
-    copied_text = f"{text} Copied by hand, with the remarks of the clerk who read the page aloud."
-    put(root, {"a/tariff.pdf": pdf(text), "a/tariff.txt": copied_text, "b/tariff.txt": f"{text} Elsewhere.", "a/tariffs.txt": f"{text} Others.",
-               **{f"c/{n}.md": f"# {n}\n\nHarbour tariff number {n} of many more words that follow it.\n" for n in range(4)}})
+    root, page, copied = tmp_path / "shop", "Harbour tariff for heavy cranes.", "Harbour tariff for heavy cranes, with the remarks of the clerk."
+    put(root, {"a/tariff.pdf": pdf(page), "a/tariff.txt": copied, "b/other.md": "# Other\n\nThe harbour closes in winter.\n"})
     with running(root, "--encoder", "hash") as daemon:
-        until(lambda: daemon.state == "watching" and not daemon.bundle.tensions.needs_reconcile, "it is indexed")
-        ask = lambda k=8, **more: call(daemon, "atlas_map", query="harbour tariff heavy cranes", k=k, **more)[0]["hits"]
-        ids = lambda hits: [h["source_id"] for h in hits]
-        pair = {"a/tariff.pdf", "a/tariff.txt"}
-        real = mcp_living._twins
-        monkeypatch.setattr(mcp_living, "_twins", lambda *a: {})
-        apart, few = ids(ask()), ids(ask(k=4))
-        assert pair <= set(few)
-        monkeypatch.setattr(mcp_living, "_twins", real)
+        until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed")
         with monkeypatch.context() as patch:
             patch.setattr(mcp_living.atlas.chunk, "_read_scanned_file", lambda *a, **k: pytest.fail("a map read a file"))
-            hits = ask(k=4)
-        assert len(hits) == 4 and ids(hits) == [
-            s for s in dict.fromkeys("a/tariff.pdf" if s in pair else s for s in apart)][:4]  # in the better place, and one more file
-        [found] = [h for h in hits if h["source_id"] == "a/tariff.pdf"]
-        copied = found["same_stem_txt"]
-        assert copied == {"source_id": "a/tariff.txt", "ptr_id": pointers_of(daemon, "a/tariff.txt")[0], "locator": "a/tariff.txt:L1-L1"}
-        assert call(daemon, "atlas_open", ptr_id=copied["ptr_id"])[0]["text"] == copied_text
-        assert [h["source_id"] for h in hits if "same_stem_txt" in h] == ["a/tariff.pdf"]
-        assert set(ids(ask(modality="pdf"))) == {"a/tariff.pdf"} and "a/tariff.txt" in ids(ask(modality="text"))
-        assert pair <= set(ids(ask(include_bridges=True)))
-        first = daemon.bundle
-        for sid in pair:
-            daemon.bundle = first._replace(changed=frozenset({sid}))
-            assert pair <= set(ids(ask()))
-        daemon.bundle = first
-        relations = mcp_living._relations
-        for sid in pair:
-            monkeypatch.setattr(mcp_living, "_relations", lambda b, sids, q: {s: {"relations": []} for s in sids if s == sid})
-            assert pair <= set(ids(ask()))
-        monkeypatch.setattr(mcp_living, "_relations", relations)
-        put(root, {"a/tariff.txt": f"{text} It supersedes tariff.pdf.\n"})
-        until(lambda: daemon.bundle.generation != first.generation, "the edit is served")
-        assert pair <= set(ids(ask())) and not any("same_stem_txt" in h for h in ask())
-
-
-def test_case_variant_stem_twins_are_grouped_only_one_to_one(monkeypatch):
-    bundle = SimpleNamespace(changed=frozenset())
-    monkeypatch.setattr(mcp_living, "_relations", lambda *args: {})
-
-    def twins(names, k=None):
-        pointers = [SimpleNamespace(source_id=sid) for sid in names]
-        return mcp_living._twins(bundle, dict.fromkeys(names[:k]), "", pointers)
-
-    assert twins(("report.pdf", "report.txt")) == {"report.txt": "report.pdf"}
-    assert twins(("report.pdf", "report.txt", "report.TXT")) == {}
-    assert twins(("report.pdf", "report.PDF", "report.txt")) == {}
-    assert twins(("report.pdf", "report.txt", "report.TXT"), k=2) == {}
+            hits = call(daemon, "atlas_map", query="harbour tariff heavy cranes", k=2)[0]["hits"]
+        assert {h["source_id"] for h in hits} == {"a/tariff.pdf", "a/tariff.txt"} and not any("same_stem_txt" in h for h in hits)
+        for hit in hits:
+            opened = call(daemon, "atlas_open", ptr_id=hit["spans"][0]["ptr_id"])[0]
+            assert opened["source_id"] == hit["source_id"] and opened["text"].strip() == (page if hit["source_id"].endswith(".pdf") else copied)
 
 
 # --- 3. media that did not fit, and changes ---------------------------------------------------------
@@ -506,27 +557,30 @@ def test_changes_name_pointers_that_open_and_how_long_files_are(tmp_path, monkey
         edit = lambda files: (put(root, files), until(lambda b=daemon.bundle: daemon.bundle.generation != b.generation, "it is served"))
         edit({"policy.md": "# Policy\n\nSixty days.\n\nNo cash.\n"})
         got, _ = ask()
-        assert [(i["source_id"], i["lines"]) for i in items(got)] == [("policy.md", 5)]
-        assert "atlas_open(ptr_id=" in got["hint"] and "Read" in got["hint"] and "atlas_map" not in got["hint"]
+        assert [(i["source_id"], i["lines"], i["current"]) for i in items(got)] == [("policy.md", 5, True)]
+        assert got["hint"] == ("Next time pass to_cursor as `since`. Open only entries marked current=true with atlas_open(ptr_id=...), or Read "
+                               "those text files by source_id. Other pointers may be retired.")
         assert "Sixty days" in call(daemon, "atlas_open", ptr_id=items(got)[0]["ptr_ids"][0])[0]["text"]
         assert "Sixty" not in json.dumps(got)
         edit({"new.md": "# New\n", "scan.pdf": pdf("Regions."), "policy.md": "# Policy\n"})
         until(lambda: {i["source_id"]: i.get("lines") for i in items(ask()[0])[1:]} == {"new.md": 1, "policy.md": 1, "scan.pdf": None}
               or len(ask()[0]["transitions"]) > 2, "all three are listed")
+        assert {(i["source_id"], i.get("current")) for i in items(ask()[0])} == {
+            ("policy.md", None), ("policy.md", True), ("new.md", True), ("scan.pdf", True)}
         for item in items(ask()[0]):  # an older step names pointers that are retired by now, and tells no length of the file as it is
             opens = all("error" not in call(daemon, "atlas_open", ptr_id=i)[0] for i in item["ptr_ids"])
-            assert ("lines" in item) == (opens and item["source_id"] != "scan.pdf")
+            assert ("lines" in item) == (opens and item["source_id"] != "scan.pdf") and item.get("current") is (True if opens else None)
 
         full, now = ask()[0], daemon.bundle
         with monkeypatch.context() as patch:
             patch.setattr(mcp_living, "_is_current", lambda *a: False)
             plain, size = ask()
-        assert "atlas_map" in plain["hint"] and not any("lines" in i for i in items(plain)) and full != plain
+        assert "atlas_map" in plain["hint"] and not any({"lines", "current"} & i.keys() for i in items(plain)) and full != plain
         monkeypatch.setattr(mcp_living, "CHANGES_BUDGET", size)  # just enough for the history
         assert ask() == (plain, size) and daemon.bundle is now
         monkeypatch.setattr(mcp_living, "CHANGES_BUDGET", CHANGES_BUDGET)
         daemon.bundle = now._replace(line_counts={("policy.md", "0" * 64): 7})  # counted in other bytes
-        assert not any("lines" in i for i in items(ask()[0]))
+        assert not any("lines" in i for i in items(ask()[0])) and any(i.get("current") for i in items(ask()[0]))
 
 
 def test_changes_never_recommend_opening_a_secret_file(tmp_path, monkeypatch):
@@ -546,7 +600,7 @@ def test_changes_never_recommend_opening_a_secret_file(tmp_path, monkeypatch):
         got = call(daemon, "atlas_changes", since=first.cursor)[0]
         items = [i for step in got["transitions"] if step["current_ptr_ids"] != "unknown"
                  for i in step["current_ptr_ids"] if i["source_id"] == "credentials.json"]
-        assert items and all(i["ptr_ids"] == "unknown" and "lines" not in i for i in items)
+        assert items and all(i["ptr_ids"] == "unknown" and not {"lines", "current"} & i.keys() for i in items)
         assert "atlas_open" not in got["hint"] and "Read" not in got["hint"]
 
 

@@ -25,7 +25,7 @@ import bisect, collections, contextlib, copy, gc, hashlib, itertools, json, os, 
 import threading, time, traceback, uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Iterator, Mapping, NamedTuple
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple
 from xml.etree import ElementTree
 
 import atlas  # its submodules load on first use, so `atlas status` and `atlas stop` never import NumPy
@@ -436,27 +436,62 @@ def _changed(before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[set[s
     return ({s for s, e in after.items() if s not in before or identity(before[s]) != identity(e)}, before.keys() - after.keys())
 
 
-def _similar_pairs(pin: Any, first: Iterable[str]) -> list[tuple[int, int]]:
-    """Unit ids of the most similar passages of different prose files (text, PDF or Word), what is worth scoring: pairs
-    that touch a source in `first`, then the others, the most similar leading. Each of up to `MAX_SEEDS` passages gives
-    its nearest one. The pin's own scores rank them. They are relative to the corpus mean, which sets all passages of a
-    small folder apart, so whether two passages are close at all is judged by their vectors as encoded."""
+def _similar_pairs(pin: Any, latest: Iterable[str], scored: Iterable[tuple[int, int]], below: int | None,
+                   ) -> tuple[list[tuple[int, int]], tuple[tuple[int, int] | None, int | None]]:
+    """Up to `MAX_SCORED` pairs of unit ids that are worth scoring: similar passages of different prose files (text, PDF or
+    Word), none of them in `scored`. Each of up to `MAX_SEEDS` passages gives its nearest one. Pairs that touch a source in
+    `latest` lead, then the most similar.
+
+    A quarter of the seeds is for the other, older passages, so that no stream of edits keeps them waiting for good; seeds
+    that either kind does not need go to the other. Older passages take turns from the highest unit id down, starting `below`
+    the last one and going on from the top, so that passages added meanwhile never go before those that already wait. The first
+    of them that has a pair with another older passage gets the second place in the queue. That pair is returned too, or None,
+    with the id of the last passage that had its turn: the next `below`, once the pair is done with.
+
+    The pin's own scores rank the pairs. They are relative to the corpus mean, which sets all passages of a small folder
+    apart, so whether two passages are close at all is judged by their vectors as encoded."""
     import numpy as np
 
-    names, first, raw = pin._src_names, set(first), pin._generation._X
+    names, latest, raw = pin._src_names, set(latest), pin._generation._X
     prose = np.array([modality_of(s) in ("text", "pdf") for s in names] or [False])
     at = np.flatnonzero(prose[pin._pos_src_idx] & pin._pos_safe_mask) if len(pin._pos_src_idx) else np.empty(0, int)
-    source, text = pin._pos_src_idx[at], pin.p_sha[pin.active_ids[at]]
-    leading = np.array([s in first for s in names] or [False])[source] if at.size else at.astype(bool)
-    found: dict[tuple[int, int], tuple[bool, float]] = {}
-    for i in np.argsort(~leading, kind="stable")[:MAX_SEEDS]:
-        scores = np.where((source == source[i]) | (text == text[i]), -1.0, pin.score_dense(pin.z_matrix[at[i]], pos_ids=at))
+    ids = pin.active_ids[at]
+    source, text = pin._pos_src_idx[at], pin.p_sha[ids]
+    fresh = np.array([s in latest for s in names] or [False])[source] if at.size else at.astype(bool)
+    new, old = np.flatnonzero(fresh), np.flatnonzero(~fresh)
+    old = old[np.argsort(ids[old])[::-1]]
+    if below is not None:
+        old = np.concatenate([old[ids[old] < below], old[ids[old] >= below]])
+    room = max(MAX_SEEDS - MAX_SEEDS // 4, MAX_SEEDS - len(old))
+    seeds = [*new[:room], *old[:MAX_SEEDS - min(room, len(new))]]
+    known: dict[int, set[int]] = {}  # unit -> those it was scored with
+    for a, b in scored:
+        known.setdefault(a, set()).add(b)
+        known.setdefault(b, set()).add(a)
+
+    def nearest(i: int, scores: Any) -> tuple[tuple[int, int], int] | None:
+        """The pair of `i` with the highest of `scores`, and the place of the other passage, if the two are close."""
         j = int(np.argmax(scores))
-        pair = tuple(sorted((int(pin.active_ids[at[i]]), int(pin.active_ids[at[j]]))))
+        pair = tuple(sorted((int(ids[i]), int(ids[j]))))
         a, b = (raw[u].astype(np.float64) for u in pair)
-        if scores[j] > -1.0 and a @ b >= MIN_SIMILARITY * np.linalg.norm(a) * np.linalg.norm(b) > 0:
-            found[pair] = not (leading[i] or leading[j]), -float(scores[j])
-    return sorted(found, key=lambda pair: (found[pair], pair))
+        close = scores[j] > -1.0 and a @ b >= MIN_SIMILARITY * np.linalg.norm(a) * np.linalg.norm(b) > 0
+        return (pair, j) if close else None
+
+    found: dict[tuple[int, int], tuple[bool, float]] = {}
+    waiting = None
+    for i in seeds:
+        scores = np.where((source == source[i]) | (text == text[i]), -1.0, pin.score_dense(pin.z_matrix[at[i]], pos_ids=at))
+        met = known.get(int(ids[i]), set())
+        if (best := nearest(i, scores)) and int(ids[best[1]]) not in met:
+            found[best[0]] = not (fresh[i] or fresh[best[1]]), -float(scores[best[1]])
+        if not fresh[i] and waiting is None:
+            below = int(ids[i])
+            if best := nearest(i, np.where(fresh | np.isin(ids, list(met)), -1.0, scores)):
+                waiting = best[0]
+    ranked = sorted(found, key=lambda pair: (found[pair], pair))
+    first = [pair for pair in ranked[:1] if not found[pair][0]]
+    queue = dict.fromkeys([*first, *([waiting] if waiting else ()), *ranked])
+    return list(queue)[:MAX_SCORED], (waiting, below)
 
 
 def _passage(source: _Source, p: Any) -> tuple[dict[str, Any], str] | None:
@@ -626,6 +661,9 @@ class Daemon:
         self.rest_until = 0.0
         self.pairs: tuple[Generation | None, list] = None, []  # the generation, and its pairs still to score
         self.scored: set[tuple[int, int]] = set()  # an edited file gets new unit ids, so its pairs are new
+        self.latest: frozenset[str] = frozenset()  # the sources that the last publication added or changed
+        self.below: int | None = None  # the older passage whose turn to be scored ended last; those with lower ids follow
+        self.turn: tuple[tuple[int, int] | None, int | None] = None, None  # the pair whose turn it is, and `below` after it
         self.score_fails = 0  # how often in a row the scoring process failed
         self.asked = 0  # how many sources were waiting to be read again when quiet work began
         self.job: tuple | None = None  # (its future, what it was given to vouch for, edge id -> (pair, its two ends))
@@ -1341,6 +1379,8 @@ class Daemon:
             self.bundle = Bundle(pin, generation.cursor, traces, journal, coverage, modalities, changed, backend, bridges,
                                  generation, tensions, **shown, encoder_mode=self.encoder_mode, encoder_reason=self.encoder_reason,
                                  media_census=media, media_obs=store)
+        if old is None or old.generation != generation:  # all commits since the last publication, however many
+            self.latest = frozenset(_changed(self.steps[0][1], census)[0])
         self.table, self.fresh, self.docs, self.texts, self.room = table, {}, {}, {}, MAX_INLINE_BYTES
         self.page_sigs = {s: sigs for s, sigs in self.page_sigs.items() if media.is_active(*s[:3])}
         self.media_tries = collections.Counter({task: n for task, n in self.media_tries.items() if media.is_active(*task[0][:3])})
@@ -1551,14 +1591,19 @@ class Daemon:
             return False
         fresh = self.pairs[0] != seen.generation
         if fresh:
+            if self.pairs[0] and self.pairs[0].lineage != seen.generation.lineage:  # its unit ids name other passages
+                self.scored, self.below = set(), None
             self.pairs, self.score_fails = (seen.generation, []), 0  # looked for once, whatever comes of it
+            self.turn = None, self.below
         if nli_worker.find_model() is None:
             return False
         active = _active(seen.pin.source_obs)
         if fresh:
             self.scored = {pair for pair in self.scored if all(u in seen.pin.active_set for u in pair)}
-            found = [pair for pair in _similar_pairs(seen.pin, seen.changed) if pair not in self.scored]
-            self.pairs = seen.generation, found[:MAX_SCORED]
+            found, self.turn = _similar_pairs(seen.pin, self.latest, self.scored, self.below)
+            self.pairs = seen.generation, [*found]
+            if not found:
+                self._end_turn(())
         if not self.pairs[1] or (spec := self._nli_spec()) is None:
             return False
         todo, files, texts = self.pairs[1], _Files(self, active), _Texts(self, active)
@@ -1582,6 +1627,7 @@ class Daemon:
             if len(ends) == 2:
                 batch[f"p{len(batch)}"], room = (pair, ends), room - size
         if not batch:
+            self._end_turn(todo[:taken])
             del todo[:taken]  # none of them can be scored
             return False
         custody = {"generation": list(seen.generation), "policy_version": seen.tensions.policy_version, "model_spec": spec,
@@ -1598,10 +1644,18 @@ class Daemon:
         if not begun:  # the pairs stay for the next check of the folder; meanwhile media may have the slot
             print(f"atlas: scoring could not be started: {result.error}", file=sys.stderr)
             return False
+        given = {pair for pair, _ in batch.values()}  # their turn ends when their scores are accepted
+        self._end_turn([pair for pair in todo[:taken] if pair not in given])
         del todo[:taken]
         self.job = future, custody, batch
         future.add_done_callback(self._wake_when_done)
         return True
+
+    def _end_turn(self, pairs: Collection[tuple[int, int]]) -> None:
+        """`pairs` are done with. If the one whose turn it was is among them, or there was none, the next older passage follows."""
+        pair, below = self.turn
+        if pair is None or pair in pairs:
+            self.turn, self.below = (None, below), below
 
     def _merge_scores(self) -> None:
         """Add the finished job's scores as candidates, if everything it was given is still what is being served and the
@@ -1645,7 +1699,9 @@ class Daemon:
             if report["merged"]:
                 self._save_optional(tensions)
                 self.bundle = now._replace(tensions=tensions)
-            self.scored.update(pair for pair, _ in batch.values())  # also those without comparable statements
+            done = [pair for pair, _ in batch.values()]  # also those without comparable statements
+            self.scored.update(done)
+            self._end_turn(done)  # only here: a batch that failed or was rejected takes no turn from an older pair
 
     # --- images, sound, video and the pages of PDFs ---
 
