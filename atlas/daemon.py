@@ -89,6 +89,7 @@ class Bundle(NamedTuple):
     withheld: Mapping[str, frozenset] = {}  # Word file -> its paragraphs with a part of a credential; without one not judged yet
     media_census: MediaCensus | None = None  # images, sound, video and PDFs as they are now
     media_obs: MediaObservationStore | None = None  # what was read of exactly those: derived, and never to be trusted
+    clean_units: frozenset[int] = frozenset()  # unit ids of `pin` in which, from end to end, no guard found anything
 
     def line_count(self, source_id: str, file_sha256: str) -> int | None:
         return self.line_counts.get((source_id, file_sha256))
@@ -113,6 +114,68 @@ def _one_line(texts: Iterable[str], cap: int, source_id: str = "") -> list[str]:
     return [t if len(f) <= cap else t[:cap - 1] + "\u2026" for t, f in zip(lines, full)]
 
 
+_OPENED = re.compile(
+    r"(?<![A-Za-z0-9])(?:api[_-]?key[a-z0-9_-]{0,64}"
+    r"|(?:(?:access|auth)[_-]?token|private[_-]?key|passw(?:or)?d|secret|token)(?:[_-][a-z0-9_-]{0,64})?)[\"']?"
+    r"[ \t]{0,256}[:=]\s{0,256}([\"'])",
+    re.I | re.A,
+)
+_CLOSED = {q: re.compile(rf"(?:\\.|[^\\{q}])*+{q}", re.S) for q in "\"'"}
+
+
+def _left_open(raw: bytes) -> list[tuple[int, int]]:
+    """The quoted credentials that go on after the line they begin on, up to where the quote is closed, else to the end. The
+    guards know such a value only up to a number of lines, and take out its first line, without which nothing else shows it."""
+    text, out, at = raw.decode("latin-1"), [], 0  # a character for each byte
+    while (m := _OPENED.search(text, at)) is not None:
+        closed = _CLOSED[m[1]].match(text, m.end())
+        at = closed.end() if closed else len(text)
+        if "\n" in text[m.end():at]:
+            out.append((m.start(), at))
+    return out
+
+
+def _split_secrets(flat: list[str], source_id: str = "") -> list[list[tuple[int, int]]]:
+    """For each text, which is on one line already, the byte ranges of it that either guard, the one for delivery or the one of
+    the index, takes out of all of them joined to one line. A credential can be split between texts, and only this shows it."""
+    from ._open_guard import _coalesce, scan_secret_byte_intervals
+
+    sizes = [len(t.encode()) for t in flat]
+    begins, joined = [0, *itertools.accumulate(size + 1 for size in sizes)], " ".join(flat).encode()
+    found: list[tuple[int, int]] = []
+    for a, b in _coalesce([*scan_secret_byte_intervals(joined, source_id=source_id), *atlas.chunk.redact_source_bytes_v3(joined)[1]]):
+        if found and joined[found[-1][1]:a].isspace():  # the index takes out the words of a value and not what is between them
+            a = found.pop()[0]
+        found.append((a, b))
+    cuts: list[list[tuple[int, int]]] = [[] for _ in flat]
+    for a, b in found:
+        for i in range(bisect.bisect_right(begins, a) - 1, len(flat)):
+            if begins[i] >= b:
+                break
+            low, high = max(a - begins[i], 0), min(b - begins[i], sizes[i])
+            if low < high:
+                cuts[i].append((low, high))
+    return cuts
+
+
+def _cut_out(text: str, cuts: Iterable[tuple[int, int]]) -> str:
+    raw, out, at = text.encode(), [], 0
+    for a, b in cuts:
+        out += [raw[at:a], b"[REDACTED]"]
+        at = b
+    return b"".join((*out, raw[at:])).decode()
+
+
+def _untouched(flat: list[str], shown: list[str], cap: int, source_id: str = "") -> list[bool]:
+    """Whether nothing is taken out of each text, which is on one line already, neither for delivery nor for the index: neither
+    in what `_one_line` shows of it, nor behind that. `_split_secrets` looks at them together."""
+    from ._open_guard import scan_secret_char_intervals
+
+    indexed = atlas.chunk.redact_source_bytes_v3("\n".join(flat).encode())[0].decode().split("\n") if flat else []
+    return [t == i and s == (t if len(t) <= cap else t[:cap - 1].rstrip() + "\u2026")
+            and not scan_secret_char_intervals(t, source_id=source_id) for t, i, s in zip(flat, indexed, shown, strict=True)]
+
+
 def _path_scope(source_id: str) -> str:
     return source_id if len(source_id) <= SCOPE_CHARS else "\u2026" + source_id[1 - SCOPE_CHARS:]
 
@@ -120,9 +183,10 @@ def _path_scope(source_id: str) -> str:
 class PreviewTable(_Sidecar):
     """What `Bundle.previews` and `Bundle.scopes` are made from, saved so that a restart does not read every file again.
     `sources` maps a source to [file sha256, extractor spec, first unit id, title, one preview per unit, lines or None, of a
-    Word file the locators in `Bundle.withheld`, else None]. Previews that another version of the guard let through are not
-    used: their files are read again."""
-    FILENAME, SCHEMA, _SAVED = "previews.v1.json", "atlas.previews.v2", ("sources", "preview_guard_version")
+    Word file the locators in `Bundle.withheld`, else None, for each unit "1" if no guard found anything in all of it, else
+    "0"]. Previews that another version of the guard let through, or that do not say this, are not used: their files are read
+    again."""
+    FILENAME, SCHEMA, _SAVED = "previews.v1.json", "atlas.previews.v4", ("sources", "preview_guard_version")
 
     def __init__(self, generation: Generation):
         from ._open_guard import GUARD_VERSION
@@ -133,10 +197,11 @@ class PreviewTable(_Sidecar):
 
     def _restore(self, doc: Mapping[str, Any]) -> None:
         _require(doc.get("preview_guard_version") == self.preview_guard_version, "guard_mismatch")
-        for sid, (sha, spec, first, title, texts, lines, withheld) in doc["sources"].items():
+        for sid, (sha, spec, first, title, texts, lines, withheld, clean) in doc["sources"].items():
             _require(all(isinstance(t, str) for t in (sha, spec, title, *texts)) and type(first) is int
                      and len(title) <= SCOPE_CHARS and all(len(t) <= PREVIEW_CHARS for t in texts)
                      and (lines is None or type(lines) is int and lines >= 0)
+                     and type(clean) is str and len(clean) == len(texts) and set(clean) <= {"0", "1"}
                      and (type(withheld) is list and all(isinstance(at, str) for at in withheld)
                           if atlas.chunk.container_kind(sid) == "docx" else withheld is None), "damaged")
         super()._restore(doc)
@@ -646,7 +711,7 @@ class Daemon:
         self.retry: set[str] = set()  # sources to read again whatever their stat says
         self.encoder_mode, self.encoder_reason, self.looked = "", "the index has not been opened yet", 0.0
         # Read while indexing and used by the next bundle, so that no file is read twice.
-        self.fresh: dict[str, tuple] = {}  # source_id -> (file sha256, title, [(span sha256, preview) per unit], withheld)
+        self.fresh: dict[str, tuple] = {}  # source_id -> (file sha256, title, [(span sha256, preview) per unit], withheld, clean)
         self.docs: dict[str, bytes] | None = {}  # changed files to search for relationships; None: too many, do it later
         self.texts: dict[str, Any] = {}  # the extracted text of the PDF and Word files among them
         self.search: tuple[ThreadPoolExecutor, Future] | None = None  # its thread tries a local model during a first build
@@ -1147,39 +1212,50 @@ class Daemon:
                  for k in ("min_bytes", "max_bytes", "overlap_bytes")}
         units = atlas.snapshot._stage_source(sid, raw, tokenizer_version=atlas.chunk.TOKENIZER_VERSION_V3,
                                              include_containers=self.policy, previously_indexed=False, **sizes)[0]
-        (texts, withheld), sha = self._guarded(sid, raw, units), self._count_lines(sid, raw)
+        (texts, withheld, clean), sha = self._guarded(sid, raw, units), self._count_lines(sid, raw)
         rule = _FIRST_LINE if atlas.chunk.container_kind(sid) else _TITLE if modality_of(sid) == "text" else None
         found = rule.search(texts[0]) if rule and units else None
-        title = _one_line([found[1].rstrip("# \t\r\"'")] if found else [""], SCOPE_CHARS, sid)[0]
-        self.fresh[sid] = sha, title, list(zip((u.sha256 for u in units), _one_line(texts, PREVIEW_CHARS, sid))), withheld
+        flat = [_SPACE.sub(" ", t).strip() for t in texts]
+        split = _split_secrets(flat, sid)
+        safe = [_cut_out(t, cuts) for t, cuts in zip(flat, split, strict=True)]
+        title = _SPACE.sub(" ", found[1].rstrip("# \t\r\"'")).strip() if found else ""
+        title = _one_line([title if title and title in safe[0] else ""], SCOPE_CHARS, sid)[0]  # it can be a part of a credential
+        shown = _one_line(safe, PREVIEW_CHARS, sid)
+        clean = "".join("01"[c == "1" and ok and not cuts] for c, ok, cuts in zip(
+            clean, _untouched(flat, shown, PREVIEW_CHARS, sid), split, strict=True))
+        self.fresh[sid] = sha, title, list(zip((u.sha256 for u in units), shown)), withheld, clean
 
-    def _guarded(self, sid: str, raw: bytes, units: list[Any]) -> tuple[list[str], list[str] | None]:
-        """The text of each unit without what the guard finds in the whole file, or in the whole text of a document; and of a
-        Word file the paragraphs that are withheld."""
-        from ._open_guard import scan_secret_byte_intervals
+    def _guarded(self, sid: str, raw: bytes, units: list[Any]) -> tuple[list[str], list[str] | None, str]:
+        """The text of each unit without what the guard finds in the whole file, or in the whole text of a document; of a Word
+        file the paragraphs that are withheld; and for each unit "1" if nothing in it was found or withheld, else "0". The
+        index has a guard of its own: what that took out of the whole file is missing in `u.text`, so a unit whose text is
+        not byte for byte what the file says there, which it is not either where the file is no UTF-8, is "0" too."""
+        from ._open_guard import _coalesce, scan_secret_byte_intervals
 
-        base, withheld = {"": 0}, None
+        whole, base, withheld, found = raw, {"": 0}, None, frozenset()
         if units and units[0].kind == "derived":
             if (text := self.texts.get(sid)) is None or text.file_sha256 != units[0].file_sha256:
                 text = _extract(sid, raw)
-            _, base, secrets, found = _judge(sid, raw, text.segments)
+            whole, base, secrets, found = _judge(sid, raw, text.segments)
             withheld = sorted(found) if atlas.chunk.container_kind(sid) == "docx" else None
         else:
             secrets = scan_secret_byte_intervals(raw, source_id=sid)
-        if not secrets:
-            return [u.text for u in units], withheld
-        ends, texts = [b for _, b in secrets], []
+        secrets = _coalesce([*secrets, *_left_open(whole)])
+        ends, texts, clean = [b for _, b in secrets], [], ""
         for u in units:
             start = base[u.locator] + u.byte_start
             size, text = u.byte_end - u.byte_start, bytearray(u.text.encode("utf-8", "surrogatepass"))
+            passed = u.locator not in found and text == whole[start:start + size]
             for a, b in itertools.takewhile(lambda s: s[0] < start + size, secrets[bisect.bisect_right(ends, start):]):
+                passed = False
                 if len(text) != size:  # not UTF-8: where in the text it is cannot be told
                     text = bytearray()
                     break
                 a, b = max(a - start, 0), min(b - start, size)
                 text[a:b] = b" " * (b - a)
             texts.append(text.decode("utf-8", "replace"))
-        return texts, withheld
+            clean += "01"[passed]
+        return texts, withheld, clean
 
     def _sync(self, stats: dict[str, tuple[int, int]], failed: list[str], only: set[str], tried: set[str]) -> None:
         census = {} if self.atlas is None else self.atlas.snapshot.source_census
@@ -1252,9 +1328,10 @@ class Daemon:
             if (entry := known.sources.get(sid)) and entry[:3] == same and len(entry[4]) == len(uids):
                 table.sources[sid] = entry
                 continue
-            sha, title, cut, withheld = self.fresh.get(sid, ("", "", (), None))
+            sha, title, cut, withheld, clean = self.fresh.get(sid, ("", "", (), None, ""))
             if sha == same[0] and [d.encode() for d, _ in cut] == pin.p_sha[uids].tolist():
-                table.sources[sid] = [*same, title, [text for _, text in cut], self.line_counts.get((sid, sha)), withheld]
+                table.sources[sid] = [*same, title, [text for _, text in cut], self.line_counts.get((sid, sha)), withheld,
+                                      clean]
             elif not atlas.snapshot.is_withheld_path(sid) and not is_secret_path(sid):
                 self.unread.append(sid)
         self.line_counts.update({(sid, e[0]): e[5] for sid, e in table.sources.items() if e[5] is not None})
@@ -1263,8 +1340,13 @@ class Daemon:
         return table
 
     def _shown(self, table: PreviewTable, pin: Any) -> dict[str, Any]:
+        from ._open_guard import is_secret_path
+
         units, sources = pin._generation.source_to_units, table.sources
         return {"line_counts": self.line_counts,
+                "clean_units": frozenset(int(u) for sid, entry in sources.items() if not is_secret_path(sid)
+                                         and not atlas.snapshot.is_withheld_path(sid)
+                                         for u, passed in zip(units[sid], entry[7]) if passed == "1"),
                 "withheld": {sid: frozenset(entry[6]) for sid, entry in sources.items() if entry[6] is not None},
                 "previews": {int(u): text for sid, entry in sources.items() for u, text in zip(units[sid], entry[4])},
                 "scopes": {sid: sources[sid][3] if sid in sources and sources[sid][3] else _path_scope(sid)
@@ -2163,7 +2245,7 @@ class Daemon:
         if lost := len(old.traces.agent_notes) + len(old.traces.conflict_trails):
             self.notices = [f"{lost} notes and conflicts recorded before the ONNX index was ready were cleared with the old index."]
         units = old.pin._generation.source_to_units  # the previews are of the same passages, which `_table` checks
-        self.fresh = {**{s: (e[0], e[3], list(zip((d.decode() for d in old.pin.p_sha[units[s]].tolist()), e[4])), e[6])
+        self.fresh = {**{s: (e[0], e[3], list(zip((d.decode() for d in old.pin.p_sha[units[s]].tolist()), e[4])), e[6], e[7])
                          for s, e in self.table.sources.items()}, **self.fresh}
         self._committed()
         self.replacement = self.steps[-1][0]

@@ -30,6 +30,7 @@ MAX_TERM_CHARS, MAX_REASON_CHARS = 40, 120  # per word of a cue; of the encoder'
 MAX_TRIED, HEADER_ROOM, LEAST_RECORD = 256, 1500, 100  # records of one list tried for room; bytes the header leaves; of a record
 MAX_OPEN_PAGES = 5  # of a PDF in one answer
 MAX_REDLINES = 16  # tracked changes shown with one opened paragraph
+MAX_EXTRA, MAX_WIDER = 256, 3  # a search looks at so many more passages, in so many further steps, if some are not certified
 MAX_LINED_FILES, LEADING_FILES = 10, 2  # files of a search told with their length; those that may show a second passage
 MAX_BRIDGE_UNITS, KEPT_BRIDGES = 20_000, 3  # passages in an index whose bridges are looked for; bridges given up last
 MAX_MEDIA_FOUND, MEDIA_CHARS = 3, 200  # pictures, sounds and pages told beside the hits, and characters of each
@@ -595,29 +596,75 @@ def _spread(pointers: Sequence[Any], k: int) -> dict[str, list[Any]]:
     return files
 
 
+def _window(orient: Any, want: int, certified: Any, clean: int, active: int) -> tuple[Any, list[Any], bool]:
+    """What `orient(k)` found, its passages up to the `want`-th that is `certified`, and whether the others kept none of those
+    out. Every other passage takes a place in the ranking, so more is asked for until they no longer matter: at first twice
+    as many as there should be of them, since only `clean` of the `active` passages are certified and each time costs a
+    ranking. It ends after a few times or at `MAX_EXTRA` more, and is not tried if so few are certified that it cannot help."""
+    most = min(active, want + MAX_EXTRA)
+    hopeless = clean < want and most < active
+    asked = want if hopeless else min(most, want + 2 * math.ceil(want * max(active - clean, 0) / max(clean, 1)))
+    for left in range(MAX_WIDER, -1, -1):
+        found = orient(asked)
+        at = [n for n, p in enumerate(found.pointers) if certified(p)]
+        if len(at) >= want:
+            return found, list(found.pointers[:at[want - 1] + 1]), True
+        if len(found.pointers) < asked or asked >= active:  # there is no more to find
+            return found, list(found.pointers), True
+        if not left or asked >= most or hopeless:
+            break
+        asked = min(most, asked + want - len(at)) if left > 1 else most
+    return found, list(found.pointers), False
+
+
 def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
+    from ._diversify import MAX_COMPARED, diversify_candidates, similar_omitted
+
     k, pin = args["k"], bundle.pin
     skipped = "" if not args["include_bridges"] else "word_search_only" if bundle.bridge_backend is None else (
         "corpus_too_large" if len(pin.active_ids) > MAX_BRIDGE_UNITS else "")
     bridged = args["include_bridges"] and not skipped
     # Asking for more passages leaves the order of the first ones as it is. Bridges leave out every passage asked for, so
-    # with them it is only the best one of each file.
-    found, _ = (bundle.bridge_backend if bridged else bundle.backend).orient(
-        args["query"], k=min(160, 8 * k) if args["modality"] != "all" else k if bridged else 2 * k, hop2_quota=0,
-        max_per_source=1 if bridged else 2)
+    # with them it is only the best one of each file. Near-duplicates can make way only for candidates that are looked at.
+    backend, most = bundle.bridge_backend if bridged else bundle.backend, k if bridged else 2 * k
+    if varied := not bridged and k > 2 and len(bundle.clean_units) > (most if args["modality"] == "all" else 0):
+        backend = copy.copy(backend)  # the other searches keep theirs
+        backend.folder_diversity = False
+        most = max(MAX_COMPARED, most)
     withheld = functools.lru_cache(None)(_is_secret_path)  # what no reader may open is no hint where to look
+    orient = lambda n: backend.orient(args["query"], k=n, hop2_quota=0, max_per_source=1 if bridged else 2)[0]
+    most, complete = min(160, 8 * k) if args["modality"] != "all" else most, True
+    if varied:  # of any kind: that a filter leaves few of them is no reason to look at more
+        found, seen, complete = _window(orient, most, lambda p: p.unit_id in bundle.clean_units and not withheld(p.source_id),
+                                        len(bundle.clean_units), len(pin.active_ids))
+    else:
+        seen = (found := orient(most)).pointers
     kept = lambda p: bool(mask[int(pin.id_to_pos[p.unit_id])]) and not withheld(p.source_id)
     bm25 = (reader := bundle.backend.atlas)._bm25_for(pin)
-    ids, groups = [p.unit_id for p in found.pointers], {}
+    ids, groups = [p.unit_id for p in seen], {}  # the first ones found
     matched, about = dict(zip(ids, found.pointer_matched_terms)), dict(zip(ids, found.pointer_terms))
-    pointers = [p for p in found.pointers if kept(p)]
+    pointers, made_way = [p for p in seen if kept(p)], []
+    # What matches in a small folder need not make way for the rest of it.
+    if varied and args["modality"] == "all" and sum(p.unit_id in bundle.clean_units for p in pointers) <= 2 * k:
+        pointers = pointers[:2 * k]
+    elif varied:
+        pointers, made_way = diversify_candidates(args["query"], pin, bm25, pointers, mask, bundle.clean_units, k)
     if len(files := _spread(pointers, k)) < k and args["modality"] != "all":  # the filter left room: add the best word matches
         more = bm25.top_with_scores(args["query"], 2 * k, distinct=True, safe_mask=mask)[0]
         files = _spread([*pointers, *(p for u in more if u not in ids and kept(p := pin.pointers[u]))], k)
+    # Counted as if there were no passage outside `clean_units`: one may have pushed out a file, or the passage of a file that
+    # others made way for. If too many of them kept certified candidates out of sight, nothing is counted. If a file that made
+    # way is in the answer all the same, for a passage of another kind, what it made way for gets no count rather than another.
+    clean_files = _spread([p for p in pointers if p.unit_id in bundle.clean_units], k)
+    counted = similar_omitted(made_way, clean_files, clean_files.keys()) if complete else {}
+    left_out = similar_omitted(made_way, clean_files, files.keys() | clean_files.keys())
+    alike = {sid: n for sid, n in counted.items() if left_out.get(sid) == n}
     short = lambda terms: [t[:MAX_TERM_CHARS] for t in terms]
     for n, (sid, passages) in enumerate(files.items()):
         group = groups[sid] = {"source_id": sid, "scope": bundle.scopes.get(sid, ""), "modality": modality_of(sid),
                                "changed": sid in bundle.changed, "spans": []}
+        if sid in alike:
+            group["similar_omitted"] = alike[sid]
         if n < MAX_LINED_FILES:  # how much there is to read, known since the file was indexed
             group["lines"] = bundle.line_count(sid, pin.source_obs[sid]["content_sha256"])
         for p in passages:
@@ -732,6 +779,11 @@ def _pack(payload: dict[str, Any], lists: Mapping[str, tuple[Sequence[Any], Any]
             del payload[name]
 
 
+def _uncount(payload: Mapping[str, Any]) -> Iterator[None]:
+    """Remove one count of near-duplicates at a time: nothing else in a reply is worth less."""
+    return (None for hit in payload.get("hits", [])[::-1] if hit.pop("similar_omitted", None))
+
+
 def _shed(payload: dict[str, Any]) -> Iterator[None]:
     """Remove one thing from the reply to a search, an overview or a list of notes at a time, the least useful first."""
     hits, bridges = payload.get("hits", []), payload.get("bridges", [])
@@ -751,6 +803,7 @@ def _shed(payload: dict[str, Any]) -> Iterator[None]:
                 if item.pop(name, None):
                     yield
 
+    yield from _uncount(payload)
     for hit in hits[::-1]:  # leads before anything that is verified
         while (relations := hit.get("relations")) and relations[-1]["channel"] == "candidate":
             relations.pop()
@@ -864,16 +917,16 @@ def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False
 
 
 def _make_room(payload: dict[str, Any], rid: Any) -> None:
-    """Shorten a reply to a search or an overview until it fits: the last previews first."""
+    """Shorten a reply to a search or an overview until it fits: counts of near-duplicates first, then the last previews."""
     previews = (None for hit in payload.get("hits", [])[::-1] for span in hit["spans"][::-1] if span.pop("preview", None))
-    for _ in itertools.chain([None], previews, _shed(payload)):
+    for _ in itertools.chain([None], _uncount(payload), previews, _shed(payload)):
         if _excess(payload, MAP_BUDGET, rid) <= 0:
             return
 
 
 def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any, matched_text_hits: bool) -> None:
-    """Tell of media with the room that is left. The rest of the reply is final by then: nothing makes way for media, only,
-    if need be, for `media_omitted`, which counts what was found and does not fit."""
+    """Tell of media with the room that is left. The rest of the reply is final by then: nothing but the counts of
+    near-duplicates makes way for media, only, if need be, for `media_omitted`, which counts what was found and does not fit."""
     try:
         told = _media(bundle, args, matched_text_hits=matched_text_hits)
     except Exception as exc:  # noqa: BLE001 - what is found in text is answered either way
@@ -882,6 +935,9 @@ def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], ri
     if told is None:
         return
     found = told["found"]
+    counts = _uncount(payload)
+    while _excess({**payload, "media": told}, MAP_BUDGET, rid) > 0 and next(counts, True) is None:
+        payload["truncated"] = True
     for omitted in ({}, {"media_omitted": len(found), "truncated": True}):  # only if not all of them fit, room to say so
         told["found"], room = [], -_excess({**payload, "media": told | {"found": []}, **omitted}, MAP_BUDGET, rid)
         for item in found:

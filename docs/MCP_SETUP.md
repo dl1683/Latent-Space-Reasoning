@@ -2,7 +2,7 @@
 
 Living Atlas gives your MCP client four tools for navigating a changing local folder: `atlas_map`, `atlas_open`, `atlas_changes`, and `atlas_trace`. Claude Code, OpenCode, Codex, Cursor, and other stdio MCP clients use the same server.
 
-V2d indexes text, code, PDFs, and DOCX files on a local CPU, opens the whole function, section, or page around a passage, shows PDF pages and images, and transcribes speech in WAV recordings if a small local model is present. It does not require PyTorch. See [Current limits](#current-limits).
+V2e indexes text, code, PDFs, and DOCX files on a local CPU, opens the whole function, section, or page around a passage, shows PDF pages and images, and transcribes speech in WAV recordings if a small local model is present. It does not require PyTorch. See [Current limits](#current-limits).
 
 ## Privacy
 
@@ -215,6 +215,7 @@ Other useful calls:
 - An opened PDF page includes `page_nav` with the page count and the pointers of the pages before and after it. Page numbers count from 0.
 - `max_pages` (1 to 5, default 1) adds `following_pages` to an opened PDF page: the next pages, each with its own `ptr_id` and digest, as long as they fit whole into `max_chars` together. It stops at the first page that is blank, withheld, or too long, and never skips one. It cannot be combined with `render`, `verify_semantic`, or `scope="unit"`.
 - When no whole function or section is known, as in minified HTML or code other than Python, `atlas_open` returns the text around the passage up to `max_chars`: `scope.kind` is `context` and `scope.complete` is false. If something nearby is withheld, it returns the passage alone.
+- `similar_omitted` on a search result counts files that were left out because they say nearly the same as that result. To see them, ask with a larger `k` (up to 20) or with words that only they have. Two files that are alike only to each other are never left out for that reason, because they may contradict each other in a single word. Once three or more files are near-identical, this no longer holds: of two agreeing copies and an amendment that differs in one word, the amendment can be the one that is left out and counted here. Naming a rare identifier that is in it helps, but at most the last two places of a reply are held for files with such identifiers, so name one or two at a time. So when a count matters to the answer, look at what it stands for. A missing count is no promise: it is dropped first when a reply is too long, and not given when passages that are not certified free of credentials kept too many others out of sight or brought in a file that would have been counted.
 - `media_omitted` counts recognized media that matched but did not fit into the reply. Ask again with `modality="audio"`, `"image"`, or `"pdf"`.
 - `atlas_open(ptr_id="...", verify_semantic=True)` returns a PDF page's notes and links, checked against the file.
 - `atlas_trace(kind="confirmed" | "dead_end" | "note" | "conflict", ...)` records different findings. A conflict trace is a candidate, not an adjudicated contradiction.
@@ -252,7 +253,7 @@ Optional NLI enrichment likewise uses a locally cached model in a short-lived CP
 
 - **Scope:** `scope="auto"` finds enclosing functions and classes only in Python. Other code returns the text around the passage, up to `max_chars`. `scope.complete` and `continuation` say when something is left out, and a carve-out elsewhere in the document can still be outside the returned scope.
 - **Media:** Text in images and scanned pages is found only with the `vision` extra, and in video keyframes only with `vision` and `audio`. Speech in WAV files is found only with the speech model of step 1; without it they report when there is sound. A transcript is a guess of a small model: names and numbers may be wrong, and parts it could not transcribe are listed as gaps. Charts and pictures without readable text are found by file name only. Pixels not yet checked for credentials are withheld unless you pass `allow_uninspected_visual=True`.
-- **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Paired real-user evaluation on OpenCode and Claude Code is still running, so V2d makes no quality or cost claim yet.
+- **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Paired real-user evaluation on OpenCode and Claude Code is still running, so V2e makes no quality or cost claim yet.
 - **Platform coverage:** Project configuration supports all four named clients, but behavior and adoption must be evaluated separately in each client and model.
 
 ## 7. Run a fair comparison
