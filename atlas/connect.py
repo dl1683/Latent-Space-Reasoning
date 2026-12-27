@@ -39,6 +39,26 @@ Tip: add these lines to CLAUDE.md or AGENTS.md so that your agent uses Atlas wel
   1. Call `atlas_map` before a broad grep or glob; `atlas_map(view="conflicts")` lists what was superseded or redlined.
   2. Previews are cut short: before you cite or answer, read code and text files with your own Read, PDF and DOCX (or anything, if you have no file reader) with `atlas_open(ptr_id=...)`, and images and charts with `render=True` added.
   3. After edits call `atlas_changes(since=<gen_cursor of an earlier reply>)`; record findings with `atlas_trace` (`kind="confirmed"` requires opening the sources with `atlas_open` first)."""
+_GUIDE = """\
+Atlas keeps a current index of this folder. Use it for conceptual questions, flows across files, PDF and DOCX libraries,
+contradictions, and what changed. If you already know the exact symbol or path, search for it or read it directly.
+- atlas_map finds passages. Its previews are cut short: never answer or cite from them.
+- Verify first: read code and text files yourself; open PDF, DOCX, images, or anything else with atlas_open(ptr_id=...).
+  If scope.complete is false, follow `continuation`. For long PDF passages, max_pages (1 to 5) adds the next pages.
+- After edits, atlas_changes(since=<earlier gen_cursor>) lists what changed and the pointers that are current."""
+GUIDES = {  # what `--print-guide` prints, by how an agent reaches the tools
+    "generic": _GUIDE,
+    "script": f"""\
+{_GUIDE}
+The tools may be listed late or by name only. In a script, load them once before the first call:
+  await tools.ToolSearch({{ query: "select:tools.mcp.atlas.atlas_map,tools.mcp.atlas.atlas_open,tools.mcp.atlas.atlas_changes" }})
+Then: await tools.mcp.atlas.atlas_map({{ query: "..." }})""",
+    "opencode": f"""\
+{_GUIDE}
+The tool catalog can be empty for a moment after startup: if the atlas tools are missing, look again before you go on without.
+In Code Mode call them as members of `tools.atlas`: await tools.atlas.atlas_map({{ query: "..." }})
+Listed as plain tools, they carry the server's name: atlas_atlas_map, atlas_atlas_open, atlas_atlas_changes.""",
+}
 OPENCODE_TIP = """\
   Tip: OpenCode's ripgrep also searches the index in `.atlas/`, whatever .gitignore says, and can fail on it. Keep the index
   outside the folder: `atlas connect --harness opencode --index PATH`."""
@@ -278,7 +298,12 @@ def cmd_connect(argv: list[str]) -> int:
     parser.add_argument("--python", metavar="PATH", help="Python that has Atlas installed (default: this one)")
     parser.add_argument("--index", metavar="PATH", help="where the index is kept (default: DIR/.atlas); for OpenCode, outside DIR")
     parser.add_argument("--force", action="store_true", help="connect even a Python in a temporary uvx or pipx cache")
+    parser.add_argument("--print-guide", choices=("script", "opencode", "generic"),
+                        help="only print instructions to paste into your agent's project file; nothing is written")
     args = parser.parse_args(argv)
+    if args.print_guide:
+        print(GUIDES[args.print_guide])
+        return 0
     root = Path(args.dir).resolve()
     if not root.is_dir():
         parser.error(f"not a folder: {args.dir}")

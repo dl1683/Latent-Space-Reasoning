@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -407,6 +408,41 @@ def test_a_link_to_another_place_on_this_computer_is_followed(hub, tmp_path, mon
     assert nli_worker.find_model().onnx == resolved / "model_int8.onnx"
 
 
+def test_a_mapped_remote_drive_is_refused_before_any_component_access(monkeypatch):
+    calls = []
+    kernel = SimpleNamespace(GetDriveTypeW=lambda root: calls.append(root) or 4)
+    monkeypatch.setattr(_moonshine.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
+    monkeypatch.setattr(os, "lstat", lambda *args: pytest.fail("a remote component was inspected"))
+    monkeypatch.setattr(os.path, "islink", lambda *args: pytest.fail("a remote component was inspected"))
+    assert _moonshine._safe_local_path(r"Z:\models\model.onnx") is None
+    assert calls == ["Z:\\"]
+
+    kernel.GetDriveTypeW = lambda root: 0  # DRIVE_UNKNOWN alone is not a remote-drive result
+    assert not _moonshine._is_remote_drive(r"C:\models\model.onnx")
+
+
+@pytest.mark.parametrize("target", [OSError("unreadable reparse point"), r"\\server\share\model"])
+def test_a_windows_reparse_point_is_read_fail_closed(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(_moonshine.os, "name", "nt")
+    monkeypatch.setattr(_moonshine, "_is_remote_drive", lambda path: False)
+    linked, real_lstat = tmp_path / "junction", os.lstat
+
+    def lstat(at):
+        return SimpleNamespace(st_file_attributes=0x400) if Path(at) == linked else real_lstat(at)
+
+    def readlink(at):
+        assert Path(at) == linked
+        if isinstance(target, OSError):
+            raise target
+        return target
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os.path, "islink", lambda at: False)
+    monkeypatch.setattr(os, "readlink", readlink)
+    assert _moonshine._safe_local_path(linked / "model.onnx") is None
+
+
 def test_a_network_link_is_refused_before_dotdot_collapse_or_file_access(tmp_path, monkeypatch):
     raw = tmp_path / "link_to_unc" / ".." / "safe"
     linked = tmp_path / "link_to_unc"
@@ -417,7 +453,7 @@ def test_a_network_link_is_refused_before_dotdot_collapse_or_file_access(tmp_pat
     def refuse(*args, **kwargs):
         raise AssertionError("the path was normalized or inspected before the link was refused")
 
-    for where, names in ((os.path, "abspath normpath realpath"), (os, "stat lstat"), (builtins, "open"), (io, "open"),
+    for where, names in ((os.path, "abspath normpath realpath"), (os, "stat"), (builtins, "open"), (io, "open"),
                          (Path, "glob stat resolve open read_text read_bytes")):
         for name in names.split():
             monkeypatch.setattr(where, name, refuse)

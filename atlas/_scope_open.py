@@ -2,7 +2,8 @@
 
 `resolve_scope` finds the smallest function or class around a passage of a Python file, the heading section or paragraph
 around a passage of prose, or the one page or paragraph of a container that holds it. `clip` then cuts that piece to a
-number of characters without ever losing the passage itself. Both work on half-open byte ranges of the exact bytes they
+number of characters without ever losing the passage itself. Where no piece is known, `surround` gives what is around the
+passage instead. All work on half-open byte ranges of the exact bytes they
 are given, so what they return is always a verbatim slice. Standard library only; nothing is parsed recursively, nothing
 is kept, and work that would take too long ends in the passage alone, saying why.
 
@@ -280,6 +281,29 @@ def resolve_scope(data: bytes, start: int, end: int, how: str) -> Scope:
     except _Limit as limit:
         found = str(limit)
     return passage(found) if isinstance(found, str) else found
+
+
+def surround(data: bytes, start: int, end: int, max_chars: int) -> tuple[int, int]:
+    """The bytes around the passage `[start, end)` that hold it and up to `max_chars` characters in all: half of the spare
+    room before it and half after, and what one side cannot use goes to the other. A line cut at either end is left out if
+    that costs at most half of that side, so very long lines are still shown in part. Only the bytes near the passage are
+    decoded; the caller has to check that what is returned is UTF-8."""
+    text = lambda a, b: data[max(a, 0):b].decode("utf-8", "surrogateescape")  # gives back exactly these bytes
+    spare = max_chars - len(text(start, end))
+    if spare <= 0:
+        return start, end
+    near = 4 * spare + 4  # bytes that hold `spare` characters and any that is cut
+    before, after = text(start - near, start), text(end, end + near)
+    lead = before[len(before) - min(len(before), max(spare // 2, spare - len(after))):]
+    if len(lead) < len(before) and before[-len(lead) - 1:][:1] != "\n":
+        line = lead.find("\n") + 1  # also between the two characters of a line ending
+        lead = lead[line if line <= max(1, len(lead) // 2) else 0:]
+    tail = after[:spare - len(lead)]
+    if len(tail) < len(after) and not tail.endswith("\n"):
+        line = tail.rfind("\n") + 1
+        tail = tail[:line] if line >= max(1, len(tail) / 2) else tail.removesuffix("\r") if after[len(tail)] == "\n" else tail
+    size = lambda part: len(part.encode("utf-8", "surrogateescape"))
+    return start - size(lead), end + size(tail)
 
 
 def clip(data: bytes, scope: Scope, start: int, end: int, max_chars: int) -> Window:

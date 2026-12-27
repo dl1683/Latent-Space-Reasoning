@@ -56,6 +56,7 @@ BATCH_PAIRS, BATCH_CHARS, PASSAGE_BYTES = 16, 40_000, 4096  # one scoring job; t
 SCORE_TRIES = 3  # for a scoring job whose process fails
 MAX_EXTRACTS, MAX_EXTRACT_BYTES, MAX_ONE_EXTRACT = 32, 8 * 1024 * 1024, 2 * 1024 * 1024  # opened documents kept as text
 MAX_SAMPLES = 5  # names of files that are too large, in the overview
+WARM_ROOM = 256 * 1024 * 1024  # memory that must be free before the search model is loaded ahead of the first question
 ENCODE_BATCH, ENCODE_ROOM = 16, 64 * 1024 * 1024  # texts handed to the encoder together; memory that must be free before each run
 RETRY_ENCODING_S = 60.0, 3600.0  # after an ONNX index could not be built: the first wait, and the longest
 MAX_SEEDS, MAX_SCORED, MIN_SIMILARITY, MIN_SCORE = 256, 64, 0.5, 0.5  # pairs looked for and scored per generation
@@ -648,6 +649,8 @@ class Daemon:
         self.encoding: _Encoding | None = None
         self.replacement: Generation | None = None  # the generation that it became
         self.encode_after, self.encode_wait, self.encode_note = 0.0, RETRY_ENCODING_S[0], ""
+        self.warm_due = False  # is the model of an index that was opened again still to be loaded before anyone asks
+        self.warming: threading.Thread | None = None  # what loads it
         self.final_flush_done, self.final_flush_error = False, ""
 
     def current_bundle(self, wait_s: float) -> Bundle | None:
@@ -757,10 +760,13 @@ class Daemon:
             if traces.flush_coaccess(self.bundle.generation, self.bundle.pin.source_obs):
                 traces.save(self.index)
 
-    def derived_part(self, raw: bytes, p: Any, generation: Generation) -> tuple[bytes, int, tuple]:
+    def derived_part(self, raw: bytes, p: Any, generation: Generation, following: Iterable[list] = (),
+                     max_chars: int = 16000) -> tuple:
         """Runs on `self.pdf`. The whole page or paragraph that a pointer of `generation` is in, where it begins in the text of
-        its document, and the secrets of that text; a part that is withheld is one from end to end. A document read lately is not
-        extracted again, but everything the pointer says of it is checked again, against the bytes just read."""
+        its document, and the secrets of that text; a part that is withheld is one from end to end. Then how many pages there
+        are, and the eligible text and place of the parts of `following`, one list for each part, within `max_chars` altogether.
+        Verification stops at the first blank, protected, unverifiable or non-fitting part. A document read lately is not extracted
+        again, but everything the pointers say of it is checked again, against the bytes just read."""
         e, refuse = atlas.extract, atlas.extract.SpanVerificationError
         raw, container, _ = e._check_identity(raw, p.file_sha256, p.locator)
         spec = e.spec_sha256(e.pdf_extractor_spec() if container == "pdf" else e.docx_extractor_spec())
@@ -784,11 +790,35 @@ class Daemon:
                              extracted.total_pages or 0)
             if served():  # else what was read may already be out of date
                 self.extracts.put(key, found)
-        if len(places := [(start, end) for at, start, end in found.parts if at == p.locator]) != 1:
-            raise refuse("locator_duplicate" if places else "locator_missing")
-        [(start, end)] = places
-        e._check_span(part := found.joined[start:end], p.utf8_start, p.utf8_end, p.derived_span_sha256)
-        return part, start, ((start, end),) if p.locator in found.withheld else found.secrets, found.pages
+
+        def part(q: Any) -> tuple[bytes, int, int]:
+            if (q.file_sha256, q.extractor_spec_sha256) != key[1:]:
+                raise refuse("extractor_spec_mismatch")
+            if len(places := [(start, end) for at, start, end in found.parts if at == q.locator]) != 1:
+                raise refuse("locator_duplicate" if places else "locator_missing")
+            [(start, end)] = places
+            e._check_span(text := found.joined[start:end], q.utf8_start, q.utf8_end, q.derived_span_sha256)
+            return text, start, end
+
+        (text, start, end), more = part(p), []
+        if p.locator in found.withheld or any(a < end and start < b for a, b in found.secrets):
+            following = ()
+        room = max_chars - len(text.decode("utf-8"))
+        for pointers in following:
+            if room <= 0:
+                break
+            try:
+                q = pointers[0]
+                candidate, begins, finish = [part(unit) for unit in pointers][0]
+            except refuse:
+                break
+            told = candidate.decode("utf-8")
+            protected = q.locator in found.withheld or any(a < finish and begins < b for a, b in found.secrets)
+            if not told.strip() or len(told) > room or protected:
+                break
+            more.append((candidate, begins))
+            room -= len(told)
+        return text, start, ((start, end),) if p.locator in found.withheld else found.secrets, found.pages, more
 
     def render_page(self, source_id: str, raw: bytes, page: int, dpi: int, raw_sha256: str, *, page_signature: str | None = None,
                     **allowed: Any) -> tuple[Any, int]:
@@ -871,8 +901,10 @@ class Daemon:
         elif provisional:
             try:
                 wanted, why = atlas.embed.resolve_living_encoder_spec(None, chosen), "no usable model"
-            except (OSError, ValueError) as exc:
-                wanted, why = None, f"{exc}"
+            except PermissionError:
+                wanted, why = None, "model is on another computer"
+            except (OSError, ValueError):
+                wanted, why = None, "model could not be loaded"
             if wanted is not None and wanted.onnx_model:
                 self.target, self.encoder_reason = wanted, "until the ONNX index is built"
             else:  # it is built once the model is back
@@ -882,7 +914,32 @@ class Daemon:
         encoder = _NoEncoder() if self.read_only else atlas.embed.make_living_onnx_encoder(spec) if spec.onnx_model else (
             cli._infer_encoder_from_manifest(self.index, None, device="cpu", meta=meta))
         self.atlas = atlas.Atlas.load(self.index, encoder, mmap=True, load_dense=not self.read_only)
-        self.encoder = encoder
+        self.encoder, self.warm_due = encoder, spec.encoder_mode == "onnx" and self.bundle is None
+
+    def _warm_up(self) -> None:
+        """Once an index that was opened again is served: load its search model on a thread of its own, so that the first
+        question need not wait for it. Whatever keeps it from that, the first question loads the model as before."""
+        if not self.warm_due or self.job or self.media_job or self.encoding:
+            return
+        self.warm_due, encoder = False, self.encoder
+        if getattr(encoder, "_sess", None) is not None:  # an edit was encoded already
+            return
+
+        def load() -> None:
+            try:
+                if not self.stopping.is_set():
+                    atlas.ram_guard.admit_host_ram_allocation(WARM_ROOM, "loading the search model")
+                    encoder.encode_queries(["ready"])
+            except Exception as exc:  # noqa: BLE001 - nothing depends on it
+                print(f"atlas: the search model was not loaded ahead: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+        thread = threading.Thread(target=load, name="atlas-warm", daemon=True)
+        with contextlib.suppress(RuntimeError):  # no thread is available
+            thread.start()
+            self.warming = thread
+
+    def _is_warming(self) -> bool:
+        return self.warming is not None and self.warming.is_alive()
 
     def _aim(self, spec: Any) -> None:
         """Of a fresh index: it is made of words first, and `_encode` then builds the one that `spec` asks for."""
@@ -1372,6 +1429,7 @@ class Daemon:
         self.stats, self.detail, self.last_sync = stats, "", time.strftime(UTC, time.gmtime())
         self.state = "read_only" if self.read_only else "watching"
         self.ready.set()
+        self._warm_up()
         if not self.read_only:
             try:
                 self._list_media(INLINE_MEDIA_BYTES)
@@ -1461,7 +1519,7 @@ class Daemon:
     def _start_worker(self) -> None:
         """Give the free slot to one job. Scoring and media take turns; when one has nothing to do, the other goes on. One that
         was turned away keeps its turn."""
-        if self.job or self.media_job or self.encoding or self.read_only:
+        if self.job or self.media_job or self.encoding or self.read_only or self._is_warming():
             return
         kinds = [(self._start_scoring, True), (self._start_media, False)]  # and whose turn it is afterwards
         for start, media_next in reversed(kinds) if self.media_turn else kinds:
@@ -2061,9 +2119,11 @@ class Daemon:
         self._publish(self.stats)
 
     def _end_encoding(self) -> None:
-        """Before the last things are saved: the thread is gone, and so is what it made."""
+        """Before the last things are saved: the threads are gone, and so is what they made."""
         if self.search is not None:
             self.search[0].shutdown()
+        while self._is_warming():  # loading a model cannot be interrupted
+            self._serve(0.05)
         if (job := self.encoding) is not None:
             job.cancelled.set()
             while not job.over.is_set():

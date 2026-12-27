@@ -2,7 +2,7 @@
 
 Living Atlas gives your MCP client four tools for navigating a changing local folder: `atlas_map`, `atlas_open`, `atlas_changes`, and `atlas_trace`. Claude Code, OpenCode, Codex, Cursor, and other stdio MCP clients use the same server.
 
-V2b indexes text, code, PDFs, and DOCX files on a local CPU, opens the whole function, section, or page around a passage, and shows PDF pages and images. It does not require PyTorch. See [Current limits](#current-limits).
+V2d indexes text, code, PDFs, and DOCX files on a local CPU, opens the whole function, section, or page around a passage, shows PDF pages and images, and transcribes speech in WAV recordings if a small local model is present. It does not require PyTorch. See [Current limits](#current-limits).
 
 ## Privacy
 
@@ -124,6 +124,22 @@ Remove the old `atlas` entry from the OpenCode settings before `atlas connect`. 
 
 OpenCode puts the server name before each tool name, so its agent sees `atlas_atlas_map`, `atlas_atlas_open`, `atlas_atlas_changes`, and `atlas_atlas_trace`. Use those names in OpenCode project instructions.
 
+### Tell your agent how to use Atlas
+
+`atlas connect --print-guide` prints a short block to paste into your agent's project instructions, such as `AGENTS.md`. It writes no file and changes no setting:
+
+```bash
+atlas connect --print-guide generic
+atlas connect --print-guide script
+atlas connect --print-guide opencode
+```
+
+| Guide | For |
+|---|---|
+| `generic` | Any client: when to use Atlas, when to search directly, and how to verify. |
+| `script` | Clients that call tools from a script and list them by name until they are loaded. Adds the exact call that loads them. |
+| `opencode` | OpenCode, where the tool catalog can appear late and Code Mode calls `tools.atlas.atlas_map(...)`. |
+
 ## 4. The actual server command
 
 `atlas connect` configures this stdio server for you:
@@ -185,8 +201,9 @@ For any other stdio MCP client, configure the same Python command and arguments.
 |---|---|---|
 | `atlas_map` | `atlas_map(query="refresh token handling")` | Ranked pointers, compact previews, and a `gen_cursor`. |
 | `atlas_open` | `atlas_open(ptr_id="...")` | Verified exact text: by default (`scope="auto"`) the whole Python function or class, prose section, PDF page, or DOCX paragraph; with `scope="unit"` only the indexed passage. |
+| `atlas_open` | `atlas_open(ptr_id="...", max_pages=3)` | A PDF page and the pages after it that fit. |
 | `atlas_open` | `atlas_open(ptr_id="...", render=True)` | A picture of a PDF page or a PNG, JPEG, or WebP image. |
-| `atlas_changes` | `atlas_changes(since="<earlier gen_cursor>")` | Added, modified, and removed sources with available locators. |
+| `atlas_changes` | `atlas_changes(since="<earlier gen_cursor>")` | Added, modified, and removed sources with available locators, the pointers that are current, and the line counts of text files. |
 | `atlas_trace` | `atlas_trace(kind="note", pointers=[...], summary="...")` | A generation-bound finding for later sessions. |
 
 Other useful calls:
@@ -196,6 +213,10 @@ Other useful calls:
 - `atlas_map(view="notes")` lists agent-authored notes. Notes are not evidence until their sources are opened.
 - `atlas_map(query="...", modality="image")` searches one kind of file. What was recognized in images, sound, video, and PDF pages is listed under `media` and is untrusted until you look at it.
 - An opened PDF page includes `page_nav` with the page count and the pointers of the pages before and after it. Page numbers count from 0.
+- `max_pages` (1 to 5, default 1) adds `following_pages` to an opened PDF page: the next pages, each with its own `ptr_id` and digest, as long as they fit whole into `max_chars` together. It stops at the first page that is blank, withheld, or too long, and never skips one. It cannot be combined with `render`, `verify_semantic`, or `scope="unit"`.
+- When no whole function or section is known, as in minified HTML or code other than Python, `atlas_open` returns the text around the passage up to `max_chars`: `scope.kind` is `context` and `scope.complete` is false. If something nearby is withheld, it returns the passage alone.
+- A PDF and a `.txt` file with the same name in the same folder share one place in a search: the text file is named in `same_stem_txt`. They stay apart if either has changed or has a relationship to report.
+- `media_omitted` counts recognized media that matched but did not fit into the reply. Ask again with `modality="audio"`, `"image"`, or `"pdf"`.
 - `atlas_open(ptr_id="...", verify_semantic=True)` returns a PDF page's notes and links, checked against the file.
 - `atlas_trace(kind="confirmed" | "dead_end" | "note" | "conflict", ...)` records different findings. A conflict trace is a candidate, not an adjudicated contradiction.
 
@@ -222,15 +243,17 @@ Or provide a local ONNX export:
 atlas start /path/to/your/folder --encoder onnx --onnx-model /path/to/model.onnx
 ```
 
+The model must be on this computer. Network paths, and links that lead to one, are refused before anything looks at them; this also holds for `ATLAS_BGE_ONNX`, `HF_HOME`, and `HF_HUB_CACHE`. When an existing ONNX index is opened again, its model is loaded in the background if there is enough free memory, so that the first question need not wait for it.
+
 If an existing index's ONNX artifacts are unavailable, Atlas can serve read-only lexical results with an explicit notice rather than silently changing the index's encoder or dimensions.
 
 Optional NLI enrichment likewise uses a locally cached model in a short-lived CPU subprocess. NLI output is a candidate lead, not a verified contradiction.
 
 ## Current limits
 
-- **Scope:** `scope="auto"` finds enclosing functions and classes only in Python. Other code returns the indexed passage. `scope.complete` and `continuation` say when something is left out, and a carve-out elsewhere in the document can still be outside the returned scope.
+- **Scope:** `scope="auto"` finds enclosing functions and classes only in Python. Other code returns the text around the passage, up to `max_chars`. `scope.complete` and `continuation` say when something is left out, and a carve-out elsewhere in the document can still be outside the returned scope.
 - **Media:** Text in images and scanned pages is found only with the `vision` extra, and in video keyframes only with `vision` and `audio`. Speech in WAV files is found only with the speech model of step 1; without it they report when there is sound. A transcript is a guess of a small model: names and numbers may be wrong, and parts it could not transcribe are listed as gaps. Charts and pictures without readable text are found by file name only. Pixels not yet checked for credentials are withheld unless you pass `allow_uninspected_visual=True`.
-- **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Paired real-user evaluation on OpenCode and Claude Code is still running, so V2b makes no quality or cost claim yet.
+- **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Paired real-user evaluation on OpenCode and Claude Code is still running, so V2d makes no quality or cost claim yet.
 - **Platform coverage:** Project configuration supports all four named clients, but behavior and adoption must be evaluated separately in each client and model.
 
 ## 7. Run a fair comparison

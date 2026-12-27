@@ -21,6 +21,8 @@ Living index (stays up to date in the background):
   atlas stop [DIR]              stop the background process
   atlas connect [DIR] [--harness auto|claude|codex|opencode|cursor] [--index PATH]
                                 add Atlas to your agent's settings for this folder
+  atlas connect --print-guide script|opencode|generic
+                                print instructions for your agent to paste; writes nothing
   atlas mcp [DIR]               MCP server over stdio (your agent runs this)
   atlas daemon --dir DIR        run the background process in the foreground
   atlas selftest                verify Living Atlas MCP end-to-end on this machine

@@ -29,6 +29,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
+from ._moonshine import _safe_local_path
 from .chunk import _STOPWORDS_V1, subspan_texts, tokenize_generic
 
 _CAMEL_PIECE_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
@@ -864,6 +865,27 @@ def _encoder_batch_gen(encoder: Any) -> int | None:
         return onnx._batch_gen
 
 
+def _local(path: str | Path) -> Path | None:
+    """`path` if it is on this computer, else None, before anything looks at it: `_safe_local_path` tells. A `..` is taken from
+    where the link before it leads, as that did, because Windows would drop both. The last link stays as it is: the files of a
+    Hugging Face snapshot are links to its blobs, and what belongs to a model is looked for beside the link."""
+    try:
+        if (safe := _safe_local_path(path)) is None:
+            return None
+        path = Path(path)
+        if ".." not in path.parts:
+            return path
+        return safe if path.name == ".." else _safe_local_path(path.parent) / path.name
+    except OSError:  # too many links, or one that cannot be read
+        return None
+
+
+def _require_local(path: str | Path, what: str) -> Path:
+    if (local := _local(path)) is None:
+        raise PermissionError(f"the {what} is on another computer, or behind too many links, and is not opened; copy it to this one")
+    return local
+
+
 def discover_default_nomic_snapshot() -> Path | None:
     """Locate cached local nomic-embed-text-v1.5 snapshot if present."""
     base = Path.home() / ".cache/huggingface/hub/models--nomic-ai--nomic-embed-text-v1.5/snapshots"
@@ -875,10 +897,10 @@ def discover_default_nomic_snapshot() -> Path | None:
 
 def discover_default_bge_snapshot() -> Path | None:
     """Locate cached local bge-small-en-v1.5 snapshot if present."""
-    base = Path.home() / ".cache/huggingface/hub/models--BAAI--bge-small-en-v1.5/snapshots"
-    if not base.exists():
+    base = _local(Path.home() / ".cache/huggingface/hub/models--BAAI--bge-small-en-v1.5/snapshots")
+    if base is None or not base.exists():
         return None
-    snaps = [p for p in sorted(base.iterdir()) if p.is_dir()]
+    snaps = [p for p in sorted(base.iterdir()) if _local(p) and p.is_dir()]
     return snaps[0] if snaps else None
 
 
@@ -1184,8 +1206,8 @@ class OnnxCpuEncoder:
         projection_seed: int = QR_PROJECTION_SEED,
         slug: str | None = None,
     ) -> None:
-        self._onnx_path = Path(onnx_path)
-        self._tok_path = Path(tokenizer_path)
+        self._onnx_path = _require_local(onnx_path, "ONNX model")
+        self._tok_path = _require_local(tokenizer_path, "tokenizer.json")
         for what, path in (("ONNX model", self._onnx_path), ("tokenizer.json", self._tok_path)):
             if not path.is_file():
                 raise FileNotFoundError(f"{what} not found: {path}")
@@ -1247,8 +1269,8 @@ class OnnxCpuEncoder:
         with self._load_lock:
             if self._model_id_cache is None:
                 if self._onnx_sha256 is None or self._tok_sha256 is None:
-                    onnx_sha = _file_sha256(self._onnx_path)
-                    tok_sha = _file_sha256(self._tok_path)
+                    onnx_sha = _file_sha256(_require_local(self._onnx_path, "ONNX model"))
+                    tok_sha = _file_sha256(_require_local(self._tok_path, "tokenizer.json"))
                     self._onnx_sha256, self._tok_sha256 = onnx_sha, tok_sha
                 canon = json.dumps(
                     {
@@ -1295,8 +1317,8 @@ class OnnxCpuEncoder:
         from tokenizers import Tokenizer
 
         # Hash-then-execute from ONE read under _load_lock: model_id and executed bytes cannot race.
-        onnx_bytes = self._onnx_path.read_bytes()
-        tok_bytes = self._tok_path.read_bytes()
+        onnx_bytes = _require_local(self._onnx_path, "ONNX model").read_bytes()
+        tok_bytes = _require_local(self._tok_path, "tokenizer.json").read_bytes()
         onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
         tok_sha = hashlib.sha256(tok_bytes).hexdigest()
         if self._onnx_sha256 is not None and (onnx_sha, tok_sha) != (self._onnx_sha256, self._tok_sha256):
@@ -1508,14 +1530,14 @@ def validate_bge_dim(dim: Any) -> int:
 
 def _bge_tokenizer_path(onnx_path: Path) -> Path:
     """The model's own `tokenizer.json`, beside it or above its `onnx` folder, else the cached bge-small snapshot's
-    (it may not exist)."""
+    (it may not exist). One on another computer is passed over; `PermissionError` when there is no other place left."""
     own = [onnx_path.parent / "tokenizer.json"]
     if onnx_path.parent.name == "onnx":
         own.append(onnx_path.parent.parent / "tokenizer.json")
-    if found := next((p for p in own if p.is_file()), None):
+    if found := next((p for at in own if (p := _local(at)) and p.is_file()), None):
         return found
     snap = discover_default_bge_snapshot()
-    return own[0] if snap is None else snap / "tokenizer.json"
+    return _require_local(own[0] if snap is None else snap / "tokenizer.json", "tokenizer.json")
 
 
 def make_bge_onnx_encoder(
@@ -1534,7 +1556,7 @@ def make_bge_onnx_encoder(
     dim = validate_bge_dim(dim)
     cap = default_onnx_threads()
     threads = cap if threads is None else min(max(1, int(threads)), cap)
-    onnx_p = Path(onnx_path)
+    onnx_p = _require_local(onnx_path, "ONNX model")
     if tokenizer_path is None:
         tokenizer_path = _bge_tokenizer_path(onnx_p)
     return OnnxCpuEncoder(
@@ -1555,13 +1577,16 @@ BGE_ONNX_REPO = "models--Xenova--bge-small-en-v1.5"  # a published INT8 export, 
 
 
 def _local_bge_onnx_paths() -> list[Path]:
-    """Where a local model may be, best first. A model named by the environment is never replaced by another."""
+    """Where a local model may be, best first, and never on another computer: no such place is looked at, not even to list
+    it. A model named by the environment is never replaced by another."""
     if named := os.environ.get(BGE_ONNX_ENV):
-        return [Path(named)]
-    home = Path(os.environ.get("HF_HOME") or Path.home() / ".cache/huggingface")
-    snapshots = Path(os.environ.get("HF_HUB_CACHE") or home / "hub") / BGE_ONNX_REPO / "snapshots"
-    return [Path.home() / ".cache/atlas/bge_small_int8/model.onnx",
-            *sorted(snapshots.glob("*/onnx/model_quantized.onnx"))]
+        places = [named]
+    else:
+        home = Path(os.environ.get("HF_HOME") or Path.home() / ".cache/huggingface")
+        snapshots = _local(Path(os.environ.get("HF_HUB_CACHE") or home / "hub") / BGE_ONNX_REPO / "snapshots")
+        places = [Path.home() / ".cache/atlas/bge_small_int8/model.onnx",
+                  *(at / "onnx/model_quantized.onnx" for at in (sorted(snapshots.glob("*")) if snapshots else ()))]
+    return [local for place in places if (local := _local(place))]
 
 
 def _looks_like_bge_onnx(model: Path) -> bool:
@@ -1569,9 +1594,9 @@ def _looks_like_bge_onnx(model: Path) -> bool:
         with model.open("rb") as fh:
             if fh.read(1) != b"\x08":  # an ONNX file starts with its `ir_version` field; a Git LFS stub does not
                 return False
+        tokenizer = _read_json_dict(_bge_tokenizer_path(model))
     except OSError:
         return False
-    tokenizer = _read_json_dict(_bge_tokenizer_path(model))
     return tokenizer is not None and isinstance(tokenizer.get("model"), dict)
 
 
@@ -1615,11 +1640,13 @@ def _why_unusable(model: Path) -> str:
 
 def usable_local_bge_onnx() -> tuple[Path | None, str]:
     """`(model, "")` for the first local `bge_small_int8` model that loads and encodes, else `(None, reason)`."""
-    reason = "no local bge_small_int8 model"
+    named = os.environ.get(BGE_ONNX_ENV)
+    reason = f"{BGE_ONNX_ENV} names a place on another computer, where nothing is opened" if named and _local(named) is None else (
+        "no local bge_small_int8 model")
     for model in filter(_looks_like_bge_onnx, _local_bge_onnx_paths()) if _onnx_runtime_installed() else ():
         if not (why := _why_unusable(model)):
             return model, ""
-        reason = f"the local bge_small_int8 model {model} cannot be used: {why}"
+        reason = "the local bge_small_int8 model cannot be used"
     return None, reason
 
 
@@ -1727,7 +1754,7 @@ def resolve_living_encoder_spec(
     if wanted == "hash":
         return LivingEncoderSpec("hash", 256, "chosen explicitly", HashingEncoder(version=2).model_id)
     if wanted == "onnx":
-        model, why = (Path(named), "") if named else usable_local_bge_onnx()
+        model, why = (_require_local(named, "ONNX model"), "") if named else usable_local_bge_onnx()
         if model is None or not model.is_file():
             raise FileNotFoundError(f"the ONNX model asked for was not found: {model or why}")
         return LivingEncoderSpec("onnx", BGE_NATIVE_DIM, "chosen explicitly", onnx_model=model)
@@ -1753,13 +1780,15 @@ def _existing_encoder_spec(manifest: Mapping[str, Any], wanted: str | None, name
         return lexical(f"this index needs its {kind!r} encoder, which is not loaded")
     if wanted == "hash":
         return lexical("this index needs its ONNX model, which was switched off")
-    model = Path(named) if named else local_bge_onnx()
-    if model is None or not _onnx_runtime_installed():
-        return lexical("this index needs its ONNX model or runtime, which was not found")
     try:  # the id covers the model and tokenizer bytes; computing it hashes files but loads no model
+        model = _require_local(named, "ONNX model") if named else local_bge_onnx()
+        if model is None or not _onnx_runtime_installed():
+            return lexical("this index needs its ONNX model or runtime, which was not found")
         found_id = make_bge_onnx_encoder(model, dim=dim).model_id
-    except (OSError, ValueError) as exc:
-        return lexical(f"this index needs its ONNX model, which could not be read: {exc}")
+    except PermissionError:
+        return lexical("this index needs its ONNX model, which is on another computer")
+    except (OSError, ValueError):
+        return lexical("this index needs its ONNX model, which could not be loaded")
     if found_id != encoder_id:
-        return lexical(f"this index was built with a different ONNX model or tokenizer than {model}")
+        return lexical("this index was built with a different ONNX model or tokenizer")
     return LivingEncoderSpec("onnx", dim, "recorded in the index", encoder_id, model)

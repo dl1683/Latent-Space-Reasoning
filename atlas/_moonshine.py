@@ -78,18 +78,30 @@ def is_network_path(path: str) -> bool:
     return re.match(r"[\\/](?:[\\/]|\?\?[\\/])", path) is not None
 
 
+def _is_remote_drive(path_str: str) -> bool:
+    """Whether a Windows drive-letter path is on a mapped network drive, without touching that drive."""
+    if os.name != "nt" or not re.match(r"^[A-Za-z]:", path_str):
+        return False
+    import ctypes
+
+    try:
+        return ctypes.windll.kernel32.GetDriveTypeW(f"{path_str[:2]}\\") == 4  # DRIVE_REMOTE
+    except (OSError, AttributeError):
+        return True  # a drive whose type cannot be established is not opened
+
+
 def _safe_local_path(path: str | Path) -> Path | None:
     """The absolute lexical target of at most eight links, or None if any raw component leads to another computer.
 
     Components are inspected from left to right. A local link is substituted before a following `..` is applied.
     """
     raw = os.fspath(path)
-    if is_network_path(raw):
+    if _is_remote_drive(raw) or is_network_path(raw):
         return None
     current = Path(raw)
     if not current.is_absolute():
         current = Path.cwd() / current
-    if is_network_path(str(current)):
+    if _is_remote_drive(str(current)) or is_network_path(str(current)):
         return None
     for _ in range(9):
         parts = current.parts
@@ -99,11 +111,26 @@ def _safe_local_path(path: str | Path) -> Path | None:
                 at = at.parent
                 continue
             at /= part
-            if os.path.islink(at):
-                target = re.sub(r"^\\\\\?\\(?=[A-Za-z]:)", "", os.readlink(at))  # Windows spells a place on this computer so
-                if is_network_path(target):
+            linked = os.path.islink(at)
+            reparse = False
+            if os.name == "nt" and not linked:
+                try:
+                    reparse = bool(getattr(os.lstat(at), "st_file_attributes", 0) & 0x400)
+                except FileNotFoundError:
+                    pass  # a later existence check reports a missing model
+                except OSError:
+                    return None
+            if linked or reparse:
+                try:
+                    target = os.readlink(at)
+                except OSError:
+                    return None  # an unreadable junction or unsupported reparse point is never traversed
+                target = re.sub(r"^\\\\\?\\(?=[A-Za-z]:)", "", target)  # Windows spells a place on this computer so
+                if _is_remote_drive(target) or is_network_path(target):
                     return None
                 current = Path(os.path.join(at.parent, target, *parts[i + 1:]))
+                if _is_remote_drive(str(current)):
+                    return None
                 break
         else:
             return at
