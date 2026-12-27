@@ -59,11 +59,27 @@ def modality_of(source_id: str) -> str:
 
 
 # The guard loads the engine's rules, so nothing here may import it before a tool is called.
-@functools.lru_cache(8)
 def _secret_ranges(raw: bytes, source_id: str) -> tuple[tuple[int, int], ...]:
-    from ._open_guard import scan_secret_byte_intervals
+    from ._open_guard import GUARD_VERSION
 
-    return scan_secret_byte_intervals(raw, source_id=source_id)
+    try:
+        return _judged(raw, source_id, GUARD_VERSION)
+    except _Unjudged:
+        return ((0, len(raw)),) if raw else ()
+
+
+class _Unjudged(Exception):
+    """A search for secrets failed. All of the file is protected this time, and as an exception it is not cached."""
+
+
+@functools.lru_cache(8)
+def _judged(raw: bytes, source_id: str, _rules: str) -> tuple[tuple[int, int], ...]:
+    """What is protected in exactly these bytes, by the rules of that version."""
+    from ._open_guard import guard_document
+
+    if (found := guard_document(raw, source_id=source_id)).failed:
+        raise _Unjudged
+    return found.secrets
 
 
 def _is_secret_path(source_id: str) -> bool:
@@ -467,8 +483,8 @@ def _matching(bundle: Any, edges: Sequence[dict[str, Any]], query: str, shares: 
     wanted, shared = _words(query, asked=True), []
     for e in edges:
         said = [e[side][k] for side in ("src", "dst") for k in ("source_id", "quote")
-                if k == "source_id" or not _is_withheld(bundle, e[side], e["detail"])]
-        if e["kind"] == "ooxml_track_changes" and not _is_withheld(bundle, e["src"], e["detail"]):
+                if k == "source_id" or not _is_withheld(bundle.withheld, e[side], e["detail"])]
+        if e["kind"] == "ooxml_track_changes" and not _is_withheld(bundle.withheld, e["src"], e["detail"]):
             said.append(e["detail"]["text"])
         shared.append(sorted(shares(wanted, _words(" ".join(said)))))
     common, found = Counter(w for words in shared for w in words), [i for i, words in enumerate(shared) if words]
@@ -497,24 +513,27 @@ def _end(bundle: Any, end: Mapping[str, Any], detail: Mapping[str, Any] = {}) ->
     return {"source_id": end["source_id"], **({"ptr_id": make_ptr_id(bundle.cursor, units[0].unit_id)} if units else {})}
 
 
-def _is_withheld(bundle: Any, end: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
+def _is_withheld(withheld: Mapping[str, frozenset], end: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
     """Whether an end is in a paragraph of a Word file that holds a part of a credential, before or after its changes. A part
-    cannot be told by itself. So is every paragraph of a file that was not judged yet."""
+    cannot be told by itself. So is every paragraph of a file that was not judged yet. `withheld` is that of a bundle, or for
+    a file that was just opened what its bytes say."""
     if atlas.chunk.container_kind(end["source_id"]) != "docx":
         return False
-    known = bundle.withheld.get(end["source_id"])
-    return known is None or _part(end, detail) in known
+    from ._open_guard import EVERY_PART
+
+    known = withheld.get(end["source_id"])
+    return known is None or EVERY_PART in known or _part(end, detail) in known
 
 
 def _quoted(bundle: Any, end: Mapping[str, Any], detail: Mapping[str, Any]) -> str:
-    return "[withheld]" if _is_withheld(bundle, end, detail) else _safe(end["quote"], end["source_id"])
+    return "[withheld]" if _is_withheld(bundle.withheld, end, detail) else _safe(end["quote"], end["source_id"])
 
 
-def _redline(bundle: Any, e: Mapping[str, Any]) -> dict[str, Any]:
+def _redline(withheld: Mapping[str, frozenset], e: Mapping[str, Any]) -> dict[str, Any]:
     """One tracked change exactly as Word recorded it. Neighbours are never joined, whoever made them: `part_idx` counts
     the changes of the document in order, and only the reader can tell whether one replaced the other."""
     d, sid = e["detail"], e["src"]["source_id"]
-    text = "" if _is_withheld(bundle, e["src"], d) else _safe(d["text"], sid)
+    text = "" if _is_withheld(withheld, e["src"], d) else _safe(d["text"], sid)
     return {"locator": f"{sid}#{_part(e['src'], d)}", **{k: _safe(d[k], sid) for k in ("author", "date") if d[k]},
             "part_idx": d["part_idx"], {"del": "deleted", "ins": "inserted"}[d["op"]]: text or "[withheld]"}
 
@@ -539,7 +558,7 @@ def _relations(bundle: Any, source_ids: Sequence[str], query: str) -> dict[str, 
             for _, name, e, there in rows[:most]:
                 d, item = e["detail"], {"kind": name, "channel": label, **_end(bundle, e[there], e["detail"])}
                 if e["kind"] == "ooxml_track_changes":
-                    item |= _redline(bundle, e)
+                    item |= _redline(bundle.withheld, e)
                 elif channel == "CANDIDATE":
                     item |= {k: d[k] for k in ("symbol", "reason") if d.get(k)}
                     item |= {"score": round(d["nli_contra"], 2)} if "nli_contra" in d else {}
@@ -574,7 +593,7 @@ def _dispute(bundle: Any, e: Mapping[str, Any]) -> dict[str, Any]:
     if e["channel"] == "CANDIDATE":
         item["label"] = "unverified lead; verify via atlas_open"
     if e["kind"] == "ooxml_track_changes":
-        return {**item, **_end(bundle, e["src"], d), **_redline(bundle, e)}
+        return {**item, **_end(bundle, e["src"], d), **_redline(bundle.withheld, e)}
     for side in ("src", "dst"):
         item[side] = {**_end(bundle, e[side], d), **({"quote": _quoted(bundle, e[side], d)} if e[side]["quote"] else {})}
     item |= {k: d[k] for k in ("symbol", "reason") if d.get(k)}
@@ -1341,6 +1360,8 @@ def _heard(daemon: Any, store: Any, source: Any, told: Sequence[Mapping[str, Any
 
 
 def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
+    from ._open_guard import project_intervals
+
     if not 1 <= args["max_pages"] <= MAX_OPEN_PAGES:
         raise _no_pages("out of range")
     if args["max_pages"] > 1 and (args["ptr_id"].startswith("mptr:") or args["render"] or args["verify_semantic"] or args["scope"] != "auto"):
@@ -1373,7 +1394,7 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
     if derived:  # `data` is the one page or paragraph the pointer names, `at` its place in the text the secrets are placed in
         job = daemon.pdf.submit(daemon.derived_part, raw, p, bundle.generation, following, limit)
         try:
-            data, at, protected, pages, more = job.result(PDF_WAIT_S)
+            data, at, protected, pages, more, withheld = job.result(PDF_WAIT_S)
         except TimeoutError:
             job.cancel()
             raise ToolError("busy", hint="the index is being updated; retry shortly") from None
@@ -1389,7 +1410,7 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         raise ToolError("verification_failed", source_id=sid, reason="span_sha256_mismatch")
     auto = args["scope"] == "auto"
     scope = _scope_open.resolve_scope(data, start, end, how) if auto else _scope_open.Scope("unit", start, end, True)
-    is_protected = lambda a, b: any(start < b and end > a for start, end in protected)
+    is_protected = lambda a, b: any(project_intervals(protected, [(a, b)]))
     if auto and not derived and scope.fallback_reason in ("no_enclosing_scope", "size_limit"):
         around = _scope_open.surround(data, start, end, limit)
         # Nobody chose what is around the passage, so where a part of it is withheld or not text the passage alone is given.
@@ -1420,7 +1441,7 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
                 "extractor_spec_sha256": p.extractor_spec_sha256} if derived else {"byte_start": window.start, "byte_end": window.end}
     changes = [e for e in _edges(bundle, "VERIFIED", (sid,)) if e["kind"] == "ooxml_track_changes"
                and _part(e["src"], e["detail"]) == p.locator] if derived else []
-    redlines = [{k: v for k, v in _redline(bundle, e).items() if k != "locator"}
+    redlines = [{k: v for k, v in _redline({sid: withheld}, e).items() if k != "locator"}
                 for e in sorted(changes, key=lambda e: e["detail"]["part_idx"])]
     answer = {"gen_cursor": bundle.cursor, "ptr_id": args["ptr_id"], "source_id": sid,
               "locator": _where(p) if derived else f"{sid}:L{first}-L{last}", "unit_locator": _where(p), "file_sha256": file_sha256,

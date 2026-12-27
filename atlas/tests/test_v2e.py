@@ -21,7 +21,7 @@ from atlas.mcp_orient import AtlasBackend, _reply_text
 from atlas.snapshot import AtlasSnapshot
 from atlas.tests.test_daemon_v2a import by_meaning, onnx, shop  # noqa: F401 - two of them are fixtures
 from atlas.tests.test_mcp_living_v2a import docx
-from atlas.tests.test_v2d import pdf, put, until
+from atlas.tests.test_v2d import call, pdf, pointers_of, put, until
 from atlas.traces import make_ptr_id
 
 SECRET = "hunter2-Correct-Horse-9"
@@ -433,13 +433,14 @@ def test_only_passages_that_are_clean_from_end_to_end_are_certified(folder, monk
         assert certified(until(lambda: daemon.state == "watching" and daemon.bundle, "it is served again")) == want and staged == []
 
 
-# What the guard of a delivery does not find: the one of the index does, or either does once the passage is on one line.
+# A name, its delimiter and its value on lines of their own, and a longer name. The guard of the index misses some of them.
 SPLIT = {"two_lines.md": f"password:\n  {SECRET}", "suffixed.md": f"db_password_prod = {SECRET}", "token.md": f"token\n= {SECRET}",
          "both.md": f"db_password_prod\n= {SECRET}"}
 
 
 def test_a_passage_is_certified_only_if_no_guard_finds_anything_in_any_form_of_it(folder):
-    assert not any(_open_guard.scan_secret_byte_intervals(t.encode()) for t in SPLIT.values())
+    assert all(_open_guard.scan_secret_byte_intervals(t.encode()) == ((t.index("password" if "password" in t else "token"), len(t)),)
+               for t in SPLIT.values())
     assert [bool(chunk.redact_source_bytes_v3(t.encode())[1]) for t in SPLIT.values()] == [True, True, False, False]
     put(folder, {**{s: long(1) + "\n\n" + long(2) + "\n\n" + t + "\n\n" + long(3) + "\n\n" + long(4) for s, t in SPLIT.items()},
                  **{"late_" + s: "Ordinary words about cranes. " * 9 + t for s, t in SPLIT.items()},  # behind the preview
@@ -450,8 +451,8 @@ def test_a_passage_is_certified_only_if_no_guard_finds_anything_in_any_form_of_i
         clean = certified(until(lambda: daemon.state == "watching" and len(daemon.bundle.previews) == len(daemon.bundle.pin.active_ids)
                                 and daemon.bundle, "it is indexed"))
         assert SECRET not in repr(daemon.bundle.previews)
-    for sid in SPLIT:  # on one line a value that only then has a name goes on to the next comma, which is in the next passage
-        assert clean[sid].count(False) == (2 if sid == "token.md" else 1), sid
+    for sid in SPLIT:  # a value ends with its line, so the next passage is not affected
+        assert clean[sid].count(False) == 1, sid
         assert len(clean[sid]) == 2 and clean["late_" + sid] == [False], sid
     assert clean["latin.txt"] == [False] and clean["plain.md"] == [True]
     assert clean["pages.pdf"] == [True, False, True] and clean["words.docx"] == [True, False]
@@ -506,7 +507,9 @@ def test_a_long_quoted_value_is_withheld_from_its_first_passage_to_its_last(fold
     *((n, False) for n in ("Secretary:", "passwords:", "tokenizer:")),
     *((n, True) for n in ("secret:", "client_secret =", "db_password_prod =", "access_token =", "private_key =", "token =", "api_key_v2 ="))])
 def test_only_the_name_of_a_credential_opens_a_long_value(name, opens):
-    assert bool(daemon_module._left_open(f'{name} "first line\nsecond line"'.encode())) == opens
+    text = f'{name} "first line\nsecond line"'
+    found = _open_guard.scan_secret_char_intervals(text)
+    assert [text[a:b].endswith('second line"') for a, b in found] == [True] * opens
 
 
 def test_minutes_that_quote_the_secretary_are_shown_and_certified(folder):
@@ -525,7 +528,9 @@ def test_a_document_without_text_is_read_like_any_other(folder, capfd):
     with running(folder) as daemon:
         b = until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed")
         assert certified(b) == {"a.md": [True]} and {"scan.pdf", "none.docx"} <= daemon.fresh.keys() | b.pin.source_obs.keys()
-    assert daemon_module._untouched([], [], 9) == [] and "Traceback" not in "".join(capfd.readouterr())
+    nothing = _open_guard.guard_document(b"", source_id="scan.pdf", segments=())
+    assert _open_guard.guard_previews(nothing, [], source_id="scan.pdf", title_rule=None, preview_chars=9, scope_chars=9) == ("", (), "", False)
+    assert "Traceback" not in "".join(capfd.readouterr())
 
 
 def test_copies_with_a_secret_that_one_guard_misses_change_no_count(folder):
@@ -554,7 +559,40 @@ def test_a_guard_that_fails_certifies_nothing(folder, monkeypatch):
     monkeypatch.setattr(chunk, "redact_source_bytes_v3", failing(redact, b"Remarks two"))  # not the one that the engine calls
     with running(folder) as daemon:
         b = until(lambda: daemon.state == "watching" and daemon.backfilled and daemon.bundle, "it is served all the same")
+        assert set(daemon.table.sources) == {"fine.md"}  # the others were not judged, and count as not read yet
         assert certified(b) == {"delivery.md": [False], "index.md": [False], "fine.md": [True]}
+        assert "Remarks one" not in repr((b.previews, b.scopes)) and "Remarks two" not in repr((b.previews, b.scopes))
+        [refused] = [call(daemon, "atlas_open", ptr_id=at)[0] for at in pointers_of(daemon, "delivery.md")]
+        assert refused["error"] == "secret_refused" and "Remarks" not in repr(refused)
+
+
+def test_a_guard_that_fails_for_a_while_is_asked_again(folder, monkeypatch):
+    put(folder, {"a.md": "Remarks one on cranes.", "b.docx": docx("<w:p><w:r><w:t>Remarks two on cranes.</w:t></w:r></w:p>"),
+                 "c.pdf": pdf("Remarks three on cranes."), "secret.md": f"password = {SECRET}"})
+    scan, broken = _open_guard._scan_secret_char_intervals, threading.Event()
+
+    def failing(text, *more):
+        if broken.is_set() and "Remarks" in text:
+            raise MemoryError
+        return scan(text, *more)
+
+    monkeypatch.setattr(_open_guard, "_scan_secret_char_intervals", failing)
+    broken.set()
+    names = ("a.md", "b.docx", "c.pdf")
+    with running(folder) as daemon:
+        b = until(lambda: daemon.state == "watching" and daemon.backfilled and daemon.bundle, "quiet time has tried it too")
+        opened = lambda: {sid: call(daemon, "atlas_open", ptr_id=pointers_of(daemon, sid)[0])[0] for sid in names}
+        for _ in range(2):
+            assert {a["error"] for a in opened().values()} == {"secret_refused"}
+        saved = json.loads((folder / ".atlas" / PreviewTable.FILENAME).read_text("utf-8"))["payload"]
+        assert set(daemon.table.sources) == {"secret.md"} and not any(sid in repr(saved["sources"]) for sid in names)
+        assert not b.clean_units and "Remarks" not in repr((b.previews, b.scopes)) and len(daemon.extracts) == 0
+        assert daemon.table.sources["secret.md"][4] == ["[REDACTED]"]  # a judgment, and it is kept
+        broken.clear()
+        assert all(a.get("verified") and "Remarks" in a["text"] for a in opened().values())  # at the next call
+        assert len(daemon.extracts) == 2
+        now = until(lambda: len(daemon.bundle.previews) == 4 and daemon.bundle, "the previews are made without an edit")
+        assert now.generation == b.generation and certified(now) == {**{sid: [True] for sid in names}, "secret.md": [False]}
 
 
 def test_what_an_interrupted_reading_did_not_reach_is_not_certified(folder, monkeypatch):
@@ -609,6 +647,148 @@ def test_verdicts_follow_their_passages_into_a_replaced_index(shop, onnx, monkey
         now = by_meaning(daemon)
         assert now.generation != first.generation and certified(now) == certified(first)
         assert certified(now)["leaky.md"].count(False) == 1 and all(certified(now)["policy.md"]) and now.clean_units
+
+
+# --- 4b. what is protected cannot be opened either ----------------------------------------------------
+
+said = lambda *texts: docx("".join(t if t.startswith("<w:p>") else f"<w:p><w:r><w:t>{t}</w:t></w:r></w:p>" for t in texts))
+WIDE = "\n" * 1200  # more than a passage holds
+LINES_OF_A_PAGE = "\n".join(f"Line {n} of the tariff for cranes and barges in the northern harbour." for n in range(36))
+TRACKED = ('<w:p><w:r><w:t>The code is </w:t></w:r><w:del w:author="Kim" w:date="2026-01-02T00:00:00Z"><w:r><w:delText>password = '
+           'hunter2</w:delText></w:r></w:del><w:r><w:t>-Correct-Horse-9 now.</w:t></w:r></w:p>')
+SEALED = {
+    "three.md": long(1) + "\n\n" + long(2) + "\n\ntoken" + WIDE + "=" + WIDE + SECRET + "\n\n" + long(3) + "\n\n" + long(4),
+    "many.md": long(1) + "\n\n" + long(2) + '\n\npassword = "h\u00e4lphaword\n\n' + "\n\n".join(f"bravoword {n} of the phrase \\\" said" for n in range(40))
+               + '\n\nzuluword"\n\n' + long(3) + "\n\n" + long(4),
+    "open.md": long(1) + "\n\n" + long(2) + "\n\n" + long(4) + "\n\nclient_secret = 'first\n\n" + long(3),
+    "section.md": "# Harbour\n\n" + "".join(long(n) + "\n\n" for n in range(30)) + f"password:\n\n{SECRET}\n",
+    "split.pdf": pdf("Before it.", "The token", "= " + SECRET, "After it."),
+    "part.pdf": pdf(LINES_OF_A_PAGE + f"\npassword = {SECRET}", "Another page."),
+    "two.docx": said("Cr\u00e4nes.", "token", "= " + SECRET, "Barges."),
+    "quoted.docx": said("Cr\u00e4nes.", 'password = "alphaword', "bravoword", 'zuluword"', "Barges."),
+    "tracked.docx": said("Cr\u00e4nes.", TRACKED, "Barges."),
+}
+HIDDEN = ("hunter2", "Correct-Horse", "lphaword", "bravoword", "zuluword", "first\\n")
+
+
+@pytest.fixture(scope="module")
+def sealed(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as patch:
+        for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+            patch.setenv(name, str(tmp_path_factory.mktemp("no-model") / "none"))
+        patch.setattr(Daemon, "_start_media", lambda self: False)
+        root = tmp_path_factory.mktemp("sealed")
+        put(root, SEALED)
+        with running(root) as daemon:
+            until(lambda: daemon.state == "watching" and len(daemon.bundle.previews) == len(daemon.bundle.pin.active_ids), "it is indexed")
+            yield daemon
+
+
+def opened_all(daemon, sid, **more):
+    return [call(daemon, "atlas_open", ptr_id=at, **more)[0] for at in pointers_of(daemon, sid)]
+
+
+verdicts = lambda answers: "".join("R" if a.get("error") == "secret_refused" else "." if a.get("verified") else "?" for a in answers)
+
+
+@pytest.mark.parametrize("sid", ["three.md", "many.md", "open.md", "section.md"])
+def test_every_passage_with_a_part_of_a_credential_is_refused(sealed, sid):
+    raw, b = (sealed.root / sid).read_bytes(), sealed.bundle
+    ((first, last),) = _open_guard.guard_document(raw, source_id=sid).secrets
+    places = [b.pin.pointers[int(at.rpartition("_")[2])] for at in pointers_of(sealed, sid)]
+    want = "".join("R" if p.byte_start < last and first < p.byte_end else "." for p in places)
+    answers = opened_all(sealed, sid, scope="unit")
+    assert verdicts(answers) == want and "." in want and want.count("R") >= (4 if sid == "three.md" else 1), want
+    assert all(a["hint"] == mcp_living.HINTS["secret_refused"] and "text" not in a for a in answers if "error" in a)
+    around = opened_all(sealed, sid) + opened_all(sealed, sid, max_chars=60)
+    assert not any(word in json.dumps(answers + around, ensure_ascii=False) for word in HIDDEN)
+    if sid == "section.md":  # the section is refused before it is cut, and the clean passage alone is named as a way on
+        first = around[0]
+        assert first["error"] == "secret_refused" and 'scope="unit"' in first["hint"] and verdicts(around[len(want):])[0] == "R"
+    clean = [int(at.rpartition("_")[2]) in b.clean_units for at in pointers_of(sealed, sid)]
+    assert not any(ok and v == "R" for ok, v in zip(clean, want))  # what is certified can be opened
+
+
+def test_the_parts_of_a_document_that_hold_a_credential_are_refused(sealed, monkeypatch):
+    noted = []
+    monkeypatch.setattr(Daemon, "buffer_coaccess", lambda self, *args: noted.append(args))
+    for sid, want in (("two.docx", ".RR."), ("quoted.docx", ".RRR."), ("tracked.docx", ".R.")):
+        for scope in ("auto", "unit"):
+            answers = opened_all(sealed, sid, scope=scope)
+            assert verdicts(answers) == want and len(noted) == want.count("."), (sid, scope)
+            assert not any("track_changes" in a or "scope=" in a["hint"] for a in answers if "error" in a)
+            assert not any(word in json.dumps(answers) for word in HIDDEN)
+            noted.clear()
+    assert verdicts(opened_all(sealed, "split.pdf")) == ".RR." == verdicts(opened_all(sealed, "split.pdf", scope="unit"))
+    whole, alone = opened_all(sealed, "part.pdf"), opened_all(sealed, "part.pdf", scope="unit")
+    assert set(verdicts(whole)[:-1]) == {"R"} and verdicts(whole)[-1] == "." and 'scope="unit"' in whole[0]["hint"]
+    assert verdicts(alone) == "." * (len(alone) - 2) + "R." and len(alone) >= 4  # the last passage of the page has it
+    several = call(sealed, "atlas_open", ptr_id=pointers_of(sealed, "split.pdf")[0], max_pages=4)[0]
+    assert "Before" in several["text"] and "following_pages" not in several and "After" not in repr(several)  # it stops, and skips none
+
+
+def test_what_was_saved_or_kept_is_never_trusted_when_a_passage_is_opened(sealed, monkeypatch):
+    before, units = sealed.bundle, frozenset(map(int, sealed.bundle.pin.active_ids))
+    monkeypatch.setattr(sealed, "bundle", before._replace(
+        previews={}, clean_units=units, withheld={sid: frozenset() for sid in before.withheld}))
+    sealed.extracts.clear()
+    assert verdicts(opened_all(sealed, "quoted.docx")) == ".RRR." and len(sealed.extracts) == 1
+    judged, judge = [], _open_guard.guard_document
+    monkeypatch.setattr(_open_guard, "guard_document", lambda raw, **more: judged.append(more["source_id"]) or judge(raw, **more))
+    assert verdicts(opened_all(sealed, "quoted.docx")) == ".RRR." and judged == []
+    opened_all(sealed, "three.md")
+    judged.clear()
+    monkeypatch.setattr(_open_guard, "GUARD_VERSION", "other rules")
+    opened_all(sealed, "quoted.docx")
+    opened_all(sealed, "three.md")
+    assert judged == ["quoted.docx", "three.md"]  # once more each, by the other rules
+
+
+def test_the_changes_told_of_an_opened_paragraph_do_not_depend_on_what_was_saved(folder, monkeypatch):
+    who = 'w:author="Kim" w:date="2026-01-02T00:00:00Z"'
+    paid = (f'<w:p><w:r><w:t>Payment is due in </w:t></w:r><w:del {who}><w:r><w:delText>thirty</w:delText></w:r></w:del>'
+            f'<w:ins {who}><w:r><w:t>sixty</w:t></w:r></w:ins><w:r><w:t> days.</w:t></w:r></w:p>')
+    put(folder, {"terms.docx": said(paid, TRACKED)})
+    with running(folder) as daemon:
+        b = until(lambda: daemon.state == "watching" and daemon.bundle and "terms.docx" in daemon.bundle.withheld and daemon.bundle, "it is indexed")
+        assert b.withheld == {"terms.docx": {"docx:para=1"}}
+        told = []
+        for saved in (b.withheld, {}, *({"terms.docx": frozenset(at)} for at in ((), ("docx:para=0",), (_open_guard.EVERY_PART,))), None):
+            for kept in (False, True):  # judged for this answer, or lately
+                if not kept:
+                    daemon.extracts.clear()
+                monkeypatch.setattr(daemon, "bundle", b._replace(withheld=saved))
+                shown, refused = opened_all(daemon, "terms.docx")
+                assert refused["error"] == "secret_refused" and "track_changes" not in refused
+                told.append([(c.get("deleted"), c.get("inserted")) for c in shown["track_changes"]])
+        assert told == [[("thirty", None), (None, "sixty")]] * 12
+        monkeypatch.setattr(daemon, "bundle", b)
+
+
+def test_an_edited_file_is_stale_before_it_is_anything_else(folder, monkeypatch):
+    put(folder, {"a.md": "token\n\n=\n\n" + SECRET, "b.docx": said("token", "= " + SECRET)})
+    with running(folder) as daemon:
+        until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed")
+        places = [at for sid in ("a.md", "b.docx") for at in pointers_of(daemon, sid)]
+        assert {call(daemon, "atlas_open", ptr_id=at)[0]["error"] for at in places} == {"secret_refused"}
+        read = chunk._read_scanned_file
+        monkeypatch.setattr(chunk, "_read_scanned_file", lambda *a, **k: read(*a, **k) + b" ")
+        assert {call(daemon, "atlas_open", ptr_id=at)[0]["error"] for at in places} == {"stale_source"}
+        monkeypatch.setattr(chunk, "_read_scanned_file", read)  # as the daemon has to read it when it stops
+
+
+def test_previews_made_by_other_rules_are_judged_again(folder, monkeypatch):
+    put(folder, {"a.md": "Cranes.\n\ntoken\n\n=\n\n" + SECRET})
+    with monkeypatch.context() as older:
+        older.setattr(_open_guard, "GUARD_VERSION", "open-guard-v1")
+        older.setattr(_open_guard, "guard_previews", lambda document, units, **_: _open_guard.GuardedPreviews("Old", ("OLD",) * len(units), "1" * len(units)))
+        with running(folder) as daemon:
+            assert until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed").clean_units
+    with running(folder) as daemon:
+        b = until(lambda: daemon.state == "watching" and daemon.bundle.previews and daemon.bundle, "they are made again")
+        assert daemon.sidecars["previews"] == "guard_mismatch" and certified(b) == {"a.md": [False]}
+        assert set(b.previews.values()) == {"Cranes. [REDACTED]"}
+    assert PreviewTable.SCHEMA == "atlas.previews.v4" and PreviewTable.FILENAME == "previews.v1.json"
 
 
 # --- 5, 6, 7. small folders, words only, and places to fill ---------------------------------------------

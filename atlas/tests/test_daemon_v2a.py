@@ -1685,7 +1685,8 @@ def test_files_left_out_are_counted_and_only_harmless_names_are_told(shop):
 def test_previews_made_by_older_rules_are_made_again(shop, monkeypatch):
     with monkeypatch.context() as older:
         older.setattr(_open_guard, "GUARD_VERSION", "older")
-        older.setattr(daemon_module, "_one_line", lambda texts, *_: ["OUTDATED" for _ in texts])
+        older.setattr(_open_guard, "guard_previews", lambda document, units, **_: _open_guard.GuardedPreviews(
+            "", ("OUTDATED",) * len(units), "0" * len(units)))
         with running(shop, "--encoder", "hash") as daemon:
             assert set(indexed(daemon).previews.values()) == {"OUTDATED"}
     saved = shop / ".atlas" / daemon_module.PreviewTable.FILENAME

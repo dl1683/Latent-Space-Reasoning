@@ -21,12 +21,11 @@ made from has changed: HASH_READY -> ENRICHING -> COMMITTING -> ONNX_READY. An e
 """
 from __future__ import annotations
 
-import bisect, collections, contextlib, copy, gc, hashlib, itertools, json, os, queue, re, socket, socketserver, subprocess, sys
+import collections, contextlib, copy, gc, hashlib, itertools, json, os, queue, re, socket, socketserver, subprocess, sys
 import threading, time, traceback, uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple
-from xml.etree import ElementTree
 
 import atlas  # its submodules load on first use, so `atlas status` and `atlas stop` never import NumPy
 from . import _moonshine, media_obs, nli_worker
@@ -55,6 +54,7 @@ MEDIA_WAIT_S, MAX_MEDIA_WAIT_S = 60.0, 3600.0  # before a file that could not be
 BATCH_PAIRS, BATCH_CHARS, PASSAGE_BYTES = 16, 40_000, 4096  # one scoring job; the most sent of one passage
 SCORE_TRIES = 3  # for a scoring job whose process fails
 MAX_EXTRACTS, MAX_EXTRACT_BYTES, MAX_ONE_EXTRACT = 32, 8 * 1024 * 1024, 2 * 1024 * 1024  # opened documents kept as text
+MAX_JUDGE_REST_S = 600.0  # the longest rest before a file on which a guard failed is read again
 MAX_SAMPLES = 5  # names of files that are too large, in the overview
 WARM_ROOM = 256 * 1024 * 1024  # memory that must be free before the search model is loaded ahead of the first question
 ENCODE_BATCH, ENCODE_ROOM = 16, 64 * 1024 * 1024  # texts handed to the encoder together; memory that must be free before each run
@@ -95,85 +95,8 @@ class Bundle(NamedTuple):
         return self.line_counts.get((source_id, file_sha256))
 
 
-_SPACE = re.compile(r"[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+")  # and invisible controls
 _TITLE = re.compile(r"^(?:#{1,6}[ \t]+|title:[ \t]*)([^\n]*\w[^\n]*)", re.I | re.M)
 _FIRST_LINE = re.compile(r"^([^\n]*[^\W\d_]{3}[^\n]*)", re.M)
-
-
-def _one_line(texts: Iterable[str], cap: int, source_id: str = "") -> list[str]:
-    """Each text on one line of at most `cap` characters, redacted again: joining lines can complete a credential."""
-    from ._open_guard import redact_text_for_delivery
-
-    line = lambda t: redact_text_for_delivery(_SPACE.sub(" ", t).strip(), source_id=source_id)
-    cut = lambda t: t if len(t) <= cap else t[:cap - 1].rstrip()
-    full = [line(t) for t in texts]
-    lines = [cut(t) for t in full]
-    while lines and (clean := [cut(line(t)) for t in atlas.chunk.redact_source_bytes_v3("\n".join(lines).encode())[0].decode().split(
-            "\n")]) != lines:
-        lines = clean
-    return [t if len(f) <= cap else t[:cap - 1] + "\u2026" for t, f in zip(lines, full)]
-
-
-_OPENED = re.compile(
-    r"(?<![A-Za-z0-9])(?:api[_-]?key[a-z0-9_-]{0,64}"
-    r"|(?:(?:access|auth)[_-]?token|private[_-]?key|passw(?:or)?d|secret|token)(?:[_-][a-z0-9_-]{0,64})?)[\"']?"
-    r"[ \t]{0,256}[:=]\s{0,256}([\"'])",
-    re.I | re.A,
-)
-_CLOSED = {q: re.compile(rf"(?:\\.|[^\\{q}])*+{q}", re.S) for q in "\"'"}
-
-
-def _left_open(raw: bytes) -> list[tuple[int, int]]:
-    """The quoted credentials that go on after the line they begin on, up to where the quote is closed, else to the end. The
-    guards know such a value only up to a number of lines, and take out its first line, without which nothing else shows it."""
-    text, out, at = raw.decode("latin-1"), [], 0  # a character for each byte
-    while (m := _OPENED.search(text, at)) is not None:
-        closed = _CLOSED[m[1]].match(text, m.end())
-        at = closed.end() if closed else len(text)
-        if "\n" in text[m.end():at]:
-            out.append((m.start(), at))
-    return out
-
-
-def _split_secrets(flat: list[str], source_id: str = "") -> list[list[tuple[int, int]]]:
-    """For each text, which is on one line already, the byte ranges of it that either guard, the one for delivery or the one of
-    the index, takes out of all of them joined to one line. A credential can be split between texts, and only this shows it."""
-    from ._open_guard import _coalesce, scan_secret_byte_intervals
-
-    sizes = [len(t.encode()) for t in flat]
-    begins, joined = [0, *itertools.accumulate(size + 1 for size in sizes)], " ".join(flat).encode()
-    found: list[tuple[int, int]] = []
-    for a, b in _coalesce([*scan_secret_byte_intervals(joined, source_id=source_id), *atlas.chunk.redact_source_bytes_v3(joined)[1]]):
-        if found and joined[found[-1][1]:a].isspace():  # the index takes out the words of a value and not what is between them
-            a = found.pop()[0]
-        found.append((a, b))
-    cuts: list[list[tuple[int, int]]] = [[] for _ in flat]
-    for a, b in found:
-        for i in range(bisect.bisect_right(begins, a) - 1, len(flat)):
-            if begins[i] >= b:
-                break
-            low, high = max(a - begins[i], 0), min(b - begins[i], sizes[i])
-            if low < high:
-                cuts[i].append((low, high))
-    return cuts
-
-
-def _cut_out(text: str, cuts: Iterable[tuple[int, int]]) -> str:
-    raw, out, at = text.encode(), [], 0
-    for a, b in cuts:
-        out += [raw[at:a], b"[REDACTED]"]
-        at = b
-    return b"".join((*out, raw[at:])).decode()
-
-
-def _untouched(flat: list[str], shown: list[str], cap: int, source_id: str = "") -> list[bool]:
-    """Whether nothing is taken out of each text, which is on one line already, neither for delivery nor for the index: neither
-    in what `_one_line` shows of it, nor behind that. `_split_secrets` looks at them together."""
-    from ._open_guard import scan_secret_char_intervals
-
-    indexed = atlas.chunk.redact_source_bytes_v3("\n".join(flat).encode())[0].decode().split("\n") if flat else []
-    return [t == i and s == (t if len(t) <= cap else t[:cap - 1].rstrip() + "\u2026")
-            and not scan_secret_char_intervals(t, source_id=source_id) for t, i, s in zip(flat, indexed, shown, strict=True)]
 
 
 def _path_scope(source_id: str) -> str:
@@ -236,18 +159,18 @@ class _Extracts:
     PDF thread touches it, and what it returns is checked again each time: see `Daemon.derived_part`."""
 
     def __init__(self) -> None:
-        self._kept: collections.OrderedDict[tuple[str, str, str], _Extract] = collections.OrderedDict()
+        self._kept: collections.OrderedDict[tuple[str, ...], _Extract] = collections.OrderedDict()
         self.size = 0
 
     def __len__(self) -> int:
         return len(self._kept)
 
-    def get(self, key: tuple[str, str, str]) -> _Extract | None:
+    def get(self, key: tuple[str, ...]) -> _Extract | None:
         if (found := self._kept.get(key)) is not None:
             self._kept.move_to_end(key)
         return found
 
-    def put(self, key: tuple[str, str, str], extract: _Extract) -> None:
+    def put(self, key: tuple[str, ...], extract: _Extract) -> None:
         if extract.size > MAX_ONE_EXTRACT or key in self._kept:
             return
         while self._kept and (len(self._kept) >= MAX_EXTRACTS or self.size + extract.size > MAX_EXTRACT_BYTES):
@@ -361,119 +284,6 @@ def _extract(sid: str, raw: bytes) -> Any:
     """The text of a PDF or Word file, part by part, naming the file it was made from."""
     e = atlas.extract
     return (e.extract_pdf if atlas.chunk.container_kind(sid) == "pdf" else e.extract_docx)(raw)
-
-
-_REVISION = re.compile(r"<(?:[^\s<>/:]+:)?(?:ins|del)[\s/>]")  # a tag that may record a change
-
-
-class _Run(NamedTuple):
-    """A stretch of the text of a Word file."""
-    paragraph: int  # it is in
-    begun: int  # the paragraph begun last, by which a change is placed: another one if a text box came between
-    change: int  # the number of the change it belongs to, else 0
-    inserted: bool
-    deleted: bool
-    extracted: bool  # does `extract_docx` give it
-    text: str
-
-
-class _RunReader:
-    """An XML parser target: all text of a Word file, also what was deleted, and never a tree."""
-
-    def __init__(self) -> None:
-        self.runs: list[_Run] = []
-        self.path: list[str] = []
-        self.paragraphs: list[int] = []  # those that are open
-        self.changes: list[tuple[str, int]] = []  # those that are open: (what, number)
-        self.begun, self.changed, self.text = -1, 0, ""
-
-    @staticmethod
-    def _name(tag: str) -> str:
-        from .tensions import _W_SPACES
-
-        return next((tag[len(space):] for space in _W_SPACES if tag.startswith(space)), "")
-
-    def start(self, tag: str, _attrs: Mapping[str, str]) -> None:
-        self.path.append(tag)
-        self.text, name = "", self._name(tag)
-        if name == "p":
-            self.begun += 1
-            self.paragraphs.append(self.begun)
-        elif name in ("ins", "del"):
-            self.changed += 1
-            self.changes.append((name, self.changed))
-
-    def data(self, data: str) -> None:
-        self.text += data
-
-    def end(self, tag: str) -> None:
-        self.path.pop()
-        name = self._name(tag)
-        if name == "p":
-            self.paragraphs.pop()
-        elif name in ("ins", "del"):
-            self.changes.pop()
-        elif text := {"t": self.text, "delText": self.text, "tab": "\t", "br": "\n"}.get(name, ""):
-            kinds, last = {kind for kind, _ in self.changes}, max(self.begun, 0)
-            extracted = bool(name != "delText" and "del" not in kinds and self.paragraphs and self.path[-1] == atlas.extract._W + "r")
-            if extracted or name in ("t", "delText"):  # a tab stop of a paragraph's layout is no text
-                self.runs.append(_Run(self.paragraphs[-1] if self.paragraphs else last, last, self.changes[-1][1] if self.changes else 0,
-                                      "ins" in kinds, "del" in kinds, extracted, text))
-        self.text = ""
-
-
-class _Judged(NamedTuple):
-    joined: bytes  # the text of a document as it is searched for secrets
-    begins: Mapping[str, int]  # locator of a part -> where it begins there
-    secrets: tuple[tuple[int, int], ...]
-    withheld: frozenset  # the locators of the parts of which nothing is given
-
-
-def _judge(sid: str, raw: bytes, segments: Any) -> _Judged:
-    """Find the secrets of a document. Every change of a Word file is told by itself, so a credential must not be told in parts
-    either: one that is whole only before the changes, or only when what was deleted is read together with what is there. All
-    of a paragraph that has a part of a credential is withheld."""
-    from ._open_guard import _coalesce, scan_secret_byte_intervals, scan_secret_char_intervals
-
-    joined, offsets = atlas.chunk.derived_logical_document(segments)
-    begins, secrets = {part.locator: at for part, at in zip(segments, offsets)}, scan_secret_byte_intervals(joined, source_id=sid)
-    if atlas.chunk.container_kind(sid) != "docx":
-        return _Judged(joined, begins, secrets, frozenset())
-    withheld = {part.locator for part, at in zip(segments, offsets) if any(a < at + len(part.utf8_bytes) and at < b for a, b in secrets)}
-    text = atlas.extract._decode_docx_xml(atlas.extract._read_docx_part(raw)[0])
-    if not _REVISION.search(text):
-        return _Judged(joined, begins, secrets, frozenset(withheld))
-    parser = ElementTree.XMLParser(target=(reader := _RunReader()))
-    parser.feed(text)
-    parser.close()
-    runs = sorted(reader.runs, key=lambda run: run.paragraph)  # one paragraph after the other, as they are extracted
-    found, size, places = list(secrets), collections.Counter(), {}  # size: of the extracted text of a paragraph so far
-    for n, run in enumerate(runs):
-        if run.extracted and (at := begins.get(f"docx:para={run.paragraph}")) is not None:
-            places[n] = at + size[run.paragraph]
-            size[run.paragraph] += len(run.text.encode())
-    if any(size[int(part.locator.rpartition("=")[2])] != len(part.utf8_bytes) for part in segments):
-        raise ValueError("the changes cannot be placed in the extracted text")
-    for reads, apart in ((lambda run: True, False), (lambda run: not run.inserted, False), (lambda run: run.change, True)):
-        chosen, starts, pieces, length = [n for n, run in enumerate(runs) if reads(run)], [], [], 0
-        for before, n in zip([None, *chosen], chosen):  # `apart`: every change by itself, as it is told
-            if before is not None:
-                pieces.append("\n\n" if runs[n].paragraph != runs[before].paragraph else
-                              "\n" if apart and runs[n].change != runs[before].change else "")
-                length += len(pieces[-1])
-            starts.append(length)
-            pieces.append(runs[n].text)
-            length += len(pieces[-1])
-        for a, b in scan_secret_char_intervals("".join(pieces), source_id=sid):
-            for i in range(max(bisect.bisect_right(starts, a) - 1, 0), bisect.bisect_left(starts, b)):
-                n, run = chosen[i], runs[chosen[i]]
-                first, last = max(a - starts[i], 0), min(b - starts[i], len(run.text))
-                if first < last:  # else it only touches what separates two of them
-                    withheld |= {f"docx:para={run.paragraph}", f"docx:para={run.begun}"}
-                    if n in places:
-                        start = places[n] + len(run.text[:first].encode())
-                        found.append((start, start + len(run.text[first:last].encode())))
-    return _Judged(joined, begins, _coalesce(found), frozenset(withheld))
 
 
 class _Texts(_Files):
@@ -723,6 +533,8 @@ class Daemon:
         self.table: PreviewTable | None = None
         self.unread: list[str] = []  # indexed sources whose previews are missing
         self.backfilled: Generation | None = None
+        self.unjudged: set[str] = set()  # those of `unread` on which a guard failed: they are read again, after ever longer rests
+        self.judge_after, self.judge_rest = 0.0, 0.0
         self.rest_until = 0.0
         self.pairs: tuple[Generation | None, list] = None, []  # the generation, and its pairs still to score
         self.scored: set[tuple[int, int]] = set()  # an edited file gets new unit ids, so its pairs are new
@@ -868,15 +680,19 @@ class Daemon:
         """Runs on `self.pdf`. The whole page or paragraph that a pointer of `generation` is in, where it begins in the text of
         its document, and the secrets of that text; a part that is withheld is one from end to end. Then how many pages there
         are, and the eligible text and place of the parts of `following`, one list for each part, within `max_chars` altogether.
+        Last the locators of all parts that are withheld, judged from these very bytes and not from what was saved.
         Verification stops at the first blank, protected, unverifiable or non-fitting part. A document read lately is not extracted
         again, but everything the pointers say of it is checked again, against the bytes just read."""
+        from . import _open_guard
+
         e, refuse = atlas.extract, atlas.extract.SpanVerificationError
         raw, container, _ = e._check_identity(raw, p.file_sha256, p.locator)
         spec = e.spec_sha256(e.pdf_extractor_spec() if container == "pdf" else e.docx_extractor_spec())
         if p.extractor_spec_sha256 != spec:
             raise refuse("extractor_spec_mismatch")
         served = lambda: self.bundle is not None and self.bundle.generation == generation
-        key = p.source_id, p.file_sha256, spec
+        made_of = p.file_sha256, spec
+        key = p.source_id, *made_of, _open_guard.GUARD_VERSION  # a judgment by other rules is none
         if (found := self.extracts.get(key)) is not None:
             if not served():
                 raise refuse("stale_generation")
@@ -885,17 +701,17 @@ class Daemon:
                 extracted = (e.extract_pdf if container == "pdf" else e.extract_docx)(raw)
             except e.ContainerExtractionError as exc:
                 raise refuse("extraction_failed", exc.reason) from exc
-            if (extracted.file_sha256, extracted.extractor_spec_sha256) != key[1:]:
+            if (extracted.file_sha256, extracted.extractor_spec_sha256) != made_of:
                 raise refuse("extraction_failed", "re-extraction identity drifted")
-            text = _judge(p.source_id, raw, extracted.segments)
+            text = _open_guard.guard_document(raw, source_id=p.source_id, segments=extracted.segments)
             found = _Extract(text.joined, tuple((part.locator, at, at + len(part.utf8_bytes)) for part in extracted.segments
                                                 for at in [text.begins[part.locator]]), text.secrets, text.withheld,
                              extracted.total_pages or 0)
-            if served():  # else what was read may already be out of date
+            if served() and not text.failed:  # else what was read may already be out of date, or was not judged to its end
                 self.extracts.put(key, found)
 
         def part(q: Any) -> tuple[bytes, int, int]:
-            if (q.file_sha256, q.extractor_spec_sha256) != key[1:]:
+            if (q.file_sha256, q.extractor_spec_sha256) != made_of:
                 raise refuse("extractor_spec_mismatch")
             if len(places := [(start, end) for at, start, end in found.parts if at == q.locator]) != 1:
                 raise refuse("locator_duplicate" if places else "locator_missing")
@@ -903,8 +719,9 @@ class Daemon:
             e._check_span(text := found.joined[start:end], q.utf8_start, q.utf8_end, q.derived_span_sha256)
             return text, start, end
 
+        protected = lambda at, *span: at in found.withheld or any(_open_guard.project_intervals(found.secrets, [span]))
         (text, start, end), more = part(p), []
-        if p.locator in found.withheld or any(a < end and start < b for a, b in found.secrets):
+        if protected(p.locator, start, end):
             following = ()
         room = max_chars - len(text.decode("utf-8"))
         for pointers in following:
@@ -916,12 +733,11 @@ class Daemon:
             except refuse:
                 break
             told = candidate.decode("utf-8")
-            protected = q.locator in found.withheld or any(a < finish and begins < b for a, b in found.secrets)
-            if not told.strip() or len(told) > room or protected:
+            if not told.strip() or len(told) > room or protected(q.locator, begins, finish):
                 break
             more.append((candidate, begins))
             room -= len(told)
-        return text, start, ((start, end),) if p.locator in found.withheld else found.secrets, found.pages, more
+        return text, start, ((start, end),) if p.locator in found.withheld else found.secrets, found.pages, more, found.withheld
 
     def render_page(self, source_id: str, raw: bytes, page: int, dpi: int, raw_sha256: str, *, page_signature: str | None = None,
                     **allowed: Any) -> tuple[Any, int]:
@@ -1203,59 +1019,36 @@ class Daemon:
         return sha
 
     def _preview(self, sid: str, raw: bytes) -> None:
-        """Cut the file as the engine does and keep the start of each redacted unit; `_table` matches them by digest."""
-        from ._open_guard import is_secret_path
+        """Cut the file as the engine does and keep a safe excerpt of each unit; `_table` matches them by digest. When a guard
+        fails nothing is kept: the file counts as not read yet, so nothing in it is shown or certified, and it is tried again."""
+        from . import _open_guard
 
-        if atlas.snapshot.is_withheld_path(sid) or is_secret_path(sid):
+        c, segments, withheld = atlas.chunk, None, None
+        if atlas.snapshot.is_withheld_path(sid) or _open_guard.is_secret_path(sid):
             return
         sizes = {k: getattr(self.atlas.snapshot, k) if self.atlas else atlas.snapshot._CHUNK_CONFIG_DEFAULTS[k]
                  for k in ("min_bytes", "max_bytes", "overlap_bytes")}
-        units = atlas.snapshot._stage_source(sid, raw, tokenizer_version=atlas.chunk.TOKENIZER_VERSION_V3,
-                                             include_containers=self.policy, previously_indexed=False, **sizes)[0]
-        (texts, withheld, clean), sha = self._guarded(sid, raw, units), self._count_lines(sid, raw)
-        rule = _FIRST_LINE if atlas.chunk.container_kind(sid) else _TITLE if modality_of(sid) == "text" else None
-        found = rule.search(texts[0]) if rule and units else None
-        flat = [_SPACE.sub(" ", t).strip() for t in texts]
-        split = _split_secrets(flat, sid)
-        safe = [_cut_out(t, cuts) for t, cuts in zip(flat, split, strict=True)]
-        title = _SPACE.sub(" ", found[1].rstrip("# \t\r\"'")).strip() if found else ""
-        title = _one_line([title if title and title in safe[0] else ""], SCOPE_CHARS, sid)[0]  # it can be a part of a credential
-        shown = _one_line(safe, PREVIEW_CHARS, sid)
-        clean = "".join("01"[c == "1" and ok and not cuts] for c, ok, cuts in zip(
-            clean, _untouched(flat, shown, PREVIEW_CHARS, sid), split, strict=True))
-        self.fresh[sid] = sha, title, list(zip((u.sha256 for u in units), shown)), withheld, clean
-
-    def _guarded(self, sid: str, raw: bytes, units: list[Any]) -> tuple[list[str], list[str] | None, str]:
-        """The text of each unit without what the guard finds in the whole file, or in the whole text of a document; of a Word
-        file the paragraphs that are withheld; and for each unit "1" if nothing in it was found or withheld, else "0". The
-        index has a guard of its own: what that took out of the whole file is missing in `u.text`, so a unit whose text is
-        not byte for byte what the file says there, which it is not either where the file is no UTF-8, is "0" too."""
-        from ._open_guard import _coalesce, scan_secret_byte_intervals
-
-        whole, base, withheld, found = raw, {"": 0}, None, frozenset()
-        if units and units[0].kind == "derived":
-            if (text := self.texts.get(sid)) is None or text.file_sha256 != units[0].file_sha256:
-                text = _extract(sid, raw)
-            whole, base, secrets, found = _judge(sid, raw, text.segments)
-            withheld = sorted(found) if atlas.chunk.container_kind(sid) == "docx" else None
+        sha = self._count_lines(sid, raw)
+        if (kind := c.container_kind(sid)) and self.policy:
+            try:
+                if (text := self.texts.get(sid)) is None or text.file_sha256 != sha:
+                    text = _extract(sid, raw)
+                units, segments = c.chunk_derived(sid, text, **sizes), text.segments
+            except (atlas.extract.ContainerExtractionError, atlas.extract.ExtractorUnavailableError):
+                units, segments = [], ()  # the index has no passage of it either
         else:
-            secrets = scan_secret_byte_intervals(raw, source_id=sid)
-        secrets = _coalesce([*secrets, *_left_open(whole)])
-        ends, texts, clean = [b for _, b in secrets], [], ""
-        for u in units:
-            start = base[u.locator] + u.byte_start
-            size, text = u.byte_end - u.byte_start, bytearray(u.text.encode("utf-8", "surrogatepass"))
-            passed = u.locator not in found and text == whole[start:start + size]
-            for a, b in itertools.takewhile(lambda s: s[0] < start + size, secrets[bisect.bisect_right(ends, start):]):
-                passed = False
-                if len(text) != size:  # not UTF-8: where in the text it is cannot be told
-                    text = bytearray()
-                    break
-                a, b = max(a - start, 0), min(b - start, size)
-                text[a:b] = b" " * (b - a)
-            texts.append(text.decode("utf-8", "replace"))
-            clean += "01"[passed]
-        return texts, withheld, clean
+            units = c.chunk_bytes(sid, raw, **sizes)
+        document = _open_guard.guard_document(raw, source_id=sid, segments=segments)
+        if kind == "docx" and units and segments is not None:
+            withheld = sorted(document.withheld)
+        rule = _FIRST_LINE if kind else _TITLE if modality_of(sid) == "text" else None
+        title, shown, clean, failed = _open_guard.guard_previews(document, units, source_id=sid, title_rule=rule,
+                                                                 preview_chars=PREVIEW_CHARS, scope_chars=SCOPE_CHARS)
+        if failed:
+            self.unjudged.add(sid)
+            return
+        self.unjudged.discard(sid)
+        self.fresh[sid] = sha, title, list(zip((u.sha256 for u in units), shown, strict=True)), withheld, clean
 
     def _sync(self, stats: dict[str, tuple[int, int]], failed: list[str], only: set[str], tried: set[str]) -> None:
         census = {} if self.atlas is None else self.atlas.snapshot.source_census
@@ -1334,6 +1127,7 @@ class Daemon:
                                       clean]
             elif not atlas.snapshot.is_withheld_path(sid) and not is_secret_path(sid):
                 self.unread.append(sid)
+        self.unjudged.intersection_update(self.unread)
         self.line_counts.update({(sid, e[0]): e[5] for sid, e in table.sources.items() if e[5] is not None})
         self.line_counts = {(s, sha): n for (s, sha), n in self.line_counts.items() if (e := pin.source_obs.get(s)) and e[
             "content_sha256"] == sha}  # only of the files being served
@@ -1586,11 +1380,16 @@ class Daemon:
             return True
 
     def _backfill(self) -> None:
-        """Read the files whose previews are missing: those of an index that some other command built. Once per generation."""
+        """Read the files whose previews are missing: those of an index that some other command built. Once per generation,
+        except those on which a guard failed: that may pass, so they are read again, after ever longer rests."""
         seen = self.bundle
-        if not self.unread or self.backfilled == seen.generation:
+        if again := self.backfilled == seen.generation:
+            due = [s for s in self.unread if s in self.unjudged] if time.monotonic() >= self.judge_after else []
+        else:
+            due, self.judge_rest = self.unread, 0.0
+        if not due:
             return
-        files = _Files(self, self.unread)
+        files = _Files(self, due)
         for sid in files:
             if sid not in self.fresh:
                 try:
@@ -1602,6 +1401,10 @@ class Daemon:
                     continue
                 finally:
                     self.staging = self.staged = None
+        self.judge_rest = min(max(2 * self.judge_rest, self.poll_s), MAX_JUDGE_REST_S)
+        self.judge_after = time.monotonic() + self.judge_rest
+        if again and not self.fresh:
+            return  # they failed again, and there is nothing new to publish
         table = self._table(self.table, seen.generation, seen.pin)
         self.backfilled = seen.generation
         if self._enrich(seen, table, **self._shown(table, seen.pin)):
