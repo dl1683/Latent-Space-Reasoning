@@ -465,7 +465,8 @@ def test_a_secret_that_runs_into_the_next_window_is_blanked_in_both(monkeypatch,
     Says(monkeypatch, texts)
     found = [o for turn in turns(long_talk(165)) for o in turn["observations"]]  # the seam after window 2 is between two requests
     assert len(found) == 7 and SECRET not in json.dumps(found) and found[seam + 1]["metadata"]["secret_hits"]
-    assert found[seam + 1]["text_excerpt"].endswith("and nothing else") and "part 6" in found[6]["text_excerpt"]
+    assert found[seam + 1]["text_excerpt"].isspace()  # an unquoted value goes on to the end of its line
+    assert "part 6" in found[6]["text_excerpt"]
 
 
 @pytest.mark.parametrize("reason", ["repeat_loop", "missing_eos", "invalid_output", "empty_output"])
@@ -514,8 +515,9 @@ def test_a_secret_said_after_a_window_without_words_never_leaves_the_worker(monk
     out = turns(sound)
     assert SECRET not in json.dumps(out) and round(says.starts[-1] / RATE / 24.5) == 6
     told = [o["text_excerpt"] for turn in out for o in turn["observations"]]
-    if between == "silence":  # it hides nothing, so all else is still told
-        assert len(told) == 6 and any(text.endswith("and nothing else") for text in told)
+    if between == "silence":  # it hides nothing, so all but the line of the secret is still told
+        assert len(told) == 6 and told[label + 1].isspace() and told[-1] == "part 6"
+        assert [o for turn in out for o in turn["observations"]][label + 1]["metadata"]["secret_hits"]
     else:
         assert "the new password:" not in told and [g[2] for turn in out for g in turn["gaps"]] == [
             "context_unscanned", "empty_output", "context_unscanned"]

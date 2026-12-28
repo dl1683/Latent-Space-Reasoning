@@ -203,7 +203,7 @@ def test_a_model_that_does_not_load_is_checked_once_and_never_chosen(home, monke
         assert not embed.has_local_bge_onnx()
         spec = resolve_living_encoder_spec(None, None)
         assert (spec.encoder_mode, spec.dim, spec.onnx_model) == ("hash", 256, None)
-        assert str(path) in spec.reason and "cannot be used" in spec.reason and "failed to load" in spec.reason
+        assert spec.reason == "the local bge_small_int8 model cannot be used"  # neither its path nor the loader's error
     assert made == [path]
     with pytest.raises(FileNotFoundError, match="cannot be used"):  # asked for, so not replaced by hashing either
         resolve_living_encoder_spec(None, {"encoder": "onnx"})
