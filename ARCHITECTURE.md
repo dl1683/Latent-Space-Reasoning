@@ -1,27 +1,42 @@
 # Latent Atlas — Architecture
 
-> **Status:** [`DESIGN.md`](DESIGN.md) and [`LESSONS.md`](LESSONS.md) are the current normative architecture and empirical
-> records; where this document differs from them on direction or findings, they take precedence. This document remains the
-> reference for shipped behavior and custody rules as of the commit pinned below, and its older sections are kept as history.
+> **Authority:** [`GOAL.md`](GOAL.md) defines the mission. This file is the normative shipped-system and custody contract at `9a430ec9`. [`DESIGN.md`](DESIGN.md) explains active design rationale and the roadmap; [`LESSONS.md`](LESSONS.md) records empirical decisions; [`RESULTS.md`](atlas/benchmarks/RESULTS.md) preserves receipts and current evaluation status. No circular precedence applies.
 
-Latent Atlas gives agent harnesses persistent, local perception of a changing corpus. It maintains a latent snapshot,
-returns verified source pointers, and leaves evidence selection and source reading to the calling agent. This document
-explains the system from first principles: what is shipped, what has been measured but not shipped, what has failed,
-and which research directions remain open.
+## Current Living Atlas contract (`9a430ec9`)
 
-Status tags distinguish those claims explicitly. **[Shipped]** describes implemented behavior on branch `research-review`
-through `99d9131e` (2026-12-17; later shipped additions, including the standalone `atlas/working_state.py` custody and
-selective-invalidation core, are tracked in `DESIGN.md` and `LESSONS.md`). Receipts pinned to `e4653aa9` or `833e6a0b` are historical checkpoints.
-The shipped branch supports tokenizer-versioned columnar snapshots (`latent-atlas-v2`/`v3`/`v4`), dual-lane
-literal-preserving tokenization (v2/v3), redacted line provenance (`line_hash_version = 2`), optional `FORMAT_V4` INT8 dense
-storage with an embedded ONNX residual CPU kernel, container extraction (PDF/DOCX derived spans with extractor-spec pinning),
-`CoreReadSession` verified range reading, and content-addressed unit-vector reuse in `maintain()` (with the ambient reduced-precision
-guard implemented in `atlas/embed.py`). **[Proposed]** / **[In-Flight]** describe unshipped proposals absent from the active
-serving path. **[Research]** describes longer-term work from [`GOAL.md`](GOAL.md), not implemented capability. Historical
-measurements retain their scope and do not describe every storage mode or the current branch uniformly. Current experiments
-are catalogued in [`experiments/EXPERIMENTS.md`](experiments/EXPERIMENTS.md).
+Latent Atlas is a consumer-CPU, self-maintaining MCP server for a changing local corpus. The active server is `atlas/mcp_living.py`, backed by one daemon writer authority per folder. It exposes exactly four tools: `atlas_map`, `atlas_open`, `atlas_changes`, and `atlas_trace`. Their fixed descriptions plus the server instructions use `2,982` of the `3,000`-character wire budget. Serving requires no PyTorch.
 
-## 1. Executive Overview
+### V3.0 resilience and adoption (`fa31b567`)
+
+- NUL-damaged `.gitignore` input is recoverable rather than a daemon-fatal parse failure.
+- An unusable lockfile is demoted instead of being accepted as proof of writer authority; this does not permit concurrent writers.
+- Optional project guidance is uncertainty-triggered. It recommends Atlas for unfamiliar or changing evidence, not unnecessary calls when an exact code term already supports direct search.
+- `atlas_trace` failures provide actionable recovery hints for stale pointers, missing exact opens, and media verification.
+
+### V3.1 Slice C persistent memory (`95625ecb`)
+
+- Text findings use persistent `UnitRef` identities and media findings use `MediaRef`; one record can cite both.
+- A serialized exact-open ledger controls confirmation credit. Text `confirmed` records require non-render exact opens of every cited pointer in the same session and generation. Media credit follows the verified observation path.
+- Live-record canonical deduplication survives unrelated generations and evictions. A duplicate returns the retained record identity rather than creating another finding.
+- Every note and recorded conflict has an immutable `origin_gen_cursor`. `atlas_changes` measures a text-generation delta: media-only additions do not advance that cursor, so a fresh media search is required to detect new media overrides.
+- `atlas_map(view="notes", query=...)` conditions recall on matching sources across text and stored media observations. Notes remain agent-authored claims, not source evidence.
+
+### V3.1 Slice A code structure (`9a430ec9`)
+
+- The optional `[code]` extra supports `.py`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.rs`, `.kt`, and `.kts` through compatible Tree-sitter grammars already in the local cache. Serving never downloads a grammar; unsupported code retains safe context opening.
+- `focus_window()` returns exact verified intervals. Its primary body is contiguous around the indexed passage; an oversized declaration may also return up to three disjoint header lines as `scope.header`, with a separate range and SHA-256. Omitted bytes make `scope.complete` false, and credential checks cover the whole selected scope including withheld gaps.
+- Certified code bytes occupy a disposable RAM-only cache capped at `16 MiB`. Slice A adds zero SQLite tables and zero disk sidecars.
+- Lazy per-request `atlas_map` enrichment adds `scope: Lx-Ly` cues and at most two candidate caller/definition leads with exact witness ranges. These are witnessed candidates, not confirmed call-graph edges. Warm neighbor resolution measured `0.66 ms` p95 on one 13 KiB JavaScript input, not an end-to-end latency guarantee.
+
+### Current custody invariants
+
+`atlas_open` accepts only a pointer issued for the active generation, never an arbitrary path or byte range. It rechecks source admission, whole-file SHA-256, exact span identity, and the pinned extractor contract for derived PDF/DOCX text before releasing bytes. Changed sources and stale generations are refused rather than silently rebound. Text and media traces retain different verification paths, and neither candidate relations nor agent notes become verified evidence without the required opens.
+
+The daemon alone publishes frozen bundles containing the snapshot and sidecars. Source edits invalidate affected relations; failed or stale enrichment cannot displace a valid source generation. Logical withdrawal still does not promise immediate physical erasure from retained artifacts.
+
+The numbered sections below are a legacy pointer-server and subsystem reference. Their **[Shipped]** tags describe the historical checkpoints named there, not a competing current MCP surface. Current Living Atlas behavior above governs where they differ. Historical measurements retain their original scope; current evaluation status is maintained in [`RESULTS.md`](atlas/benchmarks/RESULTS.md).
+
+## 1. Executive Overview (legacy and subsystem reference)
 
 ### 1.1 Measured costs and savings
 
@@ -192,11 +207,11 @@ pointer-only mode does not have. The boundary is:
   `<index>/daemon.json`, which only the current account can read. If it cannot restrict that file, it does not start. A
   client trusts a daemon that returns the matching instance ID and folder, never a process ID.
 - **Publication.** Requests read one frozen bundle: snapshot, traces, history and coverage. The daemon commits a new
-  generation, writes its traces and history, and only then swaps the bundle. A trace or history file that belongs to
-  another generation loads empty. A crash between those two writes therefore loses the traces, not the index, and the
-  history then answers `history_unavailable` for the gap instead of an empty list. After a start, or after another
-  process saves the index, nothing is answered until the index matches the folder. An answer whose generation was
-  replaced while it was being written is refused with `stale_generation`.
+  generation and its sidecars before swapping the bundle. Slice C records carry immutable origin cursors and persistent
+  text/media identities; current source and observation checks decide whether they remain visible. Missing history is
+  reported as `history_unavailable`, not as an empty list. After a start, or after another process saves the index,
+  nothing is answered until the index matches the folder. An answer whose generation was replaced while it was being
+  written is refused with `stale_generation`.
 - **Watching.** It compares file times and sizes every 5 seconds, slowing to every 60 while nothing changes, and
   re-reads every file on each 20th check. A file that changes while it is being read keeps its indexed version until it settles.
 - **Older indexes.** An index built with an encoder that is not loaded (for example `hf:`) is served read-only by word
@@ -732,7 +747,8 @@ Recommended CLI and MCP serving flags are in [`README.md`](README.md).
 | `atlas/entrypoint.py` | The `atlas` command: standard-library-only dispatch to the living and standard commands |
 | `atlas/daemon.py` | Living background process: folder lock, private descriptor, file watcher, atomic publication; `atlas start`, `status`, `stop` |
 | `atlas/mcp_living.py` | Living MCP server: `atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace`, and the `atlas mcp` proxy |
-| `atlas/traces.py` | Bounded traces, notes, candidate conflicts and change history, each bound to one generation |
+| `atlas/struct_code.py` | Cache-only Tree-sitter scopes, exact-interval focus windows, RAM-only certified bytes, and structural candidates |
+| `atlas/traces.py` | Persistent `UnitRef`/`MediaRef` traces, exact-open credit, immutable origins, deduplication, and change history |
 | `atlas/connect.py` | `atlas connect`: project-scoped agent settings that preserve existing content and refuse conflicts |
 | `atlas/__main__.py`, `atlas/cli.py` | Standard CLI (`python -m atlas`) and dogfood CLI (`python -m atlas.cli`) |
 | `atlas/tests/` | Custody, correctness, quantization and working-state guards |

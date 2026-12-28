@@ -1,21 +1,28 @@
-# Empirical Lessons & Decision Table (Updated 2026-12-26)
+# Empirical Lessons & Decision Table (Updated 2026-12-28)
 
-Durable empirical findings from Living Atlas V2a and archived December 2026 benchmarks ([EXPERIMENTS.md](experiments/EXPERIMENTS.md), [RESULTS.md](atlas/benchmarks/RESULTS.md)). Statuses apply strictly to the stated scope.
+Durable empirical findings from Living Atlas V2a through V3.1 and archived December 2026 benchmarks ([EXPERIMENTS.md](experiments/EXPERIMENTS.md), [RESULTS.md](atlas/benchmarks/RESULTS.md)). Statuses apply strictly to the stated scope. [GOAL.md](GOAL.md) owns the mission, [ARCHITECTURE.md](ARCHITECTURE.md) owns the shipped contract at `9a430ec9`, and [DESIGN.md](DESIGN.md) owns design rationale and the roadmap.
 
-**Current direction:** the consumer-CPU, self-maintaining Living Atlas MCP and its four tools, with scope-coherent opening, visual/media integration, and paired real-user evaluation next. See [DESIGN.md](DESIGN.md).
+**Current direction:** the consumer-CPU, single-authority Living Atlas MCP with four tools, resilient V3.0 operation, unified Slice C text/media memory, and optional Slice A code structure. Multi-document and multimodal panels now support scoped claims; code and matched two-session memory economics remain under evaluation.
 
 **Retired scope:** standalone `8B+` local-model and GPU KV-cache work is retired and archived. Historical rows below preserve what those experiments measured; their old “next” and reopening language is not an active priority.
 
 ## 1. Living Atlas V2a lessons
 
-1. **Unit tests prove mechanics, not user value.** Abhijit's December 22–23 live evaluation covered `235` questions across `20` real codebases plus Enron. Atlas reduced deep-digging token use by `67%`, yet Claude Opus stayed `179/200 -> 179/200`, Claude Sonnet regressed `154/200 -> 145/200`, and Enron regressed `30/30 -> 28/30` on phrasing mismatch. Paired behavioral traces with grounded grading are therefore required alongside synthetic unit tests; token reduction alone cannot establish a win. Full paired real-user V2a traces are actively running.
+1. **Unit tests prove mechanics, not user value.** Abhijit's December 22–23 live evaluation covered `235` questions across `20` real codebases plus Enron. Atlas reduced deep-digging token use by `67%`, yet Claude Opus stayed `179/200 -> 179/200`, Claude Sonnet regressed `154/200 -> 145/200`, and Enron regressed `30/30 -> 28/30` on phrasing mismatch. Paired behavioral traces with grounded grading are therefore required alongside synthetic unit tests; token reduction alone cannot establish a win. Later matched results are recorded separately below and do not rewrite this historical failure signal.
 2. **Native allocator retention can dominate an otherwise small CPU server.** Disabling ONNX Runtime's CPU BFC arena and memory-pattern retention cut RSS from roughly `884–911 MiB` to `128.3–142.8 MiB` in the isolated comparison (`-84.6%`, approximately `-85%`) with byte-identical embeddings. Fresh `httpx` serving receipts were `48 MiB` with hashing and `173 MiB` with `bge_small_int8`. Measure fresh-process serving, not only encoder microbenchmarks.
 3. **Short-lived subprocesses isolate native model memory.** Running optional cached DeBERTa INT8 NLI in a bounded worker left `0.0234 MiB` daemon-parent residual RSS growth after four scoring cycles. Worker results still require generation and endpoint revalidation before publication, and NLI remains a candidate signal rather than a verified contradiction.
-4. **A verified chunk is not a complete reasoning scope.** Follow-up measurement found single-unit opening could tear `176/358` (`49.16%`) `httpx` functions and `505/731` (`69.08%`) Atlas functions of at least 12 lines. In a separate `500`-section multi-chunk document audit, chunk-zero opening omitted every downstream carve-out. Exact span custody must therefore be paired with enclosing-scope bounds, explicit incompleteness, and continuations. This is the scope-coherent `atlas_open` work queued for V2b.
+4. **A verified chunk is not a complete reasoning scope.** Follow-up measurement found single-unit opening could tear `176/358` (`49.16%`) `httpx` functions and `505/731` (`69.08%`) Atlas functions of at least 12 lines. In a separate `500`-section multi-chunk document audit, chunk-zero opening omitted every downstream carve-out. Exact span custody must therefore be paired with enclosing-scope bounds, explicit incompleteness, and continuations. Scope-coherent `atlas_open` shipped in V2b; V3.1 Slice A extends the same custody requirement to optional cached Tree-sitter scopes and exact-interval focus windows.
 5. **Witnesses and inferences must stay separate.** Explicit citations/supersessions, OOXML Track Changes, and exact Python witnesses can be `VERIFIED`; optional NLI and ambiguous structural leads remain `CANDIDATE`. Similarity is not contradiction, and an agent note is not source evidence.
 6. **The V2a engineering baseline is measured but not an economic promotion.** The pinned `40c68cbb` run passed `469/469` CPU tests and `20/20` ONNX plus `20/20` hash parity checks. Those results support memory, custody, and compatibility claims only.
 
-## 2. Decision table
+## 2. V3.0–V3.1 evidence and open economics
+
+1. **Compact orientation can help without promising a universal lifecycle win.** On `13` blind-graded multi-document read-only triplets, the shipped compact default reduced modeled inference cost by `15.7%` (95% clustered CI `[-$0.117, -$0.018]`), with blind quality `99.4` versus `99.5`. Agent wall time fell `15.1%`, but combined startup and refresh added `3.3 s`. Report the modeled-cost, quality, and lifecycle boundaries together.
+2. **Multimodal lifecycle gains do not transfer automatically to code.** On `13` blind-graded multimodal lifecycle triplets, quality rose `68.75 -> 100.0`, modeled cost fell `5.6%`, and agent wall time fell `31.1%`. One contaminated Native triplet was excluded from the reported quality comparison. This is strong scoped evidence, not a general margin.
+3. **Retrieval savings can be lost to adoption and reinvestment.** Earlier `89e4e75` everyday-code rounds showed individual plain-wording savings around `22%–40%` on large repositories, but median token overhead was `+8.8%`. On ★-hit tasks, agents made `0/9` verified opens because they used native `Read` on narrow lexical chunks. V3.0 stopped unnecessary calls on exact code-term tasks; that adoption fix is not itself a general code-economic win.
+4. **Persistent memory and richer code scopes still need matched live evidence.** Slice C's unified text/media records, exact-open ledger, canonical deduplication, immutable origins, and source-conditioned recall are shipped mechanics. Slice A's cached code scopes, exact focus windows, RAM-only byte cache, and bounded candidate leads are also shipped mechanics. Neither establishes Slice C matched two-session economics or Slice A live code economics; both remain under evaluation.
+
+## 3. Decision table
 
 ### Established within scope
 
@@ -96,12 +103,12 @@ Durable empirical findings from Living Atlas V2a and archived December 2026 benc
 
 | Open Question | Decisive Test |
 |---|---|
-| Does V2a improve real grounded work rather than only reducing search calls or cached tokens? | Full paired real-user traces with matched instructions, models, order, and budgets; report correctness, tokens, dollars, wall time, build/maintenance cost, and failure mechanisms |
-| Can `atlas_open` preserve byte custody while returning a complete function, clause, or section, or an honestly incomplete window with continuations? | Scope-coherent opening tests over torn functions and multi-chunk PDF/DOCX sections, including downstream exceptions and carve-outs |
-| Can visual and media observations become verified MCP evidence on consumer CPU? | Versioned raw-SHA-bound sidecar tests and region/time opening over images, scanned PDFs, audio, and video, with bounded worker memory and explicit abstention |
-| Do witnessed tensions and traces survive edits without stale or inferred claims being promoted? | Fresh-process edit/withdrawal/restore tests, independent evidence opening, and separation of `VERIFIED` witnesses from `CANDIDATE` NLI or agent leads |
+| Does Slice A improve live code economics rather than only retrieval or wording on individual tasks? | Matched everyday-code sessions that count adoption, verified opens, quality, tokens, modeled and actual cost, agent wall, startup, refresh, and maintenance |
+| Does Slice C persistent memory improve matched two-session work? | Paired fresh-versus-returning sessions over text and media, charging every write and refresh while checking source-conditioned recall, deduplication, and answer quality |
+| Do exact scopes prevent omitted control flow and downstream carve-outs in real answers? | Live and mechanical checks over oversized declarations, unsupported languages, multi-chunk sections, withheld intervals, and explicit continuations |
+| Can media observations become richer verified evidence on consumer CPU? | Region/time-linked opening and edit/withdrawal tests over images, scanned PDFs, audio, and video, without promoting derived observations to source text |
 
-## 3. Eight enduring engineering laws
+## 4. Eight enduring engineering laws
 
 1. **Separate discovery, selection, verified opening, and evidence use.** Never collapse funnel losses into one score.
 2. **Preserve source identity and revision provenance.** Derived state must bind to pre-tokenization sanitized inputs, model/tokenizer digests, and generation pins; deleting an amendment never resurrects a withdrawn predecessor.

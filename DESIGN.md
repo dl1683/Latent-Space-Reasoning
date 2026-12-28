@@ -1,8 +1,8 @@
 # Latent Atlas Design
 
-> **Active architecture:** Living Atlas V2f on `research-review`, built on V2e.1 at `7be8df33`.
+> **Active design:** Living Atlas V3.1 at `9a430ec9` on `research-review`, including V3.0 (`fa31b567`), Slice C (`95625ecb`), and Slice A (`9a430ec9`).
 >
-> [GOAL.md](GOAL.md) defines the mission. [ARCHITECTURE.md](ARCHITECTURE.md) is the normative description of exact shipped behavior and custody. This document explains the active design, measured boundaries, and what must still be proved.
+> [GOAL.md](GOAL.md) defines the mission. [ARCHITECTURE.md](ARCHITECTURE.md) is the normative shipped-system and custody contract at `9a430ec9`. This document explains active design rationale and the roadmap. [LESSONS.md](LESSONS.md) records empirical decisions; [RESULTS.md](atlas/benchmarks/RESULTS.md) preserves receipts and current evaluation status.
 
 ## 1. Mission and non-goals
 
@@ -18,17 +18,17 @@ The active system favors simple, inspectable state:
 
 Standalone large-model and GPU KV-cache research is retired and archived. It is not part of the active path.
 
-## 2. V2f shipped boundary and what is open
+## 2. V3.1 shipped boundary and what is open
 
-| Area | Shipped in V2f | Open |
+| Area | Shipped at `9a430ec9` | Open |
 |---|---|---|
 | Corpus modalities | Text, code, PDF, and DOCX passages; observations of PDF pages, images, WAV sound activity and speech, and video keyframes | Charts and pictures without readable text; speech in other formats and in video |
-| MCP tools | `atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace` | Same four-tool surface; no parallel replacement API |
-| Evidence opening | Enclosing Python function/class, prose section, page, or paragraph, with explicit completeness and continuations, or else the text around the passage; up to five PDF pages in one call; PDF `page_nav`, also through pages without text; `atlas_open(render=True)`; timed `mptr:<hex>#audio:t=<start_ms>-<end_ms>` pointers | Enclosing scopes in other languages; region-level opening of images |
-| Search results | Every file ranked on its own, without grouping by file name; near-duplicate passages make way for others, counted by `similar_omitted`; `media_omitted` counts matching media that did not fit | Answer quality on real work |
-| Relational state | Witnessed tensions, candidate NLI leads if switched on, bounded traces, change journal, versioned media-observation sidecar | Region/time-linked relations |
-| Compute | CPU-only hash or local ONNX service; bounded media subprocesses, and NLI ones if switched on; background loading of the search model of a reopened index; model paths limited to this computer | Resource receipts for V2f |
-| Evaluation | Mechanical and custody tests; `atlas selftest` | Paired real-user cost and quality on OpenCode and Claude Code: active, no result yet |
+| MCP tools | Exactly `atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace`; fixed descriptions and server instructions total `2,982/3,000` characters | Same four-tool surface; no parallel replacement API |
+| Evidence opening | Enclosing Python declaration, prose section, page, or paragraph; optional cached Tree-sitter scopes for the Slice A languages; exact-interval `focus_window()` with explicit completeness and whole-scope withheld checks; PDF navigation, rendering, and timed media pointers | More languages and declaration forms; region-level opening of images |
+| Search results | Independent file ranking, near-duplicate diversification, and lazy code cues with up to two witnessed one-hop candidate leads | Answer quality and economics on each real workload |
+| Relational state | Witnessed tensions, optional NLI candidates, unified persistent text `UnitRef` and media `MediaRef` traces, exact-open credit, immutable origins, canonical deduplication, and change history | Matched two-session persistent-memory economics |
+| Compute | Consumer-CPU hash or local ONNX serving, zero PyTorch at serving time, bounded media/NLI subprocesses, cached-only code grammars, and a disposable certified code-byte cache capped at `16 MiB` in RAM | Fresh V3.1 resource receipts across corpora |
+| Evaluation | Mechanical and custody tests; `atlas selftest`; scoped blind-graded multi-document and multimodal results in section 10 | Slice A live code economics and Slice C matched two-session economics |
 
 Recognized media text is an untrusted observation, not source text. `atlas_open` returns audio transcripts with `trust_tier="derived_untrusted"` and `transcript_verified=false`, while `atlas_map` carries the enclosing `trust_tier="derived_untrusted"`.
 
@@ -56,10 +56,11 @@ Temporary query-time ranking and fusion operate on the current published bundle.
 | `atlas/ram_guard.py` | Cross-platform admission and memory guards for bounded consumer-CPU work |
 | `atlas/_filelock.py` | Small standard-library lock primitive shared by cooperating writers |
 | `atlas/tensions.py` | Generation-bound witnessed references, supersessions, document codes with or without a colon, OOXML revisions, Python witnesses, and clearly labeled candidates |
-| `atlas/traces.py` | Bounded-decay traces, verified-open semantics, and locator-aware change history |
+| `atlas/traces.py` | Unified persistent text/media traces, exact-open semantics, immutable origins, canonical deduplication, and locator-aware change history |
 | `atlas/worker_sup.py` | One bounded heavy subprocess at a time, with timeouts, cancellation, and process-tree reaping |
 | `atlas/nli_worker.py` | Optional local CPU NLI scoring with cached model artifacts and isolated native memory; page numbers and document headers are left out of the comparison |
 | `atlas/_scope_open.py` | Bounded enclosing scopes and exact verbatim windows for `atlas_open` |
+| `atlas/struct_code.py` | Cache-only Tree-sitter scopes, exact-interval focus windows, certified RAM-only code bytes, and bounded structural candidate leads |
 | `atlas/media_obs.py`, `atlas/media_worker.py` | Census of media files, observations bound to their exact bytes, and the isolated CPU process that makes them |
 | `atlas/_moonshine.py` | Offline speech-to-text with one SHA-256-pinned model, `moonshine_tiny_hybrid_onnx` (FP32 encoder, UINT8 decoder), and the check that keeps speech model lookups off network paths |
 | `atlas/visual_open.py` | Bounded page and image rendering, refused when a credential is found |
@@ -76,13 +77,13 @@ The older pointer-only `atlas/mcp_orient.py` remains compatibility code. It is n
 
 Searches the active generation or returns an overview, notes, and conflict leads. Results contain pointers and short previews, not a claim that the ranking is complete. Files are ranked independently: a PDF and a text file of the same name are separate results, since equal names do not mean equal content. Only passages with exactly the same content are merged. Among near-duplicates, some make way for files that say something else (section 6). `view="conflicts"` keeps witnessed relationships separate from unverified candidates.
 
-Where a note loses pointers because a reply is too long, `pointers_omitted` counts them. `modality="config"` covers YAML, JSON, JSONC, TOML, INI, CFG, and XML. `modality="code"` prefers results from different folders. The texts of all four tools and the server instructions together stay within 3,000 characters, since every session pays for them.
+Where a note loses pointers because a reply is too long, `pointers_omitted` counts them. `modality="config"` covers YAML, JSON, JSONC, TOML, INI, CFG, and XML. `modality="code"` prefers results from different folders. `view="notes"` with a query recalls notes through matching text sources and stored media observations. For supported code, lazy per-request enrichment adds scope line cues and at most two candidate caller/definition leads with exact witness ranges; the leads are not confirmed call-graph edges. The fixed texts of all four tools and the server instructions total `2,982` characters within their `3,000`-character budget. Optional project guidance is uncertainty-triggered: it does not urge an Atlas call when an exact code term already supports direct search.
 
 ### `atlas_open`
 
 Accepts a pointer issued for the current generation, not an arbitrary path or byte range. Before releasing text it checks source admission, generation identity, whole-file SHA-256, and exact span identity. Derived PDF/DOCX text is re-derived under the pinned extractor contract.
 
-By default (`scope="auto"`) it returns the enclosing scope, and `scope.complete` and `continuation` say what is missing; `scope="unit"` returns only the indexed passage. Where no whole scope is known, `scope.kind` is `context`: the text around the passage up to `max_chars`, marked as incomplete, or the passage alone if something nearby is withheld.
+By default (`scope="auto"`) it returns the enclosing scope, and `scope.complete` and `continuation` say what is missing; `scope="unit"` returns only the indexed passage. Python declarations have built-in support. With the `[code]` extra and compatible grammars already in the local cache, Tree-sitter adds scopes for `.py`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.rs`, `.kt`, and `.kts`; serving never downloads a grammar. `focus_window()` uses exact intervals: the primary body remains contiguous around the indexed passage, while up to three disjoint declaration-header lines can be returned separately as `scope.header` with their own range and digest. Credential checks cover the whole selected scope, including omitted gaps, and withheld bytes make the scope incomplete. Where no whole scope is known, `scope.kind` is `context`: the text around the passage up to `max_chars`, marked as incomplete, or the passage alone if something nearby is withheld.
 
 PDF pages add `page_nav`. Opened by a text pointer, a page names a neighbour with text by its first passage. One without text is named by a media pointer, but only if the list of media files belongs to the same generation, names exactly the indexed bytes, and no credential is known on that page; this is checked before the open is recorded as use and again just before the reply is released. A page rendered from a media pointer (`mptr:`) names its neighbours by their media pointers without that credential check. Instead, its reply is refused if the list of media files changed at all meanwhile, and a neighbour on which a credential was found is refused when it is opened. `max_pages` adds the following pages that fit whole and stops at the first gap, so that no page is skipped silently. `render=true` returns a picture of a page or image. For a recording it returns the transcript windows with their times, and `transcription` says how much was read and lists the `gaps`. Windows that did not pass the acoustic gate were not transcribed and are not proof of silence. A successful call proves the returned bytes, not that they are all the context an answer needs.
 
@@ -94,7 +95,7 @@ Returns source additions, modifications, removals, and available locator transit
 
 ### `atlas_trace`
 
-Optional, like `atlas_changes`. Records `confirmed`, `dead_end`, `note`, or `conflict` findings against opened pointers. Conflict traces are candidates. Notes are agent-authored context, not source evidence, and later readers must open their supporting pointers.
+Optional, like `atlas_changes`. Records `confirmed`, `dead_end`, `note`, or `conflict` findings against exact text `UnitRef` and media `MediaRef` pointers. The serialized exact-open ledger gives `confirmed` text credit only for non-render opens of every cited text pointer in the same session and generation; media uses its verified observation path. Live-record canonical deduplication survives unrelated generations and evictions. Each record keeps an immutable `origin_gen_cursor`, but `atlas_changes` measures the text-generation delta: media-only additions do not advance it and require a fresh media search. Conflict traces are candidates. Notes are agent-authored context, not source evidence, and later readers must open their supporting pointers. Recovery errors say whether to refresh a pointer, open missing evidence, or retry after media verification.
 
 ## 6. Near-duplicates in a search
 
@@ -129,6 +130,8 @@ One daemon owns a folder's writer path:
 6. publish one frozen bundle containing the snapshot and sidecars; and
 7. reconcile deeper relations during bounded quiet time.
 
+V3.0 makes startup and maintenance recover from NUL-damaged `.gitignore` input and demotes an unusable lockfile instead of treating it as authority. These recovery paths do not relax source custody or permit a second writer.
+
 Optional enrichment runs outside the writer fence. Before a worker result is merged, the writer rechecks the generation, policy/model identity, and endpoint hashes against the latest bundle. Failed, timed-out, or stale enrichment is discarded and never holds back a valid source edit.
 
 Conflict scoring by the NLI model is off unless the daemon is started with `--nli` or `ATLAS_ENABLE_NLI=1`. While it is off, no model is looked for, no pair is formed, and no worker starts; saved NLI leads are kept but not shown. When on, it is bounded for each generation: at most 256 passages are compared, 64 pairs queued, and 16 pairs sent to one worker. Passages of the latest publication go first. A share of the comparisons and the second place in the queue belong to older passages, which take turns by descending unit id and start again from the top. New passages therefore do not go ahead of older ones already waiting, and once a worker has been asked to score a pair, its turn ends only when the scores are accepted: not when the worker is busy, fails, or is given up, nor when its result is rejected or overtaken by an edit. A pair whose passages cannot be read is passed over. This order is kept in memory only and starts afresh with a new index history.
@@ -143,6 +146,8 @@ An operating-system lock permits one daemon per folder. `atlas connect` uses a s
 - **Models from this computer only.** Paths of search, speech, and NLI models are checked part by part before they are opened. UNC paths, mapped remote drives, and links or junctions that lead to one are refused.
 - **Model loading ahead of use.** When an existing ONNX index is opened again, its model is loaded in the background if enough memory is free, and otherwise with the first question that needs it.
 - **Bounded ONNX retention.** `enable_cpu_mem_arena=False` and `enable_mem_pattern=False` avoid retaining the largest batch arena. The isolated comparison measured about `85%` lower RSS with byte-identical embeddings.
+- **Disposable code bytes.** Slice A keeps at most `16 MiB` of certified code bytes in RAM, with zero SQLite and zero disk sidecars. A restart can therefore have fewer structural leads until bounded quiet-time refill; it never gains a new persistent raw-code store.
+- **Scoped code-structure timing.** Warm neighbor resolution measured `0.66 ms` p95 on one 13 KiB JavaScript input. This is not an end-to-end search or cold-start latency claim.
 - **Fresh-process receipts.** Serving `httpx` measured `48 MiB` RSS with hashing and `173 MiB` with `bge_small_int8`.
 - **Subprocess isolation.** Four cached DeBERTa INT8 NLI cycles left `0.0234 MiB` residual RSS growth in the daemon parent.
 - **Verified V2a baseline (`40c68cbb`).** The pinned verification run passed `469/469` CPU tests, with `20/20` ONNX and `20/20` hash behavioral parity checks.
@@ -153,22 +158,23 @@ These figures are scoped receipts, not universal RAM or latency guarantees. Cold
 
 **Verified tension channels** require direct evidence: unambiguous references or supersessions with witnesses, native OOXML Track Changes, or exact Python deprecation/call relationships. **Candidate channels** include ambiguous structural leads and NLI scores, which are off by default. Candidates remain labeled and require `atlas_open` verification.
 
-Trace reinforcement is tied to verified opens rather than map impressions. Decay and capacity limits prevent unlimited reinforcement and storage. Experimental trace reranking is not enabled by default.
+Trace reinforcement is tied to verified opens rather than map impressions. Text confirmation requires exact non-render opens; stored media observations remain derived and subject to their own custody checks. Canonical live-record deduplication does not turn a repeated note into independent evidence. Bounds prevent unlimited storage, and experimental trace reranking is not enabled by default.
 
 This separation addresses two failure modes: treating similarity as contradiction, and allowing an inferred conflict to outrank an exact supersession or redline.
 
-## 10. Empirical boundaries that still apply
+## 10. Empirical boundaries and current evidence
 
-- Static pointer-only and compact four-pointer orientation failed to prove an economic advantage for adaptive agents on searchable text and code.
-- Persistent dense graph storage lost to exact lazy reconstruction across the tested lifecycle tariffs.
-- Automatic symbolic working-state invalidation did not beat plain rolling citations plus file diff in its final matched live comparison.
-- The December 22–23 live evaluation reported `67%` lower token use on deep-digging tasks, but Claude Opus stayed `179/200`, Claude Sonnet regressed `154/200 -> 145/200`, and Enron regressed `30/30 -> 28/30` on phrasing mismatch. Token savings alone are not a product win.
-- Follow-up scope analysis found that single-unit opening can omit control flow and downstream carve-outs. Scope-coherent opening, shipped in V2b, is therefore a correctness requirement, not cosmetic context expansion.
+- On `13` blind-graded multi-document read-only triplets, the shipped compact default reduced modeled inference cost by `15.7%` (95% clustered CI `[-$0.117, -$0.018]`), with blind quality `99.4` versus `99.5`. Agent wall time fell `15.1%`, while combined startup and refresh added `3.3 s`. This is a scoped modeled-cost result, not a universal lifecycle win.
+- On `13` blind-graded multimodal lifecycle triplets, quality rose `68.75 -> 100.0`, modeled cost fell `5.6%`, and agent wall time fell `31.1%`; one contaminated Native triplet was excluded from the reported quality comparison. The margin belongs to this workload.
+- Earlier `89e4e75` code rounds produced individual plain-wording savings around `22%–40%` on large repositories alongside `+8.8%` median token overhead. On ★-hit tasks, agents made `0/9` verified opens because they used native `Read` on narrow lexical chunks. V3.0 stopped unnecessary exact-code-term calls; Slice A live code economics and Slice C matched two-session persistent-memory economics remain open.
+- Static pointer-only and compact four-pointer orientation failed to prove a general economic advantage on searchable text and code. Persistent dense graph storage lost to exact lazy reconstruction, and automatic symbolic working-state invalidation lost to plain rolling citations plus file diff in their matched comparisons.
+- The December 22–23 live evaluation reported `67%` lower token use on deep-digging tasks, but answer quality was flat or worse. Token savings alone are not a product win.
+- Single-unit opening can omit control flow and downstream carve-outs. Scope-coherent opening is a correctness requirement; Slice A widens language coverage without relaxing that requirement.
 
 The detailed decisions and controls are retained in [LESSONS.md](LESSONS.md) and [atlas/benchmarks/RESULTS.md](atlas/benchmarks/RESULTS.md).
 
 ## 11. Promotion gates
 
-V2b shipped the media-observation sidecar and scope-coherent opening, V2c.1 added local speech-to-text, V2d widened what one call can open, V2d.1 corrected ranking, scoring order, and navigation, V2e keeps near-copies from burying other files, and V2f shortens the fixed texts of each session and keeps change lists fresh. What remains before any quality or cost claim is **paired real-user evaluation**, now active on OpenCode and Claude Code. Match instructions, models, task order, and budgets; record tool traces, grounded quality, tokens, dollars, wall time, build/maintenance cost, and failures.
+V2b through V2f established media observations, scope-coherent opening, local speech, independent ranking, near-duplicate diversification, compact tool texts, and fresh change lists. V3.0 added resilient recovery and calibrated optional guidance; V3.1 Slice C added unified persistent memory, and Slice A added cached multi-language code structure. The matched multi-document and multimodal panels support only their stated scoped claims. Slice A live code economics and Slice C matched two-session economics are the active promotion questions. Every new claim must match instructions, models, task order, and budgets, and record grounded quality, modeled and actual cost, agent and lifecycle wall time, maintenance, adoption, and failures.
 
 A candidate is promoted only when it preserves custody and unrelated answers, handles edits and withdrawals causally, improves grounded completion or cost against ordinary search under matched conditions, and stays within its measured consumer-CPU budget. A mechanism that fails its control is retired rather than retained as another production path.

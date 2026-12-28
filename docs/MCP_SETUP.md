@@ -2,7 +2,7 @@
 
 Living Atlas gives your MCP client four tools for navigating a changing local folder: `atlas_map`, `atlas_open`, `atlas_changes`, and `atlas_trace`. Claude Code, OpenCode, Codex, Cursor, and other stdio MCP clients use the same server.
 
-V2f indexes text, code, PDFs, and DOCX files on a local CPU, opens the whole function, section, or page around a passage, shows PDF pages and images, and transcribes speech in WAV recordings if a small local model is present. It does not require PyTorch. See [Current limits](#current-limits).
+Living Atlas V3.1 (`9a430ec9`) indexes text, code, PDFs, and DOCX files on a local CPU, maintains unified text/media findings across sessions, opens verified code scopes, sections, pages, and media, and optionally adds cached Tree-sitter structure for the Slice A languages. It requires no PyTorch at serving time. See [Current limits](#current-limits).
 
 ## Privacy
 

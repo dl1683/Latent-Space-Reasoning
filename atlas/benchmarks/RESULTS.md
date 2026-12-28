@@ -1,8 +1,28 @@
-# Benchmark Results and Current V2a Receipts
+# Benchmark Results and Current V3.1 Evaluation Status
 
-This file separates current Living Atlas engineering receipts from archived controls and mechanism screens. Historical observations do not establish a current retrieval, answer-quality, or economic advantage. Earlier confirmatory experiments also remain in [`experiments/EXPERIMENTS.md`](../../experiments/EXPERIMENTS.md).
+This file separates current Living Atlas evidence from archived controls and mechanism screens. Historical observations do not establish a current retrieval, answer-quality, or economic advantage. [GOAL.md](../../GOAL.md) owns the mission, [ARCHITECTURE.md](../../ARCHITECTURE.md) owns the shipped contract, [DESIGN.md](../../DESIGN.md) owns design rationale and the roadmap, and [LESSONS.md](../../LESSONS.md) owns the decision record. Earlier confirmatory experiments remain in [`experiments/EXPERIMENTS.md`](../../experiments/EXPERIMENTS.md).
 
-## Current V2a (`40c68cbb`) Measured CPU Receipts + Live Evaluation Status
+## Current shipped checkpoints (`9a430ec9`)
+
+| Checkpoint | Shipped behavior |
+|---|---|
+| V3.0 (`fa31b567`) | Resilient NUL-damaged `.gitignore` recovery, unusable-lockfile demotion, optional uncertainty-triggered guidance, and actionable `atlas_trace` recovery hints |
+| V3.1 Slice C (`95625ecb`) | Persistent text `UnitRef` and media `MediaRef` traces; serialized exact-open ledger and non-render text confirmation credit; live-record canonical deduplication across unrelated generations and evictions; immutable `origin_gen_cursor` with a text-generation delta boundary; source-conditioned note recall across text and stored media observations |
+| V3.1 Slice A (`9a430ec9`) | Optional `[code]` extra with cache-only Tree-sitter scopes for `.py`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.rs`, `.kt`, and `.kts`; exact-interval `focus_window()` with contiguous body, optional `scope.header`, and whole-scope withheld checks; disposable certified code-byte cache capped at `16 MiB` in RAM with zero SQLite/disk sidecars; lazy map scope cues and up to two witnessed one-hop candidates |
+
+The active consumer-CPU server has one writer authority, exactly four tools (`atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace`), a `2,982/3,000`-character fixed wire surface, and zero PyTorch requirement at serving time. Warm Slice A neighbor resolution measured `0.66 ms` p95 on one 13 KiB JavaScript input; this is not an end-to-end latency claim.
+
+### Current matched evaluation status
+
+| Workload | Blind-graded evidence | Honest boundary |
+|---|---|---|
+| Multi-document read-only | `13` triplets. The shipped compact default reduced modeled inference cost by `15.7%` (95% clustered CI `[-$0.117, -$0.018]`). Quality was `99.4` versus `99.5`; agent wall time fell `15.1%`, while combined startup and refresh added `3.3 s`. | Scoped compact-default result. It does not prove a universal lifecycle or code-corpus saving. |
+| Multimodal lifecycle | `13` triplets. Quality rose `68.75 -> 100.0`, modeled cost fell `5.6%`, and agent wall time fell `31.1%`. One contaminated Native triplet was excluded from the reported quality comparison. | Strong result for this workload only; no automatic transfer to other modalities, corpora, or code. |
+| Everyday code | Earlier `89e4e75` rounds showed individual plain-wording savings around `22%–40%` on large repositories alongside `+8.8%` median token overhead. Agents made `0/9` verified opens on ★-hit tasks because they used native `Read` on narrow lexical chunks. | `fa31b567` stopped unnecessary exact-code-term calls. Slice A live code economics and Slice C matched two-session persistent-memory economics remain under evaluation and are not claimed as general wins. |
+
+The earlier December 22–23 result remains relevant: `67%` lower token use on deep-digging tasks coincided with flat or regressed answer quality. Mechanical correctness and token reduction are not substitutes for matched grounded outcomes.
+
+## Historical V2a (`40c68cbb`) Measured CPU Receipts
 
 The pinned V2a release ships the four-tool Living MCP (`atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace`), CPU-bounded hash/ONNX serving, witnessed tensions, bounded traces and change history, and optional subprocess NLI. These receipts cover engineering behavior, not a claim of economic superiority.
 
@@ -15,11 +35,11 @@ The pinned V2a release ships the four-tool Living MCP (`atlas_map`, `atlas_open`
 | Behavioral parity | `20/20` ONNX and `20/20` hash parity checks against `10e42ea3` |
 | Latency evidence | No new cross-corpus latency or cost claim is attached to `40c68cbb`. Older pointer-server timings below are historical and are not Living V2a MCP measurements |
 
-### Live evaluation status
+### Historical V2a live evaluation status
 
 Abhijit's December 22–23 live evaluation covered `235` questions across `20` real codebases plus Enron. It found a `67%` token reduction on deep-digging work, but not a grounded-accuracy win: Claude Opus stayed `179/200 -> 179/200`, Claude Sonnet regressed `154/200 -> 145/200`, and Enron regressed `30/30 -> 28/30` on phrasing mismatch. This earlier result is a failure signal and a reason to inspect paired behavioral traces, not a V2a superiority result.
 
-Full paired real-user V2a behavioral traces are actively running. Scope-coherent `atlas_open` and the visual/media sidecar are active V2b work and are not claimed as wired into V2a MCP. Until the paired results are complete, current claims are limited to the mechanical, custody, parity, and resource receipts above.
+At this V2a checkpoint, paired real-user evaluation was still active, and scope-coherent `atlas_open` and the visual/media sidecar were not yet wired into V2a MCP. Those capabilities shipped in later releases. The current V3.1 evidence above supersedes the old “no result yet” status without changing these historical V2a receipts.
 
 ## [Historical — pre-reset archived] Benchmark archive
 
