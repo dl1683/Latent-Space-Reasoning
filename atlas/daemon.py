@@ -29,10 +29,11 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Collection, Iterable,
 
 import atlas  # its submodules load on first use, so `atlas status` and `atlas stop` never import NumPy
 from . import _moonshine, media_obs, nli_worker
+from ._mcp_wire import LoopbackServer, read_hello, serve_frames
 from .media_obs import MediaCensus, MediaObservationStore, MediaSource
 from .mcp_living import (LOCK_HELD_EXIT, MAX_TEXT_BYTES, LivingSession, Place, absolute_model_paths, connect_daemon,
                          daemon_options, ensure_daemon, modality_of, parse_place, read_descriptor)
-from .mcp_orient import AtlasBackend, LoopbackServer, _NoEncoder, read_hello, serve_frames
+from .mcp_orient import AtlasBackend, _NoEncoder
 from .traces import MAX_LOCATORS, ChangeJournal, Generation, TraceStore, _require, _Sidecar, make_ptr_id
 from .worker_sup import WorkerResult, WorkerSupervisor
 

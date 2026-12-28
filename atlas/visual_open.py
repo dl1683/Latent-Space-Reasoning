@@ -383,7 +383,7 @@ def verify_pdf_semantic_objects(pdf_bytes: bytes, page_idx: int, expected_value_
 # ---------------------------------------------------------------------- the reply
 def verify_visual_frame_budget(frame_dict: Mapping[str, Any]) -> int:
     """Bytes of the actual JSON-RPC reply on the wire, newline included, or a refusal if it is over 1 MiB."""
-    from .mcp_orient import _encode_frame
+    from ._mcp_wire import _encode_frame
 
     try:
         size = len(_encode_frame(frame_dict).encode("ascii")) + 1

@@ -26,7 +26,6 @@ from collections import Counter
 from collections.abc import Mapping
 import contextlib
 import hashlib
-import hmac
 import importlib
 import json
 import os
@@ -41,13 +40,29 @@ import unicodedata
 import uuid
 from typing import Any
 
+# The shared transport, re-exported: these names stay importable from here as the very same objects.
+if __package__:
+    from ._mcp_wire import (  # noqa: F401
+        AUTH_TIMEOUT_S, MAX_CONNECTIONS, MAX_FRAME_BYTES, PROTOCOLS, LoopbackServer, RpcError, _encode_frame,
+        _read_line, _reply_text, pump_stdio, read_hello, serve_frames)
+else:  # run as a plain script: load the sibling file by path, never the `atlas` package
+    import importlib.util
+
+    _spec = importlib.util.spec_from_file_location("_mcp_wire", Path(__file__).resolve().with_name("_mcp_wire.py"))
+    _wire = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = _wire
+    _spec.loader.exec_module(_wire)
+    AUTH_TIMEOUT_S, MAX_CONNECTIONS = _wire.AUTH_TIMEOUT_S, _wire.MAX_CONNECTIONS
+    MAX_FRAME_BYTES, PROTOCOLS = _wire.MAX_FRAME_BYTES, _wire.PROTOCOLS
+    LoopbackServer, RpcError, _encode_frame = _wire.LoopbackServer, _wire.RpcError, _wire._encode_frame
+    _read_line, _reply_text, pump_stdio = _wire._read_line, _wire._reply_text, _wire.pump_stdio
+    read_hello, serve_frames = _wire.read_hello, _wire.serve_frames
+
 TOOL = "atlas_orient"
-PROTOCOLS = ("2025-11-25", "2025-06-18")  # non-batching versions only
 MAX_QUERY_CHARS, MAX_K, TOP_FOLDERS = 2000, 30, 16
 MAX_SUBQUERIES, MAX_SUBQUERY_CHARS = 6, 400
-TOKEN_ENV, AUTH_TIMEOUT_S, MAX_FRAME_BYTES = "ATLAS_MCP_TOKEN", 5.0, 1 << 20
+TOKEN_ENV = "ATLAS_MCP_TOKEN"
 MAX_LAZY_FRAME_BYTES = 2048  # --lazy-anchors: one whole serialized tools/call reply frame, newline included
-MAX_CONNECTIONS = 16  # warm daemon: concurrent connections (incl. pre-auth); excess are closed at accept
 _DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}
 _RECEIPT_FIELDS = {
     "source_id": {"type": "string", "minLength": 1, "pattern": r"\S"},
@@ -244,19 +259,8 @@ def _shown(source_id: Any) -> str:
                    for c in str(source_id))
 
 
-class RpcError(Exception):
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code, self.message = code, message
-
-
 def _json_integer(value: Any) -> Any:
     return int(value) if isinstance(value, float) and value.is_integer() else value
-
-
-def _encode_frame(reply: Any) -> str:
-    """The one serialization of an outgoing JSON-RPC frame (ASCII, so its length is its UTF-8 byte count)."""
-    return json.dumps(reply, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
 
 
 def _pack_lanes(n_direct: int, n_bridges: int, fits: Any) -> tuple[list[int], list[int]]:
@@ -1850,24 +1854,6 @@ class OrientServer:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": e.code, "message": e.message}}
 
 
-def _reply_text(server: Any, raw: Any) -> str | None:
-    """One newline-delimited JSON-RPC frame -> serialized reply (None for blanks/notifications)."""
-    line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else raw.strip()
-    if not line:
-        return None
-    try:
-        reply = server.handle(json.loads(line))
-    except (json.JSONDecodeError, ValueError):
-        reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-    if reply is None:
-        return None
-    try:
-        return _encode_frame(reply)
-    except ValueError:  # NaN/inf in a result: report instead of crashing the server
-        return json.dumps({"jsonrpc": "2.0", "id": reply.get("id"), "error": {
-            "code": -32603, "message": "Internal error: non-finite value in result"}})
-
-
 def serve(server: OrientServer, stdin: Any, out: Any) -> None:
     for raw in stdin:
         text = _reply_text(server, raw)
@@ -1887,60 +1873,6 @@ class _ConnSession:
         if isinstance(msg, dict) and msg.get("method") == "initialize" and reply and "result" in reply:
             self.protocol_version = reply["result"].get("protocolVersion")
         return reply
-
-
-def _read_line(sock: socket.socket, limit: int, deadline: float) -> bytes | None:
-    """Byte-wise bounded line read (never over-reads past the newline); None on EOF/overflow/timeout."""
-    buf = bytearray()
-    while len(buf) < limit:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return None
-        sock.settimeout(left)
-        try:
-            ch = sock.recv(1)
-        except OSError:
-            return None
-        if not ch:
-            return None
-        if ch == b"\n":
-            return bytes(buf)
-        buf += ch
-    return None
-
-
-def read_hello(conn: socket.socket, token: bytes) -> dict[str, Any] | None:
-    """A new connection's first line if it carries `token`. Otherwise the peer is told so, and no RPC frame is read."""
-    line = _read_line(conn, 512, time.monotonic() + AUTH_TIMEOUT_S)
-    try:
-        hello = json.loads(line) if line is not None else None
-        got = hello.get("auth")
-    except (ValueError, AttributeError):
-        got = None
-    if isinstance(got, str) and hmac.compare_digest(got.encode("utf-8"), token):
-        return hello
-    with contextlib.suppress(OSError):
-        conn.sendall(b'{"auth":"denied"}\n')
-    return None
-
-
-def serve_frames(conn: socket.socket, session: Any, gate: Any = contextlib.nullcontext()) -> None:
-    """Answer newline-delimited frames, each under `gate`, until the peer closes, stalls or sends an oversized one."""
-    with conn.makefile("rb") as rfile:
-        while True:
-            try:
-                raw = rfile.readline(MAX_FRAME_BYTES + 1)
-            except OSError:  # idle timeout / reset
-                return
-            if not raw or len(raw) > MAX_FRAME_BYTES:
-                return
-            with gate:
-                text = _reply_text(session, raw)
-                if text is not None:
-                    try:
-                        conn.sendall(text.encode("utf-8") + b"\n")
-                    except OSError:
-                        return
 
 
 def _parse_loopback(spec: str, *, allow_port_zero: bool) -> tuple[str, int]:
@@ -2001,40 +1933,6 @@ def _proxy_main(argv: list[str]) -> int:
     return pump_stdio(sock, sys.stdout.buffer)
 
 
-def pump_stdio(sock: socket.socket, out: Any) -> int:
-    """Copy stdin to an authenticated connection and its replies to `out` until the server ends the session.
-    End of stdin closes only this connection."""
-    sock.settimeout(None)
-
-    def pump_in() -> None:
-        try:
-            while True:
-                chunk = os.read(0, 65536)
-                if not chunk:
-                    break
-                sock.sendall(chunk)
-        except OSError:
-            pass
-        try:
-            sock.shutdown(socket.SHUT_WR)  # clean half-close: daemon drains and ends the session
-        except OSError:
-            pass
-
-    threading.Thread(target=pump_in, daemon=True).start()
-    try:
-        while True:
-            data = sock.recv(65536)
-            if not data:
-                break
-            out.write(data)
-            out.flush()
-    except OSError:
-        pass
-    finally:
-        sock.close()
-    return 0
-
-
 def _warmup_server(server: OrientServer, atlas: Any, enc: Any, args: Any) -> dict[str, Any]:
     """Pre-warm the encoder / binary BM25 / path index and return ONLY scalar ready identity.
 
@@ -2053,44 +1951,6 @@ def _warmup_server(server: OrientServer, atlas: Any, enc: Any, args: Any) -> dic
             "snapshot_sha256": str(snapshot_content_digest(snap)),
             "loaded_manifest_sha256": str(head_state.loaded_manifest_sha256) or None,
             "backend": str(getattr(server.backend, "name", "tier0"))}
-
-
-class LoopbackServer(socketserver.ThreadingTCPServer):
-    """One thread per loopback connection, at most `MAX_CONNECTIONS` of them; bound to an exclusive port."""
-
-    allow_reuse_address = False
-    daemon_threads = True
-
-    def __init__(self, port: int, handler: Any) -> None:
-        super().__init__(("127.0.0.1", port), handler, bind_and_activate=False)
-        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        try:
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: no port sharing/hijack
-                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            self.server_bind()
-            self.server_activate()
-        except BaseException:
-            self.server_close()
-            raise
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self.slots.acquire(blocking=False):  # saturated: close before any thread is spawned
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self.slots.release()
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self.slots.release()
-
-    def handle_error(self, request: Any, client_address: Any) -> None:
-        print(f"connection error from {client_address}", file=sys.stderr)
 
 
 def _serve_tcp(server: OrientServer, spec: str, ready_out: Any, startup_t0: float, idle_s: float,

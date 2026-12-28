@@ -15,7 +15,7 @@ from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import atlas  # its submodules load on first use: the proxy never touches them
 from . import _scope_open
-from .mcp_orient import AUTH_TIMEOUT_S, PROTOCOLS, RpcError, _encode_frame, _read_line, pump_stdio
+from ._mcp_wire import AUTH_TIMEOUT_S, PROTOCOLS, RpcError, _encode_frame, _read_line, pump_stdio
 from .traces import UnitRef, make_ptr_id
 
 READY_TIMEOUT_S, PDF_WAIT_S = 15.0, 30.0
