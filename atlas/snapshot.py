@@ -838,31 +838,19 @@ def _array_sha256(array: np.ndarray) -> str:
 
 
 _DENSE_BLOCK_ROWS = 4096  # packed active dense rows gathered, hashed, written or scattered per block
-_DENSE_RAM_RESERVE_BYTES = 2 * 2**30  # keep 2 GiB free after dense reload/build temporary allocations
 
 
 def _admit_dense_host_bytes(nbytes: int, label: str) -> None:
-    """Fail closed (MemoryError) BEFORE a dense FP32 host allocation of `nbytes`: host RAM in use plus
-    `nbytes` must stay below the workstation admission ceiling (ram_guard's 52 GiB pacing threshold), while
-    retaining the detail-bank allocator's 2 GiB free-RAM reserve. Unreadable telemetry fails closed."""
+    """Fail closed (MemoryError) BEFORE a dense FP32 host allocation of `nbytes` using ram_guard's adaptive
+    host-RAM reserve and ceiling (e.g., 1 GiB reserve on an 8 GiB laptop, overridable via ATLAS_RAM_RESERVE_GIB)."""
     if nbytes <= 0:
         return
-    from .ram_guard import WORKSTATION_RAM_GIB, _host_ram_available_gib, _host_ram_used_gib
+    from .ram_guard import admit_host_ram_allocation
 
     try:
-        used = float(_host_ram_used_gib())
-        available = float(_host_ram_available_gib()) * 2**30
+        admit_host_ram_allocation(nbytes, label)
     except Exception as e:
-        raise MemoryError(f"host RAM telemetry unavailable before {label} (fail-closed): {e}") from e
-    ceiling = WORKSTATION_RAM_GIB["pace"]
-    projected = used + nbytes / 2**30
-    if not projected < ceiling:
-        raise MemoryError(f"{label} needs ~{nbytes} bytes with {used:.2f} GiB host RAM in use: projected "
-                          f"{projected:.2f} GiB >= {ceiling:.2f} GiB ceiling (fail-closed)")
-    if int(available) - nbytes < _DENSE_RAM_RESERVE_BYTES:
-        free_after = int(available) - nbytes
-        raise MemoryError(f"{label} needs ~{nbytes} bytes with {int(available)} bytes available: projected free "
-                          f"{free_after} bytes < {_DENSE_RAM_RESERVE_BYTES} byte reserve (fail-closed)")
+        raise MemoryError(str(e)) from e
 
 
 # Peak bytes per matrix cell of one rotation row block (FP64 decode + validation / centering / quantization

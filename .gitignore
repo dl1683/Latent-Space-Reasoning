@@ -11,6 +11,7 @@ archives/
 .codex*
 .claude*
 .agents/
+.worktrees/
 
 # Generated environments, caches, indexes, model weights, and large artifacts.
 .atlas/

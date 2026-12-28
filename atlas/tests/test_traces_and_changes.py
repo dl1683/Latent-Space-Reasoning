@@ -220,3 +220,24 @@ def test_memory_limits_follow_the_host_unless_they_are_given(monkeypatch, total,
         return ram_guard.admit_host_ram_allocation(100 * 2**20, "a test")
     with pytest.raises((RuntimeError, ValueError), match=refusal):
         ram_guard.admit_host_ram_allocation(100 * 2**20, "a test")
+
+
+def test_dense_host_admission_uses_adaptive_ram_guard(monkeypatch):
+    from atlas.snapshot import _admit_dense_host_bytes
+
+    for name in (ram_guard.MAX_HOST_RAM_ENV, *ram_guard.RAM_RESERVE_ENVS):
+        monkeypatch.delenv(name, raising=False)
+    # 8 GiB consumer laptop with 1.5 GiB free: adaptive 1.0 GiB reserve admits a 100 MiB allocation.
+    monkeypatch.setattr(ram_guard, "_host_ram_bytes", lambda: (8 * 2**30, int(1.5 * 2**30)))
+    _admit_dense_host_bytes(100 * 2**20, "dense reload")
+    # 96 GiB server with 80 GiB used: no 52 GiB workstation cap blocks it.
+    monkeypatch.setattr(ram_guard, "_host_ram_bytes", lambda: (96 * 2**30, 16 * 2**30))
+    _admit_dense_host_bytes(100 * 2**20, "dense reload")
+    # Below adaptive reserve: fails closed with MemoryError.
+    monkeypatch.setattr(ram_guard, "_host_ram_bytes", lambda: (8 * 2**30, int(0.9 * 2**30)))
+    with pytest.raises(MemoryError, match="1.00 GiB reserve"):
+        _admit_dense_host_bytes(100 * 2**20, "dense reload")
+    # Unreadable telemetry: fails closed with MemoryError.
+    monkeypatch.setattr(ram_guard, "_host_ram_bytes", lambda: (_ for _ in ()).throw(RuntimeError("unreadable")))
+    with pytest.raises(MemoryError, match="unreadable"):
+        _admit_dense_host_bytes(100 * 2**20, "dense reload")
