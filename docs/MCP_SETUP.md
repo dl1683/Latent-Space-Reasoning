@@ -36,7 +36,16 @@ py -3.11 -m venv .venv
 
 Run `atlas selftest` to check the installation end to end on a small temporary folder. It reads none of your files.
 
-Optional extras: `pip install -e ".[vision]"` adds text recognition for images and scanned pages. `".[vision,audio]"` also reads text in video keyframes.
+Optional extras: `pip install -e ".[vision]"` adds text recognition for images and scanned pages. `".[vision,audio]"` also reads text in video keyframes. `".[code]"` adds focused scopes and candidate caller/definition leads for Python, JavaScript, TypeScript, TSX, Rust, and Kotlin.
+
+Code grammars are provisioned explicitly, once, while online. Serving only looks in the local cache and never downloads them:
+
+```bash
+pip install -e ".[code]"
+python -c "from tree_sitter_language_pack import Pack; p=Pack.default(); [p.language(x) for x in ('python','javascript','typescript','tsx','rust','kotlin')]"
+```
+
+Without an installed, cached, compatible grammar, Atlas keeps its ordinary search and safe context-opening behavior.
 
 Speech in WAV files is transcribed on the CPU if a small model (55 MB) is on this computer. Atlas never downloads it. To add it, run this once while online (needs `pip install huggingface-hub`):
 
@@ -201,7 +210,7 @@ For any other stdio MCP client, configure the same Python command and arguments.
 | Tool | Typical call | What it returns |
 |---|---|---|
 | `atlas_map` | `atlas_map(query="refresh token handling")` | Ranked pointers, compact previews, and a `gen_cursor`. |
-| `atlas_open` | `atlas_open(ptr_id="...")` | Verified exact text: by default (`scope="auto"`) the whole Python function or class, prose section, PDF page, or DOCX paragraph; with `scope="unit"` only the indexed passage. |
+| `atlas_open` | `atlas_open(ptr_id="...")` | Verified exact text: by default (`scope="auto"`) the whole supported code declaration, prose section, PDF page, or DOCX paragraph; with `scope="unit"` only the indexed passage. |
 | `atlas_open` | `atlas_open(ptr_id="...", max_pages=3)` | A PDF page and the pages after it that fit. |
 | `atlas_open` | `atlas_open(ptr_id="...", render=True)` | A picture of a PDF page or a PNG, JPEG, or WebP image. |
 | `atlas_changes` | `atlas_changes(since="<earlier gen_cursor>")` | Added, modified, and removed sources with available locators, the pointers that are current, and the line counts of text files. Checks the folder first. |
@@ -212,11 +221,13 @@ Other useful calls:
 - `atlas_map()` returns a corpus overview.
 - `atlas_map(view="conflicts")` lists witnessed tensions and clearly labeled candidates.
 - `atlas_map(view="notes")` lists agent-authored notes. Notes are not evidence until their sources are opened. `atlas_map(view="notes", query="...")` also ranks a note higher when it cites a file that a search for the query finds, so you can find a note that uses other words.
-- Every note and recorded conflict has an `origin_gen_cursor`: the state of the folder in which it was recorded. A note is dropped when a file it cites changes, but not when a new file contradicts it. To see what is new since then, call `atlas_changes(since="<origin_gen_cursor>")`. It is `null` for records saved before this field existed.
+- Every note and recorded conflict has an `origin_gen_cursor`: the state of the folder in which it was recorded. A note is dropped when a file it cites changes, but not when a new file contradicts it. To see what is new since then, call `atlas_changes(since="<origin_gen_cursor>")`. That tracks text-generation changes: media-only `.png`/`.wav`/`.mp4` additions do not advance the text generation, so run a fresh `atlas_map` media search to check for new media overrides. It is `null` for records saved before this field existed.
 - `atlas_map(query="...", modality="image")` searches one kind of file: `text`, `code`, `config`, `pdf`, `image`, `audio`, or `video`. `code` spreads its results over folders. `config` means files ending in `.yaml`, `.yml`, `.json`, `.jsonc`, `.toml`, `.ini`, `.cfg`, or `.xml`. What was recognized in images, sound, video, and PDF pages is listed under `media` and is untrusted until you look at it.
 - An opened PDF page includes `page_nav` with the page count and the pointers of the pages before and after it. Page numbers count from 0.
 - `max_pages` (1 to 5, default 1) adds `following_pages` to an opened PDF page: the next pages, each with its own `ptr_id` and digest, as long as they fit whole into `max_chars` together. It stops at the first page that is blank, withheld, or too long, and never skips one. It cannot be combined with `render`, `verify_semantic`, or `scope="unit"`.
-- When no whole function or section is known, as in minified HTML or code other than Python, `atlas_open` returns the text around the passage up to `max_chars`: `scope.kind` is `context` and `scope.complete` is false. If something nearby is withheld, it returns the passage alone.
+- When no whole function or section is known, as in minified HTML or a language without a cached grammar, `atlas_open` returns the text around the passage up to `max_chars`: `scope.kind` is `context` and `scope.complete` is false. If something nearby is withheld, it returns the passage alone.
+- For an oversized code declaration, the primary `text` and `returned_span` stay contiguous around the indexed passage. A disjoint `scope.header` can add up to three exact declaration-header lines, with its own byte range and SHA-256. The two text fields together respect `max_chars`; omitted bytes make `scope.complete` false. A secret anywhere in the selected declaration, including an omitted gap, refuses the auto-open.
+- A code search can add `scope: Lstart-Lend` to a span cue and up to two `possible_caller` or `possible_definition` relations. These are unverified candidates with exact witness line ranges, not confirmed call-graph edges. They are computed only from bounded, certified bytes already published with the current generation; a cold restart simply has fewer leads until quiet-time refill.
 - `similar_omitted` on a search result counts files that were left out because they say nearly the same as that result. To see them, ask with a larger `k` (up to 20) or with words that only they have. Two files that are alike only to each other are never left out for that reason, because they may contradict each other in a single word. Once three or more files are near-identical, this no longer holds: of two agreeing copies and an amendment that differs in one word, the amendment can be the one that is left out and counted here. Naming a rare identifier that is in it helps, but at most the last two places of a reply are held for files with such identifiers, so name one or two at a time. So when a count matters to the answer, look at what it stands for. A missing count is no promise: it is dropped first when a reply is too long, and not given when passages that are not certified free of credentials kept too many others out of sight or brought in a file that would have been counted.
 - `media_omitted` counts recognized media that matched but did not fit into the reply. Ask again with `modality="audio"`, `"image"`, or `"pdf"`.
 - `atlas_changes` and `atlas_trace` are optional. You need neither for edits you made yourself. `atlas_changes` is for what changed since an earlier `gen_cursor`, for example by someone else.

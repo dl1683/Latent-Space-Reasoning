@@ -25,6 +25,7 @@ import collections, contextlib, copy, gc, hashlib, itertools, json, os, queue, r
 import threading, time, traceback, uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple
 
 import atlas  # its submodules load on first use, so `atlas status` and `atlas stop` never import NumPy
@@ -58,6 +59,7 @@ MEDIA_WAIT_S, MAX_MEDIA_WAIT_S = 60.0, 3600.0  # before a file that could not be
 BATCH_PAIRS, BATCH_CHARS, PASSAGE_BYTES = 16, 40_000, 4096  # one scoring job; the most sent of one passage
 SCORE_TRIES = 3  # for a scoring job whose process fails
 MAX_EXTRACTS, MAX_EXTRACT_BYTES, MAX_ONE_EXTRACT = 32, 8 * 1024 * 1024, 2 * 1024 * 1024  # opened documents kept as text
+_CODE_SUFFIXES = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".kt", ".kts"}
 MAX_JUDGE_REST_S = 600.0  # the longest rest before a file on which a guard failed is read again
 MAX_SAMPLES = 5  # names of files that are too large, in the overview
 WARM_ROOM = 256 * 1024 * 1024  # memory that must be free before the search model is loaded ahead of the first question
@@ -95,6 +97,7 @@ class Bundle(NamedTuple):
     media_obs: MediaObservationStore | None = None  # what was read of exactly those: derived, and never to be trusted
     clean_units: frozenset[int] = frozenset()  # unit ids of `pin` in which, from end to end, no guard found anything
     nli_enabled: bool = False  # were scores of similar passages asked for; without it, saved ones are not told
+    code_bytes: Mapping[str, tuple[str, bytes]] = {}  # certified, digest-bound raw code; disposable and never persisted
 
     def line_count(self, source_id: str, file_sha256: str) -> int | None:
         return self.line_counts.get((source_id, file_sha256))
@@ -565,6 +568,8 @@ class Daemon:
         # Enrichment of the generation being served. Only the writer thread touches these.
         self.table: PreviewTable | None = None
         self.unread: list[str] = []  # indexed sources whose previews are missing
+        self.code_bytes: collections.OrderedDict[str, tuple[str, bytes]] = collections.OrderedDict()
+        self.code_wanted: list[str] = []  # cold-start candidates, at most sixteen, refilled only by the writer
         self.backfilled: Generation | None = None
         self.unjudged: set[str] = set()  # those of `unread` on which a guard failed: they are read again, after ever longer rests
         self.judge_after, self.judge_rest = 0.0, 0.0
@@ -1144,6 +1149,25 @@ class Daemon:
             self.line_counts[sid, sha] = raw.count(b"\n") + (not raw.endswith(b"\n"))
         return sha
 
+    def _cache_code(self, sid: str, raw: bytes, sha: str, clean: str) -> None:
+        if len(raw) > 262_144 or Path(sid).suffix.lower() not in _CODE_SUFFIXES \
+                or not clean or any(passed != "1" for passed in clean):
+            return
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return
+        self.code_bytes[sid] = (sha, raw)
+        self.code_bytes.move_to_end(sid)
+        while len(self.code_bytes) > 1_024 or sum(len(raw) for _, raw in self.code_bytes.values()) > 16 * 1024 * 1024:
+            self.code_bytes.popitem(last=False)
+
+    def _code_cache(self, pin: Any) -> Mapping[str, tuple[str, bytes]]:
+        alive = collections.OrderedDict((sid, entry) for sid, entry in self.code_bytes.items() if (
+            pin.source_obs.get(sid) or {}).get("content_sha256") == entry[0])
+        self.code_bytes = alive
+        return MappingProxyType(dict(alive))
+
     def _preview(self, sid: str, raw: bytes) -> None:
         """Cut the file as the engine does and keep a safe excerpt of each unit; `_table` matches them by digest. When a guard
         fails nothing is kept: the file counts as not read yet, so nothing in it is shown or certified, and it is tried again."""
@@ -1175,6 +1199,7 @@ class Daemon:
             return
         self.unjudged.discard(sid)
         self.fresh[sid] = sha, title, list(zip((u.sha256 for u in units), shown, strict=True)), withheld, clean
+        self._cache_code(sid, raw, sha, clean)
 
     def _sync(self, stats: dict[str, tuple[int, int]], failed: list[str], only: set[str], tried: set[str]) -> None:
         census = {} if self.atlas is None else self.atlas.snapshot.source_census
@@ -1257,13 +1282,15 @@ class Daemon:
         self.line_counts.update({(sid, e[0]): e[5] for sid, e in table.sources.items() if e[5] is not None})
         self.line_counts = {(s, sha): n for (s, sha), n in self.line_counts.items() if (e := pin.source_obs.get(s)) and e[
             "content_sha256"] == sha}  # only of the files being served
+        self.code_wanted = [sid for sid, entry in table.sources.items() if sid not in self.code_bytes
+                            and Path(sid).suffix.lower() in _CODE_SUFFIXES and entry[7] and all(passed == "1" for passed in entry[7])][:16]
         return table
 
     def _shown(self, table: PreviewTable, pin: Any) -> dict[str, Any]:
         from ._open_guard import is_secret_path
 
         units, sources = pin._generation.source_to_units, table.sources
-        return {"line_counts": self.line_counts,
+        return {"line_counts": self.line_counts, "code_bytes": self._code_cache(pin),
                 "clean_units": frozenset(int(u) for sid, entry in sources.items() if not is_secret_path(sid)
                                          and not atlas.snapshot.is_withheld_path(sid)
                                          for u, passed in zip(units[sid], entry[7]) if passed == "1"),
@@ -1494,7 +1521,7 @@ class Daemon:
         if self.last_quiet is None or time.monotonic() - self.last_quiet > QUIET_EVERY_S:
             self._fade()
         self.asked = len(self.retry)
-        for step in (self._merge_scores, self._merge_media, self._backfill, self._reconcile, self._list_media, self._start_worker):
+        for step in (self._merge_scores, self._merge_media, self._backfill, self._refill_code, self._reconcile, self._list_media, self._start_worker):
             try:
                 step()
             except InterruptedError:
@@ -1544,6 +1571,20 @@ class Daemon:
         self.backfilled = seen.generation
         if self._enrich(seen, table, **self._shown(table, seen.pin)):
             self.table, self.fresh = table, {}
+
+    def _refill_code(self) -> None:
+        seen, due = self.bundle, self.code_wanted[:4]
+        if not due:
+            return
+        self.code_wanted = self.code_wanted[4:]
+        files = _Files(self, due)
+        for sid in files:
+            expected = (seen.pin.source_obs.get(sid) or {}).get("content_sha256")
+            raw = files[sid]
+            if expected and hashlib.sha256(raw).hexdigest() == expected:
+                self._preview(sid, raw)  # repeats both custody guards; no parsing or persistence
+        self.fresh = {}
+        self._enrich(seen, self.table, code_bytes=self._code_cache(seen.pin))
 
     def _reconcile(self) -> None:
         """Read every file again for the relationships that an edit elsewhere can change."""

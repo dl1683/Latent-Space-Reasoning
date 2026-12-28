@@ -330,3 +330,64 @@ def clip(data: bytes, scope: Scope, start: int, end: int, max_chars: int) -> Win
     shown = text[first:stop]
     at = scope.start + len(text[:first].encode("utf-8"))
     return Window(at, at + len(shown.encode("utf-8")), shown, True, len(text))
+
+
+def focus_window(data: bytes, scope: Scope, start: int, end: int, max_chars: int) -> tuple[Window, Window | None]:
+    """A contiguous body around the indexed passage and, when separate, up to three exact declaration-header lines."""
+    whole = clip(data, scope, start, end, max_chars)
+    if not whole.truncated:
+        return whole, None
+    total = whole.total_chars
+    size = len(data[start:end].decode("utf-8"))
+    if size >= max_chars:
+        return whole, None
+    starts = _line_starts(data)
+    header, stop = None, scope.start
+    for _ in range(3):
+        nl = data.find(b"\n", stop, min(start, scope.end))
+        if nl < 0:
+            break
+        stop = nl + 1
+        text = data[scope.start:stop].decode("utf-8")
+        if len(text) > min(max_chars // 2, max_chars - size):
+            break
+        header = Window(scope.start, stop, text, True, total)
+        if text.rstrip().endswith((":", "{", ";")) or "=>" in text:
+            break
+    budget = max_chars - (len(header.text) if header else 0)
+    if size >= budget:  # a header never displaces the indexed passage
+        header, budget = None, max_chars
+    lo = bisect.bisect_right(starts, start, 0, len(starts) - 1) - 1
+    hi = bisect.bisect_right(starts, max(start, end - 1), 0, len(starts) - 1) - 1
+    a, b = max(scope.start, starts[lo]), min(scope.end, starts[hi + 1])
+    def chars(x, y):
+        return len(data[x:y].decode("utf-8"))
+    if chars(a, b) <= budget:
+        before = after = 0
+        while True:
+            sides = ([(lo - 1, starts[lo - 1], b)] if lo > 0 and starts[lo - 1] >= scope.start else []) + (
+                [(hi + 1, a, starts[hi + 2])] if hi + 2 < len(starts) and starts[hi + 2] <= scope.end else [])
+            if not sides:
+                break
+            _, x, y = sides[0] if len(sides) == 1 or before <= after and sides[0][0] == lo - 1 else sides[-1]
+            if chars(x, y) > budget:
+                if len(sides) == 1:
+                    break
+                sides.remove((_, x, y))
+                if not sides or chars(sides[0][1], sides[0][2]) > budget:
+                    break
+                _, x, y = sides[0]
+            if x < a:
+                lo -= 1
+                before += 1
+            else:
+                hi += 1
+                after += 1
+            a, b = x, y
+        body = Window(a, b, data[a:b].decode("utf-8"), True, total)
+    else:  # a long physical line keeps the established UTF-8-safe clipping behavior
+        body = clip(data, scope, start, end, budget)
+    if header and body.start <= header.end:  # adjacent or overlapping intervals are one continuous returned span
+        body = Window(header.start, body.end, data[header.start:body.end].decode("utf-8"), True, total)
+        header = None
+    return body, header

@@ -1051,6 +1051,75 @@ def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], ri
             payload["hint"] = hint
 
 
+def _code_pointer(bundle: Any, sid: str, start: int, end: int) -> Any | None:
+    """The active certified indexed passage sharing most exact bytes with a syntactic witness."""
+    pin = bundle.pin
+    eligible = [pin.pointers[int(u)] for u in pin._generation.source_to_units.get(sid, ()) if int(u) in bundle.clean_units
+                and int(u) in pin.active_set and bool(pin._pos_safe_mask[int(pin.id_to_pos[int(u)])])]
+    overlap = lambda p: max(0, min(end, p.byte_end) - max(start, p.byte_start))
+    return max((p for p in eligible if overlap(p) > 0), key=lambda p: (overlap(p), -int(p.unit_id)), default=None)
+
+
+def _enrich_code(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any,
+                 memo: tuple[dict[str, Any], dict[str, int]] | None = None) -> dict[str, Any]:
+    """Bounded request-local code structure, added only in space left by every incumbent answer component."""
+    hits, cache = payload.get("hits", ()), getattr(bundle, "code_bytes", {})
+    if args["view"] != "search" or not args["query"].strip() or args["include_bridges"] or args["modality"] not in ("code", "all") \
+            or not hits or args["modality"] == "all" and hits[0]["source_id"] not in cache:
+        return payload
+    pin, chosen, total = bundle.pin, [], 0
+    facts, sizes = memo or ({}, {})
+    for hit in hits:
+        sid = hit["source_id"]
+        entry = cache.get(sid)
+        units = [int(u) for u in pin._generation.source_to_units.get(sid, ())]
+        if entry is None or entry[0] != pin.source_obs[sid]["content_sha256"] or not units or any(
+                u not in bundle.clean_units or u not in pin.active_set for u in units):
+            continue
+        fresh = sid not in sizes
+        if fresh and (len(sizes) >= 4 or sum(sizes.values()) + len(entry[1]) > 256 * 1024):
+            continue
+        if total + len(entry[1]) <= 256 * 1024:
+            chosen.append((hit, entry[1]))
+            total += len(entry[1])
+            if fresh: sizes[sid] = len(entry[1])
+        if len(chosen) == 4:
+            break
+    if not chosen:
+        return payload
+    from . import struct_code
+    for hit, data in chosen:
+        sid = hit["source_id"]
+        if sid not in facts:
+            facts[sid] = struct_code.analyze(sid, data, deadline=time.perf_counter() + _scope_open.MAX_SCOPE_WORK_S)
+    facts = {sid: fact for sid, fact in facts.items() if fact is not None and (entry := cache.get(sid)) is not None
+             and entry[0] == pin.source_obs[sid]["content_sha256"]}
+    if not facts:
+        return payload
+    before = copy.deepcopy(payload)
+    for hit, data in chosen:
+        if (fact := facts.get(hit["source_id"])) is None:
+            continue
+        p = _resolve(bundle, hit["spans"][0]["ptr_id"])
+        if (scope := struct_code.enclosing(data, p.byte_start, p.byte_end, fact)) is not None:
+            first, last = _scope_open.line_range(data, scope.start, scope.end)
+            hit["spans"][0]["cue"] = "; ".join(x for x in (hit["spans"][0].get("cue"), f"scope: L{first}-L{last}") if x)
+    seed_hit, seed_data = chosen[0]
+    if seed_hit["source_id"] not in facts:
+        return before
+    p = _resolve(bundle, seed_hit["spans"][0]["ptr_id"])
+    seed = struct_code.Anchor(p.source_id, p.byte_start, p.byte_end)
+    for lead in () if seed_hit.get("relations") else struct_code.neighbors(args["query"], seed, facts):
+        target = _code_pointer(bundle, lead.target_id, lead.target_start, lead.target_end)
+        entry = cache.get(lead.target_id)
+        if target is None or entry is None:
+            continue
+        data = entry[1]
+        first, last = _scope_open.line_range(data, lead.target_start, lead.target_end)
+        seed_hit.setdefault("relations", []).append({"kind": lead.kind, "channel": "candidate", "source_id": lead.target_id,
+            "ptr_id": make_ptr_id(bundle.cursor, target.unit_id), "symbol": lead.name, "witness": f"L{first}-L{last}"})
+    return before if _excess(payload, MAP_BUDGET, rid) > 0 else payload
+
 def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
     import numpy as np
 
@@ -1101,9 +1170,11 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         for _ in _shed(payload):
             if _excess(payload, MAP_BUDGET, rid) <= 0:
                 break
+    parsed = {}, {}
     for _ in range(MEDIA_LOOKS if view == "search" else 0):
         answer = copy.deepcopy(payload)
         _add_media(answer, bundle, args, rid, text_matched)
+        answer = _enrich_code(answer, bundle, args, rid, parsed)
         now = _require_current(daemon, bundle, records=not asked, stats=stats, cited=[
             m["source_id"] for m in answer.get("media", {}).get("found", ())])
         if args["modality"] in ("text", "code", "config") or (
@@ -1508,6 +1579,11 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         "prose" if modality_of(sid) == "text" else "unit")
     auto = args["scope"] == "auto"
     scope = _scope_open.resolve_scope(data, start, end, how) if auto else _scope_open.Scope("unit", start, end, True)
+    if auto and not derived and how == "unit" and Path(sid).suffix.lower() in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".kt", ".kts"):
+        from . import struct_code
+        facts = struct_code.analyze(sid, data, deadline=time.perf_counter() + _scope_open.MAX_SCOPE_WORK_S)
+        if facts is not None and (found := struct_code.enclosing(data, start, end, facts)) is not None:
+            scope = found
     is_protected = lambda a, b: any(project_intervals(protected, [(a, b)]))
     if auto and not derived and scope.fallback_reason in ("no_enclosing_scope", "size_limit"):
         around = _scope_open.surround(data, start, end, limit)
@@ -1522,10 +1598,12 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         wider = {"hint": "something around the passage is withheld on purpose, the passage itself is not: retry with scope=\"unit\""
                  } if auto and clean else {}
         raise ToolError("secret_refused", source_id=sid, reason="the text contains credential-like text", **wider)
+    header = None
     try:
         data[start:end].decode("utf-8")
         try:
-            window = _scope_open.clip(data, scope, start, end, limit)
+            window, header = _scope_open.focus_window(data, scope, start, end, limit) if auto and scope.complete and not derived and modality_of(sid) == "code" else (
+                _scope_open.clip(data, scope, start, end, limit), None)
         except UnicodeDecodeError:  # only something around the passage is in another encoding
             scope = _scope_open.Scope("unit", start, end, False, "parse_error")
             window = _scope_open.clip(data, scope, start, end, limit)
@@ -1546,7 +1624,10 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
               "span_sha256": unit_sha256, "unit_span_sha256": unit_sha256,  # the first is its former name
               "returned_span_sha256": hashlib.sha256(window.text.encode("utf-8")).hexdigest(), "verified": True, "text": window.text,
               "scope": {"mode": args["scope"], "kind": scope.kind, "line_start": top, "line_end": bottom, "complete": complete,
-                        "fallback_reason": scope.fallback_reason},
+                        "fallback_reason": scope.fallback_reason, **({"header": {
+                            "line_start": lines(header.start, header.end)[0], "line_end": lines(header.start, header.end)[1],
+                            "byte_start": header.start, "byte_end": header.end, "text": header.text,
+                            "sha256": hashlib.sha256(data[header.start:header.end]).hexdigest()}} if header else {})},
               "returned_span": returned, "truncated": window.truncated, "total_chars": window.total_chars,
               "continuation": None if complete else _continuation(bundle, p, window, len(data)),
               **({"page_nav": _page_nav(bundle, p, pages)} if derived and how == "page" else {}),

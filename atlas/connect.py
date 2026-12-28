@@ -44,7 +44,7 @@ Atlas keeps a current index of this folder. It is optional: use it when unsure w
 multimodal or changing files. If you already know the exact symbol or file, search for it or read it directly.
 - atlas_map finds passages, and with view="conflicts" tensions between files. Its previews are cut short: never answer or cite from them.
 - Verify first: read code and text files yourself; open PDF, DOCX, images, or anything else with atlas_open(ptr_id=...).
-  If scope.complete is false, follow `continuation`. For long PDF passages, max_pages (1 to 5) adds the next pages.
+  If scope.complete is false, follow `continuation`; a separate scope.header is exact disjoint code context. For long PDF passages, max_pages (1 to 5) adds the next pages.
 - Optional, not needed for your own edits: atlas_changes(since=<earlier gen_cursor>) lists what changed since."""
 GUIDES = {  # what `--print-guide` prints, by how an agent reaches the tools
     "generic": _GUIDE,
