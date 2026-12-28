@@ -16,7 +16,7 @@ from collections.abc import Set
 from datetime import datetime, timezone
 from itertools import combinations, product
 from pathlib import Path
-from typing import Any, Iterable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 MAX_UNITS, MAX_EDGES, MAX_DEGREE, MAX_CONFLICTS, MAX_NOTES, MAX_EVENT_IDS = 8192, 4096, 8, 256, 128, 1024
 MAX_EVENT_UNITS, MAX_SUMMARY_CHARS, MAX_TRANSITIONS, MAX_SIDECAR_BYTES = 20, 300, 64, 5 * 1024 * 1024 - 1
@@ -26,6 +26,8 @@ ALPHA_FAST, ALPHA_SLOW = 0.2, 0.02
 UNIT_ALPHAS = (ALPHA_FAST, ALPHA_SLOW, ALPHA_FAST)  # access_fast, access_slow, inhibit_fast
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _PTR_ID = re.compile(r"p_[0-9a-f]{12}_(0|[1-9][0-9]*)")
+_MEDIA_PTR = re.compile(r"(mptr:[0-9a-f]{32})(?:#(pdf:page=(0|[1-9][0-9]{0,6})|video:t=[0-9]{1,9}\.[0-9]{3}|"
+                        r"audio:t=(?:0|[1-9][0-9]{0,7})-[1-9][0-9]{0,7}))?")
 _CURSOR = re.compile(r"([0-9a-f]{1,64}):(0|[1-9][0-9]*):(0|[1-9][0-9]*):([0-9a-f]{16})")
 
 
@@ -101,6 +103,32 @@ class UnitRef(NamedTuple):
     extractor_spec_sha256: str = ""
 
 
+class MediaRef(NamedTuple):
+    """Canonical identity of a media file, or of one place in it, as `media_obs.resolve_endpoint` found it."""
+    source_id: str
+    occurrence_id: int
+    raw_sha256: str
+    locator: str  # "" for the file as a whole
+    observation_digest: str
+
+
+def endpoint_key(ref: UnitRef | MediaRef) -> tuple[Any, ...]:
+    """What is kept of an endpoint: four fields name a passage, five a place in a media file."""
+    return ref if isinstance(ref, MediaRef) else ref[:4]
+
+
+def _is_endpoint(key: Sequence[Any]) -> bool:
+    if len(key) not in (4, 5) or not (isinstance(key[0], str) and key[0] and "\0" not in key[0] and _count(key[1])):
+        return False
+    return _count(key[2]) and _hex(key[3]) if len(key) == 4 else _hex(key[2]) and _hex(key[4]) and (
+        key[3] == "" or isinstance(key[3], str) and _MEDIA_PTR.fullmatch(f"mptr:{'0' * 32}#{key[3]}") is not None)
+
+
+def _order(key: Any) -> Any:
+    """Keys of passages and of media cannot be compared with each other, so passages come first."""
+    return (len(key), key) if isinstance(key, tuple) else key
+
+
 class _Sidecar:
     """Persistence shared by both files: full generation, payload digest, size cap, atomic replace."""
     FILENAME, SCHEMA, _SAVED, policy_digest = "", "", (), ""
@@ -170,7 +198,7 @@ class TraceStore(_Sidecar):
     def _clear(self) -> None:
         self.logical_tick, self.wall_utc, self.next_id = 0, "", 1
         self.sources: dict[str, list[Any]] = {}  # source_id -> [file sha256, extractor spec, occurrence]
-        self.units: dict[tuple[str, int, int, str], list[Any]] = {}  # -> [*channels, tick]
+        self.units: dict[tuple[Any, ...], list[Any]] = {}  # `endpoint_key` -> [*channels, tick]
         self.churn: dict[str, list[Any]] = {}  # source_id -> [value, tick]; outlives the units an edit retires
         self.coaccess_edges: dict[str, list[Any]] = {}  # "a\0b" -> [value, tick]
         self.conflict_trails, self.agent_notes = [], []
@@ -198,7 +226,7 @@ class TraceStore(_Sidecar):
         """Drop the lowest-weight, then oldest, then smallest-key records of `among` until `cap` remain."""
         keys = list(table if among is None else among)
         if len(keys) > cap:
-            for key in sorted(keys, key=lambda k: (sum(self._now(table, k)), table[k][-1], k))[:len(keys) - cap]:
+            for key in sorted(keys, key=lambda k: (sum(self._now(table, k)), table[k][-1], _order(k)))[:len(keys) - cap]:
                 del table[key]
 
     def channels(self, key: Sequence[Any]) -> dict[str, float]:
@@ -206,14 +234,15 @@ class TraceStore(_Sidecar):
         return dict(zip(("access_fast", "access_slow", "inhibit_fast", "churn"),
                         (*self._now(self.units, tuple(key)), *self._now(self.churn, key[0]))))
 
-    def record(self, kind: str, units: Sequence[UnitRef], *, event_id: str, gen_cursor: str,
-               summary: str = "", session: str = "", verified_opens: Iterable[str] | None = None) -> dict[str, Any]:
+    def record(self, kind: str, units: Sequence[UnitRef | MediaRef], *, event_id: str, gen_cursor: str,
+               summary: str = "", session: str = "", verified_opens: Iterable[str] | None = None, live: bool = False) -> dict[str, Any]:
         """Apply one event of the active generation and return its receipt; a repeated `event_id` is a no-op.
         `access` and `confirmed` raise the access channels, and `confirmed` also links the units' sources.
         A confirmation counts only for sources that `session` opened in this generation (`buffer_coaccess`), or that the
         caller vouches for in `verified_opens`. If any was not, the receipt says `unverified` and names it in `unopened`,
         nothing is reinforced, and the same event may be sent again once it was opened.
         `dead_end` raises inhibition. `note` and `conflict` store the summary; every conflict is a CANDIDATE.
+        With `live`, only a record still kept that says the same of the same endpoints makes those two a duplicate, and is named.
         Any refusal is a ValueError with a machine-readable `reason`."""
         from .snapshot import is_withheld_path
         from .working_state import clean_annotation
@@ -221,39 +250,41 @@ class TraceStore(_Sidecar):
         _require(gen_cursor == self.generation.cursor, "stale_generation")
         _require(kind in ("access", "confirmed", "dead_end", "note", "conflict"), "invalid_kind")
         _require(isinstance(event_id, str) and event_id, "invalid_event_id")
-        refs = {ref[:4]: ref for ref in (UnitRef(*u) for u in units)}
+        refs = {endpoint_key(ref): ref for ref in (u if isinstance(u, MediaRef) else UnitRef(*u) for u in units)}
         _require((2 if kind == "conflict" else 1) <= len(refs) <= MAX_EVENT_UNITS, "invalid_unit_count")
         text, identities = clean_annotation(summary, "summary", MAX_SUMMARY_CHARS), {}
         while text != (text := clean_annotation(text, "summary", MAX_SUMMARY_CHARS)):
             pass  # a redaction can expose another; a stored summary is one that cleaning leaves unchanged
         _require(text or kind != "note", "invalid_summary", "a note needs a summary")
-        for ref in refs.values():
-            spec = ref.extractor_spec_sha256
-            _require(isinstance(ref.source_id, str) and ref.source_id and "\0" not in ref.source_id
-                     and _count(ref.unit_id) and _count(ref.occurrence) and _hex(ref.span_digest)
-                     and _hex(ref.file_sha256) and (spec == "" or _hex(spec)), "invalid_unit")
+        for key, ref in refs.items():
+            spec = getattr(ref, "extractor_spec_sha256", "")
+            _require(_is_endpoint(key) and (len(key) == 5 or _hex(ref.file_sha256)) and (spec == "" or _hex(spec)), "invalid_unit")
             _require(not is_withheld_path(ref.source_id), "secret_refused")
+            if len(key) == 5:
+                continue  # `sources` and the edges between them know only what the text index knows
             identity = [ref.file_sha256, spec, ref.occurrence]
             known = identities.setdefault(ref.source_id, self.sources.get(ref.source_id, identity))
             _require(known == identity, "source_identity_mismatch")
         receipt = {"status": "duplicate", "kind": kind, "gen_cursor": gen_cursor, "record_id": None}
         if kind == "confirmed":
             opened = self.verified_opens(session) if verified_opens is None else frozenset(verified_opens)
-            if unopened := sorted(identities.keys() - opened):
+            if unopened := sorted({key[0] for key in refs} - opened):
                 return {**receipt, "status": "unverified", "unopened": unopened, "logical_tick": self.logical_tick}
+        live, held = live and kind in ("note", "conflict"), self.agent_notes if kind == "note" else self.conflict_trails
+        if live and (same := [r["id"] for r in held if r["summary"] == text and {*map(tuple, r["units"])} == refs.keys()]):
+            return {**receipt, "record_id": same[-1], "logical_tick": self.logical_tick}
         event = hashlib.sha256(event_id.encode("utf-8", "surrogatepass")).hexdigest()[:32]  # never the caller's text
-        if event not in self._events:
-            self._events.append(event)
+        if live or event not in self._events:
+            self._events.extend(() if live else (event,))
             self.advance()
             self.sources.update(identities)
             receipt["status"] = "recorded"
             if kind in ("note", "conflict"):
-                table, cap, tag = ((self.agent_notes, MAX_NOTES, {"label": "agent_note"}) if kind == "note" else
-                                   (self.conflict_trails, MAX_CONFLICTS, {"channel": "CANDIDATE"}))
+                cap, tag = (MAX_NOTES, {"label": "agent_note"}) if kind == "note" else (MAX_CONFLICTS, {"channel": "CANDIDATE"})
                 receipt["record_id"], self.next_id = f"{kind[0]}{self.next_id}", self.next_id + 1
-                table.append({"id": receipt["record_id"], **tag, "summary": text, "units": [list(k) for k in refs],
-                              "tick": self.logical_tick, "wall_utc": self.wall_utc})
-                del table[:-cap]
+                held.append({"id": receipt["record_id"], **tag, "summary": text, "units": [list(k) for k in refs],
+                             "tick": self.logical_tick, "wall_utc": self.wall_utc, "origin_gen_cursor": gen_cursor})
+                del held[:-cap]
             else:
                 gains = (0.0, 0.0, ALPHA_FAST) if kind == "dead_end" else (ALPHA_FAST, ALPHA_SLOW, 0.0)
                 for key in refs:
@@ -317,16 +348,22 @@ class TraceStore(_Sidecar):
         return len(pairs)
 
     def _drop_unreferenced(self) -> None:
-        held = {k[0] for k in self.units} | {s for k in self.coaccess_edges for s in k.split("\0")}
-        held |= {u[0] for r in (*self.agent_notes, *self.conflict_trails) for u in r["units"]}
+        held = {k[0] for k in self.units if len(k) == 4} | {s for k in self.coaccess_edges for s in k.split("\0")}
+        held |= {u[0] for r in (*self.agent_notes, *self.conflict_trails) for u in r["units"] if len(u) == 4}
         self.sources = {s: v for s, v in self.sources.items() if s in held}
 
+    def media_endpoints(self) -> list[Sequence[Any]]:
+        """Every place in media that a record or a signal names."""
+        cited = (u for r in (*self.agent_notes, *self.conflict_trails) for u in r["units"])
+        return [k for k in (*self.units, *cited) if len(k) == 5]
+
     def on_corpus_delta(self, generation: Generation, census: Mapping[str, Mapping[str, Any]], *,
-                        policy_digest: str | None = None, active_unit_ids: Iterable[int] | None = None) -> dict:
+                        policy_digest: str | None = None, active_unit_ids: Iterable[int] | None = None,
+                        media_alive: Callable[[Sequence[Any]], bool] = lambda key: False) -> dict:
         """Rebind to `generation`, dropping every record its source census no longer vouches for.
         A record survives only while each source it names keeps its file hash, extractor spec and occurrence and,
-        given `active_unit_ids`, while each unit is still active. A new lineage, an older generation or a changed
-        scan policy clears the whole store. The report names dropped records by id, never by content, and
+        given `active_unit_ids`, while each unit is still active. For places in media only `media_alive` vouches. A new
+        lineage, an older generation or a changed scan policy clears the whole store. The report names dropped records by id, never by content, and
         `affected_sources` maps each id to the sources whose change dropped it (after a reset, all it cited)."""
         generation.cursor  # raises before anything changes
         if active_unit_ids is not None and not isinstance(active_unit_ids, Set):
@@ -344,7 +381,7 @@ class TraceStore(_Sidecar):
         else:
             live = {s for s, v in self.sources.items() if (e := census.get(s)) is not None and v == [
                 e.get("content_sha256"), e.get("extractor_spec_sha256", ""), e.get("occurrence_id")]}
-            alive = lambda k: k[0] in live and (active_unit_ids is None or k[1] in active_unit_ids)
+            alive = lambda k: media_alive(k) if len(k) == 5 else k[0] in live and (active_unit_ids is None or k[1] in active_unit_ids)
             for sid in sorted(self.sources.keys() - live):
                 self._hit(self.churn, sid)
             self.churn = {s: v for s, v in self.churn.items() if s in census}
@@ -362,7 +399,8 @@ class TraceStore(_Sidecar):
                                      for r in (*lost_notes, *lost_conflicts)}}
 
     def _doc(self) -> dict[str, Any]:
-        return {**super()._doc(), "events": [*self._events], "units": [[*k, *v] for k, v in sorted(self.units.items())]}
+        return {**super()._doc(), "events": [*self._events], "units": [
+            [*k, *v] for k, v in sorted(self.units.items(), key=lambda item: _order(item[0]))]}
 
     def _restore(self, doc: Mapping[str, Any]) -> None:
         from .snapshot import is_withheld_path
@@ -372,15 +410,16 @@ class TraceStore(_Sidecar):
         records = [*doc["agent_notes"], *doc["conflict_trails"]]
         named = {*doc["sources"], *doc["churn"], *(row[0] for row in doc["units"]),
                  *(s for k in doc["coaccess_edges"] for s in k.split("\0")), *(u[0] for r in records for u in r["units"])}
-        _require(_count(tick) and all(len(row) == 8 for row in doc["units"]) and all(len(v) == 2 for v in pairs)
-                 and all(type(v) is float and 0.0 <= v <= 1.0 and _count(_tick) and _tick <= tick
-                         for *values, _tick in (*(row[4:] for row in doc["units"]), *pairs) for v in values)
+        _require(_count(tick) and all(map(_is_endpoint, (*(row[:-4] for row in doc["units"]), *(u for r in records for u in r["units"]))))
+                 and all(parse_gen_cursor(r["origin_gen_cursor"]) for r in records if "origin_gen_cursor" in r)  # older ones have none
+                 and all(len(v) == 2 for v in pairs) and all(type(v) is float and 0.0 <= v <= 1.0 and _count(_tick) and _tick <= tick
+                         for *values, _tick in (*(row[-4:] for row in doc["units"]), *pairs) for v in values)
                  and all(r["label"] == "agent_note" for r in doc["agent_notes"])
                  and all(r["channel"] == "CANDIDATE" for r in doc["conflict_trails"])
                  and all(clean_annotation(r["summary"], "summary", MAX_SUMMARY_CHARS) == r["summary"] for r in records)
                  and not any(map(is_withheld_path, named)), "damaged")
         super()._restore(doc)
-        self.units = {tuple(row[:4]): row[4:] for row in doc["units"]}
+        self.units = {tuple(row[:-4]): row[-4:] for row in doc["units"]}
         self._events.extend(doc["events"])
 
     def _shed(self) -> None:

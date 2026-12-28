@@ -34,7 +34,8 @@ from .media_obs import MediaCensus, MediaObservationStore, MediaSource
 from .mcp_living import (LOCK_HELD_EXIT, MAX_TEXT_BYTES, LivingSession, Place, absolute_model_paths, connect_daemon,
                          daemon_options, ensure_daemon, modality_of, parse_place, read_descriptor)
 from .mcp_orient import AtlasBackend, _NoEncoder
-from .traces import MAX_LOCATORS, ChangeJournal, Generation, TraceStore, _require, _Sidecar, make_ptr_id
+from .traces import (MAX_BUFFERED_SESSIONS, MAX_LOCATORS, MAX_VERIFIED_OPENS, ChangeJournal, Generation, MediaRef, TraceStore, _require,
+                     _Sidecar, endpoint_key, make_ptr_id)
 from .worker_sup import WorkerResult, WorkerSupervisor
 
 if TYPE_CHECKING:  # it loads NumPy: the functions that need it import it
@@ -536,6 +537,9 @@ class Daemon:
         self.captured: list[_Waiter] = []
         self.pdf: Any = None  # the one PyMuPDF thread, while `run` is running
         self.bundle: Bundle | None = None
+        # Session -> `endpoint_key` of all it opened in this generation, oldest first: what it may confirm. Changed under the fence.
+        self.opens: dict[str, dict[tuple[Any, ...], None]] = {}
+        self._traces_dirty = False  # are records served that could not be saved; the next publication or the end tries again
         self.steps: list[tuple] = []  # the published generation, then every one since: (generation, census, active units)
         self.mapped, self.built = True, False  # does the index serve from its files; was it first built by this process
         self.atlas = self.encoder = self.manifest_stat = self.last_quiet = None
@@ -721,17 +725,25 @@ class Daemon:
             pass
 
     def record_trace(self, cursor: str, kind: str, refs: list, event_id: str, summary: str, *,
-                     session: str = "") -> dict[str, Any]:
+                     session: str = "", generation: Generation | None = None) -> dict[str, Any]:
         """Record one event and return its receipt once it is on disk. A receipt that says `unverified` or `duplicate`
-        changed nothing. TimeoutError when the writer stayed busy: then it was not recorded and will not be."""
+        changed nothing, nor did a refusal. TimeoutError when the writer stayed busy: then it was not recorded and will not be."""
         def act() -> dict[str, Any]:
-            traces = copy.deepcopy(self.bundle.traces)  # readers keep the old store until this one is on disk
-            receipt = traces.record(kind, refs, event_id=event_id, gen_cursor=cursor, summary=summary, session=session)
-            if receipt["status"] == "recorded":
-                traces.save(self.index)
-                with self.fence:
-                    self.bundle = self.bundle._replace(traces=traces)
-            return receipt
+            with self.fence:  # what is opened meanwhile is noted in the store that is copied here
+                b, opened, needed = self.bundle, self.opened(session), kind == "confirmed"
+                _require(self.ready.is_set() and cursor == b.cursor and generation in (None, b.generation), "stale_generation")
+                for ref in refs:  # all of it may have changed since the caller looked
+                    if isinstance(ref, MediaRef):
+                        now, seen = media_obs.resolve_endpoint(b.media_census, b.media_obs, media_obs.media_pointer(ref))
+                        _require(now == ref, "stale_media_pointer")
+                        _require(seen or needed or ref in opened, "invalid_pointer", "media")
+                traces = copy.deepcopy(b.traces)  # readers keep the old store until this one is on disk
+                receipt = traces.record(kind, refs, event_id=event_id, gen_cursor=cursor, summary=summary, session=session, live=True,
+                                        verified_opens={r.source_id for r in refs} - {r.source_id for r in refs if endpoint_key(r) not in opened})
+                if receipt["status"] == "recorded":
+                    traces.save(self.index)
+                    self.bundle = b._replace(traces=traces)
+                return receipt
 
         job = self._ask(act)
         try:
@@ -741,23 +753,52 @@ class Daemon:
                 raise
             return job.result()  # it had just begun
 
-    def buffer_coaccess(self, gen: Generation, source_id: str, session: str = "") -> bool | None:
+    def buffer_coaccess(self, gen: Generation, source_id: str, session: str = "", keep: bool = True) -> bool | None:
         """Remember, in memory, that `session` opened a source of `Bundle.generation` and saw it verified. False if that
         is no longer the generation being served. Call it only for an `atlas_open` that succeeded. None when the writer is
-        busy: it is noted later, but still before anything this session asks to have recorded after it."""
+        busy: it is noted later, but still before what this session asks to have recorded next. Without `keep` it only waits its turn."""
         try:
-            job = self._ask(lambda: self.bundle is not None and self.bundle.traces.buffer_coaccess(gen, source_id, session=session))
+            job = self._ask(lambda: self.bundle is not None and (
+                self.bundle.traces.buffer_coaccess(gen, source_id, session=session) if keep else gen == self.bundle.generation))
             return job.result(OPENED_WAIT_S)
         except TimeoutError:
             return None
         except ConnectionAbortedError:
             return False
 
+    def opened(self, session: str) -> frozenset[tuple[Any, ...]]:
+        """The keys of what `session` opened in the generation being served, as far as they are remembered."""
+        with self.fence:
+            return frozenset(self.opens.get(session, ()))
+
+    def credit_open(self, gen: Generation, keys: Collection[tuple[Any, ...]], session: str = "") -> None:
+        """Remember that `session` was given exactly these passages or places in media, if they are still what is served. Call it
+        only after the last check of an `atlas_open` that succeeded, with the fence held since before that check."""
+        with self.fence:
+            if (b := self.bundle) is None or gen != b.generation or not (
+                    keys := [k for k in keys if len(k) == 4 or media_obs.media_alive(b.media_census, b.media_obs)(k)]):
+                return  # what earns nothing costs no session its place
+            held = {k: None for k in self.opens.pop(session, {}) if k not in keys} | dict.fromkeys(keys)
+            self.opens[session] = held  # most recent last, in both dicts
+            for table, cap in ((held, MAX_VERIFIED_OPENS), (self.opens, MAX_BUFFERED_SESSIONS)):
+                while len(table) > cap:
+                    del table[next(iter(table))]
+
+    def vouched(self, b: Bundle) -> Bundle:
+        """`b` without the records that cite media whose bytes were not digested since the start, or since the file last looked
+        different: a PDF is as it is indexed, but not read-only. They are kept, but nobody knows if they tell of this file."""
+        known = lambda k: len(k) == 4 or k[0] not in self.retry and (
+            not self.read_only and media_obs.media_modality(k[0]) == "pdf" or self.media_seen.get(k[0]) == (self.stats.get(k[0]), k[2]))
+        traces = copy.copy(b.traces)
+        traces.agent_notes, traces.conflict_trails = (
+            [r for r in table if all(map(known, r["units"]))] for table in (traces.agent_notes, traces.conflict_trails))
+        return b._replace(traces=traces)
+
     def _keep_coaccess(self) -> None:
         """Save what is still buffered. The last thing the writer does."""
-        if self.bundle is not None:
-            traces = copy.deepcopy(self.bundle.traces)
-            if traces.flush_coaccess(self.bundle.generation, self.bundle.pin.source_obs):
+        with self.fence:
+            traces = copy.deepcopy(self.bundle and self.bundle.traces)
+            if traces and (traces.flush_coaccess(self.bundle.generation, self.bundle.pin.source_obs) or self._traces_dirty):
                 traces.save(self.index)
 
     def derived_part(self, raw: bytes, p: Any, generation: Generation, following: Iterable[list] = (),
@@ -1318,6 +1359,11 @@ class Daemon:
                 traceback.print_exc()
                 details.append({})
         with self.fence:
+            for sidecar in (tensions, table, media, store):
+                self._save_optional(sidecar)
+            # Only now: saving may have shed what a record cites. A file of another size is another file, also before it is digested.
+            same = media_obs.media_alive(media, store)
+            alive = lambda k: same(k) and stats.get(k[0], (0, None))[1] == media.sources[k[0]].byte_len
             if old is None:  # a file that is damaged or belongs to another generation loads empty
                 traces = TraceStore.load(self.index, first, policy_digest=digest)
                 journal = ChangeJournal.load(self.index, first)
@@ -1330,14 +1376,16 @@ class Daemon:
                     journal = ChangeJournal(generation)
                 traces.flush_coaccess(old.generation, old.pin.source_obs)  # it names sources of the old generation
             for ((_, before, _), (step, after, active)), more in zip(itertools.pairwise(self.steps), details):
-                report = traces.on_corpus_delta(step, after, policy_digest=digest, active_unit_ids=active)
+                report = traces.on_corpus_delta(step, after, policy_digest=digest, active_unit_ids=active, media_alive=alive)
                 journal.record_transition(step, before, after, report, **more)
+            # Without any step too: what was read of media may be lost although the index is the same as when it was saved.
+            traces.on_corpus_delta(generation, census, policy_digest=digest, active_unit_ids=self.steps[-1][2], media_alive=alive)
             traces.save(self.index)
+            self._traces_dirty = False
             journal.save(self.index)
-            for sidecar in (tensions, table, media, store):
-                self._save_optional(sidecar)
             net = journal.query_since()["summary"] or {"added": (), "modified": ()}
             changed = frozenset([*net["added"], *(m["source_id"] for m in net["modified"])])
+            self.opens = {}
             self.bundle = Bundle(pin, generation.cursor, traces, journal, coverage, modalities, changed, backend, bridges,
                                  generation, tensions, **shown, encoder_mode=self.encoder_mode, encoder_reason=self.encoder_reason,
                                  media_census=media, media_obs=store, nli_enabled=self.nli_enabled)
@@ -1354,7 +1402,7 @@ class Daemon:
         """Save what quiet time can rebuild. If that fails the old file stays, and does not fit any later generation."""
         try:
             store.save(self.index)
-        except (OSError, ValueError):
+        except Exception:  # noqa: BLE001 - whatever it was, what is served must not fall behind what was saved before it
             traceback.print_exc()
 
     def _look(self) -> tuple[dict[str, tuple[int, int]], list[str]]:
@@ -1772,11 +1820,21 @@ class Daemon:
         return census, store
 
     def _publish_media(self, seen: Bundle, census: MediaCensus, store: MediaObservationStore) -> bool:
-        """Serve `census` and `store`, both made from `seen`, once they are on disk. The generation stays what it is."""
+        """Serve `census` and `store`, both made from `seen`, once they are on disk, without the records and openings of media that
+        they no longer vouch for. The generation stays what it is. Once media are saved they are served, even if the records cannot be
+        saved yet: what is served overwrites the file later, and must not turn a secret found there into "clean" again."""
+        def reconciled(traces: TraceStore) -> TraceStore:
+            if not all(map(alive, traces.media_endpoints())):
+                traces = copy.deepcopy(traces)
+                traces.on_corpus_delta(now.generation, now.pin.source_obs, media_alive=alive)
+            return traces
+
         with self.fence:
             now = self.bundle
             if (now.generation, now.media_census, now.media_obs) != (seen.generation, seen.media_census, seen.media_obs):
                 return False
+            alive = media_obs.media_alive(census, store)
+            traces = reconciled(now.traces)
             try:
                 if census is not seen.media_census:
                     census.save(self.index)
@@ -1784,10 +1842,21 @@ class Daemon:
             except (OSError, ValueError):
                 traceback.print_exc()
                 return False
-            unread, coverage = self._unread_media(self.stats, store), {**now.coverage}
-            coverage.pop("media_not_indexed", None)
-            self.bundle = now._replace(media_census=census, media_obs=store,
-                                       coverage={**coverage, **({"media_not_indexed": unread} if unread else {})})
+            traces = reconciled(traces)  # again: saving may have shed some of what was read
+            # A session with nothing left is forgotten: else it would take the place of one in use.
+            self.opens = {s: left for s, held in self.opens.items() if (left := {k: None for k in held if len(k) == 4 or alive(k)})}
+            unread, name = self._unread_media(self.stats, store), "media_not_indexed"
+            coverage = {k: v for k, v in now.coverage.items() if k != name} | ({name: unread} if unread else {})
+            bundle = now._replace(traces=traces, media_census=census, media_obs=store, coverage=coverage)
+            self._traces_dirty |= traces is not now.traces
+            try:
+                if self._traces_dirty:
+                    traces.save(self.index)
+                    self._traces_dirty = False
+            except Exception:  # noqa: BLE001 - the media are saved: they are served before anything is said of the records
+                self.bundle = bundle
+                traceback.print_exc()
+            self.bundle = bundle
             return True
 
     def _cancel_media(self) -> None:

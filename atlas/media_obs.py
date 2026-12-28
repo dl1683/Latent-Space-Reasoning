@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 from .extract import canonical_json
-from .traces import MAX_SIDECAR_BYTES, Generation, _count, _hex, _require, _Sidecar
+from .traces import _MEDIA_PTR, MAX_SIDECAR_BYTES, Generation, MediaRef, _count, _hex, _require, _Sidecar
 
 MEDIA_SUFFIXES = {**dict.fromkeys(("png", "jpg", "jpeg", "webp"), "image"), "wav": "audio",
                   **dict.fromkeys(("mp4", "mkv", "webm"), "video"), "pdf": "pdf"}
@@ -529,6 +529,58 @@ class MediaObservationStore(_Sidecar):
         else:
             self.page_progress = {}
             self.pixel_verdicts = self._secret_verdicts()
+
+
+# ---------------------------------------------------------------------- endpoints of recorded findings
+def media_pointer(key: Sequence[Any]) -> str:
+    """The pointer of the place in media that `key`, a `MediaRef` or what was kept of one, names."""
+    return MediaSource(*key[:3], 0, "").pointer + (f"#{key[3]}" if key[3] else "")
+
+
+def current_specs() -> tuple[str, str]:
+    """What media are read by now, and what transcribes speech."""
+    from .media_worker import extractor_spec, stt_spec
+
+    return extractor_spec(), stt_spec()
+
+
+def resolve_endpoint(census: MediaCensus | None, store: MediaObservationStore | None, pointer: str,
+                     specs: tuple[str, str] | None = None) -> tuple[MediaRef, bool]:
+    """What a media pointer names now, and whether anything was read there. It reads no file and changes nothing. TraceError
+    `stale_media_pointer` once those bytes are not current, `secret_refused` where a secret was found, else `invalid_pointer`: also
+    for a PDF without a page, and for a place in a file of which there is no current observation, made by `specs` and with success."""
+    from ._open_guard import is_secret_path
+    from .snapshot import is_withheld_path
+
+    match, specs = _MEDIA_PTR.fullmatch(pointer), specs or current_specs()
+    _require(match and census is not None and store is not None, "invalid_pointer", "media")
+    source, locator = census.resolve(match[1]), match[2] or ""
+    (sid, *_), (kind, _, at) = source, locator.partition(":")
+    _require(census.is_active(*source[:3]), "stale_media_pointer")
+    _require(kind in ("", source.modality) and (kind != "audio" or int.__lt__(*map(int, at[2:].split("-")))), "invalid_pointer", "place")
+    _require(kind or source.modality != "pdf", "invalid_pointer", "page")
+    known = [r for r in map(store.observations.__getitem__, store.source_index.get(sid, ()))
+             if tuple(r[n] for n in _IDENTITY[:3]) == source[:3] and r["modality"].partition("_")[0] == source.modality
+             and locator in ("", r["locator"])]
+    found = [r for r in known if r["extractor_spec"] == specs[r["modality"] == "audio_transcript"] and (
+        (status := r["metadata"].get("ocr_status", "ok")) == "ok" or status == "partial" and r["text_excerpt"])]
+    _require(not is_withheld_path(sid) and not is_secret_path(sid) and not any(r["metadata"].get("secret_hits") for r in known)
+             and store.pixel_inspection(census, sid, locator or None) != "secret", "secret_refused")
+    _require(found or not locator, "invalid_pointer", "place")
+    seen = [sorted([r[n] for n in ("modality", "extractor_spec", "derived_digest", "obs_id")] for r in found)] if locator else source[:3]
+    return MediaRef(*source[:3], locator, _digest([store.policy_digest, *seen])), bool(found)
+
+
+def media_alive(census: MediaCensus, store: MediaObservationStore) -> Callable[[Sequence[Any]], bool]:
+    """Whether a kept endpoint is still exactly what its pointer names in `census` and `store`."""
+    specs = current_specs()
+
+    def alive(key: Sequence[Any]) -> bool:
+        try:
+            return resolve_endpoint(census, store, media_pointer(key), specs)[0] == tuple(key)
+        except ValueError:
+            return False
+    return alive
 
 
 # ---------------------------------------------------------------------- PDF link destinations

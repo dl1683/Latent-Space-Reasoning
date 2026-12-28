@@ -16,7 +16,7 @@ from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, Seq
 import atlas  # its submodules load on first use: the proxy never touches them
 from . import _scope_open
 from ._mcp_wire import AUTH_TIMEOUT_S, PROTOCOLS, RpcError, _encode_frame, _read_line, pump_stdio
-from .traces import UnitRef, make_ptr_id
+from .traces import _MEDIA_PTR, MAX_EVENT_UNITS, MediaRef, UnitRef, endpoint_key, make_ptr_id
 
 READY_TIMEOUT_S, PDF_WAIT_S = 15.0, 30.0
 FIRST_INDEX_WAIT_S = 1.2  # a call is answered within 1.5 s: the rest is for waking up and writing the reply
@@ -49,8 +49,6 @@ _SUFFIXES = {
 _MODALITY = {suffix: kind for kind, names in _SUFFIXES.items() for suffix in names.split()}
 _LANDMARK = re.compile(r"(?i)(readme|overview|architecture|design|index|main|summary|pyproject|package|contributing)\b")
 _PTR = re.compile(r"p_[0-9a-f]{12}_(0|[1-9][0-9]{0,15})")
-_MEDIA_PTR = re.compile(r"(mptr:[0-9a-f]{32})(?:#(pdf:page=(0|[1-9][0-9]{0,6})|video:t=[0-9]{1,9}\.[0-9]{3}|"
-                        r"audio:t=(?:0|[1-9][0-9]{0,7})-[1-9][0-9]{0,7}))?")
 _LOCKFILE = re.compile(r"(?i)(?:.*/)?(?:[^/]*\.lock|package-lock\.json|pnpm-lock\.yaml|gradle\.lockfile)")
 # A query that names one, or any file `*.lock`. Neither a call (`mutex.lock()`) nor a member of one (`x.locked`, `a.b.lock`) does.
 _ASKS_FOR_LOCKFILE = re.compile(r"""(?ix) (?<![\w.-]) (?: package-lock(?:\.json)? | pnpm-lock(?:\.ya?ml)? | gradle\.lockfile | lock-?files? )
@@ -269,7 +267,7 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "stale_cursor": "the index changed while this was being read, so nothing was returned; call atlas_map again",
     "invalid_unit_count": "pass 1 to 20 different ptr_ids in `pointers`, and at least 2 for kind=\"conflict\"",
     "invalid_summary": "kind=\"note\" needs a `summary` of up to 300 characters",
-    "unverified": "nothing was recorded: open each of `unopened` with atlas_open in this session, then send the same call again",
+    "unverified": "nothing was recorded: open every pointer into `unopened` with atlas_open in this session, p_... ones without render, then retry",
     "busy": "the index is being updated and nothing was recorded; retry shortly",
     "reply_too_large": "ask for less: a smaller k, or fewer paths",
     "text_too_long": "shorten `summary` to at most 300 characters",
@@ -286,10 +284,13 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "semantic_not_read": "the notes and links of this page were not read yet, or are not kept any more, so there may be some; retry "
                          "later, or look at the page with render=true",
 }
-TRACE_HINTS = {  # the same for `atlas_trace` alone, which takes only exact ids of text passages
-    "media": "nothing was recorded: only text can be traced. Open mptr: media with atlas_open, but pass only p_... text ptr_ids here",
+TRACE_HINTS = {  # the same for `atlas_trace` alone, which takes only exact ids
+    "media": "Without a verified media observation or open, only text pointers can be recorded. Open the media with atlas_open first.",
+    "place": "nothing was recorded: nothing current was read at this place of the file, and opening it does not change that. Retry later; "
+             "until then only text pointers can be recorded for it",
+    "page": "nothing was recorded: name one page of a PDF: mptr:...#pdf:page=0",
     "invalid_pointer": "nothing was recorded: copy the complete p_... ptr_id from atlas_map into `pointers`, not a path, line range or part of an id",
-    "invalid_arguments": "pass `pointers` as an array of exact p_... text ptr_id strings from atlas_map, not as objects",
+    "invalid_arguments": "pass `pointers` as an array of exact p_... or mptr:... ptr_id strings from atlas_map, not as objects",
     "stale_generation": "nothing was recorded: the index changed. Call atlas_map again and pass the current p_... ptr_ids",
 }
 
@@ -327,8 +328,8 @@ TOOLS = [  # with INSTRUCTIONS at most 3,000 characters: every session of every 
     _tool("atlas_changes", "Optional: files added, modified or removed since an earlier gen_cursor; \"unknown\" never means unchanged.",
           since={**_STR, "default": "", "description": "gen_cursor. Empty: all history"},
           paths={"type": "array", "items": _STR, "default": []}),
-    _tool("atlas_trace", "Optional, text only. Copy exact p_ ptr_ids from atlas_map into pointers (no paths, ranges or mptr:), and "
-          "for confirmed use atlas_open on each source this session.",
+    _tool("atlas_trace", "Optional. Copy exact p_ (text only) or mptr: ids; for confirmed, atlas_open each id this session and generation; "
+          "unobserved media sources also need an open.",
           ["kind", "pointers"], kind={**_STR, "enum": ["confirmed", "dead_end", "note", "conflict"]},
           pointers={"type": "array", "items": _STR}, summary={**_STR, "default": ""}),
 ]
@@ -418,15 +419,21 @@ def _resolve(bundle: Any, pointer: str) -> Any:
     return bundle.pin.pointers[uid]
 
 
-def _require_current(daemon: Any, bundle: Any, *, media: bool = False) -> Any:
+def _require_current(daemon: Any, bundle: Any, *, media: bool = False, records: bool = False, stats: Any = None, cited: Any = ()) -> Any:
     """The last step before an answer is released: refuse it if a newer generation was published meanwhile, or if the
     index was replaced by another process and has still to be checked against the folder (no cursor is current then). An
-    answer that tells of `media` is refused too if their list changed: that makes no new generation. Returns what is served."""
+    answer that tells of `media` is refused too if their list changed: that makes no new generation. So is one of `records` that
+    cite media, if what was read of any was replaced or `Daemon.vouched` leaves one out by now; and one that `cited` a media file
+    which does not look as in `stats`, the `Daemon.stats` that the answer began with. Returns what is served."""
     now = daemon.current_bundle(0)
     if now is None or (now.cursor, now.generation) != (bundle.cursor, bundle.generation):
         raise ToolError("stale_generation", current_cursor=now and now.cursor, hint="call atlas_map again")
-    if media and _media_rev(now) != _media_rev(bundle):
+    if media and _media_rev(now) != _media_rev(bundle) or (
+            records and now.media_obs is not bundle.media_obs and bundle.traces.media_endpoints()):
         raise ToolError("media_changed")
+    told = lambda b: (b.traces.agent_notes, b.traces.conflict_trails)
+    if records and told(daemon.vouched(bundle)) != told(bundle) or any(daemon.stats.get(s) != stats.get(s) for s in cited):
+        raise ToolError("stale_cursor", current_cursor=now.cursor)  # a file changed, but is not digested yet
     return now
 
 
@@ -443,6 +450,12 @@ def _open_identity(p: Any, file_sha256: str) -> tuple[Any, ...]:
     return (p.source_id, getattr(p, "byte_start", None), getattr(p, "byte_end", None), getattr(p, "locator", None),
             getattr(p, "utf8_start", None), getattr(p, "utf8_end", None), file_sha256, getattr(p, "file_sha256", None),
             getattr(p, "sha256", None), getattr(p, "derived_span_sha256", None), getattr(p, "extractor_spec_sha256", None))
+
+
+def _unit_ref(bundle: Any, p: Any) -> UnitRef:
+    entry = bundle.pin.source_obs[p.source_id]
+    return UnitRef(p.source_id, int(p.unit_id), entry["occurrence_id"], atlas.snapshot.pointer_content_sha256(p),
+                   entry["content_sha256"], entry.get("extractor_spec_sha256", ""))
 
 
 def _entry(bundle: Any, p: Any, **more: Any) -> dict[str, Any]:
@@ -793,9 +806,12 @@ def _words(text: str, *, asked: bool = False) -> set[str]:
     return words
 
 
-def _recorded(bundle: Any, args: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _recorded(bundle: Any, args: Mapping[str, Any], found: Mapping[str, int] = {}) -> list[dict[str, Any]]:
     """Notes or conflicts that agents recorded: those that share the most words with the query first, then the newest. A
-    conflict that shares none is left out when there is a query."""
+    conflict that shares none is left out when there is a query. A note also counts as near if it cites a file that a search for
+    the query `found` (source id -> rank, from 1): its author may have used other words."""
+    from .media_obs import media_pointer
+
     conflicts = args["view"] != "notes"
     records = [r for r in (bundle.traces.conflict_trails if conflicts else bundle.traces.agent_notes)[::-1]
                if args["modality"] == "all" or any(modality_of(u[0]) == args["modality"] for u in r["units"])]
@@ -803,9 +819,13 @@ def _recorded(bundle: Any, args: Mapping[str, Any]) -> list[dict[str, Any]]:
         wanted = _words(args["query"], asked=True)
         shares = _about_it if conflicts else set.__and__
         shared = {r["id"]: len(shares(wanted, _words(" ".join((r["summary"], *(u[0] for u in r["units"])))))) for r in records}
-        records = sorted((r for r in records if shared[r["id"]] or not conflicts), key=lambda r: -shared[r["id"]])
+        nearness = lambda n, rank, r: (-(n + 2 * (rank <= 20)), rank, -n, -r["tick"], r["id"])
+        records = sorted((r for r in records if shared[r["id"]] or not conflicts), key=lambda r: nearness(
+            shared[r["id"]], min(found.get(u[0], 21) for u in r["units"]), r))
+    told = lambda u: _entry(bundle, bundle.pin.pointers[u[1]]) if len(u) == 4 else {
+        "ptr_id": media_pointer(u), "locator": u[0] + (f"#{u[3]}" if u[3] else "")}
     return [{"id": r["id"], "label": r.get("label", r.get("channel")), "summary": _safe(r["summary"]), "recorded_utc": r["wall_utc"],
-             "pointers": [_entry(bundle, bundle.pin.pointers[u[1]]) for u in r["units"]]} for r in records]
+             "origin_gen_cursor": r.get("origin_gen_cursor"), "pointers": [*map(told, r["units"])]} for r in records]
 
 
 def _pack(payload: dict[str, Any], lists: Mapping[str, tuple[Sequence[Any], Any]], k: int, rid: Any) -> None:
@@ -1037,6 +1057,7 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
     args["k"] = max(1, min(20, args["k"]))
     if len(args["query"]) > MAX_QUERY_CHARS:
         raise ToolError("invalid_arguments", argument="query", expected=f"at most {MAX_QUERY_CHARS} characters")
+    stats, bundle = daemon.stats, daemon.vouched(bundle)
     pin, view = bundle.pin, args["view"]
     header = {"gen_cursor": bundle.cursor, "watch_state": daemon.watch_state(), "encoder_mode": bundle.encoder_mode,
               "encoder_reason": bundle.encoder_reason[:MAX_REASON_CHARS], "modality_counts": bundle.modalities,
@@ -1054,19 +1075,23 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
                         "candidates": (_disputes(bundle, "CANDIDATE", args), show)}, args["k"], rid)
         if asked and not any(payload["totals"].values()):
             payload["hint"] = "No known conflict matches this query. Try other words, or leave out the query to list all of them."
-        _require_current(daemon, bundle)
+        _require_current(daemon, bundle, records=True)
         return payload
+    mask = pin._pos_safe_mask
+    if args["modality"] != "all":
+        mask = mask & np.array([modality_of(s) == args["modality"] for s in pin._src_names] or [False])[pin._pos_src_idx]
     if view == "search":
-        mask = pin._pos_safe_mask
-        if args["modality"] != "all":
-            mask = mask & np.array([modality_of(s) == args["modality"] for s in pin._src_names] or [False])[pin._pos_src_idx]
         body = (_search if asked else _landscape)(bundle, args, mask)
         unread = bundle.coverage.get("media_not_indexed", {}).get(args["modality"], 0) - bundle.modalities.get(args["modality"], 0)
         if unread > 0 and not (body.get("hits") or body.get("landmarks")):
             body["hint"] = (f"media_not_indexed: this folder has {unread} {args['modality']} file(s) that Atlas has not read, so "
                             "an empty answer does not mean there are none. List and inspect them directly.")
     else:
-        notes = _recorded(bundle, args)
+        near = _search(bundle, {**args, "view": "search", "k": 20, "include_bridges": False}, mask)["hits"] if asked else ()
+        seen = {r["source_id"]: r for r in bundle.media_obs.search(args["query"], bundle.media_census, 50, lambda s: args["modality"] in (
+            "all", s.modality))}.values() if asked and bundle.media_obs else ()  # a word matched: before the text that ranks alike
+        ranked = dict.fromkeys(hit["source_id"] for pair in itertools.zip_longest(seen, near) for hit in pair if hit)
+        notes = _recorded(bundle, args, {sid: rank for rank, sid in enumerate(itertools.islice(ranked, 20), 1)})
         body = {"totals": {"notes": len(notes)}, "notes": notes[:args["k"]],
                 "hint": "Notes are what agents wrote, not evidence; open their pointers with atlas_open(ptr_id=...)."}
     text_matched = body.pop("text_matched", False)
@@ -1079,11 +1104,13 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
     for _ in range(MEDIA_LOOKS if view == "search" else 0):
         answer = copy.deepcopy(payload)
         _add_media(answer, bundle, args, rid, text_matched)
-        now = _require_current(daemon, bundle)
-        if args["modality"] in ("text", "code", "config") or _media_rev(now) == _media_rev(bundle):
+        now = _require_current(daemon, bundle, records=not asked, stats=stats, cited=[
+            m["source_id"] for m in answer.get("media", {}).get("found", ())])
+        if args["modality"] in ("text", "code", "config") or (
+                now.media_obs is bundle.media_obs and _media_rev(now) == _media_rev(bundle)):
             return answer  # an eligible empty answer is retried too: media may have appeared meanwhile
-        bundle = now  # of the same generation, so the rest of the answer holds: only its media are looked up again
-    _require_current(daemon, bundle)
+        bundle = now._replace(traces=bundle.traces)  # of the same generation: only its media, not `stats`, are looked up again
+    _require_current(daemon, bundle, records=not asked or view == "notes")
     if view == "search":
         raise ToolError("media_changed")
     return payload
@@ -1196,10 +1223,10 @@ def _page_signature(store: Any, source: Any, page: int) -> str | None:
 def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str, rid: Any) -> dict[str, Any] | Pictured:
     """An image, a sound, a video or a page of a PDF: its picture, its notes and links as they are in the file now, or what was
     recognized or said in it. Every answer is about exactly the bytes that the index or the list of media files names."""
-    from . import media_worker, visual_open
+    from . import visual_open
+    from .media_obs import current_specs, resolve_endpoint
 
-    made_by = lambda: (media_worker.extractor_spec(), media_worker.stt_spec())
-    census, store, passage, page, read_by = bundle.media_census, bundle.media_obs, None, None, made_by()
+    census, store, passage, page, read_by, stats = bundle.media_census, bundle.media_obs, None, None, current_specs(), daemon.stats
     if args["ptr_id"].startswith("mptr:"):
         if (match := _MEDIA_PTR.fullmatch(args["ptr_id"])) is None or census is None:
             raise ToolError("invalid_pointer", hint="pass a ptr_id returned by atlas_map")
@@ -1255,8 +1282,9 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
         r["modality"] != "audio_transcript" or r["extractor_spec"] == read_by[1])
     at = lambda r: (r["locator"] == locator or r["modality"] == parts.get(locator)) and current(r)
     when = lambda r: r["metadata"].get("time_s", r["metadata"].get("start_ms", 0) / 1000)
-    records = sorted((r for i in store.source_index.get(sid, ()) if at(r := store.observations[i])),
-                     key=lambda r: (when(r), r["modality"])) if source else []
+    here = lambda held: sorted((r for i in held.source_index.get(sid, ()) if at(r := held.observations[i])),
+                               key=lambda r: (when(r), r["modality"])) if source else []
+    records, told = here(store), lambda held: [(r["obs_id"], r["metadata"]) for r in here(held)]
     if locator.startswith("audio:") and not records:  # a range nobody transcribed, or whose transcript was withdrawn
         raise ToolError("stale_media_pointer", source_id=sid, reason="there is no current transcript of this range")
     objects = [o for r in records if r["modality"] == "pdf_annot_link" for o in r["semantic_objects"]]
@@ -1348,20 +1376,23 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     def released() -> None:
         """The last look: what this answer was made from, and by, is still what is served, and no secret was found in it
         meanwhile."""
-        now = _require_current(daemon, bundle, media=True)
+        now = _require_current(daemon, bundle, media=True, stats=stats, cited=(sid,))
         policy = lambda b: b.media_obs and b.media_obs.policy_digest
-        if (policy(now), made_by()) != (policy(bundle), read_by) or source and not now.media_census.is_active(*source[:3]) or any(
-                r["obs_id"] not in now.media_obs.observations for r in records if r["modality"] == "audio_transcript"):
-            raise ToolError("media_changed", source_id=sid)
         if picture is not None and verdict(now) == "secret":
             raise ToolError("secret_refused", source_id=sid)
+        if (policy(now), current_specs()) != (policy(bundle), read_by) or source and not now.media_census.is_active(*source[:3]) or (
+                now.media_obs is not store and any(r not in told(now.media_obs) for r in told(store))):  # replaced; more is no harm
+            raise ToolError("media_changed", source_id=sid)
         if passage and "page_nav" in about:
             _recheck_pictures(now, [(passage, about["page_nav"])])
 
-    released()
-    if sid in bundle.pin.source_obs:  # the history of use knows only what the index knows
-        daemon.buffer_coaccess(bundle.generation, sid, session)
-        released()  # that may have waited for the writer
+    try:  # who looked at the page of a passage was not given its text
+        keys = [] if passage else [resolve_endpoint(census, store, args["ptr_id"], read_by)[0]]
+    except ValueError:  # a place of which nothing was read cannot be recorded, opened or not
+        keys = []
+    with daemon.fence:  # nothing is published from here on. The history of use is of text only
+        released()
+        daemon.credit_open(bundle.generation, keys, session)
     return answer
 
 
@@ -1403,6 +1434,60 @@ def _heard(daemon: Any, store: Any, source: Any, told: Sequence[Mapping[str, Any
     return {"transcription": about, "transcript_verified": False, "hint": hint}
 
 
+def _as_indexed(daemon: Any, sid: str, sha256: Any, read: Any, suspect: Any = lambda sid: None) -> Any:
+    """What `read` returns of a file, the first of `(content, its digest)`, if it is not excluded and that is `sha256`. A file that
+    is not what was indexed any more is told to `suspect`."""
+    def stale(reason: str) -> ToolError:
+        suspect(sid)
+        return ToolError("stale_source", source_id=sid, reason=reason)
+
+    try:
+        if atlas.chunk.is_excluded_relpath(daemon.root, sid):
+            raise stale("excluded")
+        content, digest = read()
+    except FileNotFoundError:
+        raise stale("missing") from None
+    except OSError as exc:  # locked, replaced by a link, or its .gitignore cannot be read: nothing was read
+        raise ToolError("source_unavailable", source_id=sid, reason=type(exc).__name__) from None
+    except ValueError:  # a control or non-printing character in the file name
+        raise ToolError("source_unavailable", source_id=sid, reason="unsupported_file_name") from None
+    if digest != sha256:
+        raise stale("changed")
+    return content
+
+
+def _raw(daemon: Any, bundle: Any, p: Any, suspect: Any = lambda sid: None) -> bytes:
+    """The file of a passage, if it is still what was indexed."""
+    def read() -> tuple[Any, Any]:
+        raw = atlas.chunk._read_scanned_file(daemon.root / p.source_id, daemon.root, (daemon.index,), MAX_TEXT_BYTES,
+                                             container=atlas.snapshot.is_derived_pointer(p))
+        return raw, isinstance(raw, bytes) and hashlib.sha256(raw).hexdigest()
+
+    return _as_indexed(daemon, p.source_id, (bundle.pin.source_obs.get(p.source_id) or {}).get("content_sha256"), read, suspect)
+
+
+def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), limit: int = 1) -> tuple:
+    """The text of `raw` that a passage is in, where it is there, and `Daemon.derived_part`'s account of the rest, once the
+    passage is found to be exactly what was indexed. What of it is protected is for the caller to look at."""
+    sid = p.source_id
+    if atlas.snapshot.is_derived_pointer(p):  # the one page or paragraph the pointer names, and its place among the secrets
+        job = daemon.pdf.submit(daemon.derived_part, raw, p, bundle.generation, following, limit)
+        try:
+            data, *rest = job.result(PDF_WAIT_S)
+        except TimeoutError:
+            job.cancel()
+            raise ToolError("busy", hint="the index is being updated; retry shortly") from None
+        except Exception as exc:  # any failure to reproduce the span refuses it
+            _require_current(daemon, bundle)
+            raise ToolError("verification_failed", source_id=sid, reason=getattr(exc, "reason", type(exc).__name__)) from None
+        start, end = p.utf8_start, p.utf8_end
+    else:
+        data, rest, start, end = raw, (0, _secret_ranges(raw, sid), 0, (), frozenset()), p.byte_start, p.byte_end
+    if hashlib.sha256(data[start:end]).hexdigest() != atlas.snapshot.pointer_content_sha256(p):
+        raise ToolError("verification_failed", source_id=sid, reason="span_sha256_mismatch")
+    return data, start, end, *rest
+
+
 def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
     from ._open_guard import project_intervals
 
@@ -1416,42 +1501,11 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
     if atlas.snapshot.is_withheld_path(p.source_id) or _is_secret_path(p.source_id):
         raise ToolError("secret_refused", reason="the file name looks like a credential")
     derived, sid, following = atlas.snapshot.is_derived_pointer(p), p.source_id, _following(bundle, args, p)
-
-    def stale(reason: str) -> ToolError:
-        daemon.suspect(sid)
-        return ToolError("stale_source", source_id=sid, reason=reason)
-
-    try:
-        if atlas.chunk.is_excluded_relpath(daemon.root, sid):
-            raise stale("excluded")
-        raw = atlas.chunk._read_scanned_file(
-            daemon.root / sid, daemon.root, (daemon.index,), MAX_TEXT_BYTES, container=derived)
-    except FileNotFoundError:
-        raise stale("missing") from None
-    except OSError as exc:  # locked, replaced by a link, or its .gitignore cannot be read: nothing was read
-        raise ToolError("source_unavailable", source_id=sid, reason=type(exc).__name__) from None
-    except ValueError:  # a control or non-printing character in the file name
-        raise ToolError("source_unavailable", source_id=sid, reason="unsupported_file_name") from None
-    file_sha256 = (bundle.pin.source_obs.get(sid) or {}).get("content_sha256")
-    if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != file_sha256:
-        raise stale("changed")
-    if derived:  # `data` is the one page or paragraph the pointer names, `at` its place in the text the secrets are placed in
-        job = daemon.pdf.submit(daemon.derived_part, raw, p, bundle.generation, following, limit)
-        try:
-            data, at, protected, pages, more, withheld = job.result(PDF_WAIT_S)
-        except TimeoutError:
-            job.cancel()
-            raise ToolError("busy", hint="the index is being updated; retry shortly") from None
-        except Exception as exc:  # any failure to reproduce the span refuses it
-            _require_current(daemon, bundle)
-            raise ToolError("verification_failed", source_id=sid, reason=getattr(exc, "reason", type(exc).__name__)) from None
-        start, end, how = p.utf8_start, p.utf8_end, "page" if p.locator.startswith("pdf:") else "paragraph"
-    else:
-        data, at, protected, start, end = raw, 0, _secret_ranges(raw, sid), p.byte_start, p.byte_end
-        how = "python" if sid.lower().endswith(".py") else "prose" if modality_of(sid) == "text" else "unit"
-    unit_sha256 = hashlib.sha256(data[start:end]).hexdigest()
-    if unit_sha256 != atlas.snapshot.pointer_content_sha256(p):
-        raise ToolError("verification_failed", source_id=sid, reason="span_sha256_mismatch")
+    raw = _raw(daemon, bundle, p, daemon.suspect)
+    data, start, end, at, protected, pages, more, withheld = _passage(daemon, bundle, p, raw, following, limit)
+    file_sha256, unit_sha256 = bundle.pin.source_obs[sid]["content_sha256"], atlas.snapshot.pointer_content_sha256(p)
+    how = ("page" if p.locator.startswith("pdf:") else "paragraph") if derived else "python" if sid.lower().endswith(".py") else (
+        "prose" if modality_of(sid) == "text" else "unit")
     auto = args["scope"] == "auto"
     scope = _scope_open.resolve_scope(data, start, end, how) if auto else _scope_open.Scope("unit", start, end, True)
     is_protected = lambda a, b: any(project_intervals(protected, [(a, b)]))
@@ -1510,17 +1564,20 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         opened, room = [*opened, q], room - len(told)
     told = [(q, page["page_nav"]) for q, page in zip(opened, (answer, *answer.get("following_pages", ()))) if "page_nav" in page]
     _recheck_pictures(_require_current(daemon, bundle), told)  # an answer that is refused here was never used
-    daemon.buffer_coaccess(bundle.generation, sid, session)  # only what was opened and verified counts as used
+    daemon.buffer_coaccess(bundle.generation, sid, session, False)
     # That may have waited for the writer, and the writer may have published. Nothing comes between this and the reply.
-    now = daemon.current_bundle(0.0)
-    if now is None or now.cursor != bundle.cursor or any(q.unit_id not in now.pin.active_set for q in opened):
-        raise ToolError("stale_cursor", current_cursor=now and now.cursor)
-    for q in opened:
-        current = now.pin.pointers[q.unit_id]
-        current_file = (now.pin.source_obs.get(current.source_id) or {}).get("content_sha256")
-        if current_file is None or _open_identity(current, current_file) != _open_identity(q, file_sha256):
-            raise ToolError("stale_cursor", current_cursor=now.cursor)
-    _recheck_pictures(now, told)
+    with daemon.fence:
+        now = daemon.current_bundle(0.0)
+        if now is None or now.cursor != bundle.cursor or any(q.unit_id not in now.pin.active_set for q in opened):
+            raise ToolError("stale_cursor", current_cursor=now and now.cursor)
+        for q in opened:
+            current = now.pin.pointers[q.unit_id]
+            current_file = (now.pin.source_obs.get(current.source_id) or {}).get("content_sha256")
+            if current_file is None or _open_identity(current, current_file) != _open_identity(q, file_sha256):
+                raise ToolError("stale_cursor", current_cursor=now.cursor)
+        _recheck_pictures(now, told)
+        daemon.credit_open(bundle.generation, [endpoint_key(_unit_ref(bundle, q)) for q in opened], session)
+        daemon.bundle.traces.buffer_coaccess(bundle.generation, sid, session=session)  # only what passed every check counts as used
     return answer
 
 
@@ -1597,32 +1654,64 @@ def atlas_changes(daemon: Any, bundle: Any, args: dict[str, Any], session: str, 
     return payload
 
 
+def _endpoints(daemon: Any, bundle: Any, pointers: Sequence[str]) -> tuple[list[Any], set[Any]]:
+    """What the pointers name, each checked against its file as it is now, and those of media of which nothing was read. A file is
+    read once. Nobody is credited with an opening, and nothing is written."""
+    from ._open_guard import project_intervals
+    from .media_obs import resolve_endpoint
+
+    refs, unread, files = [], set(), {}
+    for pointer in pointers:
+        media, p = "mptr:" in pointer, None
+        try:
+            ref, seen = resolve_endpoint(bundle.media_census, bundle.media_obs, pointer) if media else (
+                _unit_ref(bundle, p := _resolve(bundle, pointer)), True)
+        except ToolError as exc:
+            raise ToolError(**{**exc.payload, "hint": TRACE_HINTS[exc.payload["error"]]}) from None
+        except ValueError as exc:
+            hint = TRACE_HINTS.get(str(exc).partition(": ")[2])
+            raise ToolError(exc.reason, **({"hint": hint} if hint else {})) from None
+        refs.append(ref)
+        unread |= set() if seen else {ref}
+        files.setdefault(ref.source_id, []).append((ref, p))
+    for sid, named in files.items():
+        if atlas.snapshot.is_withheld_path(sid) or _is_secret_path(sid):
+            raise ToolError("secret_refused", reason="the file name looks like a credential")
+        passages = [p for _, p in named if p is not None]
+        raw, digest = (_raw(daemon, bundle, passages[0]), bundle.pin.source_obs[sid]["content_sha256"]) if passages else (None, None)
+        for p in passages:
+            _, start, end, at, protected, *_ = _passage(daemon, bundle, p, raw)
+            if any(project_intervals(protected, [(at + start, at + end)])):
+                raise ToolError("secret_refused", source_id=sid, reason="the text contains credential-like text")
+        if raws := {ref.raw_sha256 for ref, p in named if p is None}:
+            _as_indexed(daemon, sid, *raws, lambda: (None, digest or daemon._digested(sid)))
+    return refs, unread
+
+
 def atlas_trace(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
-    if any("mptr:" in pointer for pointer in args["pointers"]):  # also among text: a part of a finding is never dropped unsaid
+    kind, pointers = args["kind"], sorted(set(args["pointers"]))
+    if not (2 if kind == "conflict" else 1) <= len(pointers) <= MAX_EVENT_UNITS:
+        raise ToolError("invalid_unit_count", current_cursor=bundle.cursor)
+    (refs, unread), opened = _endpoints(daemon, bundle, pointers), daemon.opened(session)
+    _require_current(daemon, bundle)
+    if kind != "confirmed" and unread - opened:
         raise ToolError("invalid_pointer", hint=TRACE_HINTS["media"])
+    if kind == "confirmed" and (unopened := sorted({ref.source_id for ref in refs if endpoint_key(ref) not in opened})):
+        raise ToolError("unverified", unopened=unopened, current_cursor=bundle.cursor)
+    # A retry is the same event, but not the same confirmation from two sessions. Notes and conflicts are told apart by content.
+    once = [kind, pointers, args["summary"], session, *(ref for ref in refs if isinstance(ref, MediaRef))]
     try:
-        found = [_resolve(bundle, pointer) for pointer in args["pointers"]]
-    except ToolError as exc:
-        raise ToolError(**{**exc.payload, "hint": TRACE_HINTS[exc.payload["error"]]}) from None
-    refs = []
-    for p in found:
-        entry = bundle.pin.source_obs[p.source_id]
-        refs.append(UnitRef(p.source_id, int(p.unit_id), entry["occurrence_id"], atlas.snapshot.pointer_content_sha256(p),
-                            entry["content_sha256"], entry.get("extractor_spec_sha256", "")))
-    # A retry is the same event. So is the same note from two sessions, but not the same confirmation.
-    once = [args["kind"], sorted(set(args["pointers"])), args["summary"], session if args["kind"] in (
-        "confirmed", "dead_end") else ""]
-    try:
-        receipt = daemon.record_trace(bundle.cursor, args["kind"], refs, json.dumps(once), args["summary"], session=session)
+        receipt = daemon.record_trace(bundle.cursor, kind, refs, json.dumps(once), args["summary"], session=session,
+                                      generation=bundle.generation)
     except TimeoutError:
         raise ToolError("busy") from None
     except ValueError as exc:
         reason = getattr(exc, "reason", "invalid_trace")
         secret = reason.startswith("secret")
         detail = str(exc).partition(": ")[2] if hasattr(exc, "reason") else ""  # our own refusals never quote the text
+        hint = TRACE_HINTS.get(detail) or TRACE_HINTS.get(reason)  # a refusal about a pointer names its hint
         raise ToolError("secret_refused" if secret else reason, current_cursor=daemon.bundle.cursor,
-                        **({"hint": TRACE_HINTS[reason]} if reason in TRACE_HINTS else {}),
-                        **({"detail": detail} if detail and not secret else {})) from None
+                        **({"hint": hint} if hint else {}), **({"detail": detail} if detail and detail not in TRACE_HINTS and not secret else {})) from None
     if receipt["status"] == "unverified":  # a confirmation of something this session has not opened
         raise ToolError("unverified", unopened=receipt["unopened"], current_cursor=bundle.cursor)
     return receipt
