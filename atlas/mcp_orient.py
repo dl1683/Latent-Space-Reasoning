@@ -405,8 +405,11 @@ class AtlasBackend:
     def orient(
         self, query: str, *, k: int, hop2_quota: int, max_per_source: int, subqueries: list[str] | None = None,
         opened: list[dict[str, Any]] | None = None, follow_id: str | int | None = None,
+        include_pointer_terms: bool = True,
     ) -> tuple[Any, Mapping[str, Any]]:
         extra: dict[str, Any] = {}
+        if not include_pointer_terms:
+            extra["include_pointer_terms"] = False  # the engine refuses it without an evidence set
         if opened is not None:
             extra["opened"] = opened
         if follow_id is not None:

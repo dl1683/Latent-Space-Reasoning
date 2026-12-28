@@ -43,8 +43,10 @@ DRAIN_S, QUIET_EVERY_S, MIN_SIGNAL, UTC = 10.0, 3600.0, 1e-3, "%Y-%m-%dT%H:%M:%S
 MAX_INLINE_BYTES = 512 * 1024  # of changed files searched for relationships before they are published; about a second
 FIRST_PREVIEW_BYTES = 256 * 1024  # of text files whose previews a first index waits for
 TRACE_WAIT_S, OPENED_WAIT_S = 30.0, 0.25  # for the writer to record a trace, and to note that a source was opened
+MAX_DEFERRED = 2  # checks in a row that may put off reading every file because somebody waits for them
 REST = 10  # after re-reading every file, leave that alone for this many times as long as it took
 PREVIEW_CHARS, SCOPE_CHARS = 108, 48
+NLI_ENV = "ATLAS_ENABLE_NLI"  # "1", and nothing else, switches the scoring of similar passages on
 NLI_MODULE, MEDIA_MODULE = "atlas.nli_worker", "atlas.media_worker"
 MAX_MEDIA_BYTES = 64 * 1024 * 1024  # of one image, sound, video or PDF: larger ones can be neither read nor shown
 INLINE_MEDIA_BYTES, QUIET_MEDIA_BYTES = 64 * 1024 * 1024, 512 * 1024 * 1024  # digested before the list of them is published
@@ -90,6 +92,7 @@ class Bundle(NamedTuple):
     media_census: MediaCensus | None = None  # images, sound, video and PDFs as they are now
     media_obs: MediaObservationStore | None = None  # what was read of exactly those: derived, and never to be trusted
     clean_units: frozenset[int] = frozenset()  # unit ids of `pin` in which, from end to end, no guard found anything
+    nli_enabled: bool = False  # were scores of similar passages asked for; without it, saved ones are not told
 
     def line_count(self, source_id: str, file_sha256: str) -> int | None:
         return self.line_counts.get((source_id, file_sha256))
@@ -450,6 +453,14 @@ class _Wake(threading.Event):
         self._requests.put(None)
 
 
+class _Waiter:
+    """Somebody who waits, until `deadline` on the monotonic clock, for a check of the folder that begins after they asked."""
+
+    def __init__(self, deadline: float = float("inf")) -> None:
+        self.deadline = deadline
+        self.over, self.bundle, self.why = threading.Event(), None, "timeout"  # `why` there is no bundle
+
+
 class _Admission:
     """Counts the requests being answered. Once closed it refuses new ones, also on connections that are already open."""
 
@@ -500,6 +511,8 @@ class Daemon:
     def __init__(self, place: Place, options: Mapping[str, Any]):
         (self.root, self.index), self.options = place, options
         self.poll_s, self.reconcile_every = options["poll_s"], options["reconcile_every"]
+        asked = options.get("nli")
+        self.nli_enabled = os.environ.get(NLI_ENV) == "1" if asked is None else bool(asked)  # decided once, and not saved
         self.token, self.instance_id = os.urandom(32).hex(), str(uuid.uuid4())
         self.fence, self.gate, self.clients = threading.RLock(), _Admission(), set()
         self.ready, self.stopping = threading.Event(), threading.Event()
@@ -507,6 +520,11 @@ class Daemon:
         self.requests: queue.SimpleQueue = queue.SimpleQueue()
         self.wake, self.desk, self.accepting = _Wake(self.requests), threading.Lock(), False
         self.writer: int | None = None  # the thread that indexes
+        # Those who wait for a check of the folder: for the next one, and for the one under way. `refusal.reason` tells the
+        # thread that asked why it got nothing.
+        self.refreshing, self.refusal = threading.Lock(), threading.local()
+        self.pending: list[_Waiter] = []
+        self.captured: list[_Waiter] = []
         self.pdf: Any = None  # the one PyMuPDF thread, while `run` is running
         self.bundle: Bundle | None = None
         self.steps: list[tuple] = []  # the published generation, then every one since: (generation, census, active units)
@@ -605,6 +623,58 @@ class Daemon:
     def stop(self) -> None:
         for event in (self.stopping, self.ready, self.wake):
             event.set()
+        self._settle("stopping")
+
+    # --- a check of the folder that somebody waits for ---
+
+    def refresh_now(self, timeout_s: float = 2.0) -> Bundle | None:
+        """What is served after a check of the folder that began after this call. The writer makes it, as any other, and one
+        check is enough for all who asked before it. None if it was not over in time, was not complete or could not be made:
+        then nobody knows what changed, and `refusal.reason` says why. Giving up ends nothing that is under way."""
+        waiter = _Waiter(time.monotonic() + timeout_s)
+        with self.refreshing:
+            if self.stopping.is_set():
+                waiter.why = "stopping"
+            elif not self.accepting or threading.get_ident() == self.writer:  # nobody would answer
+                waiter.why = "unavailable"
+            elif self.read_only:
+                waiter.why = "read_only"
+            else:
+                self.pending.append(waiter)
+            waits = waiter in self.pending
+        if waits:
+            self.wake.set()
+            waiter.over.wait(max(0.0, waiter.deadline - time.monotonic()))
+            with self.refreshing:  # an answer given in time counts, however late this thread wakes up; `_settle` gives no other
+                waiter.over.set()  # from here on nobody waits
+                if waiter in self.pending:
+                    self.pending.remove(waiter)
+                if self.stopping.is_set():
+                    waiter.bundle, waiter.why = None, "stopping"
+        self.refusal.reason = waiter.why
+        return waiter.bundle
+
+    def _settle(self, why: str = "") -> None:
+        """Answer those whose check is over, with the bundle or with `why` there is none. They go on waiting if what was missing
+        is looked at again at once. No bundle is given after a waiter's deadline or once the daemon stops, whatever the check
+        found, and then nobody goes on waiting."""
+        with self.refreshing:
+            if self.stopping.is_set():  # it may have been told to stop while the check was under way
+                why = "stopping"
+            again = why in ("incomplete_scan", "not_published") and self.wake.is_set()
+            waiters, self.captured = self.captured, []
+            if why == "stopping":
+                waiters, self.pending = waiters + self.pending, []
+            for waiter in waiters:
+                if waiter.over.is_set():
+                    continue
+                late = time.monotonic() >= waiter.deadline
+                waiter.why = why or ("timeout" if late else "")
+                if again and not late:
+                    self.pending.append(waiter)
+                else:
+                    waiter.bundle = None if waiter.why else self.bundle
+                    waiter.over.set()
 
     # --- what other threads ask the writer to record ---
 
@@ -1200,7 +1270,8 @@ class Daemon:
         if old is not None and old.pin is pin:
             coverage = self._coverage(census, stats, old.media_obs)
             with self.fence:
-                self.bundle = self.bundle._replace(coverage=coverage)
+                if coverage != self.bundle.coverage:
+                    self.bundle = self.bundle._replace(coverage=coverage)
             return
         self._note()
         (first, *_), generation, reader = self.steps[0], self.steps[-1][0], copy.copy(self.atlas)
@@ -1254,7 +1325,7 @@ class Daemon:
             changed = frozenset([*net["added"], *(m["source_id"] for m in net["modified"])])
             self.bundle = Bundle(pin, generation.cursor, traces, journal, coverage, modalities, changed, backend, bridges,
                                  generation, tensions, **shown, encoder_mode=self.encoder_mode, encoder_reason=self.encoder_reason,
-                                 media_census=media, media_obs=store)
+                                 media_census=media, media_obs=store, nli_enabled=self.nli_enabled)
         if old is None or old.generation != generation:  # all commits since the last publication, however many
             self.latest = frozenset(_changed(self.steps[0][1], census)[0])
         self.table, self.fresh, self.docs, self.texts, self.room = table, {}, {}, {}, MAX_INLINE_BYTES
@@ -1299,10 +1370,10 @@ class Daemon:
         return stats, failed
 
     def _give_way(self) -> None:
-        """End quiet work that has no result yet when the daemon is stopping or, looking as often as usual, a file changed.
-        What other threads asked for meanwhile is done first."""
+        """End quiet work that has no result yet when the daemon is stopping, somebody waits for a check of the folder or,
+        looking as often as usual, a file changed. What other threads asked for meanwhile is done first."""
         self._serve_all()
-        if self.stopping.is_set() or len(self.retry) > self.asked:  # or a tool just saw a file differ from the index
+        if self.stopping.is_set() or self.pending or len(self.retry) > self.asked:  # or a tool just saw a file differ from the index
             raise InterruptedError("something is waiting")
         if time.monotonic() - self.looked > self.poll_s and self._look()[0] != self.stats:
             self.wake.set()
@@ -1425,7 +1496,10 @@ class Daemon:
         gc.collect()
 
     def _nli_spec(self) -> dict[str, Any] | None:
-        """Which model the scoring process will find, by the bytes of its files; None if there is none that can be read."""
+        """Which model the scoring process will find, by the bytes of its files; None if there is none that can be read, or if
+        nobody asked for scores: then it is not looked for."""
+        if not self.nli_enabled:
+            return None
         try:
             model = nli_worker.find_model()
             return model and nli_worker.compute_nli_model_spec(model.onnx, model.tokenizer, labels=model.fields)
@@ -1442,11 +1516,13 @@ class Daemon:
         return {s: [e["occurrence_id"], e["content_sha256"]] for s in sorted(sources) if (e := pin.source_obs.get(s))}
 
     def _start_worker(self) -> None:
-        """Give the free slot to one job. Scoring and media take turns; when one has nothing to do, the other goes on. One that
-        was turned away keeps its turn."""
+        """Give the free slot to one job. Scoring, if it was asked for, and media take turns; when one has nothing to do, the
+        other goes on. One that was turned away keeps its turn."""
         if self.job or self.media_job or self.encoding or self.read_only or self._is_warming():
             return
         kinds = [(self._start_scoring, True), (self._start_media, False)]  # and whose turn it is afterwards
+        if not self.nli_enabled:
+            del kinds[0]
         for start, media_next in reversed(kinds) if self.media_turn else kinds:
             if (begun := start()) is not False:
                 self.media_turn = media_next if begun else self.media_turn
@@ -1469,6 +1545,8 @@ class Daemon:
     def _start_scoring(self) -> bool | None:
         """Hand the next few similar pairs of passages to the scoring process, without waiting for it. False if there are
         none or it could not be started, None if it was turned away; pairs leave the queue only once a job has them."""
+        if not self.nli_enabled:
+            return False
         from .tensions import _Source
 
         seen = self.bundle
@@ -2089,12 +2167,19 @@ class Daemon:
 
     def _work(self) -> None:
         """The writer thread, from its first check of the folder to the last thing that is saved."""
-        ticks, wait = 0, 0.0
+        ticks, deferred, wait = 0, 0, 0.0
         self.writer, self.accepting = threading.get_ident(), True
         while not self.stopping.is_set():
-            changed = False
+            changed, due_full = False, ticks % self.reconcile_every == 0
+            with self.refreshing:  # whoever asks from here on needs the check after this one
+                self.captured, self.pending = self.pending, []
+            # Reading every file is put off while somebody waits, but not for good: then they may be told `timeout`.
+            full = due_full and not (self.captured and ticks and deferred < MAX_DEFERRED)
+            deferred = deferred + 1 if due_full and not full else 0
             try:
-                changed = self._tick(full=ticks % self.reconcile_every == 0)
+                changed = self._tick(full=full)
+                self._settle("not_published" if not self.ready.is_set() else "read_only" if self.read_only else
+                             "incomplete_scan" if self.retry else "")
                 if self.bundle is not None and self.encoder is not None:
                     self._advance_encoding()
                 if not changed and self.bundle is not None:
@@ -2105,13 +2190,15 @@ class Daemon:
                 self.detail = f"{exc}"[:200] if isinstance(exc, (OSError, RuntimeError)) else type(exc).__name__
                 if self.bundle is not None:
                     self.ready.set()
-            ticks, self.last_tick = ticks + 1, time.monotonic()
+                self._settle("maintenance_failed")
+            ticks, self.last_tick = ticks + (full or not due_full), time.monotonic()
             wait = self.poll_s if changed or self.encoding or not wait else min(2 * wait, 12 * self.poll_s)  # 5 s -> 10 -> 20 -> 40 -> 60
             due = time.monotonic() + wait
             while not self.wake.is_set() and (left := due - time.monotonic()) > 0:
                 self._serve(left)
             self.wake.clear()
             self._serve_all()
+        self._settle("stopping")
         self._end_encoding()
         while self.accepting or not self.requests.empty():  # requests under way are answered until `run` has seen the last
             self._serve(1.0)

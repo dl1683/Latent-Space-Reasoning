@@ -572,12 +572,13 @@ def test_changes_name_pointers_that_open_and_how_long_files_are(tmp_path, monkey
             assert ("lines" in item) == (opens and item["source_id"] != "scan.pdf") and item.get("current") is (True if opens else None)
 
         full, now = ask()[0], daemon.bundle
+        settled = lambda got: ({**got[0], "watch_state": {**got[0]["watch_state"], "last_sync_utc": ""}}, got[1])  # it tells the time
         with monkeypatch.context() as patch:
             patch.setattr(mcp_living, "_is_current", lambda *a: False)
             plain, size = ask()
         assert "atlas_map" in plain["hint"] and not any({"lines", "current"} & i.keys() for i in items(plain)) and full != plain
         monkeypatch.setattr(mcp_living, "CHANGES_BUDGET", size)  # just enough for the history
-        assert ask() == (plain, size) and daemon.bundle is now
+        assert settled(ask()) == settled((plain, size)) and daemon.bundle is now
         monkeypatch.setattr(mcp_living, "CHANGES_BUDGET", CHANGES_BUDGET)
         daemon.bundle = now._replace(line_counts={("policy.md", "0" * 64): 7})  # counted in other bytes
         assert not any("lines" in i for i in items(ask()[0])) and any(i.get("current") for i in items(ask()[0]))

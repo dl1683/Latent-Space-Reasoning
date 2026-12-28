@@ -6312,13 +6312,14 @@ class Atlas:
         t0: float | None = None,
         allow_graph: bool = True,
         edge_ledger: _EdgeLedger | None = None,
+        include_pointer_terms: bool = True,
     ) -> OrientationResult:
         """Pure bounded RRF (`A5_plain`, `c=8`, `coord_weight=0.0`, ordinary RSJ body/path IDF).
 
         Explicitly disables Cad21, rare/dense slot reserves, and all slot withholding (`main_cap = k`).
         `eligibility` is `_evidence_once`'s shared `_ranking_eligibility` tuple, applied before SHA
         representatives and rank truncation. Only the follow expansion reads graph rows: with
-        `allow_graph`, charged to `edge_ledger`.
+        `allow_graph`, charged to `edge_ledger`. Without `include_pointer_terms`, `pointer_terms` is `()`.
         """
         t0 = time.perf_counter() if t0 is None else t0
         ledger = _EdgeLedger(None) if edge_ledger is None else edge_ledger
@@ -6494,6 +6495,10 @@ class Atlas:
         ptr_hot_bands, ptr_indexed_lines = _pointer_line_facts(
             state, ptrs, final_pos, total, bm25.sha_group, query=query_text, bm25=bm25,
         )
+        witness_cache: dict[int, bool] = {}  # of this call and pin only
+        pointer_terms = tuple(
+            self._signature_terms(state, bm25, p.unit_id, witness_cache=witness_cache) for p in selected
+        ) if include_pointer_terms else ()
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return OrientationResult(
             query=query,
@@ -6520,7 +6525,7 @@ class Atlas:
                 selected_diffused_bridges=0,
                 route_ms=dt_ms,
             ),
-            pointer_terms=tuple(self._signature_terms(state, bm25, p.unit_id) for p in selected),
+            pointer_terms=pointer_terms,
             pointer_dup_counts=tuple(dup_counts),
             uncovered_terms=uncov_terms,
             zero_hit_terms=zero_hit_terms,
@@ -6567,6 +6572,7 @@ class Atlas:
         intent_query: str | None = None,
         intent_subqueries: Sequence[str] | None = None,
         edge_ledger: _EdgeLedger | None = None,
+        include_pointer_terms: bool = True,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -6600,7 +6606,9 @@ class Atlas:
         `fusion_mode="bounded_rrf"` dispatches directly to `_bounded_rrf_once` (never falling through).
 
         Every facet's diffusion and anchors, the bridge checks and the follow expansion draw on ONE
-        `edge_ledger` (default: a fresh one of `orient_kw["edge_budget"]`), in that order."""
+        `edge_ledger` (default: a fresh one of `orient_kw["edge_budget"]`), in that order.
+
+        Without `include_pointer_terms`, `pointer_terms` is `()` on every route."""
         if fusion_mode not in ("rrf", "tail_lift", "bounded_rrf"):
             raise ValueError(
                 f"Unsupported fusion_mode={fusion_mode!r}; expected 'rrf', 'tail_lift', or 'bounded_rrf'"
@@ -6644,6 +6652,7 @@ class Atlas:
                 query, subqueries, vecs, state, k=k, folder_diversity=folder_diversity,
                 max_per_source=max_per_source, facets=facets, inferred_facets=inferred_facets,
                 eligibility=eligibility, t0=t0, allow_graph=graph_enabled, edge_ledger=edges,
+                include_pointer_terms=include_pointer_terms,
             )
         suppressed_mask, suppressed_uids, follow_uids, eligible_mask = eligibility
         pool = max(k * 4, 40)
@@ -8287,6 +8296,10 @@ class Atlas:
                             break
             other_spans_out.append(tuple(extras))
         ptr_other_spans = tuple(other_spans_out)
+        witness_cache: dict[int, bool] = {}  # of this call and pin only
+        pointer_terms = tuple(
+            self._signature_terms(state, bm25, u, witness_cache=witness_cache) for u in final
+        ) if include_pointer_terms else ()
         ev_res = replace(
             bases[0],
             query=query,
@@ -8315,7 +8328,7 @@ class Atlas:
                 **sig_kw,
             ),
             encode_ms=hop2_encode_ms,
-            pointer_terms=tuple(self._signature_terms(state, bm25, u) for u in final),
+            pointer_terms=pointer_terms,
             pointer_dup_counts=tuple(dup_counts.get(u, 0) for u in final),
             candidate_tail=candidate_tail,
             uncovered_terms=uncov_terms,
@@ -8417,6 +8430,7 @@ class Atlas:
         lazy_anchors: bool = False,
         lazy_anchor_degree: int = 16,
         max_bridges: int | None = None,
+        include_pointer_terms: bool = True,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -8471,6 +8485,9 @@ class Atlas:
         selection and frontier scoring, so transport is seeded and ranked by dense and graph evidence alone.
         `hybrid_bm25` still fuses snapshot BM25 AFTER transport. Combining it with `evidence_set`,
         `subqueries`, `sig_2hop` or `fusion_mode="bounded_rrf"` raises ValueError.
+
+        `include_pointer_terms=False` (evidence sets only, `lexical_only` included) leaves `pointer_terms` empty, for a
+        caller that shows few of the pointers and works out the terms of those itself.
 
         `lazy_anchors` (opt-in, default off; plain route only, `hybrid_bm25` / `folder_diversity` allowed) serves two
         separate lanes from one query pass. `pointers` are the direct leads of the same call at `steps=0,
@@ -8554,6 +8571,8 @@ class Atlas:
                 raise ValueError("fusion_mode='bounded_rrf' is incompatible with csr_tail=True")
         evidence = bool(evidence_set or subs)
         tail_lift = evidence and fusion_mode == "tail_lift"
+        if not include_pointer_terms and not evidence:
+            raise ValueError("include_pointer_terms=False requires evidence_set=True or subqueries")
         if lexical_only and not evidence:
             raise ValueError("lexical_only=True requires evidence_set=True or subqueries")
         if lexical_only and (csr_tail or (sig_2hop and not tail_lift)):
@@ -8654,6 +8673,7 @@ class Atlas:
                 follow_id=follow_id,
                 intent_query=query,
                 intent_subqueries=intent_subs,
+                include_pointer_terms=include_pointer_terms,
             )
         elif sig_2hop:
             def _sig_2hop_base(st: _EnginePinState, excl: set[int] | None, _elig: np.ndarray) -> OrientationResult:

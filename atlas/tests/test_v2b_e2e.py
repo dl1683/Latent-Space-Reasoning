@@ -137,6 +137,7 @@ def install(folder, setattr_, setenv, *, scoring=False):
     setenv(embed.BGE_ONNX_ENV, str(folder / "none"))
     setattr_(daemon_module, "MEDIA_MODULE", "stand_in_media")
     if scoring:
+        setenv(daemon_module.NLI_ENV, "1")
         setattr_(daemon_module, "NLI_MODULE", "stand_in_nli")
         model = nli_worker.Model(folder / "model.onnx", folder / "tokenizer.json", tuple(nli_worker.FIELDS.values()))
         setattr_(nli_worker, "find_model", lambda: model)
@@ -870,6 +871,7 @@ HEADER = ("CONFIDENTIAL. This document and everything in it belongs to the harbo
 def test_clauses_behind_a_long_equal_header_are_compared_by_what_they_say(root, monkeypatch):
     assert len(HEADER.encode()) > 375
     monkeypatch.setenv(nli_worker.MODEL_DIR_ENV, REAL_MODEL)
+    monkeypatch.setenv(daemon_module.NLI_ENV, "1")
     monkeypatch.setattr(Daemon, "_start_media", lambda self: False)
     put(root, {"north.pdf": pdf(f"{HEADER}\n\nThe supplier may terminate the contract at any time."),
                "south.pdf": pdf(f"{HEADER}\n\nThe supplier may not terminate the contract at any time.")})

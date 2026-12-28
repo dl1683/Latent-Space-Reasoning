@@ -2,7 +2,7 @@
 
 Living Atlas gives your MCP client four tools for navigating a changing local folder: `atlas_map`, `atlas_open`, `atlas_changes`, and `atlas_trace`. Claude Code, OpenCode, Codex, Cursor, and other stdio MCP clients use the same server.
 
-V2e indexes text, code, PDFs, and DOCX files on a local CPU, opens the whole function, section, or page around a passage, shows PDF pages and images, and transcribes speech in WAV recordings if a small local model is present. It does not require PyTorch. See [Current limits](#current-limits).
+V2f indexes text, code, PDFs, and DOCX files on a local CPU, opens the whole function, section, or page around a passage, shows PDF pages and images, and transcribes speech in WAV recordings if a small local model is present. It does not require PyTorch. See [Current limits](#current-limits).
 
 ## Privacy
 
@@ -67,9 +67,10 @@ atlas status /path/to/your/folder
 atlas stop /path/to/your/folder
 atlas start /path/to/your/folder
 atlas start /path/to/your/folder --no-containers
+atlas start /path/to/your/folder --nli
 ```
 
-`--no-containers` excludes PDF and DOCX extraction. `--index PATH` keeps the index somewhere other than `.atlas/`; pass the same path to `start`, `status`, `stop`, and `connect`.
+`--no-containers` excludes PDF and DOCX extraction. `--nli` switches on [conflict scoring by a local model](#optional-conflict-scoring). `--index PATH` keeps the index somewhere other than `.atlas/`; pass the same path to `start`, `status`, `stop`, and `connect`.
 
 ## 3. Connect your MCP client
 
@@ -137,7 +138,7 @@ atlas connect --print-guide opencode
 | Guide | For |
 |---|---|
 | `generic` | Any client: when to use Atlas, when to search directly, and how to verify. |
-| `script` | Clients that call tools from a script and list them by name until they are loaded. Adds the exact call that loads them. |
+| `script` | Clients that call tools from a script and list them by name until they are loaded. Says how to load them in one script and use them in the next. |
 | `opencode` | OpenCode, where the tool catalog can appear late and Code Mode calls `tools.atlas.atlas_map(...)`. |
 
 ## 4. The actual server command
@@ -203,7 +204,7 @@ For any other stdio MCP client, configure the same Python command and arguments.
 | `atlas_open` | `atlas_open(ptr_id="...")` | Verified exact text: by default (`scope="auto"`) the whole Python function or class, prose section, PDF page, or DOCX paragraph; with `scope="unit"` only the indexed passage. |
 | `atlas_open` | `atlas_open(ptr_id="...", max_pages=3)` | A PDF page and the pages after it that fit. |
 | `atlas_open` | `atlas_open(ptr_id="...", render=True)` | A picture of a PDF page or a PNG, JPEG, or WebP image. |
-| `atlas_changes` | `atlas_changes(since="<earlier gen_cursor>")` | Added, modified, and removed sources with available locators, the pointers that are current, and the line counts of text files. |
+| `atlas_changes` | `atlas_changes(since="<earlier gen_cursor>")` | Added, modified, and removed sources with available locators, the pointers that are current, and the line counts of text files. Checks the folder first. |
 | `atlas_trace` | `atlas_trace(kind="note", pointers=[...], summary="...")` | A generation-bound finding for later sessions. |
 
 Other useful calls:
@@ -211,12 +212,15 @@ Other useful calls:
 - `atlas_map()` returns a corpus overview.
 - `atlas_map(view="conflicts")` lists witnessed tensions and clearly labeled candidates.
 - `atlas_map(view="notes")` lists agent-authored notes. Notes are not evidence until their sources are opened.
-- `atlas_map(query="...", modality="image")` searches one kind of file. What was recognized in images, sound, video, and PDF pages is listed under `media` and is untrusted until you look at it.
+- `atlas_map(query="...", modality="image")` searches one kind of file: `text`, `code`, `config`, `pdf`, `image`, `audio`, or `video`. `code` spreads its results over folders. `config` means files ending in `.yaml`, `.yml`, `.json`, `.jsonc`, `.toml`, `.ini`, `.cfg`, or `.xml`. What was recognized in images, sound, video, and PDF pages is listed under `media` and is untrusted until you look at it.
 - An opened PDF page includes `page_nav` with the page count and the pointers of the pages before and after it. Page numbers count from 0.
 - `max_pages` (1 to 5, default 1) adds `following_pages` to an opened PDF page: the next pages, each with its own `ptr_id` and digest, as long as they fit whole into `max_chars` together. It stops at the first page that is blank, withheld, or too long, and never skips one. It cannot be combined with `render`, `verify_semantic`, or `scope="unit"`.
 - When no whole function or section is known, as in minified HTML or code other than Python, `atlas_open` returns the text around the passage up to `max_chars`: `scope.kind` is `context` and `scope.complete` is false. If something nearby is withheld, it returns the passage alone.
 - `similar_omitted` on a search result counts files that were left out because they say nearly the same as that result. To see them, ask with a larger `k` (up to 20) or with words that only they have. Two files that are alike only to each other are never left out for that reason, because they may contradict each other in a single word. Once three or more files are near-identical, this no longer holds: of two agreeing copies and an amendment that differs in one word, the amendment can be the one that is left out and counted here. Naming a rare identifier that is in it helps, but at most the last two places of a reply are held for files with such identifiers, so name one or two at a time. So when a count matters to the answer, look at what it stands for. A missing count is no promise: it is dropped first when a reply is too long, and not given when passages that are not certified free of credentials kept too many others out of sight or brought in a file that would have been counted.
 - `media_omitted` counts recognized media that matched but did not fit into the reply. Ask again with `modality="audio"`, `"image"`, or `"pdf"`.
+- `atlas_changes` and `atlas_trace` are optional. You need neither for edits you made yourself. `atlas_changes` is for what changed since an earlier `gen_cursor`, for example by someone else.
+- `atlas_changes(since="...")` waits up to two seconds for a check of the folder. If that check is not over by then, or a file could not be read, it returns `refresh_incomplete` with a `reason`, and never an empty list in its place. Keep the same cursor and retry, or compare the files yourself, such as with `git diff`. The check goes by size and time of change, so an edit that alters neither is found only by the periodic full check.
+- `pointers_omitted` on a note counts pointers that were left out to keep the reply short.
 - `atlas_open(ptr_id="...", verify_semantic=True)` returns a PDF page's notes and links, checked against the file.
 - `atlas_trace(kind="confirmed" | "dead_end" | "note" | "conflict", ...)` records different findings. A conflict trace is a candidate, not an adjudicated contradiction.
 
@@ -224,7 +228,7 @@ Previews are cut short, so read the source before citing one or relying on a con
 
 A useful project instruction is:
 
-> Call `atlas_map` before broad search; if you already know the exact symbol or path, search for it directly. Previews are cut short: before citing, read code and text files with your local `Read`, and PDFs, DOCX files, and images (or anything, without a file reader) with `atlas_open`. If its `scope.complete` is false, read further. After edits, call `atlas_changes` with an earlier `gen_cursor`. Record findings with `atlas_trace`; `kind="confirmed"` requires opening the sources with `atlas_open` first.
+> Call `atlas_map` before broad search; if you already know the exact symbol or path, search for it directly. Previews are cut short: before citing, read code and text files with your local `Read`, and PDFs, DOCX files, and images (or anything, without a file reader) with `atlas_open`. Read around the lines a pointer names, `:Lstart-Lend`, and more only if needed. If `scope.complete` is false, read further. Optional: `atlas_changes` lists what changed since an earlier `gen_cursor`, and `atlas_trace` records a finding for later sessions.
 
 ## 6. Local encoder selection
 
@@ -247,13 +251,17 @@ The model must be on this computer. Network paths, and links that lead to one, a
 
 If an existing index's ONNX artifacts are unavailable, Atlas can serve read-only lexical results with an explicit notice rather than silently changing the index's encoder or dimensions.
 
-Optional NLI enrichment likewise uses a locally cached model in a short-lived CPU subprocess. NLI output is a candidate lead, not a verified contradiction.
+### Optional conflict scoring
+
+A local NLI model can look for passages that may contradict each other. It is off by default, also when the model is in the cache or `ATLAS_NLI_MODEL_DIR` is set. To use it, start the daemon with `--nli`, or set `ATLAS_ENABLE_NLI=1` (only the value `1` counts). `--nli` and `--no-nli` go before the variable. The choice holds for one run of the daemon and is not saved with the index; `atlas mcp` takes the same options for a daemon it starts.
+
+The model runs in a short-lived CPU subprocess. Its output is a candidate lead, not a verified contradiction. Leads saved by an earlier run stay in the index but are not shown while scoring is off. Witnessed tensions, reading of media, and speech do not depend on it.
 
 ## Current limits
 
 - **Scope:** `scope="auto"` finds enclosing functions and classes only in Python. Other code returns the text around the passage, up to `max_chars`. `scope.complete` and `continuation` say when something is left out, and a carve-out elsewhere in the document can still be outside the returned scope.
 - **Media:** Text in images and scanned pages is found only with the `vision` extra, and in video keyframes only with `vision` and `audio`. Speech in WAV files is found only with the speech model of step 1; without it they report when there is sound. A transcript is a guess of a small model: names and numbers may be wrong, and parts it could not transcribe are listed as gaps. Charts and pictures without readable text are found by file name only. Pixels not yet checked for credentials are withheld unless you pass `allow_uninspected_visual=True`.
-- **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Paired real-user evaluation on OpenCode and Claude Code is still running, so V2e makes no quality or cost claim yet.
+- **Quality and cost:** Mechanical tests do not prove better answers or lower total cost. An earlier 235-question live test found token savings together with flat or regressed accuracy. Paired real-user evaluation on OpenCode and Claude Code is still running, so V2f makes no quality or cost claim yet.
 - **Platform coverage:** Project configuration supports all four named clients, but behavior and adoption must be evaluated separately in each client and model.
 
 ## 7. Run a fair comparison
@@ -281,6 +289,8 @@ You can share sanitized results in a [new issue](https://github.com/dl1683/Laten
 | The client has no `atlas` server | Run `atlas connect` from the target folder and check the client-specific next step in the table above. |
 | `atlas_map` says the index is warming or not ready | Run `atlas status`; retry when indexing completes. Read files directly if the status reports a failure. |
 | `atlas_open` returns `stale_generation` | Call `atlas_map` again and use a pointer from the new reply. |
+| A tool returns `invalid_pointer` | Copy `ptr_id` unchanged from a recent `atlas_map` reply. Paths and line ranges are not pointers. |
+| `atlas_changes` returns `refresh_incomplete` | Nobody knows yet what changed. Retry with the same `since`, or compare the files yourself. If it stays, a file may be unreadable or the index read-only: see `reason` and `atlas status`. |
 | `atlas_open` returns `stale_source` | The file changed after indexing. Wait for maintenance, call `atlas_map` again, and open the new pointer. |
 | `atlas_open` returns `verification_failed` | Do not cite that pointer. Re-run `atlas_map`; use the agent's ordinary file tools if the problem persists. |
 | `atlas_trace` returns `unverified` | Open every listed pointer in the same session, then submit the same trace again. |

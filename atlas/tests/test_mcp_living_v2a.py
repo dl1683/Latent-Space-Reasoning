@@ -68,7 +68,7 @@ def until(check, what):
 
 @contextlib.contextmanager
 def running(root):
-    place, args = parse_place("daemon", [str(root), "--poll-s", "0.2", "--encoder", "hash"], options=True)
+    place, args = parse_place("daemon", [str(root), "--poll-s", "0.2", "--encoder", "hash", "--nli"], options=True)
     daemon = Daemon(place, vars(args))
     thread = threading.Thread(target=daemon.run)
     thread.start()
@@ -1042,5 +1042,5 @@ def test_bridges_come_only_when_asked_for_and_only_in_a_folder_of_modest_size(bo
 def test_what_every_session_is_told_stays_short():
     told = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False) + mcp_living.INSTRUCTIONS
     assert len(told) <= 1450 * 4  # at least four characters to a token of English
-    for word in ("Grep/Glob directly", "distinct facets with ';'", "lines <= 300", "PDF/DOCX", 'view=\\"conflicts\\"', "render=true"):
+    for word in ("Grep/Glob directly", "distinct facets with ';'", "around :Lstart-Lend", "PDF/DOCX", 'view=\\"conflicts\\"', "render=true"):
         assert word in told, word

@@ -4,7 +4,7 @@
 
 Latent Atlas helps Claude Code, OpenCode, Codex, Cursor, and other stdio MCP clients navigate code, text, PDFs, DOCX files, images, and spoken recordings without rediscovering the whole corpus in every session. It maintains the index in the background, returns generation-pinned evidence pointers, verifies passages before serving them, and records changes, witnessed tensions, and agent findings.
 
-**Current release: Living Atlas V2e on `research-review`, built on V2d.1 at `c16cd206`.** V2e keeps many near-copies of one notice from burying the files that decide a question. Two near-identical files both stay, since one word may make them contradict; of three or more, one that contradicts the others can be left out and only counted. V2d returns the text around a passage when no whole function or section is known, opens several PDF pages in one call, loads a local search model ahead of the first question, says when matching media did not fit into a reply, and refuses model paths that lead to another computer. V2d.1 ranks every file on its own, shares conflict scoring fairly between new and older passages, leads through PDF pages that have no text, and marks which pointers in a change list belong to the current generation. All build on V2c.1's speech-to-text for WAV recordings. Whether it improves answers or cost for real users is still being measured; see [Honest status](#honest-status).
+**Current release: Living Atlas V2f on `research-review`, built on V2e.1 at `7be8df33`.** V2f does less by default and keeps change lists fresh: conflict scoring by a local model is off unless you ask for it, tool descriptions are shorter, a search works out details only for the passages it shows, `atlas_changes(since=...)` with an earlier cursor checks the folder before it answers (without a cursor it lists the kept history as it is), and configuration files can be searched on their own. V2e keeps many near-copies of one notice from burying the files that decide a question. Two near-identical files both stay, since one word may make them contradict; of three or more, one that contradicts the others can be left out and only counted. V2d returns the text around a passage when no whole function or section is known, opens several PDF pages in one call, loads a local search model ahead of the first question, says when matching media did not fit into a reply, and refuses model paths that lead to another computer. V2d.1 ranks every file on its own, shares conflict scoring fairly between new and older passages, leads through PDF pages that have no text, and marks which pointers in a change list belong to the current generation. All build on V2c.1's speech-to-text for WAV recordings. Whether it improves answers or cost for real users is still being measured; see [Honest status](#honest-status).
 
 [Install and connect](docs/MCP_SETUP.md) · [Architecture](ARCHITECTURE.md) · [Design](DESIGN.md) · [Measured results](atlas/benchmarks/RESULTS.md)
 
@@ -21,7 +21,7 @@ Build a **consumer-hardware, multimodal, self-maintaining Latent Atlas MCP** tha
 
 Atlas itself makes no cloud model calls. A hosted agent's provider still receives whatever that agent sends it, including queries and opened evidence.
 
-## What V2e ships today
+## What V2f ships today
 
 - **Persistent indexing and incremental maintenance.** Parser-free chunks, lexical signatures, centered dense vectors, immutable generation manifests, and content-addressed reuse for unchanged units.
 - **Local CPU encoders.** Deterministic hashing by default when no local semantic model is available, or a locally cached `bge_small_int8` ONNX model. Fresh indexing never downloads a model silently. When an existing ONNX index is opened again and enough memory is free, its model is loaded in the background before the first question.
@@ -35,8 +35,9 @@ Atlas itself makes no cloud model calls. A hosted agent's provider still receive
 - **Spoken audio to text on the CPU.** WAV speech is transcribed by a small local model (`moonshine_tiny_hybrid_onnx`, 55 MB) without PyTorch or an optional extra. [Add the model once](docs/MCP_SETUP.md); Atlas never downloads it, and uses only files whose SHA-256 is the pinned one. Each transcript window has a timed pointer, `mptr:<hex>#audio:t=<start_ms>-<end_ms>`. `atlas_open` returns audio transcripts with `trust_tier="derived_untrusted"` and `transcript_verified=false`, while `atlas_map` carries the enclosing `trust_tier="derived_untrusted"`.
 - **Background watching and quiet-time work.** One daemon per folder publishes new generations and coordinates bounded maintenance.
 - **Witnessed tensions.** Explicit references and supersessions, Word Track Changes, and unambiguous Python deprecation/call witnesses are separated from inferred candidates. Document codes are recognized with or without a colon (`Document code X-1`).
-- **Optional local NLI enrichment.** A short-lived CPU subprocess scores candidates with a locally cached DeBERTa INT8 model; page numbers and document headers are kept from posing as contradictions, candidates stay labeled separately, and agents must open the supporting evidence before relying on them. Each round is bounded. New and changed passages go first, and part of every round is kept for older ones, so that steady editing does not keep them waiting for good.
-- **Bounded traces and change history.** Verified opens can leave confirmations, dead ends, notes, and conflict candidates for later sessions.
+- **Optional local NLI enrichment, off by default.** Start with `--nli` or set `ATLAS_ENABLE_NLI=1` to use it; a model in the cache alone does not switch it on. A short-lived CPU subprocess scores candidates with a locally cached DeBERTa INT8 model; page numbers and document headers are kept from posing as contradictions, candidates stay labeled separately, and agents must open the supporting evidence before relying on them. Each round is bounded. New and changed passages go first, and part of every round is kept for older ones, so that steady editing does not keep them waiting for good.
+- **Search by kind of file.** `modality="code"` spreads its results over folders, and `modality="config"` covers YAML, JSON, JSONC, TOML, INI, CFG, and XML files.
+- **Bounded traces and change history.** `atlas_changes` with an earlier `gen_cursor` first brings the index up to date. If that cannot be finished within two seconds it says `refresh_incomplete` instead of returning a list that may be out of date. Verified opens can leave confirmations, dead ends, notes, and conflict candidates for later sessions.
 
 ### The four-tool Living MCP
 
@@ -84,7 +85,7 @@ See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) for per-client setup, privacy boundar
 
 ## Measured V2a CPU receipts
 
-These were recorded for the V2a commit `40c68cbb` and have not been repeated for V2e. They are not promises for every corpus or machine.
+These were recorded for the V2a commit `40c68cbb` and have not been repeated for V2f. They are not promises for every corpus or machine.
 
 | Check | Recorded result |
 |---|---|
@@ -112,7 +113,7 @@ The comparison itself takes under `10 ms` (p95). The rest of the added time come
 
 ## Honest status
 
-### Working in V2e
+### Working in V2f
 
 The four-tool living server, incremental local index, exact-span verification, scope-coherent opening with a fallback to the surrounding text, PDF page navigation and multi-page opening, page and image viewing, WAV speech-to-text, change journal, bounded traces, witnessed tensions, optional subprocess NLI, and CPU resource guards are implemented and covered by mechanical tests. Those tests show that the parts do what they say, not that agents answer better or cheaper. Project configuration is available for Claude Code, OpenCode, Codex, and Cursor.
 
@@ -136,7 +137,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the normative contract and [LESSONS.m
 
 - [GOAL.md](GOAL.md): mission and acceptance gates.
 - [ARCHITECTURE.md](ARCHITECTURE.md): exact shipped implementation and custody rules.
-- [DESIGN.md](DESIGN.md): active V2e design and what it must still prove.
+- [DESIGN.md](DESIGN.md): active V2f design and what it must still prove.
 - [docs/MCP_SETUP.md](docs/MCP_SETUP.md): installation and MCP client setup.
 - [LESSONS.md](LESSONS.md): empirical lessons and historical decisions.
 - [atlas/benchmarks/RESULTS.md](atlas/benchmarks/RESULTS.md): current receipts and clearly labeled historical results.

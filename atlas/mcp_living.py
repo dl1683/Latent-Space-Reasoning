@@ -36,15 +36,15 @@ MAX_BRIDGE_UNITS, KEPT_BRIDGES = 20_000, 3  # passages in an index whose bridges
 MAX_MEDIA_FOUND, MEDIA_CHARS = 3, 200  # pictures, sounds and pages told beside the hits, and characters of each
 MAX_GAPS = 8  # parts of a recording without a transcript that are named
 MEDIA_LOOKS = 3  # at the list of media for one search, while it keeps changing
-MODALITIES = ("all", "text", "code", "pdf", "image", "audio", "video")
+MODALITIES = ("all", "text", "code", "config", "pdf", "image", "audio", "video")
 _SUFFIXES = {
     "pdf": "pdf",
     "image": "png jpg jpeg gif webp bmp tif tiff svg heic",
     "audio": "mp3 wav m4a flac ogg opus aac",
     "video": "mp4 mov mkv webm avi m4v",
     "code": "py pyi ipynb js jsx mjs cjs ts tsx java kt kts scala go rs rb php c h cc cpp cxx hpp cs swift m mm r jl lua pl sh "
-            "bash zsh ps1 bat cmd sql html css scss less vue svelte json jsonc yaml yml toml ini cfg xml gradle tf proto "
-            "graphql cmake dockerfile makefile"
+            "bash zsh ps1 bat cmd sql html css scss less vue svelte gradle tf proto graphql cmake dockerfile makefile",
+    "config": "yaml yml json jsonc toml ini cfg xml"
 }
 _MODALITY = {suffix: kind for kind, names in _SUFFIXES.items() for suffix in names.split()}
 _LANDMARK = re.compile(r"(?i)(readme|overview|architecture|design|index|main|summary|pyproject|package|contributing)\b")
@@ -109,6 +109,9 @@ def parse_place(prog: str, argv: Sequence[str], *, options: bool = False) -> tup
                             help="index PDF and Word files (default: yes for a new index)")
         parser.add_argument("--encoder", choices=("hash", "onnx"), help="default: hash, which needs no model file")
         parser.add_argument("--onnx-model", metavar="PATH", type=_model_path, help="local BGE ONNX model, for search by meaning")
+        parser.add_argument("--nli", action=argparse.BooleanOptionalAction, default=None,
+                            help="score similar passages with a local NLI model, for leads on contradictions (default: only if "
+                                 "ATLAS_ENABLE_NLI is 1)")
         parser.add_argument("--poll-s", type=float, default=5.0, help="seconds between checks while files change")
         parser.add_argument("--reconcile-every", type=int, default=20, help="re-read every file each N checks")
     args = parser.parse_args(argv)
@@ -192,7 +195,7 @@ def daemon_options(args: argparse.Namespace) -> list[str]:
     """What was read by `parse_place(options=True)`, as arguments for the background process."""
     options = [f"--{k.replace('_', '-')}={v}" for k in ("poll_s", "reconcile_every", "encoder", "onnx_model")
                if (v := getattr(args, k)) is not None]
-    return options + ([] if args.containers is None else ["--containers" if args.containers else "--no-containers"])
+    return options + [f"--{'' if on else 'no-'}{name}" for name in ("nli", "containers") if (on := getattr(args, name)) is not None]
 
 
 def _spawn(place: Place, options: Sequence[str]) -> subprocess.Popen:
@@ -235,7 +238,7 @@ def cmd_mcp(argv: list[str]) -> int:
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     place, args = parse_place("mcp", argv, options=True)
-    chosen = args.encoder is not None or args.containers is not None
+    chosen = any(v is not None for v in (args.encoder, args.containers, args.nli))
     try:
         if chosen and connect_daemon(place, "status"):
             print("atlas mcp: already running with the options it was started with. To change them, run `atlas stop` first.", file=sys.stderr)
@@ -255,6 +258,10 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "verification_failed": "do not cite this pointer; call atlas_map again",
     "internal_error": "retry once; if it fails again, read the files directly",
     "stale_generation": "call atlas_map again",
+    "invalid_pointer": "Copy the complete p_... ptr_id verbatim from atlas_map. Do not construct it from a path or line range. For local "
+                       "code/text, Read source_id around the returned lines.",
+    "refresh_incomplete": "the folder could not be checked to the end just now, so nobody knows what changed: this is not an empty list. "
+                          "Keep the same `since` and retry shortly, or compare the files yourself, such as with git diff",
     "stale_cursor": "the index changed while this was being read, so nothing was returned; call atlas_map again",
     "invalid_unit_count": "pass 1 to 20 different ptr_ids in `pointers`, and at least 2 for kind=\"conflict\"",
     "invalid_summary": "kind=\"note\" needs a `summary` of up to 300 characters",
@@ -292,57 +299,33 @@ def _tool(name: str, description: str, required: Sequence[str] = (), **propertie
 
 
 _STR = {"type": "string"}
-TOOLS = [
-    _tool("atlas_map", "START HERE for plain-language or conceptual questions, cross-file flows, PDF/DOCX libraries and unfamiliar "
-          "bugs (separate distinct facets with ';'): finds matching files and passages (ptr_id), gives an overview without a query, "
-          "and with view=\"conflicts\" lists supersessions, contradictions and tracked changes. If the task already names a "
-          "specific unique symbol or exact file path, Grep/Glob directly.",
-          query={**_STR, "default": "", "description": "What to look for. Empty: overview. In view conflicts: only what matches."},
-          modality={**_STR, "enum": list(MODALITIES), "default": "all",
-                    "description": "Only files of this kind. What was recognized in images, sound, video and PDF pages is in `media`, "
-                                   "untrusted; coverage_gaps.media_not_indexed counts files not read."},
-          k={"type": "integer", "default": 8, "description": "Number of files, 1 to 20."},
-          view={**_STR, "enum": ["search", "conflicts", "notes"], "default": "search",
-                "description": "conflicts: `verified` is witnessed in the files, `candidates` are unverified leads, `conflicts` "
-                               "were reported by agents. notes: what agents recorded."},
-          include_bridges={"type": "boolean", "default": False,
-                           "description": "Also return related passages that may not match the query words (smaller folders only)."}),
-    _tool("atlas_open", "Returns the exact text behind one ptr_id, verified against the file as it is now, with any tracked "
-          "changes of a Word paragraph, or with render=true the picture of a PDF page or image. Use it for PDF/DOCX containers, "
-          "images, or when you have no local file reader; page and paragraph numbers count from 0.",
-          ["ptr_id"], ptr_id={**_STR, "description": "A ptr_id from atlas_map (p_... or mptr:...)."},
-          max_chars={"type": "integer", "default": 4000, "description": "1 to 16000."},
-          scope={**_STR, "enum": ["auto", "unit"], "default": "auto",
-                 "description": "auto: the whole function, class, section, page or paragraph around the passage, else the text "
-                                "around it (kind=context). unit: the passage."},
-          max_pages={"type": "integer", "default": 1, "description": "1 to 5. PDF text: also the next pages that fit whole in "
-                                                                     "max_chars, as following_pages."},
-          render={"type": "boolean", "default": False, "description": "Return a PNG of the PDF page or image."},
-          dpi={"type": "integer", "default": 150, "description": "Of a rendered PDF page, 1 to 150."},
-          verify_semantic={"type": "boolean", "default": False, "description": "Return the page's notes and links, checked live."},
-          allow_uninspected_visual={"type": "boolean", "default": False,
-                                    "description": "Show pixels not yet checked for credentials."}),
-    _tool("atlas_changes", "Lists the files added, modified and removed since the gen_cursor of an earlier reply, where each "
-          "changed, and the ptr_ids that replace retired ones. \"unknown\" and `history_unavailable` mean not known, never "
-          "unchanged: check those files yourself.",
-          since={**_STR, "default": "", "description": "The `gen_cursor` of an earlier reply (it contains colons), not a ptr_id "
-                                                       "(p_...). Empty: all kept history."},
-          paths={"type": "array", "items": _STR, "default": [], "description": "Only these files or folders."}),
-    _tool("atlas_trace", "Records what you learned about pointers for later sessions: confirmed (useful together), dead_end, "
-          "note, or conflict (they seem to disagree; stored as a candidate). Open the pointers with atlas_open first.",
+_NO, _whole = {"type": "boolean", "default": False}, lambda usual: {"type": "integer", "default": usual}
+TOOLS = [  # with INSTRUCTIONS at most 3,000 characters: every session of every agent pays for them
+    _tool("atlas_map", "START HERE for conceptual questions, cross-file flows, unfamiliar bugs and PDF/DOCX (distinct facets with ';'); "
+          "Grep/Glob directly for an exact symbol or path. view=\"conflicts\" lists contradictions, supersessions and tracked changes; "
+          "modality=\"code\" is implementation, \"config\" configuration.",
+          query={**_STR, "default": "", "description": "Empty: overview"},
+          modality={**_STR, "enum": list(MODALITIES), "default": "all", "description": "`media` in replies is untrusted"},
+          k={**_whole(8), "description": "Files, 1-20"},
+          view={**_STR, "enum": ["search", "conflicts", "notes"], "default": "search"},
+          include_bridges=_NO),
+    _tool("atlas_open", "Exact, verified text of a ptr_id (PDF/DOCX, or without a file reader), or with render=true the picture of an "
+          "image or PDF page.",
+          ["ptr_id"], ptr_id=_STR, max_chars={**_whole(4000), "description": "1-16000"},
+          scope={**_STR, "enum": ["auto", "unit"], "default": "auto", "description": "unit: the passage alone"},
+          max_pages={**_whole(1), "description": "1-5, PDF text"}, render=_NO, dpi=_whole(150),
+          verify_semantic={**_NO, "description": "Notes and links of a PDF page"}, allow_uninspected_visual=_NO),
+    _tool("atlas_changes", "Optional: files added, modified or removed since an earlier gen_cursor; \"unknown\" never means unchanged.",
+          since={**_STR, "default": "", "description": "gen_cursor. Empty: all history"},
+          paths={"type": "array", "items": _STR, "default": []}),
+    _tool("atlas_trace", "Optional: note a finding about opened ptr_ids for later sessions.",
           ["kind", "pointers"], kind={**_STR, "enum": ["confirmed", "dead_end", "note", "conflict"]},
-          pointers={"type": "array", "items": _STR, "description": "Current ptr_ids: 1 to 20, for a conflict 2 to 20."},
-          summary={**_STR, "default": "", "description": "Up to 300 characters. Required for a note."}),
+          pointers={"type": "array", "items": _STR}, summary={**_STR, "default": ""}),
 ]
 INSTRUCTIONS = (
-    "Atlas keeps a current index of this folder. 1. Use atlas_map(query=...) first for plain-language/conceptual questions, "
-    "cross-file flows, PDF/DOCX libraries, or unfamiliar bugs (separate distinct facets with ';'). If the task already names a "
-    "specific unique symbol or exact file path, Grep/Glob directly. atlas_map(view=\"conflicts\", query=...) lists contradictions, "
-    "supersessions and tracked changes. 2. For non-secret code/text files when you have local Read access, open source_id directly "
-    "with Read (read the whole file if lines <= 300; otherwise read a generous window around :Lstart-Lend). Use "
-    "atlas_open(ptr_id=...) for PDF/DOCX containers (pages/tracked changes), with render=true for images and page pictures, or when you have no local file reader. Previews are "
-    "cut short: read the source before you cite or answer. 3. atlas_changes(since=gen_cursor) shows what changed since an earlier "
-    "reply. 4. atlas_trace leaves findings for later sessions. An error or an `indexing` reply says in `hint` what to do next.")
+    "Atlas indexes this folder. Previews are cut short: before you cite or answer, Read source_id around :Lstart-Lend and expand only "
+    "if needed; use atlas_open(ptr_id=...) for PDF/DOCX, images, or without a file reader. Open both sides of a conflict first. On an error, "
+    "follow `hint`.")
 
 
 def _result(payload: Mapping[str, Any], *, is_error: bool = False) -> dict[str, Any]:
@@ -415,12 +398,12 @@ def _resolve(bundle: Any, pointer: str) -> Any:
     long as its generation is the current one, also across a restart of the daemon."""
     match = _PTR.fullmatch(pointer)
     if match is None:
-        raise ToolError("invalid_pointer", hint="pass a ptr_id returned by atlas_map")
+        raise ToolError("invalid_pointer")
     uid = int(match[1])
     if pointer != make_ptr_id(bundle.cursor, uid):
         raise ToolError("stale_generation", current_cursor=bundle.cursor, hint="call atlas_map again")
     if uid not in bundle.pin.active_set:
-        raise ToolError("invalid_pointer", hint="no such pointer in this generation")
+        raise ToolError("invalid_pointer")
     return bundle.pin.pointers[uid]
 
 
@@ -470,11 +453,13 @@ _NOT_A_CONFLICT = ("explicit_reference", "nli_entailment")
 
 
 def _edges(bundle: Any, channel: str, source_ids: Sequence[str] | None = None) -> list[dict[str, Any]]:
-    """Relationships of one channel, only those whose files at both ends are indexed exactly as they were read."""
+    """Relationships of one channel, only those whose files at both ends are indexed exactly as they were read. Scores of a model
+    that were saved before are left out unless they were asked for this time."""
     if bundle.tensions is None:
         return []
     active = {s: e["content_sha256"] for s, e in bundle.pin.source_obs.items() if e.get("content_sha256")}
-    return bundle.tensions.query_edges(source_ids, None, active, channel)
+    edges = bundle.tensions.query_edges(source_ids, None, active, channel)
+    return edges if bundle.nli_enabled else [e for e in edges if not e["kind"].startswith("nli_")]
 
 
 def _matching(bundle: Any, edges: Sequence[dict[str, Any]], query: str, shares: Any = set.__and__) -> list[dict[str, Any]]:
@@ -647,11 +632,16 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     # with them it is only the best one of each file. Near-duplicates can make way only for candidates that are looked at.
     backend, most = bundle.bridge_backend if bridged else bundle.backend, k if bridged else 2 * k
     if varied := not bridged and k > 2 and len(bundle.clean_units) > (most if args["modality"] == "all" else 0):
-        backend = copy.copy(backend)  # the other searches keep theirs
-        backend.folder_diversity = False
         most = max(MAX_COMPARED, most)
+    code = args["modality"] == "code"
+    if (not bridged and varied) or code:
+        backend = copy.copy(backend)  # the other searches keep theirs
+        backend.folder_diversity = code  # one folder of similar code must not hide the others, however few are asked for
     withheld = functools.lru_cache(None)(_is_secret_path)  # what no reader may open is no hint where to look
-    orient = lambda n: backend.orient(args["query"], k=n, hop2_quota=0, max_per_source=1 if bridged else 2)[0]
+    # Few of the passages found are shown, so the terms that tell of one without a preview are looked for only then.
+    lazy = not bridged and backend.evidence_set
+    orient = lambda n: backend.orient(args["query"], k=n, hop2_quota=0, max_per_source=1 if bridged else 2,
+                                      **({"include_pointer_terms": False} if lazy else {}))[0]
     most, complete = min(160, 8 * k) if args["modality"] != "all" else most, True
     if varied:  # of any kind: that a filter leaves few of them is no reason to look at more
         found, seen, complete = _window(orient, most, lambda p: p.unit_id in bundle.clean_units and not withheld(p.source_id),
@@ -678,7 +668,7 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     counted = similar_omitted(made_way, clean_files, clean_files.keys()) if complete else {}
     left_out = similar_omitted(made_way, clean_files, files.keys() | clean_files.keys())
     alike = {sid: n for sid, n in counted.items() if left_out.get(sid) == n}
-    short = lambda terms: [t[:MAX_TERM_CHARS] for t in terms]
+    short, witnesses = lambda terms: [t[:MAX_TERM_CHARS] for t in terms], {}
     for n, (sid, passages) in enumerate(files.items()):
         group = groups[sid] = {"source_id": sid, "scope": bundle.scopes.get(sid, ""), "modality": modality_of(sid),
                                "changed": sid in bundle.changed, "spans": []}
@@ -690,7 +680,8 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
             words, shown = list(matched.get(p.unit_id, ())), _preview(bundle, p)
             cues = {"matches": words[:6]} if p is passages[0] else {}  # a second passage is kept short
             if p.unit_id not in bundle.previews:  # else the preview says it better, or all of the passage is withheld
-                terms = about.get(p.unit_id) or reader._signature_terms(pin, bm25, p.unit_id, 4)
+                terms = about.get(p.unit_id) or reader._signature_terms(
+                    pin, bm25, p.unit_id, 6 if lazy and p.unit_id in matched else 4, witness_cache=witnesses)
                 cues["about"] = [t for t in terms if t not in words][:4]
             cue = _safe("; ".join(f"{label}: {', '.join(short(terms))}" for label, terms in cues.items() if terms), sid)
             group["spans"].append(_entry(bundle, p, **shown, **({"cue": cue} if cue else {})))
@@ -700,8 +691,8 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     # `text_matched` is for `atlas_map` alone. Search by meaning finds something for any query, so passages alone say nothing.
     out: dict[str, Any] = {"hits": list(groups.values()), "text_matched": any(
         matched.get(p.unit_id) for ps in files.values() for p in ps), **lost}
-    out["hint"] = ("Previews are cut short. Code/text: Read source_id (whole if lines <= 300, else around :Lstart-Lend). PDF/DOCX, or "
-                   "no file reader: atlas_open(ptr_id=...).") if groups else (
+    out["hint"] = ("Previews are cut short. Code/text: Read source_id around :Lstart-Lend, expand only if needed. PDF/DOCX, or no file "
+                   "reader: atlas_open(ptr_id=...).") if groups else (
         "Nothing matched. Try other words, or call atlas_map without a query for an overview.")
     if bridged:
         out["bridges"] = [_entry(bundle, p, **_preview(bundle, p), near=[_entry(bundle, pin.pointers[u])["ptr_id"] for u in via])
@@ -811,7 +802,12 @@ def _shed(payload: dict[str, Any]) -> Iterator[None]:
     def drop(name: str, keep: int) -> Iterator[None]:
         while len(items := payload.get(name, ())) > keep:
             part = {"hits": "spans", "notes": "pointers"}.get(name)  # the only entries that may lose a part
-            (items[-1][part] if part and len(items[-1][part]) > 1 else items).pop()
+            if part and len(items[-1][part]) > 1:
+                items[-1][part].pop()
+                if name == "notes":
+                    items[-1]["pointers_omitted"] = items[-1].get("pointers_omitted", 0) + 1
+            else:
+                items.pop()
             if name == "bridges":
                 payload["bridges_omitted"] = payload.get("bridges_omitted", 0) + 1
             yield
@@ -903,7 +899,7 @@ def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False
     from .chunk import tokenize_generic
 
     census, store, kind = bundle.media_census, bundle.media_obs, args["modality"]
-    if census is None or store is None or kind in ("text", "code"):
+    if census is None or store is None or kind in ("text", "code", "config"):
         return None
     most, query = MAX_MEDIA_FOUND if kind == "all" else args["k"], args["query"].strip()
     asked = lambda s: kind in ("all", s.modality) and not _is_secret_path(s.source_id)
@@ -1036,7 +1032,7 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         answer = copy.deepcopy(payload)
         _add_media(answer, bundle, args, rid, text_matched)
         now = _require_current(daemon, bundle)
-        if args["modality"] in ("text", "code") or _media_rev(now) == _media_rev(bundle):
+        if args["modality"] in ("text", "code", "config") or _media_rev(now) == _media_rev(bundle):
             return answer  # an eligible empty answer is retried too: media may have appeared meanwhile
         bundle = now  # of the same generation, so the rest of the answer holds: only its media are looked up again
     _require_current(daemon, bundle)
@@ -1491,6 +1487,11 @@ def atlas_changes(daemon: Any, bundle: Any, args: dict[str, Any], session: str, 
     if _PTR.fullmatch(since):
         raise ToolError("invalid_arguments", argument="since",
                         hint="that is a ptr_id; pass the `gen_cursor` of an earlier atlas_map reply, or \"\" for all kept history")
+    if since:  # what the last check of the folder found may be a minute old, and "nothing changed" must be true now
+        if (bundle := daemon.refresh_now()) is None:
+            reason = getattr(daemon.refusal, "reason", "unavailable")
+            raise ToolError("refresh_incomplete", reason=reason, **({"hint": "this index is read-only and is not brought up to date: "
+                            "compare the files yourself, such as with git diff"} if reason == "read_only" else {}))
     payload = bundle.journal.query_since(since, args["paths"])
     steps, cap = payload["transitions"], 64
     for kind in ("affected_notes", "affected_conflicts"):

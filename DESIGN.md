@@ -1,6 +1,6 @@
 # Latent Atlas Design
 
-> **Active architecture:** Living Atlas V2e on `research-review`, built on V2d.1 at `c16cd206`.
+> **Active architecture:** Living Atlas V2f on `research-review`, built on V2e.1 at `7be8df33`.
 >
 > [GOAL.md](GOAL.md) defines the mission. [ARCHITECTURE.md](ARCHITECTURE.md) is the normative description of exact shipped behavior and custody. This document explains the active design, measured boundaries, and what must still be proved.
 
@@ -18,16 +18,16 @@ The active system favors simple, inspectable state:
 
 Standalone large-model and GPU KV-cache research is retired and archived. It is not part of the active path.
 
-## 2. V2e shipped boundary and what is open
+## 2. V2f shipped boundary and what is open
 
-| Area | Shipped in V2e | Open |
+| Area | Shipped in V2f | Open |
 |---|---|---|
 | Corpus modalities | Text, code, PDF, and DOCX passages; observations of PDF pages, images, WAV sound activity and speech, and video keyframes | Charts and pictures without readable text; speech in other formats and in video |
 | MCP tools | `atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace` | Same four-tool surface; no parallel replacement API |
 | Evidence opening | Enclosing Python function/class, prose section, page, or paragraph, with explicit completeness and continuations, or else the text around the passage; up to five PDF pages in one call; PDF `page_nav`, also through pages without text; `atlas_open(render=True)`; timed `mptr:<hex>#audio:t=<start_ms>-<end_ms>` pointers | Enclosing scopes in other languages; region-level opening of images |
 | Search results | Every file ranked on its own, without grouping by file name; near-duplicate passages make way for others, counted by `similar_omitted`; `media_omitted` counts matching media that did not fit | Answer quality on real work |
-| Relational state | Witnessed tensions, candidate NLI leads, bounded traces, change journal, versioned media-observation sidecar | Region/time-linked relations |
-| Compute | CPU-only hash or local ONNX service; bounded NLI and media subprocesses; background loading of the search model of a reopened index; model paths limited to this computer | Resource receipts for V2e |
+| Relational state | Witnessed tensions, candidate NLI leads if switched on, bounded traces, change journal, versioned media-observation sidecar | Region/time-linked relations |
+| Compute | CPU-only hash or local ONNX service; bounded media subprocesses, and NLI ones if switched on; background loading of the search model of a reopened index; model paths limited to this computer | Resource receipts for V2f |
 | Evaluation | Mechanical and custody tests; `atlas selftest` | Paired real-user cost and quality on OpenCode and Claude Code: active, no result yet |
 
 Recognized media text is an untrusted observation, not source text. `atlas_open` returns audio transcripts with `trust_tier="derived_untrusted"` and `transcript_verified=false`, while `atlas_map` carries the enclosing `trust_tier="derived_untrusted"`.
@@ -76,6 +76,8 @@ The older pointer-only `atlas/mcp_orient.py` remains compatibility code. It is n
 
 Searches the active generation or returns an overview, notes, and conflict leads. Results contain pointers and short previews, not a claim that the ranking is complete. Files are ranked independently: a PDF and a text file of the same name are separate results, since equal names do not mean equal content. Only passages with exactly the same content are merged. Among near-duplicates, some make way for files that say something else (section 6). `view="conflicts"` keeps witnessed relationships separate from unverified candidates.
 
+Where a note loses pointers because a reply is too long, `pointers_omitted` counts them. `modality="config"` covers YAML, JSON, JSONC, TOML, INI, CFG, and XML. `modality="code"` prefers results from different folders. The texts of all four tools and the server instructions together stay within 3,000 characters, since every session pays for them.
+
 ### `atlas_open`
 
 Accepts a pointer issued for the current generation, not an arbitrary path or byte range. Before releasing text it checks source admission, generation identity, whole-file SHA-256, and exact span identity. Derived PDF/DOCX text is re-derived under the pinned extractor contract.
@@ -86,11 +88,13 @@ PDF pages add `page_nav`. Opened by a text pointer, a page names a neighbour wit
 
 ### `atlas_changes`
 
+With a `gen_cursor` it first asks the writer thread to check the folder and waits for the published result, for at most two seconds; callers that wait together share one check. If the check is not finished, or not complete because a file could not be read, the reply is the error `refresh_incomplete` with a reason, and the cursor does not move: an empty list always means that a completed check found no change. The check compares size and time of change; an edit that alters neither is left to the periodic rehash (section 7). A waiting caller puts that rehash off for at most two checks; whoever then waits for it longer than two seconds is told `refresh_incomplete`, and the rehash goes on.
+
 Returns source additions, modifications, removals, and available locator transitions after a supplied `gen_cursor`. Missing history or uncertain locators are reported explicitly instead of reconstructed by guesswork. A history can span several publications, so entries whose pointers belong to the current generation are marked `current=true`; the pointers of the others may be retired. The mark does not promise that they open: `atlas_open` still checks the file, credentials, and UTF-8 at that time.
 
 ### `atlas_trace`
 
-Records `confirmed`, `dead_end`, `note`, or `conflict` findings against opened pointers. Conflict traces are candidates. Notes are agent-authored context, not source evidence, and later readers must open their supporting pointers.
+Optional, like `atlas_changes`. Records `confirmed`, `dead_end`, `note`, or `conflict` findings against opened pointers. Conflict traces are candidates. Notes are agent-authored context, not source evidence, and later readers must open their supporting pointers.
 
 ## 6. Near-duplicates in a search
 
@@ -109,7 +113,7 @@ A folder with dozens of near-copies of one notice used to fill an answer with th
 
 Passages that are not certified, and files that may not be shown, also take places among the candidates. A search therefore asks for more: at first for twice as many as the certified share of the index suggests, so that one ranking is mostly enough, then for as many as are still missing, in at most three further steps and for at most 256 more in all. If certified candidates may still be out of sight after that, `similar_omitted` is left out of the whole reply instead of giving a count that depends on them. Counts are taken from the answer as it would be without uncertified passages. If a file that made way is in the answer all the same, for an uncertified passage, the result it made way for gets no count, rather than one that is lower. One boundary remains: `orient()` ranks before this filter, so its word statistics and vector centering, and with them close decisions on the order, reflect the whole indexed corpus.
 
-**Measured.** In an invented 512-file folder with 62 near-copies of each of six notices, the deciding files found at `k=8` rose from `0.37` to `0.87` with the ONNX encoder and from `0.43` to `0.80` with hashing, and at `k=20` from `0.43` to `1.00` with both. On 12 questions over two real folders no question lost a file. The comparison takes under `10 ms` (p95), but looking at 128 candidates makes a whole search on 48,235 passages slower: p95 `106 -> 288 ms` at `k=8` and `142 -> 297 ms` at `k=20`. Most of that is spent on details of candidates that are not shown, which only a change inside the engine could avoid. These figures are from before both guards had to agree, before a search asked for more on account of uncertified passages, and before places were reserved per file; they were not measured again. What the second of these adds, in one local run at `k=8` on an invented index of 12,205 passages with hashing (p50): `110 ms` if all are certified, `144 ms` if 93% are, about the share in this repository, and `273 ms` if half are, as while a large first index is still being read.
+**Measured.** In an invented 512-file folder with 62 near-copies of each of six notices, the deciding files found at `k=8` rose from `0.37` to `0.87` with the ONNX encoder and from `0.43` to `0.80` with hashing, and at `k=20` from `0.43` to `1.00` with both. On 12 questions over two real folders no question lost a file. The comparison takes under `10 ms` (p95), but looking at 128 candidates makes a whole search on 48,235 passages slower: p95 `106 -> 288 ms` at `k=8` and `142 -> 297 ms` at `k=20`. Most of that was spent on details of candidates that are not shown. Since V2f a search works out these identifying terms only for shown passages that have no preview yet; the gain was not measured. These figures are from before both guards had to agree, before a search asked for more on account of uncertified passages, and before places were reserved per file; they were not measured again. What the second of these adds, in one local run at `k=8` on an invented index of 12,205 passages with hashing (p50): `110 ms` if all are certified, `144 ms` if 93% are, about the share in this repository, and `273 ms` if half are, as while a large first index is still being read.
 
 **Limits.** The freed places can go to files that hardly match. A contradicting file that shares few words with the question was still missed at `k=8` in the invented folder. Near-identical files often stay above the thresholds when they differ in one word or one number, with either encoder; the hash encoder keeps numbers of three or more digits but skips shorter ones. Checking each passage on one line, and all of them joined, takes about two and a half times as long as reading a file did before, without encoding: in one local run, from `7.2 s` to `17.7 s` for `3.1 MB` of this repository's code and text.
 
@@ -127,7 +131,7 @@ One daemon owns a folder's writer path:
 
 Optional enrichment runs outside the writer fence. Before a worker result is merged, the writer rechecks the generation, policy/model identity, and endpoint hashes against the latest bundle. Failed, timed-out, or stale enrichment is discarded and never holds back a valid source edit.
 
-Conflict scoring is bounded for each generation: at most 256 passages are compared, 64 pairs queued, and 16 pairs sent to one worker. Passages of the latest publication go first. A share of the comparisons and the second place in the queue belong to older passages, which take turns by descending unit id and start again from the top. New passages therefore do not go ahead of older ones already waiting, and once a worker has been asked to score a pair, its turn ends only when the scores are accepted: not when the worker is busy, fails, or is given up, nor when its result is rejected or overtaken by an edit. A pair whose passages cannot be read is passed over. This order is kept in memory only and starts afresh with a new index history.
+Conflict scoring by the NLI model is off unless the daemon is started with `--nli` or `ATLAS_ENABLE_NLI=1`. While it is off, no model is looked for, no pair is formed, and no worker starts; saved NLI leads are kept but not shown. When on, it is bounded for each generation: at most 256 passages are compared, 64 pairs queued, and 16 pairs sent to one worker. Passages of the latest publication go first. A share of the comparisons and the second place in the queue belong to older passages, which take turns by descending unit id and start again from the top. New passages therefore do not go ahead of older ones already waiting, and once a worker has been asked to score a pair, its turn ends only when the scores are accepted: not when the worker is busy, fails, or is given up, nor when its result is rejected or overtaken by an edit. A pair whose passages cannot be read is passed over. This order is kept in memory only and starts afresh with a new index history.
 
 An operating-system lock permits one daemon per folder. `atlas connect` uses a separate per-target lock to serialize cooperating Atlas configuration writers while preserving existing settings. This lock is not a guarantee against arbitrary editors that do not cooperate with it.
 
@@ -147,7 +151,7 @@ These figures are scoped receipts, not universal RAM or latency guarantees. Cold
 
 ## 9. Witnesses, candidates, and traces
 
-**Verified tension channels** require direct evidence: unambiguous references or supersessions with witnesses, native OOXML Track Changes, or exact Python deprecation/call relationships. **Candidate channels** include ambiguous structural leads and optional NLI scores. Candidates remain labeled and require `atlas_open` verification.
+**Verified tension channels** require direct evidence: unambiguous references or supersessions with witnesses, native OOXML Track Changes, or exact Python deprecation/call relationships. **Candidate channels** include ambiguous structural leads and NLI scores, which are off by default. Candidates remain labeled and require `atlas_open` verification.
 
 Trace reinforcement is tied to verified opens rather than map impressions. Decay and capacity limits prevent unlimited reinforcement and storage. Experimental trace reranking is not enabled by default.
 
@@ -165,6 +169,6 @@ The detailed decisions and controls are retained in [LESSONS.md](LESSONS.md) and
 
 ## 11. Promotion gates
 
-V2b shipped the media-observation sidecar and scope-coherent opening, V2c.1 added local speech-to-text, V2d widened what one call can open, V2d.1 corrected ranking, scoring order, and navigation, and V2e keeps near-copies from burying other files. What remains before any quality or cost claim is **paired real-user evaluation**, now active on OpenCode and Claude Code. Match instructions, models, task order, and budgets; record tool traces, grounded quality, tokens, dollars, wall time, build/maintenance cost, and failures.
+V2b shipped the media-observation sidecar and scope-coherent opening, V2c.1 added local speech-to-text, V2d widened what one call can open, V2d.1 corrected ranking, scoring order, and navigation, V2e keeps near-copies from burying other files, and V2f shortens the fixed texts of each session and keeps change lists fresh. What remains before any quality or cost claim is **paired real-user evaluation**, now active on OpenCode and Claude Code. Match instructions, models, task order, and budgets; record tool traces, grounded quality, tokens, dollars, wall time, build/maintenance cost, and failures.
 
 A candidate is promoted only when it preserves custody and unrelated answers, handles edits and withdrawals causally, improves grounded completion or cost against ordinary search under matched conditions, and stays within its measured consumer-CPU budget. A mechanism that fails its control is retired rather than retained as another production path.

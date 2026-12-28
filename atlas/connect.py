@@ -38,21 +38,23 @@ AGENT_HINT = """\
 Tip: add these lines to CLAUDE.md or AGENTS.md so that your agent uses Atlas well:
   1. Call `atlas_map` before a broad grep or glob; `atlas_map(view="conflicts")` lists what was superseded or redlined.
   2. Previews are cut short: before you cite or answer, read code and text files with your own Read, PDF and DOCX (or anything, if you have no file reader) with `atlas_open(ptr_id=...)`, and images and charts with `render=True` added.
-  3. After edits call `atlas_changes(since=<gen_cursor of an earlier reply>)`; record findings with `atlas_trace` (`kind="confirmed"` requires opening the sources with `atlas_open` first)."""
+  3. Optional, not needed for your own edits: `atlas_changes(since=<gen_cursor of an earlier reply>)` lists what changed since; `atlas_trace` leaves a finding for later sessions."""
 _GUIDE = """\
 Atlas keeps a current index of this folder. Use it for conceptual questions, flows across files, PDF and DOCX libraries,
 contradictions, and what changed. If you already know the exact symbol or path, search for it or read it directly.
 - atlas_map finds passages. Its previews are cut short: never answer or cite from them.
 - Verify first: read code and text files yourself; open PDF, DOCX, images, or anything else with atlas_open(ptr_id=...).
   If scope.complete is false, follow `continuation`. For long PDF passages, max_pages (1 to 5) adds the next pages.
-- After edits, atlas_changes(since=<earlier gen_cursor>) lists what changed and the pointers that are current."""
+- Optional, not needed for your own edits: atlas_changes(since=<earlier gen_cursor>) lists what changed since."""
 GUIDES = {  # what `--print-guide` prints, by how an agent reaches the tools
     "generic": _GUIDE,
     "script": f"""\
 {_GUIDE}
-The tools may be listed late or by name only. In a script, load them once before the first call:
+The tools may be listed late or by name only. Load them once, in a script of their own.
+Turn 1: run this and finish the Script:
   await tools.ToolSearch({{ query: "select:tools.mcp.atlas.atlas_map,tools.mcp.atlas.atlas_open,tools.mcp.atlas.atlas_changes" }})
-Then: await tools.mcp.atlas.atlas_map({{ query: "..." }})""",
+Turn 2: in a new Script, call the tools. A call in the Script that loaded them can abort it:
+  await tools.mcp.atlas.atlas_map({{ query: "..." }})""",
     "opencode": f"""\
 {_GUIDE}
 The tool catalog can be empty for a moment after startup: if the atlas tools are missing, look again before you go on without.

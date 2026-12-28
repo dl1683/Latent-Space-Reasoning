@@ -121,6 +121,7 @@ def worker(tmp_path, monkeypatch):
 def install_worker(folder, setattr_, setenv):
     put(folder, {"stand_in_nli.py": WORKER, "model.onnx": "model", "tokenizer.json": "tokenizer"})
     setenv("PYTHONPATH", str(folder))
+    setenv(daemon_module.NLI_ENV, "1")
     setattr_(daemon_module, "NLI_MODULE", "stand_in_nli")
     model = nli_worker.Model(folder / "model.onnx", folder / "tokenizer.json", tuple(nli_worker.FIELDS.values()))
     setattr_(nli_worker, "find_model", lambda: model)
@@ -503,7 +504,7 @@ def test_the_worker_is_gone_before_the_lock_is_released(shop, worker, monkeypatc
     not REAL_MODEL, reason=f"{nli_worker.MODEL_DIR_ENV} names no local model"))], ids=["stand-in", "real-model"])
 def test_four_scoring_rounds_leave_no_memory_behind(shop, tmp_path, real, record_property):
     pytest.importorskip("psutil")
-    env = {**os.environ, "PYTHONPATH": str(REPO), **({nli_worker.MODEL_DIR_ENV: REAL_MODEL} if real else {})}
+    env = {**os.environ, "PYTHONPATH": str(REPO), daemon_module.NLI_ENV: "1", **({nli_worker.MODEL_DIR_ENV: REAL_MODEL} if real else {})}
     shown = subprocess.run([sys.executable, "-B", __file__, str(shop), "" if real else str(tmp_path / "worker")], cwd=REPO,
                            text=True, env=env, capture_output=True, timeout=240)
     assert shown.returncode == 0, shown.stderr
