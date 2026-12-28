@@ -1,6 +1,6 @@
 # Atlas eval logs · abhi20161997
 
-Each round runs tasks three ways in fresh copies of the same folder: without Atlas; with Atlas, not told to use it; with Atlas and the setup guide's instruction. Bug fixes (T01-T35) run in a snapshot at the real fix's parent commit; questions (Q001-Q200) ask about a repo copy. Files are labelled F1, F2, … per task; ★ = a file the real fix changed or the answer key cites. No paths, code, search terms, questions or answers are shown. Hourly updates: https://github.com/dl1683/Latent-Space-Reasoning/issues/16
+Each round runs tasks three ways in fresh copies of the same folder: without Atlas; with Atlas, not told to use it; with Atlas and the setup guide's instruction. Bug fixes (T01-T35) run in a snapshot at the real fix's parent commit; questions (Q001-Q200) ask about a repo copy; questions E01-E10 ask about four public Enron mailboxes (email text and attachments converted to text). Files are labelled F1, F2, … per task; ★ = a file the real fix changed or the answer key cites. No paths, code, search terms, questions or answers are shown. Hourly updates: https://github.com/dl1683/Latent-Space-Reasoning/issues/16
 
 ## Totals per Atlas version
 
@@ -8,7 +8,7 @@ Cells read without / with / told; medians per session. Graded right counts tasks
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
-| `5e966c9` | Claude Code | 1 bug fixes, 1 questions | 1 / 1 / 1 of 2 | 0 of 2 | 0 of 2 | 5.5 / 6 / 6.5 | 2 / 3.5 / 3.5 | $0.27 / $0.24 / $0.26 |
+| `5e966c9` | Claude Code | 2 bug fixes, 3 questions | 4 / 4 / 4 of 5 | 2 of 5 | 2 of 5 | 8 / 9 / 9 | 3 / 4 / 4 | $0.40 / $0.35 / $0.33 |
 | `22df251` | Claude Code | 2 bug fixes, 3 questions | 4 / 4 / 4 of 5 | 0 of 5 | 2 of 5 | 7 / 6 / 9 | 5 / 3 / 6 | $0.14 / $0.14 / $0.27 |
 | `95625ec` | Claude Code | 2 bug fixes, 2 questions | 3 / 3 / 3 of 4 | 1 of 4 | 2 of 4 | 17.5 / 17.5 / 16.5 | 8 / 7 / 7.5 | $0.62 / $0.59 / $0.58 |
 | `fa31b56` | Claude Code | 2 bug fixes, 2 questions | 4 / 4 / 4 of 4 | 0 of 4 | 0 of 4 | 9.5 / 10.5 / 10 | 5.5 / 4.5 / 6 | $0.22 / $0.28 / $0.28 |
@@ -25,6 +25,7 @@ Cells read without / with / told; medians per session. Graded right counts tasks
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 29 Dec 02:16 | `5e966c9` | Claude Code, claude-opus-5-6 | T25, Q116, E02 | [log](5e966c9/20261229-0216-claude.md) |
 | 29 Dec 01:51 | `5e966c9` | Claude Code, claude-opus-5-6 | T34, Q063 | [log](5e966c9/20261229-0151-claude.md) |
 | 29 Dec 01:17 | `22df251` | Claude Code, claude-opus-5-6 | T16, Q057 | [log](22df251/20261229-0117-claude.md) |
 | 29 Dec 00:32 | `22df251` | Claude Code, claude-opus-5-6 | T22, Q028 | [log](22df251/20261229-0032-claude.md) |
