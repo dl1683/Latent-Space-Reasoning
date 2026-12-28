@@ -6,7 +6,7 @@ This file separates current Living Atlas evidence from archived controls and mec
 
 | Checkpoint | Shipped behavior |
 |---|---|
-| V3.0 (`fa31b567`) | Resilient NUL-damaged `.gitignore` recovery, unusable-lockfile demotion, optional uncertainty-triggered guidance, and actionable `atlas_trace` recovery hints |
+| V3.0 (`fa31b567`) | Resilient NUL-damaged `.gitignore` recovery, package-lockfile search-ranking demotion, optional uncertainty-triggered guidance, and actionable `atlas_trace` recovery hints |
 | V3.1 Slice C (`95625ecb`) | Persistent text `UnitRef` and media `MediaRef` traces; serialized exact-open ledger and non-render text confirmation credit; live-record canonical deduplication across unrelated generations and evictions; immutable `origin_gen_cursor` with a text-generation delta boundary; source-conditioned note recall across text and stored media observations |
 | V3.1 Slice A (`9a430ec9`) | Optional `[code]` extra with cache-only Tree-sitter scopes for `.py`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.rs`, `.kt`, and `.kts`; exact-interval `focus_window()` with contiguous body, optional `scope.header`, and whole-scope withheld checks; disposable certified code-byte cache capped at `16 MiB` in RAM with zero SQLite/disk sidecars; lazy map scope cues and up to two witnessed one-hop candidates |
 

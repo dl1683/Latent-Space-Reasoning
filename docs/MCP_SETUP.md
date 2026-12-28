@@ -219,7 +219,7 @@ For any other stdio MCP client, configure the same Python command and arguments.
 Other useful calls:
 
 - `atlas_map()` returns a corpus overview.
-- `atlas_map(view="conflicts")` lists witnessed tensions and clearly labeled candidates.
+- `atlas_map(view="conflicts")` lists witnessed tensions and clearly labeled candidates. When a `query` is given, it filters by lexical word overlap; omit `query` to remove the lexical filter.
 - `atlas_map(view="notes")` lists agent-authored notes. Notes are not evidence until their sources are opened. `atlas_map(view="notes", query="...")` also ranks a note higher when it cites a file that a search for the query finds, so you can find a note that uses other words.
 - Every note and recorded conflict has an `origin_gen_cursor`: the state of the folder in which it was recorded. A note is dropped when a file it cites changes, but not when a new file contradicts it. To see what is new since then, call `atlas_changes(since="<origin_gen_cursor>")`. That tracks text-generation changes: media-only `.png`/`.wav`/`.mp4` additions do not advance the text generation, so run a fresh `atlas_map` media search to check for new media overrides. It is `null` for records saved before this field existed.
 - `atlas_map(query="...", modality="image")` searches one kind of file: `text`, `code`, `config`, `pdf`, `image`, `audio`, or `video`. `code` spreads its results over folders. `config` means files ending in `.yaml`, `.yml`, `.json`, `.jsonc`, `.toml`, `.ini`, `.cfg`, or `.xml`. What was recognized in images, sound, video, and PDF pages is listed under `media` and is untrusted until you look at it.

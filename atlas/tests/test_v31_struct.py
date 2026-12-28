@@ -534,3 +534,21 @@ def test_a30_reverse_ranking_uses_caller_name_and_caller_scoped_fanout():
     leads = neighbors("queryMatch", Anchor("x.ts", seed.start, seed.end), {"x.ts": parsed}, limit=2)
     assert [lead.kind for lead in leads] == ["possible_caller", "possible_caller"]
     assert wanted.start <= leads[0].target_start < wanted.end
+
+
+def test_a31_seed_parse_failure_preserves_other_hit_scope_cues_within_budget(shop, monkeypatch):
+    args = dict(view="search", query="invokeTarget", include_bridges=False, modality="code")
+    mapped, _ = call(shop, "atlas_map", query=args["query"], modality="code", k=8)
+    hits = [copy.deepcopy(h) for h in mapped["hits"] if h["source_id"] in ("app.ts", "m.ts")]
+    assert len(hits) == 2
+    for hit in hits:
+        hit.pop("relations", None)
+        hit["spans"][0].pop("cue", None)
+    real_analyze = struct_code.analyze
+    monkeypatch.setattr(struct_code, "analyze", lambda sid, data, **kw: None if sid == hits[0]["source_id"] else real_analyze(sid, data, **kw))
+    enriched = mcp_living._enrich_code({"hits": copy.deepcopy(hits)}, shop.bundle, args, LONGEST_ID, ({}, {}))
+    assert "scope: L" not in enriched["hits"][0]["spans"][0].get("cue", "")
+    assert "scope: L" in enriched["hits"][1]["spans"][0].get("cue", "")
+    monkeypatch.setattr(mcp_living, "MAP_BUDGET", 10)
+    bounded = mcp_living._enrich_code({"hits": copy.deepcopy(hits)}, shop.bundle, args, LONGEST_ID, ({}, {}))
+    assert "scope: L" not in bounded["hits"][1]["spans"][0].get("cue", "")

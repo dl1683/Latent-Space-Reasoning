@@ -1106,7 +1106,7 @@ def _enrich_code(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], 
             hit["spans"][0]["cue"] = "; ".join(x for x in (hit["spans"][0].get("cue"), f"scope: L{first}-L{last}") if x)
     seed_hit, seed_data = chosen[0]
     if seed_hit["source_id"] not in facts:
-        return before
+        return before if _excess(payload, MAP_BUDGET, rid) > 0 else payload
     p = _resolve(bundle, seed_hit["spans"][0]["ptr_id"])
     seed = struct_code.Anchor(p.source_id, p.byte_start, p.byte_end)
     for lead in () if seed_hit.get("relations") else struct_code.neighbors(args["query"], seed, facts):

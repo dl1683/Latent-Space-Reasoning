@@ -9,7 +9,7 @@ Latent Atlas is a consumer-CPU, self-maintaining MCP server for a changing local
 ### V3.0 resilience and adoption (`fa31b567`)
 
 - NUL-damaged `.gitignore` input is recoverable rather than a daemon-fatal parse failure.
-- An unusable lockfile is demoted instead of being accepted as proof of writer authority; this does not permit concurrent writers.
+- Package lockfiles (`*.lock`, `package-lock.json`, `pnpm-lock.yaml`, `gradle.lockfile`) are demoted in search ranking unless the query explicitly asks for a lockfile.
 - Optional project guidance is uncertainty-triggered. It recommends Atlas for unfamiliar or changing evidence, not unnecessary calls when an exact code term already supports direct search.
 - `atlas_trace` failures provide actionable recovery hints for stale pointers, missing exact opens, and media verification.
 

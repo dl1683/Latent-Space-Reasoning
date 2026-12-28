@@ -130,7 +130,7 @@ One daemon owns a folder's writer path:
 6. publish one frozen bundle containing the snapshot and sidecars; and
 7. reconcile deeper relations during bounded quiet time.
 
-V3.0 makes startup and maintenance recover from NUL-damaged `.gitignore` input and demotes an unusable lockfile instead of treating it as authority. These recovery paths do not relax source custody or permit a second writer.
+V3.0 makes startup and maintenance recover from NUL-damaged `.gitignore` input without relaxing source custody or permitting a second writer, and demotes package lockfiles (`*.lock`, `package-lock.json`, `pnpm-lock.yaml`, `gradle.lockfile`) in search ranking unless the query asks for one.
 
 Optional enrichment runs outside the writer fence. Before a worker result is merged, the writer rechecks the generation, policy/model identity, and endpoint hashes against the latest bundle. Failed, timed-out, or stale enrichment is discarded and never holds back a valid source edit.
 
