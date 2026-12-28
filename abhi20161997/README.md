@@ -8,7 +8,7 @@ Cells read without / with / told; medians per session. Graded right counts tasks
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
-| `ae499bc` | Claude Code | 2 bug fixes, 6 questions | 6 / 8 / 7 of 8 | 6 of 8 | 6 of 8 | 13.5 / 13 / 13.5 | 7.5 / 6 / 5 | $0.31 / $0.34 / $0.35 |
+| `ae499bc` | Claude Code | 3 bug fixes, 9 questions | 9 / 11 / 10 of 12 | 8 of 12 | 8 of 12 | 12 / 12.5 / 11.5 | 7.5 / 6 / 5 | $0.31 / $0.31 / $0.31 |
 | `5e966c9` | Claude Code | 2 bug fixes, 3 questions | 4 / 4 / 4 of 5 | 2 of 5 | 2 of 5 | 8 / 9 / 9 | 3 / 4 / 4 | $0.40 / $0.35 / $0.33 |
 | `22df251` | Claude Code | 2 bug fixes, 3 questions | 4 / 4 / 4 of 5 | 0 of 5 | 2 of 5 | 7 / 6 / 9 | 5 / 3 / 6 | $0.14 / $0.14 / $0.27 |
 | `95625ec` | Claude Code | 2 bug fixes, 2 questions | 3 / 3 / 3 of 4 | 1 of 4 | 2 of 4 | 17.5 / 17.5 / 16.5 | 8 / 7 / 7.5 | $0.62 / $0.59 / $0.58 |
@@ -26,6 +26,7 @@ Cells read without / with / told; medians per session. Graded right counts tasks
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 29 Dec 04:43 | `ae499bc` | Claude Code, claude-opus-5-6 | T03, Q043, E09, M04 | [log](ae499bc/20261229-0443-claude.md) |
 | 29 Dec 03:54 | `ae499bc` | Claude Code, claude-opus-5-6 | T35, Q346, E04, M22 | [log](ae499bc/20261229-0354-claude.md) |
 | 29 Dec 03:06 | `ae499bc` | Claude Code, claude-opus-5-6 | T11, Q101, E10, M20 | [log](ae499bc/20261229-0306-claude.md) |
 | 29 Dec 02:16 | `5e966c9` | Claude Code, claude-opus-5-6 | T25, Q116, E02 | [log](5e966c9/20261229-0216-claude.md) |
