@@ -97,6 +97,32 @@ def test_a_broken_ignore_file_aborts_instead_of_looking_like_a_change(tmp_path):
     assert state.epoch_id == 0 and list(state.corpus_manifest) == ["a.md"]
 
 
+def test_one_line_with_a_nul_byte_is_skipped_and_any_other_damage_aborts(tmp_path):
+    put(tmp_path, dict.fromkeys(("app.py", "debug.log", "out/o.txt", "tmp/t.txt", "foo", ".env"), "x = 1\n"))
+    admitted = lambda: {s for s, _ in chunk.iter_admitted_files(tmp_path)} - {".gitignore"}
+    rules = "out/\n*.log\n{}tmp/\n!.env\n"  # no rule brings a credential file back
+    put(tmp_path, {".gitignore": rules.format("foo\0bar\n")})
+    with pytest.warns(UserWarning, match="line 3 has a NUL byte"):
+        assert admitted() == {"app.py", "foo"}
+    for codec, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff"), ("utf-8", b"\xef\xbb\xbf")):
+        put(tmp_path, {".gitignore": bom + rules.format("foo\r\n").encode(codec)})
+        assert admitted() == {"app.py"}
+        put(tmp_path, {".gitignore": bom + rules.format("foo\0bar\r\n").encode(codec)})
+        with pytest.warns(UserWarning, match="line 3 has a NUL byte"):
+            assert admitted() == {"app.py", "foo"}
+        for bad, why in (("out/\na\0b\n*.log\nc\0\n", "line 2: NUL byte, also on line 4"), ("a\0b\n", "no other rule")):
+            put(tmp_path, {".gitignore": bom + bad.encode(codec)})
+            with pytest.raises(chunk.IgnorePolicyError, match=why):
+                admitted()
+    for bad, why in ((b"out/\na\0b\n*.log\nc\0\n", "line 2: NUL byte, also on line 4"), (b"a\0\n[bad\n", "line 2: unterminated"),
+                     (b"out/\na\0b\n\xff\n", "utf-8"), (b"\0" * 64, "no other rule"), (b"\xff\xfeo", "utf-16"),
+                     ("out/\n*.log\n".encode("utf-16-le"), "NUL byte")):
+        put(tmp_path, {".gitignore": bad})
+        with pytest.raises(chunk.IgnorePolicyError, match=why) as refused:
+            admitted()
+        assert "fix or remove" in str(refused.value) and "disable" not in str(refused.value)
+
+
 def test_ignore_rules_nest_and_a_new_rule_retires_indexed_sources(tmp_path):
     root, idx = tmp_path / "corpus", tmp_path / "index"
     put(root, {".gitignore": "*.log\n", "a.md": "a\n", "x.log": "x\n", "sub/.gitignore": "!keep.log\n", "sub/keep.log": "k\n"})

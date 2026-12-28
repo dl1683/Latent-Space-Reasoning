@@ -18,6 +18,7 @@ import re
 import stat
 import sys
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping
+import warnings
 
 import numpy as np
 
@@ -1722,8 +1723,8 @@ MAX_GITIGNORE_BYTES = 1 << 20
 
 
 class IgnorePolicyError(CustodyViolationError):
-    """The exclusion policy could not be evaluated (unreadable, linked, oversized, non-UTF-8 or
-    malformed `.gitignore`). Aborts the whole scan: never a per-file error, never "no rules"."""
+    """The exclusion policy could not be evaluated (unreadable, linked, oversized, wrongly encoded or
+    malformed `.gitignore`; one line with a NUL byte is skipped). Aborts the whole scan: never a per-file error, never "no rules"."""
 
 
 def _is_secret_file_name(name: str) -> bool:
@@ -1870,7 +1871,7 @@ def _compile_path_rule(pattern: str, *, escapes: bool, negated: bool = False) ->
     return _PathRule(tuple(segs), anchored, dir_only, negated)
 
 
-def parse_gitignore(text: str) -> tuple[_PathRule, ...]:
+def parse_gitignore(text: str, skipped: list[int] | None = None) -> tuple[_PathRule, ...]:
     """Rules of one `.gitignore`, in file order (the last matching rule wins).
 
     Supported subset of the Git pattern format: blank lines and `#` comments; unquoted trailing
@@ -1881,11 +1882,16 @@ def parse_gitignore(text: str) -> tuple[_PathRule, ...]:
     Git: rules apply to tracked files too; global, `info/exclude` and parent-of-root ignore files
     are never consulted; patterns Git silently ignores as invalid (unterminated or reversed
     classes, a trailing backslash, empty components), POSIX classes such as `[[:alpha:]]`, and NUL
-    bytes (anywhere, comments included: the file is not text) raise ValueError."""
-    if (nul := text.find("\x00")) >= 0:
-        raise ValueError(f"line {text.count(chr(10), 0, nul) + 1}: NUL byte")
+    bytes (anywhere, comments included) raise ValueError. With `skipped`, a single line with NUL bytes
+    is left out and its number added there, unless no rule is left without it: then it is no text file."""
     rules: list[_PathRule] = []
-    for lineno, line in enumerate(text.removeprefix("\ufeff").split("\n"), 1):
+    lines = text.removeprefix("\ufeff").split("\n")
+    damaged = [n for n, line in enumerate(lines, 1) if "\x00" in line]
+    if damaged and (skipped is None or len(damaged) > 1):
+        raise ValueError(f"line {damaged[0]}: NUL byte" + (f", also on line {damaged[1]}" if len(damaged) > 1 else ""))
+    for lineno, line in enumerate(lines, 1):
+        if lineno in damaged:
+            continue
         line = line.removesuffix("\r")
         end = i = 0
         while i < len(line):  # drop trailing spaces unless backslash-quoted
@@ -1907,6 +1913,10 @@ def parse_gitignore(text: str) -> tuple[_PathRule, ...]:
             rules.append(_compile_path_rule(body, escapes=True, negated=negated))
         except ValueError as exc:
             raise ValueError(f"line {lineno}: {exc} in {line[:200]!r}") from exc
+    if damaged:
+        if not rules:
+            raise ValueError(f"line {damaged[0]}: NUL byte, and there is no other rule")
+        skipped += damaged
     return tuple(rules)
 
 
@@ -1952,6 +1962,7 @@ class _ScanPolicy:
         self.skip = {d.lower() for d in ignore_dirs} | {".atlas"} | PROTECTED_EVAL_DIRS
         self.globs = compile_exclude_globs(exclude_globs)
         self.respect_gitignore, self.ignore_secrets = bool(respect_gitignore), bool(ignore_secrets)
+        self.skipped_lines: list[tuple[str, int]] = []  # (`.gitignore`, line number) left out for a NUL byte
 
     def with_rules(self, directory: Path, depth: int, stack: _IgnoreStack, names: Iterable[str]) -> _IgnoreStack:
         """`stack` plus the rules of `directory`'s own `.gitignore`, when `names` (its listing) has one."""
@@ -1961,7 +1972,7 @@ class _ScanPolicy:
         return (*stack, (depth, rules)) if rules else stack
 
     def _read_gitignore(self, path: Path) -> tuple[_PathRule, ...]:
-        """Handle-bound, size-bounded, strict UTF-8 read of one enumerated `.gitignore`."""
+        """Handle-bound, size-bounded, strict read of one enumerated `.gitignore`: UTF-8, or UTF-16 with a BOM."""
         try:
             if _is_link_or_junction(path):
                 raise CustodyViolationError("is a symlink/junction")
@@ -1971,10 +1982,15 @@ class _ScanPolicy:
                 raw = stream.read(MAX_GITIGNORE_BYTES + 1)
             if len(raw) > MAX_GITIGNORE_BYTES:
                 raise ValueError(f"exceeds {MAX_GITIGNORE_BYTES} bytes")
-            return parse_gitignore(raw.decode("utf-8"))
+            wide = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+            rules = parse_gitignore(raw.decode("utf-16" if wide else "utf-8"), skipped := [])
         except (OSError, ValueError) as exc:
-            raise IgnorePolicyError(f"cannot apply ignore rules from {path}: {exc} (fail-closed; fix the file "
-                                    "or disable .gitignore handling)") from exc
+            what = "that line" if str(exc).startswith("line ") else "the file"
+            raise IgnorePolicyError(f"cannot apply ignore rules from {path}: {exc} (fail-closed; fix or remove {what})") from exc
+        for n in skipped:
+            self.skipped_lines.append((path.relative_to(self.root).as_posix(), n))
+            warnings.warn(f"{path}: line {n} has a NUL byte and was skipped; the other rules apply", stacklevel=2)
+        return rules
 
     def excluded(self, parts: tuple[str, ...], is_dir: bool, stack: _IgnoreStack) -> bool:
         """Whether one entry is excluded, given that none of its parent directories is."""
@@ -2199,7 +2215,7 @@ def scan_directory_sources(
     supported subset; no version-control tool is run). A `!` rule never re-includes anything the
     first three exclude, nor a file whose parent directory is excluded. Each `.gitignore` is read
     through a verified handle before its directory's entries are considered; one that is linked,
-    unreadable, over 1 MiB, not UTF-8 or malformed raises `IgnorePolicyError` (the scan aborts).
+    unreadable, over 1 MiB, wrongly encoded or malformed raises `IgnorePolicyError` (the scan aborts).
 
     `policy_root` (an ancestor of `root`, default `root` itself) scans a subtree as part of a larger
     corpus: patterns are relative to it, the `.gitignore` files from it down to `root` apply, and an

@@ -418,6 +418,14 @@ def _own_copy(store: MediaObservationStore) -> MediaObservationStore:
     return new
 
 
+def _rule_notices(skipped: Collection[tuple[str, int]]) -> list[str]:
+    """What to say of the `.gitignore` lines that were left out, given as `(source id, line)`."""
+    lines = tuple(skipped)  # a look that is under way may add to them
+    named = [f"{s} line {n}" for s, n in lines if not atlas.snapshot.is_withheld_path(s)][:MAX_SAMPLES]
+    return [f"{len(lines)} .gitignore line(s) with a NUL byte skipped; all other rules apply. Fix or "
+            f"remove: {', '.join(named) or 'withheld'}"] if lines else []
+
+
 def _was_read(record: Mapping[str, Any]) -> bool:
     return record["modality"] == "audio_activity" or record["metadata"].get("ocr_status") in ("ok", "partial")
 
@@ -535,6 +543,8 @@ class Daemon:
         self.extracts = _Extracts()
         self.line_counts: dict[tuple[str, str], int] = {}  # of the files being served, and of those read since
         self.skipped: dict[str, Any] = {}  # what the last look at the folder left out
+        self.ignore_notices: list[str] = []  # the ignore rules it could not read
+        self.skipped_rules: list[tuple[str, int]] = []  # the same as `(source id, line)`, already while it looks
         self.state, self.detail, self.last_sync, self.last_tick = "starting", "", "", 0.0
         self.stats: dict[str, tuple[int, int]] = {}  # source_id -> (mtime_ns, size) when last read
         self.retry: set[str] = set()  # sources to read again whatever their stat says
@@ -606,7 +616,11 @@ class Daemon:
 
     def status(self) -> dict[str, Any]:
         b = self.bundle
-        shown = {"gen_cursor": b.cursor, "files": sum(b.modalities.values()), "coverage_gaps": b.coverage} if b else {}
+        if b:
+            shown = {"gen_cursor": b.cursor, "files": sum(b.modalities.values()), "coverage_gaps": b.coverage}
+        else:  # a first index can take long: what is known to be left out is told at once
+            gaps = {**self.skipped, "notices": self.notices + _rule_notices(self.skipped_rules)}
+            shown = {"coverage_gaps": told} if (told := {name: v for name, v in gaps.items() if v}) else {}
         return {"pid": os.getpid(), "watch_state": self.watch_state(), "sidecars": self.sidecars,
                 "encoder": {"mode": self.encoder_mode, "reason": self.encoder_reason}, **shown}
 
@@ -1175,7 +1189,7 @@ class Daemon:
         switch = ["PDF and Word files are switched off here. To add them: `atlas stop`, then `atlas start --containers`."]
         more = {"unextractable_documents": sum(e["container_status"] not in ("ok", "empty_container") for e in derived),
                 "unreadable_files": len(self.retry), **self.skipped, "oversized_files_skipped": len(large),
-                "oversized_samples": list(itertools.islice(named, MAX_SAMPLES)), "notices": self.notices + switch * bool(off),
+                "oversized_samples": list(itertools.islice(named, MAX_SAMPLES)), "notices": self.notices + self.ignore_notices + switch * bool(off),
                 "media_not_indexed": self._unread_media(stats, store)}
         return {**{name: sum(e.get(name) or 0 for e in derived) for name in ("uncovered_pages", "ocr_candidates")},
                 "legacy_containers_disabled": off, **{k: v for k, v in more.items() if v}}
@@ -1349,7 +1363,7 @@ class Daemon:
         stats: dict[str, tuple[int, int]] = {}
         policy = atlas.chunk._ScanPolicy(self.root, ignore_dirs=atlas.chunk.DEFAULT_EXCLUDE_DIRS, exclude_paths=(self.index,))
         note = lambda exc, path: failed.append(os.path.relpath(path, self.root).replace(os.sep, "/"))
-        excluded, ignored, folders = policy.excluded, 0, 0
+        excluded, ignored, folders, self.skipped_rules = policy.excluded, 0, 0, policy.skipped_lines
 
         def counting(parts: tuple[str, ...], is_dir: bool, stack: Any) -> bool:
             nonlocal ignored, folders
@@ -1368,6 +1382,7 @@ class Daemon:
         stats.update({s: self.stats[s] for s in unseen})  # what could not be examined is not a deletion
         self.looked = time.monotonic()
         self.skipped = {"gitignored_files_skipped": ignored, "gitignored_skipped_incomplete": folders > 0}
+        self.ignore_notices = _rule_notices(policy.skipped_lines)
         return stats, failed
 
     def _give_way(self) -> None:

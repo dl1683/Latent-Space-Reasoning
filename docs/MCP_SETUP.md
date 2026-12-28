@@ -223,12 +223,13 @@ Other useful calls:
 - `pointers_omitted` on a note counts pointers that were left out to keep the reply short.
 - `atlas_open(ptr_id="...", verify_semantic=True)` returns a PDF page's notes and links, checked against the file.
 - `atlas_trace(kind="confirmed" | "dead_end" | "note" | "conflict", ...)` records different findings. A conflict trace is a candidate, not an adjudicated contradiction.
+- `atlas_trace` takes text pointers only: an array of exact `p_...` ids copied from `atlas_map`, never paths, line ranges, or locator objects. Text extracted from PDF and DOCX files has such ids. Rendered pages, images, audio, and video have `mptr:...` pointers, which `atlas_open` opens but which cannot be traced yet. A call that contains one is refused whole, and nothing is recorded.
 
 Previews are cut short, so read the source before citing one or relying on a conflict lead. Agents with a local `Read` tool should use it for code and text files, and use `atlas_open` for PDFs, DOCX files, and images. Without a file reader, use `atlas_open` for everything. `atlas_trace` records findings; `kind="confirmed"` requires opening each source with `atlas_open` in the same session first, while the other kinds do not. Stale generations and changed sources return an error and a retry hint rather than silently serving new bytes under an old pointer.
 
 A useful project instruction is:
 
-> Call `atlas_map` before broad search; if you already know the exact symbol or path, search for it directly. Previews are cut short: before citing, read code and text files with your local `Read`, and PDFs, DOCX files, and images (or anything, without a file reader) with `atlas_open`. Read around the lines a pointer names, `:Lstart-Lend`, and more only if needed. If `scope.complete` is false, read further. Optional: `atlas_changes` lists what changed since an earlier `gen_cursor`, and `atlas_trace` records a finding for later sessions.
+> Atlas is optional. Use `atlas_map` when you are unsure where evidence lives, or across unfamiliar, multimodal, or changing files, and `atlas_map(view="conflicts")` for tensions. If you already know the exact file or symbol, search or read it directly. Previews are cut short: before citing, read code and text files with your local `Read`, and PDFs, DOCX files, and images (or anything, without a file reader) with `atlas_open`. Read around the lines a pointer names, `:Lstart-Lend`, and more only if needed. If `scope.complete` is false, read further. Optional: `atlas_changes` lists what changed since an earlier `gen_cursor`, and `atlas_trace` records a finding for later sessions.
 
 ## 6. Local encoder selection
 
@@ -289,7 +290,7 @@ You can share sanitized results in a [new issue](https://github.com/dl1683/Laten
 | The client has no `atlas` server | Run `atlas connect` from the target folder and check the client-specific next step in the table above. |
 | `atlas_map` says the index is warming or not ready | Run `atlas status`; retry when indexing completes. Read files directly if the status reports a failure. |
 | `atlas_open` returns `stale_generation` | Call `atlas_map` again and use a pointer from the new reply. |
-| A tool returns `invalid_pointer` | Copy `ptr_id` unchanged from a recent `atlas_map` reply. Paths and line ranges are not pointers. |
+| A tool returns `invalid_pointer` | Copy `ptr_id` unchanged from a recent `atlas_map` reply. Paths and line ranges are not pointers. `atlas_trace` also refuses `mptr:` media pointers. |
 | `atlas_changes` returns `refresh_incomplete` | Nobody knows yet what changed. Retry with the same `since`, or compare the files yourself. If it stays, a file may be unreadable or the index read-only: see `reason` and `atlas status`. |
 | `atlas_open` returns `stale_source` | The file changed after indexing. Wait for maintenance, call `atlas_map` again, and open the new pointer. |
 | `atlas_open` returns `verification_failed` | Do not cite that pointer. Re-run `atlas_map`; use the agent's ordinary file tools if the problem persists. |

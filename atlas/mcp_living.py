@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse, base64, copy, functools, hashlib, itertools, json, math, os, re, socket, subprocess, sys, threading, time, unicodedata
 from collections import Counter
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import atlas  # its submodules load on first use: the proxy never touches them
 from . import _scope_open
@@ -51,6 +51,10 @@ _LANDMARK = re.compile(r"(?i)(readme|overview|architecture|design|index|main|sum
 _PTR = re.compile(r"p_[0-9a-f]{12}_(0|[1-9][0-9]{0,15})")
 _MEDIA_PTR = re.compile(r"(mptr:[0-9a-f]{32})(?:#(pdf:page=(0|[1-9][0-9]{0,6})|video:t=[0-9]{1,9}\.[0-9]{3}|"
                         r"audio:t=(?:0|[1-9][0-9]{0,7})-[1-9][0-9]{0,7}))?")
+_LOCKFILE = re.compile(r"(?i)(?:.*/)?(?:[^/]*\.lock|package-lock\.json|pnpm-lock\.yaml|gradle\.lockfile)")
+# A query that names one, or any file `*.lock`. Neither a call (`mutex.lock()`) nor a member of one (`x.locked`, `a.b.lock`) does.
+_ASKS_FOR_LOCKFILE = re.compile(r"""(?ix) (?<![\w.-]) (?: package-lock(?:\.json)? | pnpm-lock(?:\.ya?ml)? | gradle\.lockfile | lock-?files? )
+                                    (?![\w-]|\s*\() | (?<![^\s'"`(\[/\\*@]) [\w-]*\.lock (?![\w-]|\.\w|\s*\()""")
 _YEAR = re.compile(r"(?:19|20)\d{2}")
 
 
@@ -282,6 +286,12 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "semantic_not_read": "the notes and links of this page were not read yet, or are not kept any more, so there may be some; retry "
                          "later, or look at the page with render=true",
 }
+TRACE_HINTS = {  # the same for `atlas_trace` alone, which takes only exact ids of text passages
+    "media": "nothing was recorded: only text can be traced. Open mptr: media with atlas_open, but pass only p_... text ptr_ids here",
+    "invalid_pointer": "nothing was recorded: copy the complete p_... ptr_id from atlas_map into `pointers`, not a path, line range or part of an id",
+    "invalid_arguments": "pass `pointers` as an array of exact p_... text ptr_id strings from atlas_map, not as objects",
+    "stale_generation": "nothing was recorded: the index changed. Call atlas_map again and pass the current p_... ptr_ids",
+}
 
 
 class ToolError(Exception):
@@ -301,9 +311,8 @@ def _tool(name: str, description: str, required: Sequence[str] = (), **propertie
 _STR = {"type": "string"}
 _NO, _whole = {"type": "boolean", "default": False}, lambda usual: {"type": "integer", "default": usual}
 TOOLS = [  # with INSTRUCTIONS at most 3,000 characters: every session of every agent pays for them
-    _tool("atlas_map", "START HERE for conceptual questions, cross-file flows, unfamiliar bugs and PDF/DOCX (distinct facets with ';'); "
-          "Grep/Glob directly for an exact symbol or path. view=\"conflicts\" lists contradictions, supersessions and tracked changes; "
-          "modality=\"code\" is implementation, \"config\" configuration.",
+    _tool("atlas_map", "START HERE only if unsure where evidence lives: unfamiliar, multimodal or changing files (distinct facets with ';'). "
+          "Grep/Glob directly for a known file or symbol; view=\"conflicts\" lists tensions.",
           query={**_STR, "default": "", "description": "Empty: overview"},
           modality={**_STR, "enum": list(MODALITIES), "default": "all", "description": "`media` in replies is untrusted"},
           k={**_whole(8), "description": "Files, 1-20"},
@@ -318,7 +327,8 @@ TOOLS = [  # with INSTRUCTIONS at most 3,000 characters: every session of every 
     _tool("atlas_changes", "Optional: files added, modified or removed since an earlier gen_cursor; \"unknown\" never means unchanged.",
           since={**_STR, "default": "", "description": "gen_cursor. Empty: all history"},
           paths={"type": "array", "items": _STR, "default": []}),
-    _tool("atlas_trace", "Optional: note a finding about opened ptr_ids for later sessions.",
+    _tool("atlas_trace", "Optional, text only. Copy exact p_ ptr_ids from atlas_map into pointers (no paths, ranges or mptr:), and "
+          "for confirmed use atlas_open on each source this session.",
           ["kind", "pointers"], kind={**_STR, "enum": ["confirmed", "dead_end", "note", "conflict"]},
           pointers={"type": "array", "items": _STR}, summary={**_STR, "default": ""}),
 ]
@@ -388,7 +398,8 @@ def _args(args: Any, name: str) -> dict[str, Any]:
         kind = {"string": str, "integer": int, "boolean": bool, "array": list}[spec["type"]]
         if type(value) is not kind or value not in spec.get("enum", [value]) or (
                 kind is list and not all(isinstance(v, str) for v in value)):
-            raise ToolError("invalid_arguments", argument=key, expected=spec.get("enum", spec["type"]))
+            more = {"hint": TRACE_HINTS["invalid_arguments"]} if key == "pointers" else {}
+            raise ToolError("invalid_arguments", argument=key, expected=spec.get("enum", spec["type"]), **more)
         out[key] = value
     return out
 
@@ -600,6 +611,30 @@ def _spread(pointers: Sequence[Any], k: int) -> dict[str, list[Any]]:
     return files
 
 
+def _sources_first(pointers: Sequence[Any], lockfile: Any, terms: Mapping[int, Collection[str]], k: int) -> tuple[list[Any], bool]:
+    """The passages with lockfiles moved back, and whether one of those matches. A lockfile holds so many names that it often
+    matches by chance, so whatever else matches (has `terms`) comes before it. It stays ahead of what followed it and does not
+    match. The first one with a word of the query that no other kind of file among the `k` > 1 shown has gets the last place at
+    least: those may have no more than its common words. A lockfile that does not match goes last. The others keep their order."""
+    said = lambda p: terms.get(p.unit_id) or ()
+    lead = next((n for n, p in enumerate(pointers) if lockfile(p) and said(p)), len(pointers))
+    if lead == len(pointers):
+        return sorted(pointers, key=lockfile), False
+
+    def place(n: int) -> int:
+        lock, match = lockfile(pointers[n]), bool(said(pointers[n]))
+        return 3 if lock and not match else 0 if n < lead else 1 if match and not lock else 2
+
+    out = [pointers[n] for n in sorted(range(len(pointers)), key=place)]
+    covered = {" ", *(t for ps in _spread(out, k).values() for p in ps if not lockfile(p) for t in said(p))}  # " ": a word not known
+    held = next((p for p in out if lockfile(p) and {*said(p)} - covered), None)
+    ahead = list(dict.fromkeys(p.source_id for p in itertools.takewhile(lambda p: p is not held, out)))
+    if held is not None and len(ahead) >= k > 1:
+        out.remove(held)
+        out.insert(next(n for n, p in enumerate(out) if p.source_id == ahead[k - 1]), held)
+    return out, True
+
+
 def _window(orient: Any, want: int, certified: Any, clean: int, active: int) -> tuple[Any, list[Any], bool]:
     """What `orient(k)` found, its passages up to the `want`-th that is `certified`, and whether the others kept none of those
     out. Every other passage takes a place in the ranking, so more is asked for until they no longer matter: at first twice
@@ -637,6 +672,10 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     if (not bridged and varied) or code:
         backend = copy.copy(backend)  # the other searches keep theirs
         backend.folder_diversity = code  # one folder of similar code must not hide the others, however few are asked for
+    named = _ASKS_FOR_LOCKFILE.search(args["query"]) is not None
+    lockfile = lambda p: not named and _LOCKFILE.fullmatch(p.source_id) is not None
+    # Lockfiles alone could be all that is found, so there is room for them beside the passages that are asked for.
+    room = 0 if named else min(MAX_EXTRA, 2 * sum(_LOCKFILE.fullmatch(s) is not None for s in pin._src_names))
     withheld = functools.lru_cache(None)(_is_secret_path)  # what no reader may open is no hint where to look
     # Few of the passages found are shown, so the terms that tell of one without a preview are looked for only then.
     lazy = not bridged and backend.evidence_set
@@ -644,23 +683,32 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
                                       **({"include_pointer_terms": False} if lazy else {}))[0]
     most, complete = min(160, 8 * k) if args["modality"] != "all" else most, True
     if varied:  # of any kind: that a filter leaves few of them is no reason to look at more
-        found, seen, complete = _window(orient, most, lambda p: p.unit_id in bundle.clean_units and not withheld(p.source_id),
-                                        len(bundle.clean_units), len(pin.active_ids))
+        clean = len(bundle.clean_units)
+        found, seen, complete = _window(orient, max(most, min(most + room, clean)), lambda p: p.unit_id in bundle.clean_units and not withheld(
+            p.source_id), clean, len(pin.active_ids))
     else:
-        seen = (found := orient(most)).pointers
+        seen = (found := orient(most if bridged else most + room)).pointers
+    near = found  # the bridges are those of the passages asked for, even if a lockfile among them makes way
+    if bridged and room:  # one that alone has a word of the query may be further down
+        seen = (found := orient(most + room)).pointers
     kept = lambda p: bool(mask[int(pin.id_to_pos[p.unit_id])]) and not withheld(p.source_id)
     bm25 = (reader := bundle.backend.atlas)._bm25_for(pin)
     ids, groups = [p.unit_id for p in seen], {}  # the first ones found
     matched, about = dict(zip(ids, found.pointer_matched_terms)), dict(zip(ids, found.pointer_terms))
-    pointers, made_way = [p for p in seen if kept(p)], []
+    made_way: list[tuple[str, int]] = []
+    # Before any passage is left out: those that a lockfile outranks must not be lost with the places it takes.
+    pointers, moved = _sources_first([p for p in seen if kept(p)], lockfile, matched, k)
+    # The order of certified passages may then depend on others.
+    complete = complete and not (moved and any(p.unit_id not in bundle.clean_units for p in pointers))
     # What matches in a small folder need not make way for the rest of it.
-    if varied and args["modality"] == "all" and sum(p.unit_id in bundle.clean_units for p in pointers) <= 2 * k:
-        pointers = pointers[:2 * k]
-    elif varied:
+    if varied and (args["modality"] != "all" or sum(p.unit_id in bundle.clean_units for p in pointers) > 2 * k):
         pointers, made_way = diversify_candidates(args["query"], pin, bm25, pointers, mask, bundle.clean_units, k)
+    elif args["modality"] == "all":
+        pointers = pointers[:k if bridged else 2 * k]
     if len(files := _spread(pointers, k)) < k and args["modality"] != "all":  # the filter left room: add the best word matches
-        more = bm25.top_with_scores(args["query"], 2 * k, distinct=True, safe_mask=mask)[0]
-        files = _spread([*pointers, *(p for u in more if u not in ids and kept(p := pin.pointers[u]))], k)
+        more = bm25.top_with_scores(args["query"], 2 * k + room, distinct=True, safe_mask=mask)[0]
+        files = _spread(_sources_first([*pointers, *(p for u in more if u not in ids and kept(p := pin.pointers[u]))], lockfile,
+                                       {**dict.fromkeys(more, (" ",)), **matched}, k)[0], k)  # which word is not known
     # Counted as if there were no passage outside `clean_units`: one may have pushed out a file, or the passage of a file that
     # others made way for. If too many of them kept certified candidates out of sight, nothing is counted. If a file that made
     # way is in the answer all the same, for a passage of another kind, what it made way for gets no count rather than another.
@@ -696,7 +744,7 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
         "Nothing matched. Try other words, or call atlas_map without a query for an overview.")
     if bridged:
         out["bridges"] = [_entry(bundle, p, **_preview(bundle, p), near=[_entry(bundle, pin.pointers[u])["ptr_id"] for u in via])
-                          for p, via in zip(found.bridge_pointers, found.bridge_via) if kept(p)]
+                          for p, via in zip(near.bridge_pointers, near.bridge_via) if kept(p) and (near is found or p.source_id not in groups)]
     elif skipped:
         out["bridges_skipped"] = skipped
     return out
@@ -1550,8 +1598,14 @@ def atlas_changes(daemon: Any, bundle: Any, args: dict[str, Any], session: str, 
 
 
 def atlas_trace(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
+    if any("mptr:" in pointer for pointer in args["pointers"]):  # also among text: a part of a finding is never dropped unsaid
+        raise ToolError("invalid_pointer", hint=TRACE_HINTS["media"])
+    try:
+        found = [_resolve(bundle, pointer) for pointer in args["pointers"]]
+    except ToolError as exc:
+        raise ToolError(**{**exc.payload, "hint": TRACE_HINTS[exc.payload["error"]]}) from None
     refs = []
-    for p in (_resolve(bundle, pointer) for pointer in args["pointers"]):
+    for p in found:
         entry = bundle.pin.source_obs[p.source_id]
         refs.append(UnitRef(p.source_id, int(p.unit_id), entry["occurrence_id"], atlas.snapshot.pointer_content_sha256(p),
                             entry["content_sha256"], entry.get("extractor_spec_sha256", "")))
@@ -1567,6 +1621,7 @@ def atlas_trace(daemon: Any, bundle: Any, args: dict[str, Any], session: str, ri
         secret = reason.startswith("secret")
         detail = str(exc).partition(": ")[2] if hasattr(exc, "reason") else ""  # our own refusals never quote the text
         raise ToolError("secret_refused" if secret else reason, current_cursor=daemon.bundle.cursor,
+                        **({"hint": TRACE_HINTS[reason]} if reason in TRACE_HINTS else {}),
                         **({"detail": detail} if detail and not secret else {})) from None
     if receipt["status"] == "unverified":  # a confirmation of something this session has not opened
         raise ToolError("unverified", unopened=receipt["unopened"], current_cursor=bundle.cursor)

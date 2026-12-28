@@ -5,8 +5,10 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,11 +19,12 @@ from atlas.engine import Atlas
 from atlas.mcp_living import LONGEST_ID, MAP_BUDGET, _excess, _shed, daemon_options, modality_of, parse_place
 from atlas.mcp_orient import AtlasBackend
 from atlas.tests.test_mcp_living_v2a import end, with_candidates
-from atlas.tests.test_v2d import call, pointers_of, put, running, until
-from atlas.tests.test_v2e import FLOODED, TOPICS, ask, world
+from atlas.tests.test_v2d import call, pdf, pointers_of, put, running, until
+from atlas.tests.test_v2e import FLOODED, TOPICS, ask, names, world
 from atlas.traces import make_ptr_id
 from atlas.worker_sup import WorkerSupervisor
 
+REPO = Path(__file__).resolve().parents[2]
 SHOP = {
     "policy.md": "# Refund policy\n\nCustomers receive a full refund within thirty days of purchase.\n",
     "handbook.md": "# Refund handbook\n\nCustomers never receive a full refund within thirty days of purchase.\n",
@@ -432,6 +435,102 @@ def test_what_every_session_pays_for_is_short_and_asks_for_no_routine_calls():
     assert connect.AGENT_HINT.count("\n") == 3 and all(f"atlas_{t}" in connect.AGENT_HINT for t in ("map", "open", "changes", "trace"))
 
 
+def test_the_map_is_offered_for_when_it_is_unclear_where_to_look_and_never_as_a_duty():
+    docs = (REPO / "docs" / "MCP_SETUP.md").read_text(encoding="utf-8")
+    tools = {t["name"]: t["description"] for t in mcp_living.TOOLS}
+    for text in (" ".join(t.split()) for t in (tools["atlas_map"], connect.AGENT_HINT, *connect.GUIDES.values(), docs)):
+        assert "unsure where evidence lives" in text and "unfamiliar, multimodal" in text and "conflicts" in text
+        assert "efore a broad" not in text and "efore broad" not in text and "directly" in text
+    assert "text only" in tools["atlas_trace"] and "Copy exact p_" in tools["atlas_trace"] and "cannot be traced yet" in docs
+
+
+LOCKS = ("Cargo.lock", "web/package-lock.json", "web/pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock", "Gemfile.lock",
+         "composer.lock", "app/gradle.lockfile", "flake.lock")
+
+
+def test_lockfiles_come_after_everything_else_unless_they_are_asked_for(monkeypatch):
+    line = "retry backoff policy scheduler "
+    b = world({**{s: line * 3 + f"checksum {n}\n" for n, s in enumerate(LOCKS)}, "src/Retry.kt": f"// {line}\nclass Retry(val delay: Long)\n",
+               "web/Retry.tsx": f"// {line}for a button\nexport const Retry = () => null\n", "src/block.py": f"# {line}\nblock = 1\n",
+               "src/retry.ts": f"// {line}of the queue\nexport const delay = 5\n", "deps.md": "Only prose about harbours.\n"})
+    is_lock, found = lambda s: s in LOCKS, {k: ask(b, line, k) for k in (1, 2, 3, 8, 20)}
+    asked_for = {q: ask(b, line + q, 20) for q in ("yarn.lock", "lockfile", "package-lock.json", "pnpm-lock.yaml")}
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_living, "_LOCKFILE", re.compile("(?!)"))
+        before = ask(b, line, 20)
+        assert asked_for == {q: ask(b, line + q, 20) for q in asked_for}
+    assert is_lock(names(before)[0])  # they did match best
+    for k, now in found.items():
+        behind = [is_lock(s) for s in names(now) if s != "deps.md"]  # which does not match
+        assert behind == sorted(behind) and not behind[0], k
+    source = lambda answer: [s for s in names(answer) if not is_lock(s)]
+    assert source(found[20]) == source(before) and {*names(found[20])} == {*names(before)}
+    only = ask(world({s: f"left-pad {n}\n" for n, s in enumerate(LOCKS)}), "left-pad", 3)
+    assert len(names(only)) == 3 and all(map(is_lock, names(only)))
+
+
+@pytest.mark.parametrize("bridges", [False, True])
+@pytest.mark.parametrize("k", [1, 2, 3, 8])
+def test_the_only_file_that_matches_leads_though_it_is_a_lockfile(k, bridges):
+    b = world({"package-lock.json": '{"left-pad": "1.3.0"}\n', **{f"src/m{n}.py": f"def handler_{n}():\n    return {n}\n" for n in range(8)}})
+    found = ask(b, "left-pad", k, include_bridges=bridges)
+    assert names(found)[0] == "package-lock.json" and found["text_matched"] is True and len(names(found)) == k
+    # Common words alone put the others first, but the only file that tells of the package is not lost.
+    b = world({"package-lock.json": '{"left-pad": "1.3.0"}\n', **{f"src/m{n:02}.py": f"# what is the version of this\nn = {n}\n" for n in range(40)}})
+    found = names(ask(b, "what is the version of left-pad", k, include_bridges=bridges))
+    assert len(found) == k and found[0].endswith(".py") and (k == 1 or found[-1] == "package-lock.json")
+
+
+@pytest.mark.parametrize("bridges", [False, True])
+@pytest.mark.parametrize("noise", ["", "word0 word1 word2 word3 word4"])  # with it both lockfiles rank before the source, yarn.lock first
+def test_a_lockfile_that_alone_has_a_word_is_kept_behind_one_that_has_not(noise, bridges):
+    line = "retry backoff scheduler "
+    b = world({**{f"m{n}.py": f"# {line}{noise}\nm = {n}\n" for n in range(6)}, "yarn.lock": line + "\n",
+               "package-lock.json": "left-pad " + " ".join(f"dep{n}" for n in range(40)) + "\n"})
+    ranked = [p.source_id for p in b.bridge_backend.orient(line + "left-pad", k=8, hop2_quota=0, max_per_source=1)[0].pointers]
+    assert ranked[0] == "yarn.lock" if noise else not {*ranked[:2]} & {"yarn.lock", "package-lock.json"}
+    assert names(ask(b, line + "left-pad", 2, include_bridges=bridges)) == ["m0.py", "package-lock.json"]
+    assert names(ask(b, line, 2, include_bridges=bridges)) == ["m0.py", "m1.py"]  # else the source keeps its places
+
+
+def test_a_lockfile_takes_no_place_for_a_word_that_is_shown_or_not_known():
+    order = lambda k, *rows: [*mcp_living._spread(mcp_living._sources_first(
+        [SimpleNamespace(source_id=s, unit_id=n) for n, (s, _) in enumerate(rows)], lambda p: p.source_id.endswith(".lock"),
+        {n: words for n, (_, words) in enumerate(rows)}, k)[0], k)]
+    twice = ("a.py", ("retry",)), ("a.py", ("retry",))  # two passages of a file take one place
+    assert order(2, *twice, ("b.py", ("pad",)), ("x.lock", ("retry",)), ("y.lock", ("pad",))) == ["a.py", "b.py"]
+    assert order(2, *twice, ("b.py", ("retry",)), ("x.lock", ("retry",)), ("y.lock", ("pad",))) == ["a.py", "y.lock"]
+    assert order(2, ("a.py", ("retry",)), ("x.lock", ("retry",)), ("y.lock", (" ",))) == ["a.py", "x.lock"]
+
+
+@pytest.mark.parametrize("bridges", [False, True])
+@pytest.mark.parametrize("copies", [24, 90])  # 90 fill all the places of the candidates that are compared
+def test_many_lockfiles_never_crowd_out_the_source_that_matches(monkeypatch, copies, bridges):
+    line = "retry backoff scheduler "
+    b = world({**{f"p{n:02}/yarn.lock": "\n\n".join(f"{line * 9}{n} {part}" for part in range(2)) for n in range(copies)},
+               "src/queue.py": "# " + " ".join(f"word{n}" for n in range(150)) + " scheduler\n", "notes.md": "Only prose about harbours.\n"})
+    for k in (1, 2, 3, 8):
+        found = ask(b, line, k, include_bridges=bridges)
+        assert names(found)[0] == "src/queue.py" and len(names(found)) == k and found["text_matched"] is True
+        shown = {s["ptr_id"] for h in found["hits"] for s in h["spans"]}
+        assert not shown & {p["ptr_id"] for p in found.get("bridges", ())}
+        assert names(ask(b, line + "yarn.lock", k, include_bridges=bridges))[0].endswith("yarn.lock")
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_living, "_LOCKFILE", re.compile("(?!)"))
+        assert "src/queue.py" not in names(ask(b, line, 1, include_bridges=bridges))  # it does rank behind them
+
+
+def test_only_a_query_that_names_a_lockfile_asks_for_one():
+    asks = lambda query: mcp_living._ASKS_FOR_LOCKFILE.search(query) is not None
+    for query in ("yarn.lock", "package-lock.json", "Cargo.lock", ".lock", "lockfile", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Gemfile.lock",
+                  "composer.lock", "gradle.lockfile", "flake.lock", "Lockfiles", "what is in web/yarn.lock?", "left-pad in `Cargo.lock`.",
+                  "the package-lock", "every *.lock file", "app/package-lock.json version", "'uv.lock', then"):
+        assert asks(query), query
+    for query in ("mutex.lock()", "mutex.lock ()", "block file access", "unlock file", "x.locked", "self.mutex.lock", "lock file for writing",
+                  "a.lock.acquire", "deadlock", "blockfile", "unlockfile", "lockfile()", "guard->lock", "file locking", "locks[0].lock()", ""):
+        assert not asks(query), query
+
+
 def test_the_script_guide_loads_the_tools_in_a_turn_of_its_own():
     guide = connect.GUIDES["script"]
     first, second = guide.index("Turn 1"), guide.index("Turn 2")
@@ -449,6 +548,72 @@ def test_both_kinds_of_wrong_pointer_say_how_to_get_a_right_one(shop):
                 "Copy the complete p_... ptr_id verbatim from atlas_map. Do not construct it from a path or line range. For local "
                 "code/text, Read source_id around the returned lines."))
         assert call(daemon, "atlas_open", ptr_id="p_000000000000_0")[0]["error"] == "stale_generation"
+
+
+def test_a_refused_trace_says_why_and_records_nothing(shop, monkeypatch):
+    put(shop, {"chart.png": b"\x89PNG\r\n\x1a\n" + b"\0" * 64, "terms.pdf": pdf("Refunds take thirty days.")})
+    with running(shop, *STILL) as daemon:
+        b = all_read(daemon)
+        text, page, wrote = pointers_of(daemon, "policy.md")[0], pointers_of(daemon, "terms.pdf")[0], []
+        trace = lambda pointers, kind="note": call(daemon, "atlas_trace", kind=kind, pointers=pointers, summary="Thirty days")[0]
+        media = until(lambda: daemon.bundle.media_census.sources.get("chart.png"), "the picture is listed").pointer
+        record, saved = Daemon.record_trace, (shop / ".atlas" / "traces.v1.json").read_bytes()
+        monkeypatch.setattr(Daemon, "record_trace", lambda self, *a, **k: wrote.append(a) or record(self, *a, **k))
+        for pointers, error, word in (
+                ([media], "invalid_pointer", "only text"), ([text, media], "invalid_pointer", "only text"),
+                ([media + "#video:t=1.000", text], "invalid_pointer", "only text"), (["policy.md"], "invalid_pointer", "copy the complete p_"),
+                (["policy.md:L1-L3"], "invalid_pointer", "copy the complete p_"), ([text[:9]], "invalid_pointer", "copy the complete p_"),
+                ([{"source_id": "policy.md", "line": 1}], "invalid_arguments", "array of exact p_"),
+                ({"ptr_id": text}, "invalid_arguments", "array of exact p_"), (["p_000000000000_0"], "stale_generation", "atlas_map again")):
+            got = trace(pointers)
+            assert got["error"] == error and word in got["hint"], pointers
+        assert not wrote
+        refused = trace([text, page], "confirmed")
+        assert (refused["error"], refused["unopened"]) == ("unverified", ["policy.md", "terms.pdf"])
+        assert "atlas_open in this session" in refused["hint"] and (shop / ".atlas" / "traces.v1.json").read_bytes() == saved
+        assert all(call(daemon, "atlas_open", ptr_id=p)[0]["verified"] for p in (text, page))
+        assert trace([text, page], "confirmed")["status"] == trace([page])["status"] == "recorded"  # text of a PDF is text
+        put(shop, {"extra.md": "Gift cards.\n"})
+        assert daemon.refresh_now(40).generation != b.generation
+        assert trace([text])["error"] == "stale_generation"
+
+
+def test_a_skipped_ignore_rule_is_told_until_it_is_mended_and_worse_damage_changes_nothing(shop, capsys):
+    put(shop, {".gitignore": "out/\n*.log\nfoo\0bar\nhandbook.md\n", "out/o.md": "o\n", "debug.log": "d\n"})
+    with running(shop, *STILL) as daemon:
+        b = ready(daemon)
+        assert {*b.pin.source_obs} == {"policy.md", "notes.md"}
+        daemon_module._show(parse_place("status", [str(shop)])[0], daemon.status())
+        assert ".gitignore line 3" in capsys.readouterr().out
+        assert any(".gitignore line 3" in n for n in call(daemon, "atlas_map")[0]["coverage_gaps"]["notices"])
+        put(shop, {".gitignore": "a\0\nb\0\n", "new.md": "New.\n"})
+        assert daemon.refresh_now(40) is None and daemon.bundle.generation == b.generation and daemon.state == "blocked"
+        put(shop, {".gitignore": "out/\n*.log\nhandbook.md\n"})
+        assert "new.md" in daemon.refresh_now(40).pin.source_obs and "notices" not in daemon.bundle.coverage
+
+
+@pytest.mark.parametrize("step", ["_stat", "_sync", "_publish"])  # while it looks, while it indexes, and before it serves
+def test_a_skipped_ignore_rule_is_told_before_there_is_an_index(shop, monkeypatch, capsys, step):
+    put(shop, {".gitignore": "*.log\nfoo\0bar\n", "debug.log": "d\n"})
+    reached, go, real = threading.Event(), threading.Event(), getattr(Daemon, step)
+
+    def held(self, *args):
+        if step != "_stat" or args[0] == "policy.md":
+            reached.set()
+            assert go.wait(40)
+        return real(self, *args)
+
+    monkeypatch.setattr(Daemon, step, held)
+    with running(shop, *STILL) as daemon:
+        try:
+            assert reached.wait(40) and daemon.bundle is None
+            status = daemon.status()
+            assert "gen_cursor" not in status and [".gitignore line 2" in n for n in status["coverage_gaps"]["notices"]] == [True]
+            daemon_module._show(parse_place("status", [str(shop)])[0], status)
+            assert "(0 files" in (out := capsys.readouterr().out) and ".gitignore line 2" in out
+        finally:
+            go.set()
+        assert [".gitignore line 2" in n for n in ready(daemon).coverage["notices"]] == [True]
 
 
 def test_previews_saved_by_the_last_release_are_used_as_they_are(shop, monkeypatch):
