@@ -1,8 +1,10 @@
 """Leak check for a comment before it is posted: every word must come from the log templates.
 
 Labels (F3★ (kt)), numbers, dollar amounts, ranks, task ids, commit ids and the model name are removed first; any
-other word not in ALLOWED, and any slash outside the known places, is flagged. A flagged line could be a leaked path,
-identifier, search term or task text, so the cycle refuses to post and saves the flagged lines instead.
+other word not in ALLOWED, any slash outside the known places, and anything shaped like a file name (x.md) is flagged.
+A label or a task type passes only with a known public extension from EXTENSIONS, so a suffix that is a name of its
+own (config.tenant123) cannot pass for one. A flagged line could be a leaked path, identifier, search term or task
+text, so the cycle refuses to post and saves the flagged lines instead.
 """
 from __future__ import annotations
 
@@ -35,7 +37,18 @@ refresh_incomplete stale_cursor stale_media_pointer media_changed media_not_inde
 visual_input_too_large visual_payload_too_large visual_busy visual_uninspected_pixels visual_unsupported_type
 semantic_unsupported_type semantic_not_read unsupported_file_name
 """.split())
-LABEL = re.compile(r"F\d+★? \([^)]{1,12}\)")
+EXTENSIONS = set("""
+kt kts ts tsx js jsx mjs cjs py pyi ipynb java go swift rb php vue dart scala cs rs c cc cpp cxx h hpp hh m mm svelte
+lua pl r jl ex exs erl hs ml clj groovy sh bash zsh ps1 bat sql graphql proto prisma
+html htm css scss sass less md mdx rst txt tex xml json jsonc yaml yml toml ini cfg conf properties gradle lock log
+csv tsv dot mst map bak
+pdf doc docx odt rtf xls xlsx ods ppt pptx odp eml msg epub
+png jpg jpeg gif webp svg bmp tif tiff heic ico mp3 wav m4a flac ogg aac opus mp4 mov webm mkv avi m4v zip gz tar
+""".split())  # the file extensions a label may show; any other suffix is shown as "other ext"
+_EXT = "|".join(sorted(EXTENSIONS, key=len, reverse=True))
+LABEL = re.compile(rf"F\d+★? \((?:{_EXT}|other ext|no ext)\)")
+EXT_LIST = re.compile(rf"(?<![\w/.-])(?:{_EXT}|other)(?:/(?:{_EXT}|other))*(?=, (?:easy|medium|hard|unrated)\b)")
+FILE_NAME = re.compile(r"[\w)\]]\.[A-Za-z]")  # x.md, (notes).md: no template writes a dot between letters
 FILLED = re.compile(r"\$\d+(?:\.\d+)?|#\d+|\b[TQ]\d{2,3}\b|\d[\d,]*(?:\.\d+)?")
 
 
@@ -48,11 +61,13 @@ def check(text: str, strip: list[str] | None = None) -> list[str]:
             x = x.replace(w, " ") if w else x
         x = re.sub(r"`[0-9a-f]{7,12}`", " ", x)  # commit ids
         x = re.sub(r"</?(details|summary|b)>", " ", x)
-        x = re.sub(r"[a-z0-9/?]+, (easy|medium|hard)", r"\1", x)  # extension lists before the difficulty
+        x = EXT_LIST.sub(" ", x)  # the task type's extension list, before the difficulty
         x = x.replace(" / ", " ").replace("w/o", " ")
         rest = FILLED.sub(" ", LABEL.sub(" ", x))
         unknown = sorted({w for w in re.findall(r"[A-Za-z][A-Za-z_'★-]*", rest) if w.lower() not in allowed})
         slash = "/" in rest and not line.startswith("|---")
-        if unknown or slash:
-            bad.append(f"{n}: {', '.join(unknown)}{' (slash)' if slash else ''} | {line[:160]}")
+        name = bool(FILE_NAME.search(rest))
+        if unknown or slash or name:
+            bad.append(f"{n}: {', '.join(unknown)}{' (slash)' if slash else ''}{' (file name)' if name else ''} | "
+                       f"{line[:160]}")
     return bad

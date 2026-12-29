@@ -11,6 +11,12 @@ import os
 import re
 from pathlib import Path
 
+from leakcheck import EXTENSIONS
+
+# What a step shows for a file that is none of the task's files. Each starts with a NUL, which no file name can hold,
+# so a real file can never pass for one of these and be shown under its own name.
+OUTSIDE, SAVED, NEW = "\0outside", "\0saved", "\0new"
+PLACEHOLDERS = {OUTSIDE: "(file outside the task)", SAVED: "(saved tool output)", NEW: "(new file)"}
 ARM_TITLES = {"without": "without Atlas", "with": "with Atlas, not told to use it",
               "told": "with Atlas and the setup guide's instruction"}
 P_WRITE, P_READ = 8e-6, 0.2e-6  # Opus 5.5 list prices per token; Sonnet is half
@@ -63,19 +69,28 @@ def atlas_error(out: str) -> str | None:
     return None
 
 
+def file_ext(rel: str) -> str:
+    """A file's extension, lower-case, when it is a known public one (py, pdf, mp4, ...), "other" when it is not (a
+    suffix such as config.tenant123 can be a name of its own), "" when there is none."""
+    ext = os.path.splitext(rel)[1].lstrip(".").lower()
+    return ext if ext in EXTENSIONS else "other" if ext else ""
+
+
 class Labels:
+    """F1, F2, ... in order of first appearance, with ★ for a file the answer or fix needs and the file's extension
+    when it is a known public one; never a file's own name or suffix."""
+
     def __init__(self, fix_files: set[str]):
         self.ids: dict[str, str] = {}
         self.fix = fix_files
 
     def __call__(self, rel: str) -> str:
-        if rel.startswith("("):
-            return rel
+        if rel in PLACEHOLDERS:
+            return PLACEHOLDERS[rel]
         if rel not in self.ids:
             self.ids[rel] = f"F{len(self.ids) + 1}"
-        ext = os.path.splitext(rel)[1].lstrip(".").lower()
-        ext = ext if re.fullmatch(r"[a-z0-9]{1,6}", ext) else "no ext"
-        return f"{self.ids[rel]}{'★' if rel in self.fix else ''} ({ext})"
+        ext = file_ext(rel)
+        return f"{self.ids[rel]}{'★' if rel in self.fix else ''} ({'other ext' if ext == 'other' else ext or 'no ext'})"
 
 
 def rel_path(p, work: Path, known: set[str]) -> str | None:
@@ -118,8 +133,7 @@ def new_step(kind: str, inp: dict, ctx: int, work: Path, known: set[str], label:
         if r is None and kind == "Read" and str(fp).rstrip("/") in (str(work), str(work.resolve())):
             s["tool"], kind = "List", "List"
         else:
-            s["files"] = [r or ("(saved tool output)" if "tool-results" in str(fp) else "(new file)" if kind == "Write"
-                                else "(file outside the task)")]
+            s["files"] = [r or (SAVED if "tool-results" in str(fp) else NEW if kind == "Write" else OUTSIDE)]
         if kind == "Read" and (inp.get("offset") or inp.get("limit")):
             s["detail"] = f"from line {inp.get('offset') or 1}"
         if kind == "Edit":
@@ -183,7 +197,7 @@ def finish_step(s: dict, out: str, is_error: bool, work: Path, known: set[str], 
             j = None
         if isinstance(j, dict) and "hits" in j:
             for h in j.get("hits") or []:
-                src = rel_path(h.get("source_id", ""), work, known) or "(file outside the task)"
+                src = rel_path(h.get("source_id", ""), work, known) or OUTSIDE
                 spans = h.get("spans") or [{}]
                 for sp in spans:
                     m = re.search(r":L(\d+)-L(\d+)$", str(sp.get("locator", "")))
@@ -195,13 +209,13 @@ def finish_step(s: dict, out: str, is_error: bool, work: Path, known: set[str], 
                 s["error"] = True
         elif isinstance(j, dict):
             for p in j.get("pointers") or []:
-                ptrs.append((rel_path(p.get("source_id", ""), work, known) or "(file outside the task)",
-                             p.get("line_start"), p.get("line_end")))
+                ptrs.append((rel_path(p.get("source_id", ""), work, known) or OUTSIDE, p.get("line_start"),
+                             p.get("line_end")))
         # Atlas lists media (audio, video, images, PDF pages) apart from the text hits, under media.found
         for m in ((j.get("media") or {}).get("found") or []) if isinstance(j, dict) and isinstance(
                 j.get("media"), dict) else []:
             if isinstance(m, dict):
-                src = rel_path(m.get("source_id", ""), work, known) or "(file outside the task)"
+                src = rel_path(m.get("source_id", ""), work, known) or OUTSIDE
                 kind_ = media_kind(str(m.get("ptr_id") or "mptr:"), m.get("modality"))
                 if m.get("ptr_id"):
                     ptr_map[str(m["ptr_id"])] = (src, None, None, kind_)
@@ -311,7 +325,7 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
     task["kind"] is "fix" (★ = a file the real fix changed) or "question" (★ = a file the answer key cites)."""
     kind = task.get("kind", "fix")
     fix = set(task.get("star", task.get("fix_files", [])))
-    lang = "/".join(sorted({os.path.splitext(f)[1].lstrip(".").lower() for f in fix}))
+    lang = "/".join(sorted({file_ext(f) for f in fix} - {""}))
     size = next((f"{lo:,}-{hi:,} files" if hi else f"{lo:,}+ files") for lo, hi in
                 [(0, 500), (500, 1000), (1000, 2000), (2000, 5000), (5000, 0)]
                 if lo <= snapshot_files and (not hi or snapshot_files < hi))
@@ -339,7 +353,7 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
             if s["tool"] in ("Read", "Atlas open"):
                 if s["tool"] == "Read":
                     detail = f"{s.get('lines', 0)} lines" + (f", {detail}" if detail else "")
-                read += [f for f in s["files"] if not f.startswith("(") and not s.get("error")]
+                read += [f for f in s["files"] if f not in PLACEHOLDERS and not s.get("error")]
             if s["tool"] in SEARCH_TOOLS:
                 found = s.get("found", [])
                 opened = [f for f in found if f in later]
