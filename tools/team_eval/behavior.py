@@ -442,8 +442,11 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
             "edited_files": len(edited), "plus": diff.get("plus", 0), "minus": diff.get("minus", 0)})
     names = list(arms)
     common = set.intersection(*read_sets.values()) if read_sets else set()
-    diff_lines = ["\n**Where the rounds differed**\n", f"- Files every round read: "
-                  f"{', '.join(label(f) for f in sorted(common, key=label)) or 'none'}"]
+    diff_lines = ["\n**Where the rounds differed**\n"]
+    if names and all("parity" in metas.get(a, {}) for a in names):  # only whether they matched: no paths or digests
+        summary["parity"] = all(metas[a]["parity"] for a in names)
+        diff_lines.append(f"- Same frozen copy of the folder for every session: {'yes' if summary['parity'] else 'no'}")
+    diff_lines.append(f"- Files every round read: {', '.join(label(f) for f in sorted(common, key=label)) or 'none'}")
     for arm in names:
         only = read_sets[arm] - set().union(*(read_sets[o] for o in names if o != arm))
         diff_lines.append(f"- Read only {ARM_TITLES[arm]}: {', '.join(label(f) for f in sorted(only, key=label)) or 'none'}")

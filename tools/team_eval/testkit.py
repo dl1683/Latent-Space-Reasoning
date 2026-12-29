@@ -85,6 +85,10 @@ class Fakes(unittest.TestCase):
                 "body": body, **kw}
 
     def run_arm(self, arm="without", agent="opencode", task=None, attempt=1, pid="Q01", **cfg) -> dict:
+        """One session; a task without a snapshot gets one first, as a round would take it."""
+        task = task or self.task()
+        if "snap" not in task:
+            task["snap"] = te.take_snapshot(pid, task["orig"])
         model = "opencode/big-pickle" if agent == "opencode" else "sonnet"
-        return te.run_arm(task or self.task(), pid, arm, agent, model, self.run_dir, "abc1234", "Use Atlas.",
-                          {**te.DEFAULTS, **cfg}, attempt)
+        return te.run_arm(task, pid, arm, agent, model, self.run_dir, "abc1234", "Use Atlas.", {**te.DEFAULTS, **cfg},
+                          attempt)

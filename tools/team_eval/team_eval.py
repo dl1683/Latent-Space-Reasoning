@@ -6,9 +6,10 @@ Each round:
 2. pulls this checkout (`git pull --ff-only`) and reinstalls Atlas when the commit changed, so every round tests the
    latest version;
 3. with OpenCode, picks the first free model that answers;
-4. runs a few of your tasks three ways, each in a fresh copy of the task's folder: without Atlas; with Atlas connected
-   but not mentioned; with Atlas and the setup guide's suggested instruction. Atlas runs as its documented daemon
-   with its index kept outside the copy, and the agent gets `atlas mcp` as its MCP server;
+4. runs a few of your tasks three ways, each in a fresh copy of one frozen snapshot of the task's folder, taken
+   before its first session: without Atlas; with Atlas connected but not mentioned; with Atlas and the setup guide's
+   suggested instruction. Atlas runs as its documented daemon with its index kept outside the copy, and the agent
+   gets `atlas mcp` as its MCP server;
 5. writes a path-free log (files become F1, F2, ...; no paths, code, search terms, questions or answers), checks it
    for leaks and saves it. When posting is on, it posts the rounds as one comment on your issue at most once per
    `update_minutes`.
@@ -237,9 +238,9 @@ def clone_file(src: Path, dst: Path) -> bool:
         return False
 
 
-def copy_folder(src: Path, dst: Path) -> list[str]:
-    """A fresh copy of exactly folder_files(src) for one session, on every system; returns the files copied."""
-    files = folder_files(src)
+def copy_folder(src: Path, dst: Path, files: list[str] | None = None) -> list[str]:
+    """A fresh copy of exactly `files` (by default folder_files(src)), on every system; returns the files copied."""
+    files = folder_files(src) if files is None else files
     dst.mkdir(parents=True, exist_ok=True)
     for rel in files:
         d = dst / rel
@@ -247,6 +248,52 @@ def copy_folder(src: Path, dst: Path) -> list[str]:
         if not clone_file(src / rel, d):
             shutil.copy2(src / rel, d)
     return files
+
+
+def walk_files(root: Path) -> list[str]:
+    """Every file under root outside IGNORED_DIRS, as relative paths with forward slashes."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+        out += [os.path.relpath(Path(dirpath) / f, root).replace("\\", "/") for f in filenames]
+    return out
+
+
+def digests(root: Path, files: list[str]) -> dict[str, str]:
+    """The SHA-256 of each of `files` under root."""
+    out = {}
+    for rel in files:
+        h = hashlib.sha256()
+        with open(root / rel, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        out[rel] = h.hexdigest()
+    return out
+
+
+SNAPSHOT_TRIES = 3
+
+
+def take_snapshot(pid: str, orig: Path) -> dict:
+    """One frozen copy of a task's folder, taken before its first session: every session and retry is copied from
+    it, fix diffs compare with it, and the log counts its files. The folder's files are listed and hashed before the
+    copy, and the copy must hash the same and the folder list the same files after it; a folder that changed
+    meanwhile is copied again, and after SNAPSHOT_TRIES tries its task is left out (FolderError). Returns {"dir",
+    "files", "digests"}; nothing of it is posted."""
+    snap = HOME / "snapshots" / pid
+    for _ in range(SNAPSHOT_TRIES):
+        shutil.rmtree(snap, ignore_errors=True)
+        files = folder_files(orig)
+        try:
+            before = digests(orig, files)
+            copy_folder(orig, snap, files)
+            if folder_files(orig) == files and digests(snap, files) == before:
+                return {"dir": snap, "files": files, "digests": before}
+        except OSError:  # a file went away while it was read
+            pass
+        time.sleep(2)
+    shutil.rmtree(snap, ignore_errors=True)
+    raise FolderError("the folder kept changing while it was copied")
 
 
 # ---------------------------------------------------------------- Atlas
@@ -668,13 +715,9 @@ def claude_model_id(run_dir: Path) -> str | None:
 
 
 def tree_diff(orig: Path, copied: list[str], work: Path) -> dict:
-    """What the session changed, comparing its copy with the files it started from."""
+    """What the session changed, comparing its copy with the files it started from (the task's snapshot)."""
     a = {rel: orig / rel for rel in copied}
-    b = {}
-    for dirpath, dirnames, filenames in os.walk(work):
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
-        for f in filenames:
-            b[os.path.relpath(Path(dirpath) / f, work).replace("\\", "/")] = Path(dirpath) / f
+    b = {rel: work / rel for rel in walk_files(work)}
     stats = {"modified": 0, "added": 0, "deleted": 0, "plus": 0, "minus": 0}
     for rel in sorted(set(a) | set(b)):
         pa, pb = a.get(rel), b.get(rel)
@@ -804,7 +847,8 @@ def claude_result(path: Path) -> dict | None:
 
 def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Path, commit: str, instr: str,
             cfg: dict, attempt: int) -> dict:
-    orig, fix = task["orig"], task["kind"] == "fix"
+    """One session of one task one way, in a fresh copy of the task's snapshot (task["snap"], from take_snapshot)."""
+    snap, fix = task["snap"], task["kind"] == "fix"
     work = HOME / "work" / f"{pid}-{arm}"
     out = run_dir / f"{pid}.{arm}.jsonl"
     if out.exists():  # keep the failed attempt's events for debugging
@@ -817,10 +861,10 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
         return meta
     shutil.rmtree(work, ignore_errors=True)
     work.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        copied = copy_folder(orig, work)
-    except FolderError as e:
-        meta.update(ok=False, error=str(e))
+    copied = copy_folder(snap["dir"], work, snap["files"])
+    meta["parity"] = sorted(walk_files(work)) == sorted(copied) and digests(work, copied) == snap["digests"]
+    if not meta["parity"]:  # every way must start from the very same files
+        meta.update(ok=False, error="the session's copy differs from the task's snapshot")
         return meta
     servers, stopped = {}, True
     try:
@@ -875,7 +919,7 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
     finally:
         if arm != "without":
             stopped = stop_index(work)
-    meta["diff"] = tree_diff(orig, copied, work) if fix else {}
+    meta["diff"] = tree_diff(snap["dir"], copied, work) if fix else {}
     usage = opencode_usage(out, env) if agent == "opencode" else None
     if usage:  # the export has every model turn; the stream has no step_finish for the final answer
         out.with_suffix(".usage.json").write_text(json.dumps(usage))
@@ -931,9 +975,9 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
     what = " and ".join(x for x in (plural(nf, "bug fix", "bug fixes") if nf else "",
                                     plural(n - nf, "question") if n - nf else "") if x) or "No tasks finished"
     lines = [f"### Round · Atlas `{commit}`{atlas_note} · {who} · {OS_NAME} · {when:%d %b %H:%M}\n",
-             f"{what}, each run three ways in a fresh copy of the same folder: without Atlas; with Atlas, not told to "
-             "use it; with Atlas and the setup guide's instruction. Cells read without / with / told. Atlas keeps its "
-             "index outside the folder the agent works in.\n"]
+             f"{what}, each run three ways, each in a fresh copy of one frozen snapshot of its folder: without Atlas; "
+             "with Atlas, not told to use it; with Atlas and the setup guide's instruction. Cells read without / with "
+             "/ told. Atlas keeps its index outside the folder the agent works in.\n"]
     if n:
         money = agent == "claude"
         lines.append("| task | type | tool calls | Grep, Glob and List calls | Atlas calls | first ★ step | ★ files | "
@@ -990,7 +1034,7 @@ def render_runs(run_dir: Path, agent: str, model: str, commit: str, arms: list[s
     blocks, sums = [], []
     for pid in pids:
         task = tasks[pid]
-        known = set(folder_files(task["orig"]))
+        known = set(task["snap"]["files"])  # the files of the snapshot the sessions ran on, not the live folder
         label = behavior.Labels(set(task["star"]))
         parsed, metas = {}, {}
         for arm in arms:
@@ -1064,6 +1108,7 @@ def cycle(a: argparse.Namespace) -> int:
     for left in (HOME / "work").glob("*") if (HOME / "work").exists() else []:  # from a round that was killed
         if stop_index(left):
             shutil.rmtree(left, ignore_errors=True)
+    shutil.rmtree(HOME / "snapshots", ignore_errors=True)
     agent = a.agent or cfg["agent"]
     post = cfg["post"] if a.post is None else a.post
     tasks = load_tasks(cfg)
@@ -1115,6 +1160,14 @@ def cycle(a: argparse.Namespace) -> int:
             state["claude_paused_why"], state["claude_paused_until"] = block
             log(f"{round_id}: {block[0]}; ending this round, next Claude round after {fmt_epoch(block[1])}")
             break
+        try:  # one frozen copy of the folder for all of this task's sessions and retries
+            tasks[pid] = {**tasks[pid], "snap": take_snapshot(pid, tasks[pid]["orig"])}
+        except FolderError as e:
+            log(f"{round_id}: {pid} left out: {e}")
+            state["runs"].append({"round": round_id, "agent": agent, "model": shown, "atlas": commit, "task": pid,
+                                  "complete": False, "spend_usd": 0.0})
+            dropped.append(pid)
+            continue
         k = (len(state["cycles"]) + i) % len(arms)
         ok, task_spend = True, 0.0
         for arm in arms[k:] + arms[:k]:
@@ -1140,6 +1193,7 @@ def cycle(a: argparse.Namespace) -> int:
             if not meta.get("ok"):
                 ok = False
                 break
+        shutil.rmtree(tasks[pid]["snap"]["dir"], ignore_errors=True)  # its file list stays, for the log
         if agent == "claude":
             shown = claude_model_id(run_dir) or model
         state["runs"].append({"round": round_id, "agent": agent, "model": shown, "atlas": commit, "task": pid,

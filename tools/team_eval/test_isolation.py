@@ -66,10 +66,10 @@ class Folder(unittest.TestCase):
 
 
 class Run(Fakes):
-    def test_a_folder_that_cannot_be_listed_fails_the_session_before_it_starts(self):
+    def test_a_folder_that_cannot_be_listed_leaves_its_task_out_before_any_session(self):
         self.patch(te, "folder_files", mock.Mock(side_effect=te.FolderError("git could not list the files")))
-        meta = self.run_arm()
-        self.assertFalse(meta["ok"])
+        state = self.cycle([{"folder": str(self.repo), "question": "Where?", "files": ["src/app.py"]}])
+        self.assertEqual(state["cycles"][-1]["complete"], [])
         self.assertEqual(self.sessions, [])
 
 
