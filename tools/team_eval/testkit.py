@@ -28,7 +28,7 @@ class Fakes(unittest.TestCase):
         self.sessions: list[dict] = []  # each session the fake agent "ran": its command, folder, env, ...
         self.patch(te, "run_watched", self.fake_run)
         self.patch(te, "start_index", lambda work, timeout=900: None)
-        self.patch(te, "stop_index", lambda work: None)
+        self.patch(te, "stop_index", lambda work: True)
         self.patch(te, "opencode_bin", lambda: "opencode")
         self.patch(te, "claude_bin", lambda: "claude")
 

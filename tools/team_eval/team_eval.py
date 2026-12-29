@@ -45,6 +45,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import statistics as st
 import subprocess
 import sys
@@ -77,6 +78,8 @@ DEFAULTS = {"repo": "dl1683/Latent-Space-Reasoning", "issue": None, "tasks": Non
                                 "mimo-v2.6-flash-free", "glm-5.3-flash-free", "hy4-flash-free", "longcat-2.5-free",
                                 "beam-free"]}
 HARD_STOP = 0.9  # a session is stopped once any usage window passes this, so the subscription never runs out mid-task
+WATCH_SECS = 5  # how often run_watched looks at a running agent
+DAEMON_EXIT_SECS = 60  # how long stop_index waits for an Atlas daemon to exit after `atlas stop`
 KIND_TITLES = {"fix": "bug fix", "question": "question"}
 OS_NAME = {"Darwin": "macOS"}.get(platform.system(), platform.system())
 
@@ -265,7 +268,8 @@ def index_dir(work: Path) -> Path:
 
 def start_index(work: Path, timeout: int = 900) -> str | None:
     idx = index_dir(work)
-    shutil.rmtree(idx, ignore_errors=True)
+    if not stop_index(work):  # never delete an index under a daemon that still runs on it
+        return "an earlier Atlas daemon for this folder is still running"
     idx.parent.mkdir(parents=True, exist_ok=True)
     if atlas("start", work, "--index", idx).returncode != 0:
         return "atlas start failed"
@@ -280,13 +284,51 @@ def start_index(work: Path, timeout: int = 900) -> str | None:
     return f"index not ready after {timeout // 60} min"
 
 
-def stop_index(work: Path) -> None:
+def daemon_running(idx: Path) -> bool:
+    """Whether an Atlas daemon still runs on this index. A daemon holds an operating-system lock on
+    <index>/daemon.lock for its whole life, and the system lets go of the lock only when the process has ended."""
+    lock = idx / "daemon.lock"
+    if not lock.exists():
+        return False
     try:
-        if index_dir(work).exists():
-            atlas("stop", work, "--index", index_dir(work), timeout=120)
+        fd = os.open(lock, os.O_RDWR)
+    except OSError:
+        return True  # cannot tell, so the index stays
+    try:
+        if WINDOWS:
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def stop_index(work: Path) -> bool:
+    """Stop the folder's Atlas daemon and delete its index once the daemon has exited. Returns False, keeping the
+    index, while the daemon still runs (`atlas stop` failed or timed out); a later round tries again."""
+    idx = index_dir(work)
+    if not idx.exists():
+        return True
+    try:
+        atlas("stop", work, "--index", idx, timeout=120)
     except subprocess.TimeoutExpired:
         log(f"atlas stop timed out for {work.name}")
-    shutil.rmtree(index_dir(work), ignore_errors=True)
+    t0 = time.time()
+    while daemon_running(idx):
+        if time.time() - t0 > DAEMON_EXIT_SECS:
+            log(f"Atlas is still running for {work.name}; its index and folder are kept until it stops")
+            return False
+        time.sleep(0.5)
+    shutil.rmtree(idx, ignore_errors=True)
+    return True
 
 
 # ---------------------------------------------------------------- agents
@@ -563,17 +605,52 @@ def tree_diff(orig: Path, copied: list[str], work: Path) -> dict:
     return stats
 
 
+def group_kwargs() -> dict:
+    """Popen arguments that start a process in a group of its own, so kill_tree can stop it with all it started."""
+    return ({"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)} if WINDOWS else
+            {"start_new_session": True})
+
+
+def kill_tree(p: subprocess.Popen, grace: float = 20) -> None:
+    """Stop an agent and everything it started (its MCP servers, language servers and searches): its process group
+    on macOS and Linux, first politely and after `grace` seconds by force; its process tree on Windows."""
+    if WINDOWS:
+        if p.poll() is None:
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    else:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(p.pid, sig)
+            except OSError:  # nothing is left of the group
+                break
+            if sig == signal.SIGTERM:
+                try:
+                    p.wait(grace)
+                except subprocess.TimeoutExpired:
+                    pass
+    if p.poll() is None:
+        p.kill()
+    try:
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall: int, claude: bool = False):
     """Stop the agent if its event stream stays silent for `stall` seconds (the free tier sometimes hangs), it runs
     past `limit`, OpenCode reports the free daily limit, or (Claude) the subscription is out of included usage or
-    nearly so. Returns the exit code, "stalled", "timeout" or "limit"."""
-    p = subprocess.Popen(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=env)
+    nearly so. The agent runs in a process group of its own, and whatever it leaves running is stopped with it.
+    Returns the exit code, "stalled", "timeout" or "limit"."""
+    p = subprocess.Popen(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=env, **group_kwargs())
     err = Path(str(out) + ".err")
     try:
         t0 = last = time.time()
         size, pos, buf = 0, 0, b""
         while p.poll() is None:
-            time.sleep(5)
+            time.sleep(WATCH_SECS)
             cur = out.stat().st_size if out.exists() else 0
             if cur != size:
                 size, last = cur, time.time()
@@ -591,23 +668,15 @@ def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall
                         except (json.JSONDecodeError, AttributeError):
                             pass
             if stop:
-                p.terminate()
-                try:
-                    p.wait(20)
-                except subprocess.TimeoutExpired:
-                    p.kill()
+                kill_tree(p)
                 return "limit"
             if time.time() - last > stall or time.time() - t0 > limit:
-                p.terminate()
-                try:
-                    p.wait(20)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                return "stalled" if time.time() - t0 <= limit else "timeout"
+                why = "stalled" if time.time() - t0 <= limit else "timeout"
+                kill_tree(p)
+                return why
         return p.returncode
     finally:
-        if p.poll() is None:
-            p.kill()
+        kill_tree(p)  # what a finished agent left running, or the agent itself after an error here
 
 
 def claude_result(path: Path) -> dict | None:
@@ -625,18 +694,19 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
             cfg: dict, attempt: int) -> dict:
     orig, fix = task["orig"], task["kind"] == "fix"
     work = HOME / "work" / f"{pid}-{arm}"
-    if work.exists():
-        stop_index(work)
-        shutil.rmtree(work, ignore_errors=True)
-    work.parent.mkdir(parents=True, exist_ok=True)
-    copied = copy_folder(orig, work)
     out = run_dir / f"{pid}.{arm}.jsonl"
     if out.exists():  # keep the failed attempt's events for debugging
         out.rename(out.with_suffix(f".attempt{attempt - 1}.jsonl"))
     out.with_suffix(".usage.json").unlink(missing_ok=True)  # the failed attempt's counts are not this one's
     meta = {"task": pid, "kind": task["kind"], "arm": arm, "agent": agent, "model": model, "atlas": commit,
             "attempt": attempt}
-    servers = {}
+    if work.exists() and not stop_index(work):  # never copy over a folder an Atlas daemon still watches
+        meta.update(ok=False, error="an earlier Atlas daemon for this folder is still running")
+        return meta
+    shutil.rmtree(work, ignore_errors=True)
+    work.parent.mkdir(parents=True, exist_ok=True)
+    copied = copy_folder(orig, work)
+    servers, stopped = {}, True
     try:
         if arm != "without":
             err = start_index(work)
@@ -682,7 +752,7 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
             meta["exit"] = "limit"
     finally:
         if arm != "without":
-            stop_index(work)
+            stopped = stop_index(work)
     meta["diff"] = tree_diff(orig, copied, work) if fix else {}
     usage = opencode_usage(out, env) if agent == "opencode" else None
     if usage:  # the export has every model turn; the stream has no step_finish for the final answer
@@ -696,7 +766,8 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
         res = claude_result(out) or {}
         meta["ok"] = bool(res) and res.get("subtype") in ("success", "error_max_budget_usd")
     out.with_suffix(".meta.json").write_text(json.dumps(meta, indent=1))
-    shutil.rmtree(work, ignore_errors=True)
+    if stopped:  # else the folder stays for the daemon still watching it, and a later round cleans up
+        shutil.rmtree(work, ignore_errors=True)
     return meta
 
 
@@ -852,8 +923,8 @@ def cycle(a: argparse.Namespace) -> int:
         log(f"skipped ({why})")
         return 0
     for left in (HOME / "work").glob("*") if (HOME / "work").exists() else []:  # from a round that was killed
-        stop_index(left)
-        shutil.rmtree(left, ignore_errors=True)
+        if stop_index(left):
+            shutil.rmtree(left, ignore_errors=True)
     agent = a.agent or cfg["agent"]
     post = cfg["post"] if a.post is None else a.post
     tasks = load_tasks(cfg)
