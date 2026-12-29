@@ -288,7 +288,34 @@ def parse_claude(stream: Path, work: Path, known: set[str], label: Labels, price
             "secs": r.get("duration_ms", 0) / 1000, "ok": r.get("subtype") == "success"}
 
 
-def parse_opencode(stream: Path, work: Path, known: set[str], label: Labels) -> dict:
+def opencode_usage(export) -> dict | None:
+    """Model requests, tokens, the final model and how the session ended, from `opencode export` JSON. The json event
+    stream of `opencode run` has a step_finish for each turn that called tools but none for the final answer (finish
+    "stop"), so counting from the stream misses that turn, and a session that only answered looks as if it made no
+    request. None when the export has no message list."""
+    msgs = export.get("messages") if isinstance(export, dict) else None
+    if not isinstance(msgs, list):
+        return None
+    turns = [m["info"] for m in msgs if isinstance(m, dict) and isinstance(m.get("info"), dict)
+             and m["info"].get("role") == "assistant"]
+    requests, tokens, out_tokens = 0, 0, 0
+    for i in turns:
+        t = i.get("tokens") if isinstance(i.get("tokens"), dict) else {}
+        cache = t.get("cache") if isinstance(t.get("cache"), dict) else {}
+        ctx = (t.get("input") or 0) + (cache.get("read") or 0) + (cache.get("write") or 0)
+        gen = (t.get("output") or 0) + (t.get("reasoning") or 0)
+        requests += bool(i.get("finish") or ctx or gen)  # a session stopped mid-turn leaves an empty last message
+        tokens += ctx + gen
+        out_tokens += gen
+    last = turns[-1] if turns else {}
+    model = f"{last['providerID']}/{last['modelID']}" if last.get("providerID") and last.get("modelID") else None
+    return {"requests": requests, "tokens": tokens, "out_tokens": out_tokens, "model": model,
+            "finish": last.get("finish"), "ok": last.get("finish") == "stop" and not last.get("error")}
+
+
+def parse_opencode(stream: Path, work: Path, known: set[str], label: Labels, usage: dict | None = None) -> dict:
+    """usage: opencode_usage() of the session's export; without it, requests and tokens are counted from the
+    stream's step_finish events, which miss the final answer turn."""
     steps, ptr_map, current = [], {}, []
     requests, tokens, out_tokens, finished_ok = 0, 0, 0, False
     for line in open(stream, errors="replace"):
@@ -315,6 +342,8 @@ def parse_opencode(stream: Path, work: Path, known: set[str], label: Labels) -> 
             out_tokens += t.get("output", 0) + t.get("reasoning", 0)
             tokens += ctx + t.get("output", 0) + t.get("reasoning", 0)
             finished_ok = p.get("reason") == "stop" or finished_ok
+    if usage:
+        requests, tokens, out_tokens, finished_ok = usage["requests"], usage["tokens"], usage["out_tokens"], usage["ok"]
     return {"steps": steps, "requests": requests, "cost": 0.0, "tokens": tokens, "out_tokens": out_tokens,
             "secs": 0.0, "ok": finished_ok}
 

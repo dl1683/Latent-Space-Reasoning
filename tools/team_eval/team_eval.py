@@ -303,6 +303,33 @@ def opencode_env(work: Path, conf: Path) -> dict:
             "OPENCODE_DISABLE_AUTOUPDATE": "1"}
 
 
+def opencode_export(sid: str, env: dict) -> dict | None:
+    """`opencode export` of one session: every model turn with its tokens, the final answer's included. None when it
+    cannot be had (an older OpenCode, or the export failed)."""
+    try:
+        r = subprocess.run([opencode_bin(), "export", sid], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def opencode_usage(out: Path, env: dict) -> dict | None:
+    """Requests, tokens, the final model and how the session ended, from the export of the session in this event
+    stream (behavior.opencode_usage), or None when there is no export to count from."""
+    sid = None
+    with open(out, errors="replace", encoding="utf-8") as f:
+        for line in f:
+            try:
+                sid = json.loads(line).get("sessionID")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if sid:
+                break
+    export = opencode_export(sid, env) if isinstance(sid, str) and re.fullmatch(r"[\w-]{1,200}", sid) else None
+    return behavior.opencode_usage(export) if export else None
+
+
 def free_models(cfg: dict) -> list[str]:
     """The free OpenCode models on offer now (the list changes often): the configured order first, then new ones."""
     try:
@@ -606,6 +633,7 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
     out = run_dir / f"{pid}.{arm}.jsonl"
     if out.exists():  # keep the failed attempt's events for debugging
         out.rename(out.with_suffix(f".attempt{attempt - 1}.jsonl"))
+    out.with_suffix(".usage.json").unlink(missing_ok=True)  # the failed attempt's counts are not this one's
     meta = {"task": pid, "kind": task["kind"], "arm": arm, "agent": agent, "model": model, "atlas": commit,
             "attempt": attempt}
     servers = {}
@@ -656,7 +684,12 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
         if arm != "without":
             stop_index(work)
     meta["diff"] = tree_diff(orig, copied, work) if fix else {}
-    if agent == "opencode":
+    usage = opencode_usage(out, env) if agent == "opencode" else None
+    if usage:  # the export has every model turn; the stream has no step_finish for the final answer
+        out.with_suffix(".usage.json").write_text(json.dumps(usage))
+        meta.update(final_model=usage["model"], finish=usage["finish"])
+        meta["ok"] = meta["exit"] == 0 and usage["ok"]
+    elif agent == "opencode":
         steps = sum('"type":"step_finish"' in l.replace(" ", "") for l in open(out, errors="replace", encoding="utf-8"))
         meta["ok"] = meta["exit"] == 0 and steps > 0
     else:
@@ -754,7 +787,9 @@ def render_runs(run_dir: Path, agent: str, model: str, commit: str, arms: list[s
             work = HOME / "work" / f"{pid}-{arm}"
             stream = run_dir / f"{pid}.{arm}.jsonl"
             metas[arm] = json.loads((run_dir / f"{pid}.{arm}.meta.json").read_text())
-            parsed[arm] = (behavior.parse_opencode(stream, work, known, label) if agent == "opencode" else
+            usage = run_dir / f"{pid}.{arm}.usage.json"
+            parsed[arm] = (behavior.parse_opencode(stream, work, known, label, json.loads(usage.read_text()) if
+                                                   usage.exists() else None) if agent == "opencode" else
                            behavior.parse_claude(stream, work, known, label, 0.5 if "sonnet" in model else 1.0))
         block, summ = behavior.render_task(pid, task, parsed, metas, label, len(known), agent)
         blocks.append(block)
