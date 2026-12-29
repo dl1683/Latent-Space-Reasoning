@@ -17,6 +17,13 @@ class TemplateWords(unittest.TestCase):
             row = f"| 20 | Invalid tool call |  | tried {name} | 23,127 |"
             self.assertEqual(leakcheck.check(row), [], name)
 
+    def test_an_upper_case_file_extension_passes(self):
+        # a question about Report.PDF is a pdf question; "PDF" in the header would hold the whole round back
+        task = {"kind": "question", "star": ["mail/x/Report.PDF"], "difficulty": "medium", "wording": "plain"}
+        md, summary = behavior.render_task("Q11", task, {}, {}, behavior.Labels(set(task["star"])), 700, "claude")
+        self.assertEqual(summary["lang"], "pdf")
+        self.assertEqual(leakcheck.check(md), [])
+
 
 if __name__ == "__main__":
     unittest.main()

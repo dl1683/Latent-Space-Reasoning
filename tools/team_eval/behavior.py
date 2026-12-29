@@ -311,7 +311,7 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
     task["kind"] is "fix" (★ = a file the real fix changed) or "question" (★ = a file the answer key cites)."""
     kind = task.get("kind", "fix")
     fix = set(task.get("star", task.get("fix_files", [])))
-    lang = "/".join(sorted({os.path.splitext(f)[1].lstrip(".") for f in fix}))
+    lang = "/".join(sorted({os.path.splitext(f)[1].lstrip(".").lower() for f in fix}))
     size = next((f"{lo:,}-{hi:,} files" if hi else f"{lo:,}+ files") for lo, hi in
                 [(0, 500), (500, 1000), (1000, 2000), (2000, 5000), (5000, 0)]
                 if lo <= snapshot_files and (not hi or snapshot_files < hi))
