@@ -818,6 +818,32 @@ def _words(text: str, *, asked: bool = False) -> set[str]:
     return words
 
 
+# Words that ask for conflicts of any kind, those of them that alone are looked for as they are, and what else such a request is made of.
+_CONFLICT_WORDS = frozenset("""
+    contradict contradicts contradicted contradicting contradiction contradictions contradictory
+    conflict conflicts conflicted conflicting discrepancy discrepancies discrepant inconsistency inconsistencies inconsistent
+    mismatch mismatches mismatched mismatching dispute disputes disputed disputing
+    disagree disagrees disagreed disagreeing disagreement disagreements
+    supersede supersedes superseded superseding supersession supersessions
+    amend amends amended amending amendment amendments override overrides overridden overriding overrode outdated stale""".split())
+_LONE_NOUNS = frozenset("conflict contradiction discrepancy inconsistency mismatch dispute disagreement supersession amendment override".split())
+_REQUEST_WORDS = frozenset("find show list identify locate detect highlight check give tell display please me us".split())
+_QUOTED = re.compile("[\"`\u00ab\u00bb\u2018\u201a-\u201f\u2039\u203a\u2e42\u300c-\u300f\u301d-\u301f\ufe41-\ufe44\uff02\uff62\uff63]|(?<!\\w)['\u2019\uff07]|['\u2019\uff07](?!\\w)")  # an apostrophe inside a word quotes nothing
+
+
+def _conflict_query(query: str) -> str:
+    """What a question for conflicts is about: `query` without the words that only ask for them, so empty if it asks for all.
+    It is unchanged if it has none, quotes something or would leave nothing to search for. Names such as `conflicts.py` are no such words."""
+    from .chunk import _STOPWORDS_V2
+
+    said = [(raw, bare.lower() if bare.isascii() else bare) for raw in query.split() if (bare := raw.strip("()[]{}.,!?;:"))]
+    asking = [word for _, word in said if word in _CONFLICT_WORDS]
+    if not asking or _QUOTED.search(query) or len(said) == 1 and asking[0] in _LONE_NOUNS:
+        return query
+    subject = " ".join(raw for raw, word in said if not any(word in known for known in (_CONFLICT_WORDS, _REQUEST_WORDS, _STOPWORDS_V2)))
+    return subject if not subject or _words(subject, asked=True) else query
+
+
 def _recorded(bundle: Any, args: Mapping[str, Any], found: Mapping[str, int] = {}) -> list[dict[str, Any]]:
     """Notes or conflicts that agents recorded: those that share the most words with the query first, then the newest. A
     conflict that shares none is left out when there is a query. A note also counts as near if it cites a file that a search for
@@ -1140,6 +1166,8 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         raise ToolError("invalid_arguments", argument="query", expected=f"at most {MAX_QUERY_CHARS} characters")
     stats, bundle = daemon.stats, daemon.vouched(bundle)
     pin, view = bundle.pin, args["view"]
+    if view == "conflicts":
+        args = {**args, "query": _conflict_query(args["query"])}
     header = {"gen_cursor": bundle.cursor, "watch_state": daemon.watch_state(), "encoder_mode": bundle.encoder_mode,
               "encoder_reason": bundle.encoder_reason[:MAX_REASON_CHARS], "modality_counts": bundle.modalities,
               "coverage_gaps": bundle.coverage}
