@@ -190,30 +190,60 @@ def pick_tasks(state: dict, agent: str, n: int, ids: list[str] | None, tasks: di
     return sorted(pool, key=lambda t: (done[t], tried[t]))[:n]
 
 
+class FolderError(RuntimeError):
+    """A task's folder cannot be listed or copied exactly; its sessions do not start."""
+
+
 def folder_files(root: Path) -> list[str]:
     """The files a session sees: a git checkout's tracked files (without build output or installed packages), or
-    every file of any other folder. Relative paths with forward slashes."""
+    every file of any other folder; in both, nothing in IGNORED_DIRS and no link to a file outside the folder.
+    Relative paths with forward slashes. When git cannot list a checkout, this raises FolderError rather than copy
+    untracked files."""
     if (root / ".git").exists():
-        r = sh(["git", "-C", root, "ls-files", "-z"], timeout=300)
-        if r.returncode == 0:
-            return [x for x in r.stdout.split("\0") if x and (root / x).is_file()]
-    out = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
-        out += [os.path.relpath(Path(dirpath) / f, root).replace("\\", "/") for f in filenames]
-    return out
+        try:
+            r = sh(["git", "-C", root, "ls-files", "-z"], timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise FolderError("git could not list the folder's files") from e
+        if r.returncode != 0:
+            raise FolderError("git could not list the folder's files")
+        rels = [x for x in r.stdout.split("\0") if x]
+    else:
+        rels = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+            rels += [os.path.relpath(Path(dirpath) / f, root).replace("\\", "/") for f in filenames]
+    inside = os.path.realpath(root) + os.sep
+    return [x for x in rels if not IGNORED_DIRS.intersection(x.split("/")[:-1]) and (root / x).is_file()
+            and os.path.realpath(root / x).startswith(inside)]
+
+
+_clonefile = None
+
+
+def clone_file(src: Path, dst: Path) -> bool:
+    """An APFS clone of one file on a Mac: instant, and no extra space. False where none can be made (another
+    volume, another file system), and the caller copies instead."""
+    global _clonefile
+    if not MAC:
+        return False
+    try:
+        if _clonefile is None:
+            import ctypes
+            _clonefile = ctypes.CDLL(None, use_errno=True).clonefile
+        return _clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0
+    except (OSError, AttributeError):
+        return False
 
 
 def copy_folder(src: Path, dst: Path) -> list[str]:
-    """A fresh copy of the task's folder for one session; returns the files copied."""
+    """A fresh copy of exactly folder_files(src) for one session, on every system; returns the files copied."""
     files = folder_files(src)
-    if not (src / ".git").exists() and MAC and sh(["cp", "-c", "-p", "-R", src, dst]).returncode == 0:
-        return files  # APFS clone: instant, no extra space
+    dst.mkdir(parents=True, exist_ok=True)
     for rel in files:
         d = dst / rel
         d.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src / rel, d)
-    dst.mkdir(parents=True, exist_ok=True)
+        if not clone_file(src / rel, d):
+            shutil.copy2(src / rel, d)
     return files
 
 
@@ -341,8 +371,48 @@ def opencode_bin() -> str:
 
 
 def opencode_env(work: Path, conf: Path) -> dict:
-    return {**os.environ, "PWD": str(work), "OPENCODE_CONFIG": str(conf), "OPENCODE_DISABLE_CLAUDE_CODE": "1",
-            "OPENCODE_DISABLE_AUTOUPDATE": "1"}
+    """OpenCode's environment for a session: its settings from `conf`, with no opencode.json, .opencode folder or
+    AGENTS.md of the copied project or its parents (OpenCode would merge a project's MCP servers over the session's
+    own), and no settings from the environment this runs in."""
+    keep = {k: v for k, v in os.environ.items() if k not in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR")}
+    return {**keep, "PWD": str(work), "OPENCODE_CONFIG": str(conf), "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+
+
+def opencode_mcp(work: Path, env: dict) -> dict | None:
+    """The MCP servers OpenCode would give a session in this folder, from `opencode debug config` (the settings it
+    resolved, the user's own included), or None when they cannot be read."""
+    try:
+        r = subprocess.run([opencode_bin(), "debug", "config"], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+        conf = json.JSONDecoder().raw_decode(r.stdout, r.stdout.index("{"))[0] if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if not isinstance(conf, dict):
+        return None
+    return conf.get("mcp") if isinstance(conf.get("mcp"), dict) else {}
+
+
+def enabled_servers(mcp: dict) -> set[str]:
+    return {k for k, v in mcp.items() if isinstance(v, dict) and v.get("enabled", True) is not False}
+
+
+def opencode_isolate(work: Path, env: dict, conf: dict, conf_file: Path) -> str | None:
+    """Make sure an OpenCode session gets exactly its own MCP servers: Atlas for this folder when `conf` has it, else
+    none. Servers from the user's own OpenCode settings are switched off in `conf`. Returns why the session must not
+    start, or None."""
+    mcp = opencode_mcp(work, env)
+    want = set(conf.get("mcp") or {})
+    extra = enabled_servers(mcp) - want if mcp is not None else set()
+    if extra:
+        conf["mcp"] = {**{k: {"enabled": False} for k in sorted(extra)}, **(conf.get("mcp") or {})}
+        conf_file.write_text(json.dumps(conf, indent=1))
+        mcp = opencode_mcp(work, env)
+    if mcp is None:
+        return "OpenCode's settings could not be checked"
+    if enabled_servers(mcp) != want or any(mcp[k].get("command") != conf["mcp"][k]["command"] for k in want):
+        return "OpenCode would not give the session exactly its own MCP servers"
+    return None
 
 
 def opencode_export(sid: str, env: dict) -> dict | None:
@@ -679,6 +749,21 @@ def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall
         kill_tree(p)  # what a finished agent left running, or the agent itself after an error here
 
 
+def claude_tools_problem(path: Path, arm: str) -> str | None:
+    """Why a Claude session's tools break the comparison, from the tools and MCP servers its start event lists: the
+    session without Atlas must have no MCP server or tool, one with Atlas exactly Atlas, connected, and its tools."""
+    init = next((e for e in stream_events(path, "system") if e.get("subtype") == "init"), None)
+    if not init:
+        return "the session did not report its tools"
+    servers = {s.get("name"): s.get("status") for s in init.get("mcp_servers") or [] if isinstance(s, dict)}
+    mcp_tools = [t for t in init.get("tools") or [] if str(t).startswith("mcp__")]
+    if arm == "without":
+        return "the session without Atlas had MCP tools" if servers or mcp_tools else None
+    if servers != {"atlas": "connected"} or not mcp_tools or not all(t.startswith("mcp__atlas__") for t in mcp_tools):
+        return "the session's MCP tools were not exactly Atlas's"
+    return None
+
+
 def claude_result(path: Path) -> dict | None:
     res = None
     for line in open(path, errors="replace", encoding="utf-8"):
@@ -705,7 +790,11 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
         return meta
     shutil.rmtree(work, ignore_errors=True)
     work.parent.mkdir(parents=True, exist_ok=True)
-    copied = copy_folder(orig, work)
+    try:
+        copied = copy_folder(orig, work)
+    except FolderError as e:
+        meta.update(ok=False, error=str(e))
+        return meta
     servers, stopped = {}, True
     try:
         if arm != "without":
@@ -731,6 +820,10 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
             conf_file = out.with_suffix(".opencode.json")
             conf_file.write_text(json.dumps(conf, indent=1))
             env = opencode_env(work, conf_file)
+            err = opencode_isolate(work, env, conf, conf_file)
+            if err:
+                meta.update(ok=False, error=err)
+                return meta
             cmd = [opencode_bin(), "run", "--dir", str(work), "-m", model, "--format", "json", "--auto",
                    "--print-logs", "--log-level", "ERROR", prompt]
             limit, stall = 900, 300
@@ -765,6 +858,9 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
     else:
         res = claude_result(out) or {}
         meta["ok"] = bool(res) and res.get("subtype") in ("success", "error_max_budget_usd")
+        problem = claude_tools_problem(out, arm)
+        if problem:  # the session without Atlas had MCP tools, or the one with Atlas lacked them
+            meta.update(ok=False, error=problem)
     out.with_suffix(".meta.json").write_text(json.dumps(meta, indent=1))
     if stopped:  # else the folder stays for the daemon still watching it, and a later round cleans up
         shutil.rmtree(work, ignore_errors=True)

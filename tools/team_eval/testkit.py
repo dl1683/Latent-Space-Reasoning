@@ -29,8 +29,13 @@ class Fakes(unittest.TestCase):
         self.patch(te, "run_watched", self.fake_run)
         self.patch(te, "start_index", lambda work, timeout=900: None)
         self.patch(te, "stop_index", lambda work: True)
-        self.patch(te, "opencode_bin", lambda: "opencode")
-        self.patch(te, "claude_bin", lambda: "claude")
+        nothing = str(self.tmp / "not-installed")  # a real OpenCode or Claude Code must never run in a test
+        self.patch(te, "opencode_bin", lambda: nothing)
+        self.patch(te, "claude_bin", lambda: nothing)
+        self.patch(te, "opencode_export", lambda sid, env: None)
+        # OpenCode's resolved MCP servers: just the session's own settings file
+        self.patch(te, "opencode_mcp", lambda work, env: json.loads(Path(env["OPENCODE_CONFIG"]).read_text()).get(
+            "mcp", {}))
 
     def patch(self, obj, name, value):
         p = mock.patch.object(obj, name, value)

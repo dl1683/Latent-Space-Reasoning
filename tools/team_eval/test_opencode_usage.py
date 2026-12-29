@@ -129,7 +129,11 @@ class InTheRunner(Fakes):
 
 
 @unittest.skipIf(os.name == "nt", "the fake OpenCode is a POSIX script")
-class TheExportCommand(Fakes):
+class TheExportCommand(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
     def fake_cli(self, code: int, stdout: str) -> str:
         exe = self.tmp / "opencode"
         exe.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('Exporting session: ' + sys.argv[2] + '\\n')\n"
