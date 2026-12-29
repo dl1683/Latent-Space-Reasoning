@@ -8,8 +8,8 @@ Cells read without / with / told; medians per session. Graded right counts tasks
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
+| `ae499bc` | Claude Code | 14 bug fixes, 51 questions | 48 / 57 / 56 of 65 | 40 of 65 | 44 of 65 | 9 / 8 / 9 | 6 / 3 / 4 | $0.29 / $0.24 / $0.28 |
 | `ae499bc` | OpenCode | 5 bug fixes, 5 questions | 3 / 2 / 3 of 10 | 4 of 10 | 4 of 10 | 18.5 / 11 / 18.5 | 5.5 / 3.5 / 6.5 | 278,393 / 102,870 / 393,074 |
-| `ae499bc` | Claude Code | 13 bug fixes, 48 questions | 44 / 53 / 52 of 61 | 38 of 61 | 42 of 61 | 10 / 9 / 9 | 7 / 4 / 4 | $0.29 / $0.25 / $0.28 |
 | `5e966c9` | Claude Code | 2 bug fixes, 3 questions | 4 / 4 / 4 of 5 | 2 of 5 | 2 of 5 | 8 / 9 / 9 | 3 / 4 / 4 | $0.40 / $0.35 / $0.33 |
 | `22df251` | Claude Code | 2 bug fixes, 3 questions | 4 / 4 / 4 of 5 | 0 of 5 | 2 of 5 | 7 / 6 / 9 | 5 / 3 / 6 | $0.14 / $0.14 / $0.27 |
 | `95625ec` | Claude Code | 2 bug fixes, 2 questions | 3 / 3 / 3 of 4 | 1 of 4 | 2 of 4 | 17.5 / 17.5 / 16.5 | 8 / 7 / 7.5 | $0.62 / $0.59 / $0.58 |
@@ -27,6 +27,7 @@ Cells read without / with / told; medians per session. Graded right counts tasks
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 29 Dec 15:58 | `ae499bc` | Claude Code, claude-opus-5-6 | T23, Q389, E07, M02 | [log](ae499bc/20261229-1558-claude.md) |
 | 29 Dec 15:32 | `ae499bc` | OpenCode, nemotron-3.5-lightning-free | T15, Q067 | [log](ae499bc/20261229-1532-opencode.md) |
 | 29 Dec 15:14 | `ae499bc` | Claude Code, claude-opus-5-6 | T02, Q399, E08, M36 | [log](ae499bc/20261229-1514-claude.md) |
 | 29 Dec 14:36 | `ae499bc` | OpenCode, nemotron-3.5-lightning-free | T28, Q084 | [log](ae499bc/20261229-1436-opencode.md) |
