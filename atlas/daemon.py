@@ -21,15 +21,15 @@ made from has changed: HASH_READY -> ENRICHING -> COMMITTING -> ONNX_READY. An e
 """
 from __future__ import annotations
 
-import collections, contextlib, copy, gc, hashlib, itertools, json, os, queue, re, socket, socketserver, subprocess, sys
+import array, collections, contextlib, copy, gc, hashlib, itertools, json, os, queue, re, socket, socketserver, subprocess, sys
 import threading, time, traceback, uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import atlas  # its submodules load on first use, so `atlas status` and `atlas stop` never import NumPy
-from . import _moonshine, media_obs, nli_worker
+from . import _moonshine, _scope_open, media_obs, nli_worker
 from ._mcp_wire import LoopbackServer, read_hello, serve_frames
 from .media_obs import MediaCensus, MediaObservationStore, MediaSource
 from .mcp_living import (LOCK_HELD_EXIT, MAX_TEXT_BYTES, LivingSession, Place, absolute_model_paths, connect_daemon,
@@ -58,6 +58,7 @@ MEDIA_TRIES, MAX_PDF_SCANS = 2, 32  # for a page or file that gave no result; PD
 MEDIA_WAIT_S, MAX_MEDIA_WAIT_S = 60.0, 3600.0  # before a file that could not be opened `MEDIA_TRIES` times is tried again
 BATCH_PAIRS, BATCH_CHARS, PASSAGE_BYTES = 16, 40_000, 4096  # one scoring job; the most sent of one passage
 SCORE_TRIES = 3  # for a scoring job whose process fails
+NEAR_BYTES = 8192  # on either side of what is opened of a Word file, read with it by the guard of the index
 MAX_EXTRACTS, MAX_EXTRACT_BYTES, MAX_ONE_EXTRACT = 32, 8 * 1024 * 1024, 2 * 1024 * 1024  # opened documents kept as text
 _CODE_SUFFIXES = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".kt", ".kts"}
 MAX_JUDGE_REST_S = 600.0  # the longest rest before a file on which a guard failed is read again
@@ -157,10 +158,34 @@ class PreviewTable(_Sidecar):
             del self.sources[sid]
 
 
+class _Parts:
+    """Where every page or paragraph is in the text of its document, in three numbers each: a Word file has one for every line, and
+    as tuples they would need several times the memory of their text."""
+
+    def __init__(self, parts: Iterable[tuple[str, int, int]]):
+        self.kind, self.numbers, self.starts, self.ends = "", *(array.array("q") for _ in range(3))
+        for locator, start, end in parts:
+            self.kind, _, number = locator.partition("=")
+            for column, value in ((self.numbers, int(number)), (self.starts, start), (self.ends, end)):
+                column.append(value)
+
+    def __len__(self) -> int:
+        return len(self.numbers)
+
+    def __getitem__(self, i: int) -> tuple[str, int, int]:
+        return f"{self.kind}={self.numbers[i]}", self.starts[i], self.ends[i]
+
+    def find(self, locator: str) -> list[int]:
+        """The places in this list of the parts of that name. There should be one."""
+        number = locator.rpartition("=")[2]
+        return [i for i, n in enumerate(self.numbers) if n == int(number)] if number.isdecimal() and (
+            locator == f"{self.kind}={int(number)}") else []
+
+
 class _Extract(NamedTuple):
     """The verified text of one PDF or Word file: its parts joined as they were when it was searched for secrets."""
     joined: bytes
-    parts: tuple[tuple[str, int, int], ...]  # (locator, start, end) in `joined`
+    parts: _Parts | tuple[()]
     secrets: tuple[tuple[int, int], ...]
     withheld: frozenset = frozenset()  # the parts of which nothing is given
     pages: int = 0  # of a PDF, also those without text
@@ -168,8 +193,7 @@ class _Extract(NamedTuple):
     @property
     def size(self) -> int:
         """Bytes it is counted as: its text, and about what Python needs for the rest."""
-        return len(self.joined) + sum(len(at) + 200 for at, _, _ in self.parts) + 120 * (
-            len(self.secrets) + len(self.withheld))
+        return len(self.joined) + 24 * len(self.parts) + 120 * (len(self.secrets) + len(self.withheld))
 
 
 class _Extracts:
@@ -875,14 +899,47 @@ class Daemon:
             if traces and (traces.flush_coaccess(self.bundle.generation, self.bundle.pin.source_obs) or self._traces_dirty):
                 traces.save(self.index)
 
+    @staticmethod
+    def _findings_near(joined: bytes, secrets: Iterable[tuple[int, int]], start: int, end: int) -> tuple[tuple[int, int], ...]:
+        """What the guard of the index finds in `joined[start:end]` and the `NEAR_BYTES` around it, and what either guard finds
+        once that is on one line, in the bytes of `joined`. `secrets` are those of the whole document. To read all of a long one
+        so takes a minute. Raises when a search does not end."""
+        from . import _open_guard as g
+
+        first, last = max(start - NEAR_BYTES, 0), min(end + NEAR_BYTES, len(joined))
+        while first and joined[first] & 0xC0 == 0x80:  # inside a character
+            first -= 1
+        while last < len(joined) and joined[last] & 0xC0 == 0x80:
+            last += 1
+        near = joined[first:last]
+        if first:  # a word or line that is cut there does not begin there: `mytoken: ` as `token: ` would own all that follows
+            near = b"x" + near[1:]
+        [known] = g.project_intervals(tuple(secrets), [(first, last)])
+        found = g._coalesce([*known, *atlas.chunk.redact_source_bytes_v3(near)[1]])
+        found = g._coalesce([*found, *g._folded_findings(near, found), *g._folded_cards(near)])
+        return tuple((first + a, first + b) for a, b in found)
+
+    @staticmethod
+    def _long_keys(joined: bytes) -> tuple[tuple[int, int], ...]:
+        """Private keys as the guard of the index knows them. Only these can be longer than `NEAR_BYTES` and unknown to the guard
+        of deliveries, so they are looked for in the whole document, which is quick."""
+        from . import _open_guard as g
+
+        if b"KEY-----" not in joined:
+            return ()
+        text = joined.decode("utf-8")
+        return g._byte_intervals(text, tuple(m.span() for m in re.finditer("\x00(?:[\x00\n]*\x00)?", atlas.chunk._scrub_pem_v3(text))))
+
     def derived_part(self, raw: bytes, p: Any, generation: Generation, following: Iterable[list] = (),
-                     max_chars: int = 16000) -> tuple:
+                     max_chars: int = 16000, paragraphs: Sequence[Sequence[Any]] | None = None) -> tuple:
         """Runs on `self.pdf`. The whole page or paragraph that a pointer of `generation` is in, where it begins in the text of
         its document, and the secrets of that text; a part that is withheld is one from end to end. Then how many pages there
         are, and the eligible text and place of the parts of `following`, one list for each part, within `max_chars` altogether.
         Last the locators of all parts that are withheld, judged from these very bytes and not from what was saved.
         Verification stops at the first blank, protected, unverifiable or non-fitting part. A document read lately is not extracted
-        again, but everything the pointers say of it is checked again, against the bytes just read."""
+        again, but everything the pointers say of it is checked again, against the bytes just read.
+        Of a Word file, what only the guard of the index finds in a paragraph and near it withholds that paragraph too. With
+        `paragraphs`, the pointers of each paragraph that may follow, in order, the last result is `_paragraphs_after`."""
         from . import _open_guard
 
         e, refuse = atlas.extract, atlas.extract.SpanVerificationError
@@ -896,6 +953,7 @@ class Daemon:
         if (found := self.extracts.get(key)) is not None:
             if not served():
                 raise refuse("stale_generation")
+            failed = False
         else:
             try:
                 extracted = (e.extract_pdf if container == "pdf" else e.extract_docx)(raw)
@@ -904,26 +962,46 @@ class Daemon:
             if (extracted.file_sha256, extracted.extractor_spec_sha256) != made_of:
                 raise refuse("extraction_failed", "re-extraction identity drifted")
             text = _open_guard.guard_document(raw, source_id=p.source_id, segments=extracted.segments)
-            found = _Extract(text.joined, tuple((part.locator, at, at + len(part.utf8_bytes)) for part in extracted.segments
-                                                for at in [text.begins[part.locator]]), text.secrets, text.withheld,
+            secrets = _open_guard._coalesce([*text.secrets, *self._long_keys(text.joined)]) if container == "docx" else text.secrets
+            found = _Extract(text.joined, _Parts((part.locator, at, at + len(part.utf8_bytes)) for part in extracted.segments
+                                                 for at in [text.begins[part.locator]]), secrets, text.withheld,
                              extracted.total_pages or 0)
-            if served() and not text.failed:  # else what was read may already be out of date, or was not judged to its end
-                self.extracts.put(key, found)
+            failed = text.failed
 
         def part(q: Any) -> tuple[bytes, int, int]:
             if (q.file_sha256, q.extractor_spec_sha256) != made_of:
                 raise refuse("extractor_spec_mismatch")
-            if len(places := [(start, end) for at, start, end in found.parts if at == q.locator]) != 1:
+            if len(places := found.parts.find(q.locator)) != 1:
                 raise refuse("locator_duplicate" if places else "locator_missing")
-            [(start, end)] = places
+            _, start, end = found.parts[places[0]]
             e._check_span(text := found.joined[start:end], q.utf8_start, q.utf8_end, q.derived_span_sha256)
             return text, start, end
 
-        protected = lambda at, *span: at in found.withheld or any(_open_guard.project_intervals(found.secrets, [span]))
+        judged, near = (0, 0), ()  # what was read so far for a Word file, and what was found there
+
+        def protected(at: str, start: int, end: int, q: Any, ahead: int = 0) -> bool:
+            """Whether any of this part is withheld. `ahead`: bytes after it that will be asked for next, to read them only once."""
+            nonlocal judged, near
+            if at in found.withheld or any(_open_guard.project_intervals(found.secrets, [(start, end)])):
+                return True
+            if container != "docx":
+                return False
+            start, end, ahead = self._to_judge(q, start, end, ahead)
+            if not judged[0] <= start <= end <= judged[1]:
+                near = self._findings_near(found.joined, found.secrets, start, end + ahead)
+                judged = start, end + ahead
+            return any(_open_guard.project_intervals(near, [(start, end)]))
+
         (text, start, end), more = part(p), []
-        if protected(p.locator, start, end):
-            following = ()
         room = max_chars - len(text.decode("utf-8"))
+        try:
+            refused = protected(p.locator, start, end, p, 0 if paragraphs is None else max(room, 0))
+        except Exception:  # noqa: BLE001 - whatever stopped the search, the part was not judged to its end
+            refused = failed = True
+        if served() and not failed:  # else what was read may already be out of date, or was not judged to its end
+            self.extracts.put(key, found)
+        if refused:
+            following, paragraphs = (), None
         for pointers in following:
             if room <= 0:
                 break
@@ -933,11 +1011,52 @@ class Daemon:
             except refuse:
                 break
             told = candidate.decode("utf-8")
-            if not told.strip() or len(told) > room or protected(q.locator, begins, finish):
+            if not told.strip() or len(told) > room or protected(q.locator, begins, finish, q):
                 break
             more.append((candidate, begins))
             room -= len(told)
-        return text, start, ((start, end),) if p.locator in found.withheld else found.secrets, found.pages, more, found.withheld
+        after = None if paragraphs is None else self._paragraphs_after(
+            found, p, made_of, paragraphs, lambda *of: protected(*of, max(room, 0)))
+        whole = p.locator in found.withheld or refused and container == "docx"
+        return text, start, ((start, end),) if whole else found.secrets, found.pages, more, found.withheld, after
+
+    @staticmethod
+    def _to_judge(q: Any, start: int, end: int, ahead: int = 0) -> tuple[int, int, int]:
+        """What to read of a paragraph of a Word file: all of it, but of one so long that only the passage `q` of it is ever given,
+        that passage. The guard of deliveries has read all of it anyway."""
+        if end - start > _scope_open.MAX_TEXT_SCOPE_BYTES:
+            return start + q.utf8_start, start + q.utf8_end, 0
+        return start, end, ahead
+
+    @classmethod
+    def _paragraphs_after(cls, found: _Extract, p: Any, made_of: tuple[str, str], paragraphs: Sequence[Sequence[Any]],
+                          protected: Callable[..., bool]) -> Iterator[tuple[bytes, tuple[Any, ...]]]:
+        """The text and the passages of each paragraph that the document itself has after the one of `p`, and last nothing if it
+        has no more. Each is given only if the passages said to be it are exactly its text from end to end and neither guard
+        finds anything in it now; the first that is not ends the row before it. A paragraph is looked at when it is asked for,
+        so none is that nobody needs. This only reads `found`, so any thread may ask, but one at a time."""
+        from . import _open_guard
+
+        e, given = atlas.extract, iter(paragraphs)
+        for at, start, end in map(found.parts.__getitem__, range(found.parts.find(p.locator)[0] + 1, len(found.parts))):
+            try:
+                text = found.joined[start:end]
+                units = sorted(next(given, ()), key=lambda q: (q.utf8_start, q.unit_id))
+                reached = 0
+                for q in units:
+                    if (q.source_id, q.locator, q.file_sha256, q.extractor_spec_sha256) != (p.source_id, at, *made_of):
+                        raise e.SpanVerificationError("locator_missing")
+                    e._check_span(text, q.utf8_start, q.utf8_end, q.derived_span_sha256)
+                    if q.utf8_start > reached:
+                        raise e.SpanVerificationError("offset_range")
+                    reached = max(reached, q.utf8_end)
+                if not units or reached != len(text) or protected(at, start, end, units[0]) or (
+                        not _open_guard.is_clean_passage(found.joined, *cls._to_judge(units[0], start, end)[:2])):
+                    return
+            except Exception:  # noqa: BLE001 - whatever is wrong with it, nothing is told of it
+                return
+            yield text, tuple(units)
+        yield b"", ()
 
     def render_page(self, source_id: str, raw: bytes, page: int, dpi: int, raw_sha256: str, *, page_signature: str | None = None,
                     **allowed: Any) -> tuple[Any, int]:

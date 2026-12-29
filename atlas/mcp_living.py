@@ -8,7 +8,7 @@ Every answer is computed from one published bundle, so it describes exactly one 
 """
 from __future__ import annotations
 
-import argparse, base64, copy, functools, hashlib, itertools, json, math, os, re, socket, subprocess, sys, threading, time, unicodedata
+import argparse, base64, contextlib, copy, functools, hashlib, itertools, json, math, os, re, socket, subprocess, sys, threading, time, unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
@@ -29,6 +29,7 @@ MAX_RELATIONS, MAX_LEADS = 3, 2  # witnessed and unverified relationships shown 
 MAX_TERM_CHARS, MAX_REASON_CHARS = 40, 120  # per word of a cue; of the encoder's reason
 MAX_TRIED, HEADER_ROOM, LEAST_RECORD = 256, 1500, 100  # records of one list tried for room; bytes the header leaves; of a record
 MAX_OPEN_PAGES = 5  # of a PDF in one answer
+MAX_OPEN_PARAGRAPHS, PARAGRAPHS_BUDGET = 12, 65_536  # of a Word file in one answer; bytes of the reply line they may make
 MAX_REDLINES = 16  # tracked changes shown with one opened paragraph
 MAX_EXTRA, MAX_WIDER = 256, 3  # a search looks at so many more passages, in so many further steps, if some are not certified
 MAX_LINED_FILES, LEADING_FILES = 10, 2  # files of a search told with their length; those that may show a second passage
@@ -450,6 +451,17 @@ def _open_identity(p: Any, file_sha256: str) -> tuple[Any, ...]:
     return (p.source_id, getattr(p, "byte_start", None), getattr(p, "byte_end", None), getattr(p, "locator", None),
             getattr(p, "utf8_start", None), getattr(p, "utf8_end", None), file_sha256, getattr(p, "file_sha256", None),
             getattr(p, "sha256", None), getattr(p, "derived_span_sha256", None), getattr(p, "extractor_spec_sha256", None))
+
+
+def _is_same(now: Any, q: Any, file_sha256: str) -> bool:
+    """Whether what is served `now` has under the number of the passage `q` exactly that passage of that file."""
+    try:
+        current = now.pin.pointers[q.unit_id]
+        file_now = now.pin.source_obs[current.source_id]["content_sha256"]
+        return q.unit_id in now.pin.active_set and current.unit_id == q.unit_id and file_now is not None and (
+            _open_identity(current, file_now) == _open_identity(q, file_sha256))
+    except (AttributeError, LookupError, TypeError):
+        return False
 
 
 def _unit_ref(bundle: Any, p: Any) -> UnitRef:
@@ -1271,6 +1283,107 @@ def _following(bundle: Any, args: Mapping[str, Any], p: Any) -> list[list[Any]]:
     return list(itertools.takewhile(bool, pages))
 
 
+def _next_paragraphs(bundle: Any, p: Any) -> tuple[list[Any], list[list[Any]] | None]:
+    """The other passages of the paragraph of `p` in a Word file, None for each that is retired or damaged but still says that it
+    is one (see `_is_whole`), and those of each paragraph that may be told after it, up to the first that holds one not certified,
+    withheld, retired or damaged. What the document has there is for `Daemon.derived_part` to say. None for the latter while the
+    file's passages have not all been judged: then nobody knows."""
+    from ._open_guard import EVERY_PART
+
+    pin = bundle.pin
+
+    def named(u: int) -> Any | None:
+        try:
+            q = pin.pointers[u]
+            return q if u in pin.active_set and (q.unit_id, q.source_id) == (u, p.source_id) and isinstance(q.locator, str) else None
+        except (AttributeError, LookupError, TypeError):  # there is no such record, or it is not one of a passage
+            return None
+
+    uids = list(map(int, pin._generation.source_to_units[p.source_id]))  # in the order of the text, as they were certified
+    if p.unit_id not in uids:
+        return [], None
+    at = uids.index(p.unit_id)
+
+    def beside(some: Iterable[int]) -> list[Any]:
+        found = []
+        for u in some:
+            with contextlib.suppress(LookupError, TypeError):
+                if getattr(pin.pointers[u], "locator", None) == p.locator:
+                    found.append(named(u))
+                    continue
+            break
+        return found
+
+    before, after = beside(reversed(uids[:at])), beside(uids[at + 1:])
+    if (withheld := (bundle.withheld or {}).get(p.source_id)) is None:
+        return [*before, *after], None
+    told = []
+    rest = itertools.groupby(map(named, uids[at + 1 + len(after):]), lambda q: q and q.locator)
+    for locator, units in itertools.islice(rest, MAX_OPEN_PARAGRAPHS):  # one more than fit, so that it can be named
+        units = list(units)
+        if locator is None or withheld & {locator, EVERY_PART} or not all(q.unit_id in bundle.clean_units for q in units):
+            break
+        told.append(units)
+    return [*before, *after], told
+
+
+def _is_whole(p: Any, beside: Iterable[Any], text: bytes) -> bool:
+    """Whether `p` and the passages `beside` it (`_next_paragraphs`) are all in order and exactly the `text` of their paragraph."""
+    of, reached = lambda q: (q.source_id, q.locator, q.file_sha256, q.extractor_spec_sha256), 0
+    try:
+        for q in sorted((p, *beside), key=lambda q: q.utf8_start):
+            atlas.extract._check_span(text, q.utf8_start, q.utf8_end, q.derived_span_sha256)
+            if of(q) != of(p) or q.utf8_start > reached:
+                return False
+            reached = max(reached, q.utf8_end)
+    except (AttributeError, TypeError, atlas.extract.SpanVerificationError):  # one is None, or says nothing of its place
+        return False
+    return reached == len(text)
+
+
+def _add_paragraphs(answer: dict[str, Any], bundle: Any, p: Any, after: Iterable[Any], listed: Sequence[Sequence[Any]],
+                    room: int) -> tuple[list[Sequence[Any]], Sequence[Any]]:
+    """Put as many of the paragraphs of `after` (`Daemon._paragraphs_after` of those `listed`) into the answer about the one of `p`
+    as fit: whole ones, in up to `room` more characters, together with where to go on. Each is verified when it is taken from
+    there, so none is taken after the first that does not fit. Nothing is added if not even where to go on fits. Returns the
+    passages of each paragraph that was added, and all those of the one that is only named."""
+    place = lambda q: atlas.extract.parse_locator(q.locator)[1]
+    records, told, fits, after = [], [], None, iter(after)
+
+    def larger(records: list[Any], last: Any, lead: Any, reason: str) -> dict[str, Any] | None:
+        more = {**({"following_paragraphs": records} if records else {}), "para_nav": {
+            "paragraph_index": place(p), "last_paragraph_index": place(last),
+            "next_ptr_id": make_ptr_id(bundle.cursor, lead.unit_id) if lead else None, "stop_reason": reason}}
+        return more if _excess({**answer, **more}, PARAGRAPHS_BUDGET, LONGEST_ID) <= 0 else None
+
+    while True:  # what is told of the next one is what holds if it stays out
+        found = next(after, None)
+        text, units = found or (b"", ())
+        paragraph = text.decode("utf-8")
+        reason = "withheld_neighbor" if found is None else "end" if not units else (
+            "paragraph_limit" if len(told) + 1 == MAX_OPEN_PARAGRAPHS else "char_limit" if len(paragraph) > room else "byte_limit")
+        lead = units[0] if units else None
+        if (more := larger(records, told[-1][0] if told else p, lead, reason)) is None:
+            break
+        fits = more, told, units
+        if reason != "byte_limit":
+            break
+        records = [*records, {
+            "ptr_id": make_ptr_id(bundle.cursor, lead.unit_id), "locator": _where(lead), "utf8_start": 0, "utf8_end": len(text),
+            "extractor_spec_sha256": lead.extractor_spec_sha256, "derived_span_sha256": hashlib.sha256(text).hexdigest(),
+            "text": paragraph}]
+        # Too long with the name of what is listed next: nobody needs that verified. If nothing is, asking for it verifies nothing.
+        then = listed[len(told) + 1][0] if len(told) + 1 < len(listed) else None
+        if larger(records, lead, then, "end" if then is None else
+                  "paragraph_limit" if len(told) + 2 == MAX_OPEN_PARAGRAPHS else "byte_limit") is None:
+            break
+        told, room = [*told, units], room - len(paragraph)
+    if fits is None:
+        return [], ()
+    answer.update(fits[0])
+    return fits[1:]
+
+
 def _no_pages(why: str) -> ToolError:
     return ToolError("invalid_arguments", argument="max_pages", expected=f"an integer from 1 to {MAX_OPEN_PAGES}", reason=why)
 
@@ -1537,12 +1650,12 @@ def _raw(daemon: Any, bundle: Any, p: Any, suspect: Any = lambda sid: None) -> b
     return _as_indexed(daemon, p.source_id, (bundle.pin.source_obs.get(p.source_id) or {}).get("content_sha256"), read, suspect)
 
 
-def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), limit: int = 1) -> tuple:
+def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), limit: int = 1, paragraphs: Any = None) -> tuple:
     """The text of `raw` that a passage is in, where it is there, and `Daemon.derived_part`'s account of the rest, once the
     passage is found to be exactly what was indexed. What of it is protected is for the caller to look at."""
     sid = p.source_id
     if atlas.snapshot.is_derived_pointer(p):  # the one page or paragraph the pointer names, and its place among the secrets
-        job = daemon.pdf.submit(daemon.derived_part, raw, p, bundle.generation, following, limit)
+        job = daemon.pdf.submit(daemon.derived_part, raw, p, bundle.generation, following, limit, paragraphs)
         try:
             data, *rest = job.result(PDF_WAIT_S)
         except TimeoutError:
@@ -1553,7 +1666,7 @@ def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), 
             raise ToolError("verification_failed", source_id=sid, reason=getattr(exc, "reason", type(exc).__name__)) from None
         start, end = p.utf8_start, p.utf8_end
     else:
-        data, rest, start, end = raw, (0, _secret_ranges(raw, sid), 0, (), frozenset()), p.byte_start, p.byte_end
+        data, rest, start, end = raw, (0, _secret_ranges(raw, sid), 0, (), frozenset(), None), p.byte_start, p.byte_end
     if hashlib.sha256(data[start:end]).hexdigest() != atlas.snapshot.pointer_content_sha256(p):
         raise ToolError("verification_failed", source_id=sid, reason="span_sha256_mismatch")
     return data, start, end, *rest
@@ -1573,7 +1686,9 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         raise ToolError("secret_refused", reason="the file name looks like a credential")
     derived, sid, following = atlas.snapshot.is_derived_pointer(p), p.source_id, _following(bundle, args, p)
     raw = _raw(daemon, bundle, p, daemon.suspect)
-    data, start, end, at, protected, pages, more, withheld = _passage(daemon, bundle, p, raw, following, limit)
+    by_paragraph = args["scope"] == "auto" and derived and p.locator.startswith("docx:")
+    beside, paragraphs = _next_paragraphs(bundle, p) if by_paragraph else ([], None)  # None: only the one opened is given
+    data, start, end, at, protected, pages, more, withheld, after = _passage(daemon, bundle, p, raw, following, limit, paragraphs)
     file_sha256, unit_sha256 = bundle.pin.source_obs[sid]["content_sha256"], atlas.snapshot.pointer_content_sha256(p)
     how = ("page" if p.locator.startswith("pdf:") else "paragraph") if derived else "python" if sid.lower().endswith(".py") else (
         "prose" if modality_of(sid) == "text" else "unit")
@@ -1598,6 +1713,8 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
                 or not is_clean_passage(data, start, end)):
             raise ToolError("secret_refused", source_id=sid, reason="the text contains credential-like text")
         scope = _scope_open.Scope("unit", start, end, False, "withheld_neighbor")
+    if by_paragraph and not _is_whole(p, beside, data):  # however much of it will be given, and whether or not anything follows
+        raise ToolError("stale_cursor", current_cursor=bundle.cursor)
     header = None
     try:
         data[start:end].decode("utf-8")
@@ -1643,19 +1760,20 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
             "extractor_spec_sha256": q.extractor_spec_sha256, "derived_span_sha256": hashlib.sha256(text).hexdigest(),
             "text": told, "page_nav": _page_nav(bundle, q, pages)})
         opened, room = [*opened, q], room - len(told)
+    checked = [*opened, *beside]  # all that the answer was made from or names; only what is in it counts as opened
+    if after is not None and complete:
+        added, named = _add_paragraphs(answer, bundle, p, after, paragraphs, room)
+        opened = [p, *(units[0] for units in added)]
+        checked = [p, *beside, *itertools.chain(*added), *named]
     told = [(q, page["page_nav"]) for q, page in zip(opened, (answer, *answer.get("following_pages", ()))) if "page_nav" in page]
     _recheck_pictures(_require_current(daemon, bundle), told)  # an answer that is refused here was never used
     daemon.buffer_coaccess(bundle.generation, sid, session, False)
     # That may have waited for the writer, and the writer may have published. Nothing comes between this and the reply.
     with daemon.fence:
         now = daemon.current_bundle(0.0)
-        if now is None or now.cursor != bundle.cursor or any(q.unit_id not in now.pin.active_set for q in opened):
+        if now is None or now.cursor != bundle.cursor or args["ptr_id"].rpartition("_")[2] != str(p.unit_id) or not all(
+                _is_same(now, q, file_sha256) for q in checked):
             raise ToolError("stale_cursor", current_cursor=now and now.cursor)
-        for q in opened:
-            current = now.pin.pointers[q.unit_id]
-            current_file = (now.pin.source_obs.get(current.source_id) or {}).get("content_sha256")
-            if current_file is None or _open_identity(current, current_file) != _open_identity(q, file_sha256):
-                raise ToolError("stale_cursor", current_cursor=now.cursor)
         _recheck_pictures(now, told)
         daemon.credit_open(bundle.generation, [endpoint_key(_unit_ref(bundle, q)) for q in opened], session)
         daemon.bundle.traces.buffer_coaccess(bundle.generation, sid, session=session)  # only what passed every check counts as used
