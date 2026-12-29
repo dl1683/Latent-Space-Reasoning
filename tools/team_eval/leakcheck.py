@@ -30,6 +30,10 @@ keeps index works agent
 type fixes that answers cites key total update updates since last totals version eval logs log runs copies fix's
 parent commit ask about medians unrated needs
 tried call bash todowrite webfetch websearch atlas_map atlas_open atlas_changes atlas_trace atlas_orient
+errors media pdf page image audio video asked verified transcript observation observations
+refresh_incomplete stale_cursor stale_media_pointer media_changed media_not_indexed visual_input_malformed
+visual_input_too_large visual_payload_too_large visual_busy visual_uninspected_pixels visual_unsupported_type
+semantic_unsupported_type semantic_not_read unsupported_file_name
 """.split())
 LABEL = re.compile(r"F\d+★? \([^)]{1,12}\)")
 FILLED = re.compile(r"\$\d+(?:\.\d+)?|#\d+|\b[TQ]\d{2,3}\b|\d[\d,]*(?:\.\d+)?")

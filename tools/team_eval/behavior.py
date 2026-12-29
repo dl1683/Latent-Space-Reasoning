@@ -34,7 +34,20 @@ def tool_kind(name: str) -> str:
 ATLAS_ERRORS = ("stale_generation", "stale_source", "secret_refused", "source_unavailable", "verification_failed",
                 "internal_error", "invalid_unit_count", "invalid_summary", "unverified", "busy", "reply_too_large",
                 "text_too_long", "invalid_arguments", "invalid_pointer", "index_not_ready", "indexing",
-                "history_unavailable")  # the codes atlas/mcp_living.py raises
+                "history_unavailable", "refresh_incomplete", "stale_cursor", "stale_media_pointer", "media_changed",
+                "media_not_indexed", "visual_input_malformed", "visual_input_too_large", "visual_payload_too_large",
+                "visual_busy", "visual_uninspected_pixels", "visual_unsupported_type", "semantic_unsupported_type",
+                "semantic_not_read", "unsupported_file_name")  # the codes atlas/mcp_living.py raises
+MEDIA_KINDS = {"video": "video", "audio": "audio", "pdf": "pdf page", "image": "image"}
+
+
+def media_kind(ptr_id: str, modality=None) -> str | None:
+    """'video', 'audio', 'pdf page', 'image' or 'media' for an Atlas media pointer (mptr:...), None for a text one.
+    The kind is the pointer's fragment (#video:t=4.000), or the modality Atlas gave for it when it has none."""
+    if not ptr_id.startswith("mptr:"):
+        return None
+    frag = ptr_id.split("#", 1)[1].split(":", 1)[0] if "#" in ptr_id else str(modality or "")
+    return MEDIA_KINDS.get(frag, "media")
 KNOWN_TOOL_NAMES = {"atlas_map", "atlas_open", "atlas_changes", "atlas_trace", "atlas_orient", "read", "grep", "glob",
                     "edit", "write", "list", "bash", "task", "todowrite", "webfetch", "websearch"}
 
@@ -126,9 +139,15 @@ def new_step(kind: str, inp: dict, ctx: int, work: Path, known: set[str], label:
         s["detail"] = (f"query of {len(q.split())} words" if q else "overview, no query") + (f", view {view}" if view in
                                                                                          ("conflicts", "notes") else "")
     if kind == "Atlas open":
-        src = ptr_map.get(str(inp.get("ptr_id", "")))
+        pid = str(inp.get("ptr_id", ""))
+        src = ptr_map.get(pid)
+        media = media_kind(pid, src[3] if src else None)
         if src:
             s["files"] = [src[0]]
+        if media:  # what kind, whether a map in this session listed it, and whether an image was asked for
+            s["detail"] = f"{media} pointer {'from a map' if src else 'not seen in this session'}" + \
+                          ("; asked for an image" if inp.get("render") else "")
+        elif src:
             s["detail"] = f"lines {src[1]}-{src[2]}" if src[1] is not None else "one passage"
         else:
             s["detail"] = "a pointer not seen in this session"
@@ -157,7 +176,7 @@ def finish_step(s: dict, out: str, is_error: bool, work: Path, known: set[str], 
     elif kind in ("Search", "Find files", "List"):
         s["found"] = files_in(out, work, known)
     elif kind in ("Atlas map", "Atlas"):
-        ptrs = []
+        ptrs, media = [], []
         try:
             j = json.loads(out)
         except (json.JSONDecodeError, TypeError):
@@ -170,7 +189,7 @@ def finish_step(s: dict, out: str, is_error: bool, work: Path, known: set[str], 
                     m = re.search(r":L(\d+)-L(\d+)$", str(sp.get("locator", "")))
                     a, b = (int(m[1]), int(m[2])) if m else (None, None)
                     if sp.get("ptr_id"):
-                        ptr_map[str(sp["ptr_id"])] = (src, a, b)
+                        ptr_map[str(sp["ptr_id"])] = (src, a, b, None)
                     ptrs.append((src, a, b))
             if j.get("error") or j.get("state") == "indexing":
                 s["error"] = True
@@ -178,14 +197,37 @@ def finish_step(s: dict, out: str, is_error: bool, work: Path, known: set[str], 
             for p in j.get("pointers") or []:
                 ptrs.append((rel_path(p.get("source_id", ""), work, known) or "(file outside the task)",
                              p.get("line_start"), p.get("line_end")))
-        s["pointers"] = ptrs
+        # Atlas lists media (audio, video, images, PDF pages) apart from the text hits, under media.found
+        for m in ((j.get("media") or {}).get("found") or []) if isinstance(j, dict) and isinstance(
+                j.get("media"), dict) else []:
+            if isinstance(m, dict):
+                src = rel_path(m.get("source_id", ""), work, known) or "(file outside the task)"
+                kind_ = media_kind(str(m.get("ptr_id") or "mptr:"), m.get("modality"))
+                if m.get("ptr_id"):
+                    ptr_map[str(m["ptr_id"])] = (src, None, None, kind_)
+                media.append((src, kind_))
+        s["pointers"], s["media_pointers"] = ptrs, media
     elif kind == "Atlas open":
         try:
             j = json.loads(out)
-            if isinstance(j, dict) and j.get("error"):
-                s["error"] = True
         except (json.JSONDecodeError, TypeError):
-            pass
+            j = None
+        if isinstance(j, dict):
+            if j.get("error"):
+                s["error"] = True
+            if not s["files"] and j.get("source_id"):  # a pointer no map listed: the reply still names its file
+                r = rel_path(j["source_id"], work, known)
+                s["files"] = [r] if r else []
+            if s["detail"].startswith("media pointer") and j.get("modality"):
+                s["detail"] = media_kind("mptr:", j["modality"]) + s["detail"][len("media"):]
+            if media_kind(str(s["input"].get("ptr_id", ""))) and not j.get("error"):
+                obs = j.get("observations") if isinstance(j.get("observations"), list) else []
+                got = (["image returned"] if j.get("render") else []) + \
+                      (["file verified"] if j.get("verified") is True else []) + \
+                      ([("transcript verified" if j.get("transcript_verified") is True else "transcript, not verified")]
+                       if j.get("transcription") else []) + \
+                      ([f"{len(obs)} observation{'s' if len(obs) != 1 else ''}"] if obs else [])
+                s["detail"] += "".join(f"; {g}" for g in got)
     elif kind == "Atlas changes":
         try:
             j = json.loads(out)
@@ -278,8 +320,8 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
     body, read_sets = [], {}
     for arm, r in arms.items():
         later = set()
-        for s in r["steps"]:
-            if s["tool"] in ("Read", "Edit", "Write", "Atlas open"):
+        for s in r["steps"]:  # a step that failed did not open or change its file
+            if s["tool"] in ("Read", "Edit", "Write", "Atlas open") and not s.get("error"):
                 later |= set(s["files"])
         meta = metas.get(arm, {})
         secs = r["secs"] or meta.get("wall_secs", 0)
@@ -288,7 +330,7 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
         body.append(f"{len(r['steps'])} tool calls, {r['requests']} model requests, {r['tokens']:,} tokens, "
                     f"{secs:.0f} s{money}\n")
         body.append("| step | tool | files | detail | context tokens |\n|---|---|---|---|---|")
-        first_fix, read, counts = None, [], {k: 0 for k in ATLAS_TOOLS}
+        first_fix, read, counts, errors = None, [], {k: 0 for k in ATLAS_TOOLS}, {}
         for n, s in enumerate(r["steps"], 1):
             files = ", ".join(label(f) for f in s["files"])
             detail = s.get("detail", "")
@@ -297,7 +339,7 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
             if s["tool"] in ("Read", "Atlas open"):
                 if s["tool"] == "Read":
                     detail = f"{s.get('lines', 0)} lines" + (f", {detail}" if detail else "")
-                read += [f for f in s["files"] if not f.startswith("(")]
+                read += [f for f in s["files"] if not f.startswith("(") and not s.get("error")]
             if s["tool"] in SEARCH_TOOLS:
                 found = s.get("found", [])
                 opened = [f for f in found if f in later]
@@ -317,15 +359,29 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
                 fix_ranks = [k for k, src in enumerate(srcs, 1) if src in fix]
                 detail += f"; {len(ptrs)} pointers in {len(srcs)} files; first ★ file at rank " \
                           f"{fix_ranks[0] if fix_ranks else '(not returned)'}" + (f"; {'; '.join(shown)}" if shown else "")
+                media = s.get("media_pointers", [])
+                if media:  # Atlas's separate list of audio, video, image and PDF page pointers
+                    msrcs = list(dict.fromkeys(p[0] for p in media))
+                    mranks = [k for k, src in enumerate(msrcs, 1) if src in fix]
+                    mshown = [f"#{rank} {label(src)} {', '.join(dict.fromkeys(k for x, k in media if x == src))}" +
+                              (" (opened later)" if src in later else "")
+                              for rank, src in enumerate(msrcs, 1) if src in fix or src in later or rank <= 5]
+                    detail += f"; media: {len(media)} pointers in {len(msrcs)} files; first ★ file at rank " \
+                              f"{mranks[0] if mranks else '(not returned)'}; {'; '.join(mshown)}"
                 if "atlas_rank" not in summary["arms"].get(arm, {}):
                     summary["arms"].setdefault(arm, {})["atlas_rank"] = fix_ranks[0] if fix_ranks else None
                     summary["arms"][arm]["atlas_opened"] = sum(1 for src in srcs if src in later)
             if s.get("error"):
                 detail += f" (error {s['error_code']})" if s.get("error_code") not in (None, "other") else " (tool error)"
-            if first_fix is None and s["tool"] in ("Read", "Edit", "Atlas open") and any(f in fix for f in s["files"]):
+                if s["tool"] in ATLAS_TOOLS:
+                    what = f"{s['tool'].split(' ', 1)[1] if ' ' in s['tool'] else 'orient'} {s.get('error_code') or 'other'}"
+                    errors[what] = errors.get(what, 0) + 1
+            if first_fix is None and s["tool"] in ("Read", "Edit", "Atlas open") and not s.get("error") and \
+                    any(f in fix for f in s["files"]):
                 first_fix = n
             body.append(f"| {n} | {s['tool']} | {files} | {detail} | {s['ctx']:,} |")
-        edited = sorted({f for s in r["steps"] if s["tool"] in ("Edit", "Write") for f in s["files"]})
+        edited = sorted({f for s in r["steps"] if s["tool"] in ("Edit", "Write") and not s.get("error")
+                         for f in s["files"]})
         star_opened = len(set(read) & fix)
         end = (f"Edited: {', '.join(label(f) for f in edited) or 'nothing'}." if kind == "fix" else
                f"Opened {star_opened} of {len(fix)} ★ files.")
@@ -337,7 +393,8 @@ def render_task(public_id: str, task: dict, arms: dict, metas: dict, label: Labe
             "calls": len(r["steps"]), "files_read": len(set(read)), "first_fix_step": first_fix,
             "star_opened": star_opened,
             "searches": sum(1 for s in r["steps"] if s["tool"] in SEARCH_TOOLS),
-            "atlas": {k: v for k, v in counts.items() if v}, "tokens": r["tokens"], "cost": round(r["cost"], 4),
+            "atlas": {k: v for k, v in counts.items() if v}, "atlas_errors": errors, "tokens": r["tokens"],
+            "cost": round(r["cost"], 4),
             "secs": round(secs), "edited_fix": any(f in fix for f in edited),
             "edited_files": len(edited), "plus": diff.get("plus", 0), "minus": diff.get("minus", 0)})
     names = list(arms)

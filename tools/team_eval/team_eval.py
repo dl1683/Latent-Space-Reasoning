@@ -722,6 +722,15 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
         lines.append(f"- Atlas called when not told to: {called.get('with', 0)} of {n} sessions "
                      f"({behavior.fmt_atlas(tools.get('with', {}))}). With the guide's instruction: "
                      f"{called.get('told', 0)} of {n} ({behavior.fmt_atlas(tools.get('told', {}))}).")
+        errs = {x: {} for x in arms if x != "without"}  # Atlas's error codes, by tool, over the round
+        for s in sums:
+            for x in errs:
+                for k, v in s["arms"][x].get("atlas_errors", {}).items():
+                    errs[x][k] = errs[x].get(k, 0) + v
+        fe = lambda x: (f"{sum(errs[x].values())} ({', '.join(f'{k} {v}' for k, v in sorted(errs[x].items()))})"
+                        if errs.get(x) else "none")
+        lines.append(f"- Atlas errors when not told to use it: {fe('with')}. With the guide's instruction: "
+                     f"{fe('told')}.")
         lines.append(f"- Median Grep, Glob and List calls per session: {m('searches')}. Median tool calls: {m('calls')}.")
         lines.append(f"- Median step of the first ★ file opened: {m('first_fix_step')}.")
         lines.append(f"- Median {'cold-start cost' if money else 'tokens'} per session: {m('cost' if money else 'tokens')}.")
