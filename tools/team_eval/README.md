@@ -1,13 +1,12 @@
 # Team eval: keep testing Atlas on your own work
 
-This runs your own questions about a repo you know, again and again, each one three ways:
+This runs your own questions about a repo you know, again and again, each one two ways:
 
 1. without Atlas;
-2. with Atlas connected, but not mentioned;
-3. with Atlas and the setup guide's suggested instruction.
+2. with Atlas connected, but not mentioned.
 
 Every round first updates Atlas, with `git pull` and a reinstall, so it always tests the latest version. It writes a
-step-by-step log of what the agent did in each of the three ways, and when posting is on, it posts the logs to your
+step-by-step log of what the agent did in each of the two ways, and when posting is on, it posts the logs to your
 own GitHub issue, at most once an hour. The logs never show file paths, code, search terms, your questions or the
 answers: files become F1, F2, …, and a leak check refuses to post anything else. By default it uses OpenCode's free
 models, so it costs nothing.
@@ -49,7 +48,7 @@ The script updates and tests the Atlas that `$PY` runs. If you cloned it separat
 
 **3. Write your tasks.** Copy `tasks.example.json` from the script's folder to a file of your own, and write at
 least five real questions about a repo you know. For each question, list the files a right answer needs: the log
-marks them ★, so you can see whether and when each of the three ways found them. On a Mac, keep the tasks file and
+marks them ★, so you can see whether and when each of the two ways found them. On a Mac, keep the tasks file and
 the repo outside Documents, Desktop and Downloads, because macOS blocks background jobs there.
 
 To test bug fixes too, add an entry with `"report"` (a bug report that doesn't give away the fix) instead of
@@ -119,7 +118,7 @@ schtasks /Create /SC MINUTE /MO 10 /TN AtlasTeamEval /TR "`"$PY`" `"$TOOL`" cycl
 - **Progress:** run `$PY $TOOL status` to list recent rounds. The full history is in
   `~/.atlas-team-eval/logs/rounds.log`.
 - **Free models:** the free models are sometimes slow or unavailable. A session that stalls is retried once. A task is
-  only counted when all three of its sessions finish on the same model.
+  only counted when both of its sessions finish on the same model.
 - **Daily limit:** OpenCode's free models have a daily request limit, so a few rounds a day is normal. When the limit
   is reached, the script says so in `rounds.log`, tries again every hour, and carries on once the limit resets.
 - **Other models:** to use another OpenCode model, add `--model provider/model` to `cycle`. For example, OpenRouter's

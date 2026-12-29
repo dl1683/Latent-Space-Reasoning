@@ -1,5 +1,5 @@
-"""Path-free behaviour logs for one task run several ways (without Atlas, with Atlas, with Atlas plus the guide's
-instruction), from Claude Code stream-json or OpenCode json event files.
+"""Path-free behaviour logs for one task run several ways (without Atlas, with Atlas, and in rounds that still run it,
+with Atlas plus the guide's instruction), from Claude Code stream-json or OpenCode json event files.
 
 Nothing here prints a path, code, search term or task text: files become labels F1, F2, ... in order of first
 appearance (the same label is the same file in every round), and ★ marks a file the real fix changed.

@@ -6,10 +6,10 @@ Each round:
 2. pulls this checkout (`git pull --ff-only`) and reinstalls Atlas when the commit changed, so every round tests the
    latest version;
 3. with OpenCode, picks the first free model that answers;
-4. runs a few of your tasks three ways, each in a fresh copy of one frozen snapshot of the task's folder, taken
-   before its first session: without Atlas; with Atlas connected but not mentioned; with Atlas and the setup guide's
-   suggested instruction. Atlas runs as its documented daemon with its index kept outside the copy, and the agent
-   gets `atlas mcp` as its MCP server;
+4. runs a few of your tasks two ways, each in a fresh copy of one frozen snapshot of the task's folder, taken before
+   its first session: without Atlas, and with Atlas connected but not mentioned ("arms": ["without", "with"]; a
+   config that still names "told" also runs a third way, with the setup guide's suggested instruction). Atlas runs
+   as its documented daemon with its index kept outside the copy, and the agent gets `atlas mcp` as its MCP server;
 5. writes a path-free log (files become F1, F2, ...; no paths, code, search terms, questions or answers), checks it
    for leaks and saves it. When posting is on, it posts the rounds as one comment on your issue at most once per
    `update_minutes`.
@@ -75,7 +75,7 @@ IGNORED_DIRS = {".git", ".claude", ".atlas", ".opencode"}
 FREE_LIMIT = "Free usage limit reached"  # OpenCode's reply once the free models' daily request limit is used up
 DEFAULTS = {"repo": "dl1683/Latent-Space-Reasoning", "issue": None, "tasks": None, "post": False,
             "update_minutes": 55, "limit_backoff_minutes": 60, "agent": "opencode", "tasks_per_round": 2, "claude_model": "sonnet",
-            "claude_budget_usd": "2", "arms": ["without", "with", "told"], "claude_auth": "subscription",
+            "claude_budget_usd": "2", "arms": ["without", "with"], "claude_auth": "subscription",
             "claude_every_minutes": 60, "claude_max_5h": 0.6, "claude_max_7d": 0.5,
             "opencode_models": ["nemotron-3.5-lightning-free", "big-pickle", "deepseek-v4.1-flash-free",
                                 "mimo-v2.6-flash-free", "glm-5.3-flash-free", "hy4-flash-free", "longcat-2.5-free",
@@ -963,6 +963,11 @@ def plural(n: int, word: str, many: str | None = None) -> str:
     return f"{n} {word if n == 1 else many or word + 's'}"
 
 
+def count_word(n: int) -> str:
+    """'two', 'three': how many ways a round ran, in words."""
+    return {1: "one", 2: "two", 3: "three"}.get(n, str(n))
+
+
 def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list[str], sums: list[dict],
               dropped: list[str], when: dt.datetime, spend: dict | None = None, over: list[str] | None = None,
               atlas_note: str = "") -> str:
@@ -975,9 +980,10 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
     what = " and ".join(x for x in (plural(nf, "bug fix", "bug fixes") if nf else "",
                                     plural(n - nf, "question") if n - nf else "") if x) or "No tasks finished"
     lines = [f"### Round · Atlas `{commit}`{atlas_note} · {who} · {OS_NAME} · {when:%d %b %H:%M}\n",
-             f"{what}, each run three ways, each in a fresh copy of one frozen snapshot of its folder: without Atlas; "
-             "with Atlas, not told to use it; with Atlas and the setup guide's instruction. Cells read without / with "
-             "/ told. Atlas keeps its index outside the folder the agent works in.\n"]
+             f"{what}, each run {count_word(len(arms))} way{'s' if len(arms) != 1 else ''}, each in a fresh copy of "
+             f"one frozen snapshot of its folder: {'; '.join(behavior.ARM_TITLES[x] for x in arms)}. Cells read "
+             f"{' / '.join(arms)}. Atlas keeps its index outside the folder the agent works in.\n"]
+    told = "told" in arms  # the setup guide's instruction: only in rounds whose config still names it
     if n:
         money = agent == "claude"
         lines.append("| task | type | tool calls | Grep, Glob and List calls | Atlas calls | first ★ step | ★ files | "
@@ -1001,8 +1007,9 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
         m = lambda key: " / ".join(fnum(med([s["arms"][x][key] for s in sums]), key == "cost") for x in arms)
         lines.append("\nWhat stood out:\n")
         lines.append(f"- Atlas called when not told to: {called.get('with', 0)} of {n} sessions "
-                     f"({behavior.fmt_atlas(tools.get('with', {}))}). With the guide's instruction: "
-                     f"{called.get('told', 0)} of {n} ({behavior.fmt_atlas(tools.get('told', {}))}).")
+                     f"({behavior.fmt_atlas(tools.get('with', {}))})." +
+                     (f" With the guide's instruction: {called.get('told', 0)} of {n} "
+                      f"({behavior.fmt_atlas(tools.get('told', {}))})." if told else ""))
         errs = {x: {} for x in arms if x != "without"}  # Atlas's error codes, by tool, over the round
         for s in sums:
             for x in errs:
@@ -1010,14 +1017,15 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
                     errs[x][k] = errs[x].get(k, 0) + v
         fe = lambda x: (f"{sum(errs[x].values())} ({', '.join(f'{k} {v}' for k, v in sorted(errs[x].items()))})"
                         if errs.get(x) else "none")
-        lines.append(f"- Atlas errors when not told to use it: {fe('with')}. With the guide's instruction: "
-                     f"{fe('told')}.")
+        lines.append(f"- Atlas errors when not told to use it: {fe('with')}." +
+                     (f" With the guide's instruction: {fe('told')}." if told else ""))
         lines.append(f"- Median Grep, Glob and List calls per session: {m('searches')}. Median tool calls: {m('calls')}.")
         lines.append(f"- Median step of the first ★ file opened: {m('first_fix_step')}.")
         lines.append(f"- Median {'cold-start cost' if money else 'tokens'} per session: {m('cost' if money else 'tokens')}.")
     if dropped:
+        every = "both" if len(arms) == 2 else f"all {count_word(len(arms))}"
         lines.append(f"- Left out: {plural(len(dropped), 'task')} where a session failed ({', '.join(dropped)}); a task "
-                     "counts only when all three sessions finished on the same model.")
+                     f"counts only when {every} sessions finished on the same model.")
     if over:
         lines.append(f"- Hit the budget cap: {', '.join(over)}. A session that hits it is left out of the table, but "
                      "its spend is counted.")
@@ -1226,7 +1234,7 @@ def cycle(a: argparse.Namespace) -> int:
         log(f"{round_id}: leak check flagged {len(flagged)} lines; it will not be posted")
     state["cycles"].append({"when": when.isoformat(timespec="seconds"), "agent": agent, "model": shown,
                             "atlas": commit, "tasks": picked, "complete": done, "draft": draft.name,
-                            "pending_post": bool(post and sums and not flagged),
+                            "pending_post": bool(post and sums and not flagged), "arms": arms,
                             "spend_usd": {x: round(v, 4) for x, v in spend.items()}, "budget_exceeded": over,
                             "atlas_pull_failed": atlas_state["pull_failed"],
                             "atlas_local_changes": atlas_state["local_changes"]})
