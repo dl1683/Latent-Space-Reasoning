@@ -1,6 +1,6 @@
 # Atlas eval logs · abhi20161997
 
-Each round runs tasks two ways in fresh copies of the same folder: without Atlas; with Atlas, not told to use it. Rounds before 30 Dec also ran a third way: with Atlas and the setup guide's instruction. Bug fixes (T01-T35) run in a snapshot at the real fix's parent commit; questions (Q001-Q400) ask about a repo copy; questions E01-E10 ask about four public Enron mailboxes (email text and attachments converted to text); questions M01-M38 ask about PDFs, scanned pages, images, Word files, speech recordings and videos (Enron attachments plus made-up recordings and videos), for which Atlas runs with its OCR, video and speech add-ons; questions D001-D180 ask about public documents in 6 fields (finance, government, insurance, legal, manufacturing, medical). Files are labelled F1, F2, … per task; ★ = a file the real fix changed or the answer key cites. No paths, code, search terms, questions or answers are shown. Hourly updates: https://github.com/dl1683/Latent-Space-Reasoning/issues/16
+Each round runs tasks two ways in fresh copies of the same folder: without Atlas; with Atlas, not told to use it. Rounds before 30 Dec also ran a third way: with Atlas and the setup guide's instruction. Bug fixes (T01-T35) run in a snapshot at the real fix's parent commit; questions (Q001-Q400) ask about a repo copy; questions E01-E10 ask about four public Enron mailboxes (email text and attachments converted to text); questions M01-M38 ask about PDFs, scanned pages, images, Word files, speech recordings and videos (Enron attachments plus made-up recordings and videos), for which Atlas runs with its OCR, video and speech add-ons; questions D001-D200 ask about public documents in 6 fields (finance, government, insurance, legal, manufacturing, medical). Files are labelled F1, F2, … per task; ★ = a file the real fix changed or the answer key cites. No paths, code, search terms, questions or answers are shown. Hourly updates: https://github.com/dl1683/Latent-Space-Reasoning/issues/16
 
 ## Totals per Atlas version
 
@@ -8,7 +8,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
-| `537c341` | Claude Code | 0 bug fixes, 8 questions | 7 / 8 of 8 | 6 of 8 | - | 7.5 / 6 | 4 / 3 | $0.31 / $0.20 |
+| `537c341` | Claude Code | 0 bug fixes, 10 questions | 8 / 10 of 10 | 8 of 10 | - | 8.5 / 6.5 | 5 / 3 | $0.34 / $0.21 |
 | `537c341` | OpenCode | 1 bug fixes, 0 questions | 0 / 0 / 0 of 1 | 1 of 1 | 1 of 1 | 30 / 23 / 39 | 8 / 7 / 18 | 3,462,423 / 1,677,625 / 1,404,322 |
 | `07dbad4` | Claude Code | 4 bug fixes, 14 questions | 16 / 17 / 17 of 18 | 14 of 18 | 14 of 18 | 7 / 6.5 / 7 | 4.5 / 2 / 2.5 | $0.30 / $0.22 / $0.23 |
 | `07dbad4` | OpenCode | 0 bug fixes, 2 questions | 1 / 1 / 1 of 2 | 0 of 2 | 1 of 2 | 2.5 / 8.5 / 11 | 1.5 / 6.5 / 4.5 | 37,376 / 118,794 / 146,590 |
@@ -33,6 +33,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 30 Dec 03:59 | `537c341` | Claude Code, claude-opus-5-6 | D181, D196 | [log](537c341/20261230-0359-claude.md) |
 | 30 Dec 03:26 | `537c341` | Claude Code, claude-opus-5-6 | Q154, E06, D144, D148 | [log](537c341/20261230-0326-claude.md) |
 | 30 Dec 02:50 | `537c341` | Claude Code, claude-opus-5-6 | Q345, M38, D019, D022 | [log](537c341/20261230-0250-claude.md) |
 | 30 Dec 01:53 | `537c341` | OpenCode, nemotron-3.5-lightning-free | T34 | [log](537c341/20261230-0153-opencode.md) |
