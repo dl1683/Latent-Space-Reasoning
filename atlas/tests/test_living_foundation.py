@@ -115,12 +115,31 @@ def test_one_line_with_a_nul_byte_is_skipped_and_any_other_damage_aborts(tmp_pat
             with pytest.raises(chunk.IgnorePolicyError, match=why):
                 admitted()
     for bad, why in ((b"out/\na\0b\n*.log\nc\0\n", "line 2: NUL byte, also on line 4"), (b"a\0\n[bad\n", "line 2: unterminated"),
-                     (b"out/\na\0b\n\xff\n", "utf-8"), (b"\0" * 64, "no other rule"), (b"\xff\xfeo", "utf-16"),
-                     ("out/\n*.log\n".encode("utf-16-le"), "NUL byte")):
+                     (b"out/\na\0b\n\xff\n", "utf-8"), (b"\0" * 64, "no other rule"), (b"\xff\xfeo", "utf-16")):
         put(tmp_path, {".gitignore": bad})
         with pytest.raises(chunk.IgnorePolicyError, match=why) as refused:
             admitted()
         assert "fix or remove" in str(refused.value) and "disable" not in str(refused.value)
+
+
+def test_lines_that_powershell_appended_are_read_and_other_nul_bytes_still_abort(tmp_path):
+    put(tmp_path, dict.fromkeys(("app.py", "debug.log", "out/o.txt", "tmp/t.txt", "sentinel.txt", ".env"), "x = 1\n"))
+    admitted = lambda: {s for s, _ in scan_directory_sources(str(tmp_path), ignore_secrets=False).sources} - {".gitignore"}
+    wide = lambda *lines, end="\r\n": "".join(line + end for line in lines).encode("utf-16-le")
+    bom = b"\xff\xfe"
+    for appended in (
+        wide("*.log", ".env", "sentinel.txt"), wide("*.log", ".env", "sentinel.txt", end="\n"), bom + wide("*.log", ".env") + bom + wide("sentinel.txt"),
+        wide("", "*.log", "", ".env") + "sentinel.txt".encode("utf-16-le"), wide("*.log", ".env") + b"sentinel.txt\n",
+    ):
+        for before in (b"out/\ntmp/\n", b"out/\r\ntmp/\r\n", wide("out/", "tmp/")):
+            put(tmp_path, {".gitignore": before + appended})
+            assert admitted() == {"app.py"}, (before, appended)
+    ours = b"out/\ntmp/\n"
+    for bad in (ours[:-1] + wide("*.log", ".env"), ours + wide("caf\u00e9", "\u8acb"), ours + "*.log\n.env\n".encode("utf-16-be"), ours + b"a\0b\n\0c\0\n",
+                ours + wide("*.log") + b"a\0b\nc\0d\n", ours + b"\r\0\n\0a\0b\n"):
+        put(tmp_path, {".gitignore": bad})
+        with pytest.raises(chunk.IgnorePolicyError, match="NUL byte|utf-8"):
+            admitted()
 
 
 def test_ignore_rules_nest_and_a_new_rule_retires_indexed_sources(tmp_path):

@@ -65,6 +65,16 @@ MAX_SAMPLES = 5  # names of files that are too large, in the overview
 WARM_ROOM = 256 * 1024 * 1024  # memory that must be free before the search model is loaded ahead of the first question
 ENCODE_BATCH, ENCODE_ROOM = 16, 64 * 1024 * 1024  # texts handed to the encoder together; memory that must be free before each run
 RETRY_ENCODING_S = 60.0, 3600.0  # after an ONNX index could not be built: the first wait, and the longest
+MEMORY_RETRY_S = 5.0, 15.0, 60.0, 300.0  # after a 1st, 2nd, 3rd and every later failure in a row for want of memory
+DIAG_FILE, MAX_DIAG_CHARS = "daemon_diag.json", 200
+# All that is ever kept of the message of a failure for want of memory. Whatever else it says may be text of the folder.
+_MEMORY_MESSAGE = re.compile(
+    r"Unable to allocate [0-9.]{1,12} (?:bytes|[KMGTPE]iB)"
+    r"(?: for an array with shape \([0-9, ]{1,80}\) and data type (?:bool|object|(?:u?int|float|complex)[0-9]{1,3})(?![A-Za-z0-9_]))?"
+    r"|projected host RAM [0-9.]{1,12} GiB >= [0-9.]{1,12} GiB"
+    r"|projected free host RAM -?[0-9]{1,9}(?:\.[0-9]{1,9})? GiB < [0-9.]{1,12} GiB reserve"
+    r"|(?:std::)?bad[ _]alloc(?:ation)?(?![A-Za-z0-9_])|can't (?:start|allocate) (?:new thread|lock)|[Nn]ot enough memory|[Oo]ut of memory")
+_NO_ROOM_TO_TELL = "memory error"  # said of a failure when there is no memory even for its message
 MAX_SEEDS, MAX_SCORED, MIN_SIMILARITY, MIN_SCORE = 256, 64, 0.5, 0.5  # pairs looked for and scored per generation
 
 
@@ -454,6 +464,64 @@ def _write_private(path: Path, doc: Mapping[str, Any]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _memory_message(exc: MemoryError) -> str:
+    """The part of the first line of its message that only tells of memory, or "": never a traceback, a path or text of a file.
+    Never raises: a writer that failed for want of memory has to live on when this wants some too."""
+    try:
+        known = _MEMORY_MESSAGE.search(f"{exc}"[:4000].partition("\n")[0])
+        return atlas.chunk.redact_source_bytes_v3(known[0].encode())[0].decode()[:MAX_DIAG_CHARS] if known else ""
+    except Exception:  # noqa: BLE001
+        return _NO_ROOM_TO_TELL
+
+
+def _told(exc: BaseException) -> str:
+    """What a status says of a failure: its message where that is about the machine, else only its kind. Never raises."""
+    try:
+        message = _memory_message(exc) if isinstance(exc, MemoryError) else f"{exc}" if isinstance(exc, (OSError, RuntimeError)) else ""
+        return message[:200] or type(exc).__name__
+    except MemoryError:
+        return _NO_ROOM_TO_TELL
+
+
+def _print_failure(exc: BaseException) -> None:
+    """The traceback of a failure, if there is memory for one."""
+    try:
+        traceback.print_exception(exc)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _own_rss() -> int | None:
+    """The physical memory this process uses now, where the system says so without a further package."""
+    if os.name == "nt":
+        import ctypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_uint32), ("faults", ctypes.c_uint32)] + [(name, ctypes.c_size_t) for name in (
+                "peak", "rss", "a", "b", "c", "d", "pagefile", "peak_pagefile")]
+
+        kernel32, counters = ctypes.WinDLL("kernel32"), Counters(cb=ctypes.sizeof(Counters))
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        ok = kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
+        return int(counters.rss) if ok else None
+    return int(Path("/proc/self/statm").read_bytes().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+class _MemoryRest:
+    """How long one kind of work rests after it failed for want of memory: ever longer, until it succeeds."""
+
+    def __init__(self) -> None:
+        self.failures, self.until = 0, 0.0
+
+    def failed(self) -> None:
+        self.until = time.monotonic() + MEMORY_RETRY_S[min(self.failures, len(MEMORY_RETRY_S) - 1)]
+        self.failures += 1
+
+    def succeeded(self) -> None:
+        self.failures, self.until = 0, 0.0
+
+
 class _Wake(threading.Event):
     """Set to have the folder checked now. That also ends the writer's wait for something to do."""
 
@@ -602,6 +670,7 @@ class Daemon:
         self.encoding: _Encoding | None = None
         self.replacement: Generation | None = None  # the generation that it became
         self.encode_after, self.encode_wait, self.encode_note = 0.0, RETRY_ENCODING_S[0], ""
+        self.writer_memory, self.encoding_memory = _MemoryRest(), _MemoryRest()
         self.warm_due = False  # is the model of an index that was opened again still to be loaded before anyone asks
         self.warming: threading.Thread | None = None  # what loads it
         self.final_flush_done, self.final_flush_error = False, ""
@@ -2166,6 +2235,20 @@ class Daemon:
         after, failed = self._look()  # nor has anything come or gone while the others were read
         return differing | set(failed) | {s for s in stats.keys() | after.keys() if stats.get(s) != after.get(s)}
 
+    def _no_memory(self, rest: _MemoryRest, phase: str, exc: MemoryError) -> None:
+        """Let that work rest, before anything that needs memory, and note why beside the index. The note is kept after a
+        recovery; whatever of it cannot be had is null, and a note that cannot be written changes nothing. Never raises."""
+        rest.failed()
+        with contextlib.suppress(Exception):
+            measured: dict[str, int | None] = {}
+            for name, measure in (("rss_bytes", _own_rss), ("available_physical_bytes", lambda: atlas.ram_guard._host_ram_bytes()[1])):
+                measured[name] = None
+                with contextlib.suppress(Exception):
+                    measured[name] = measure()
+            _write_private(self.index / DIAG_FILE, {
+                "schema": "atlas.daemon_diag.v1", "utc": time.strftime(UTC, time.gmtime()), "phase": phase,
+                "exception": type(exc).__name__[:200], "message": _memory_message(exc), **measured})
+
     def _advance_encoding(self) -> None:
         """After a check of the folder: publish the index that is ready, begin one, or end one whose files are no longer right."""
         if (job := self.encoding) is not None:
@@ -2180,14 +2263,18 @@ class Daemon:
                 if job.result is None:
                     raise InterruptedError("cancelled")
                 self._commit_encoding(job)
+                self.encoding_memory.succeeded()
                 return
             except InterruptedError:  # begun again after the next check that finds nothing new
                 self.encode_after, self.encode_note = time.monotonic() + self.poll_s, "ready (lexical); the ONNX index is begun again"
             except Exception as exc:  # noqa: BLE001 - search by words goes on; it is tried again, ever more rarely
-                traceback.print_exception(exc)
-                self.encode_after, self.encode_wait = time.monotonic() + self.encode_wait, min(2 * self.encode_wait, RETRY_ENCODING_S[1])
-                why = f"{exc}" if isinstance(exc, (OSError, RuntimeError)) else type(exc).__name__
-                self.encode_note = f"ready (lexical); the ONNX index has to wait: {why}"[:200]
+                if isinstance(exc, MemoryError):
+                    self._no_memory(self.encoding_memory, "encoding", exc)
+                    self.encode_after = self.encoding_memory.until
+                else:
+                    self.encode_after, self.encode_wait = time.monotonic() + self.encode_wait, min(2 * self.encode_wait, RETRY_ENCODING_S[1])
+                _print_failure(exc)
+                self.encode_note = f"ready (lexical); the ONNX index has to wait: {_told(exc)}"[:200]
                 if self.encoder is None:  # it failed after the swap: open what was saved at once
                     self.wake.set()
             finally:
@@ -2201,13 +2288,22 @@ class Daemon:
         if self.retry:  # it could not be published: nobody knows what those files say
             self.encode_note = "ready (lexical); the ONNX index has to wait for files that cannot be read now"
             return
-        job = _Encoding(self.bundle, dict(snap.source_census), self.policy, self.target, self.manifest_stat)
-        job.thread = threading.Thread(target=self._encode, args=(job,), name="atlas-encode", daemon=True)
-        self.encoding = job
+        job = None
         try:
+            job = _Encoding(self.bundle, dict(snap.source_census), self.policy, self.target, self.manifest_stat)
+            job.thread = threading.Thread(target=self._encode, args=(job,), name="atlas-encode", daemon=True)
+            self.encoding = job
             job.thread.start()
-        except RuntimeError:  # no thread is available
-            self.encoding, self.encode_after = None, time.monotonic() + self.encode_wait
+        except (RuntimeError, MemoryError) as exc:  # no thread is available, or no memory for one: nothing is left to wait for
+            self.encoding = None
+            if job is not None:
+                job.cancelled.set()  # should it have begun after all, it ends by itself and publishes nothing
+            if isinstance(exc, MemoryError):
+                self._no_memory(self.encoding_memory, "encoding", exc)
+                self.encode_after = self.encoding_memory.until
+                self.encode_note = f"ready (lexical); the ONNX index has to wait: {_told(exc)}"[:200]
+            else:
+                self.encode_after = time.monotonic() + self.encode_wait
 
     def _nothing_to_replace(self, reason: str) -> None:
         """There is nothing left to replace."""
@@ -2310,16 +2406,25 @@ class Daemon:
                     self._advance_encoding()
                 if not changed and self.bundle is not None:
                     self._quiet()
+                self.writer_memory.succeeded()
             except (Exception, SystemExit) as exc:  # keep serving the last good generation and try again
-                traceback.print_exc()
                 self.state, self.manifest_stat = "failed" if self.bundle is None else "blocked", None
-                self.detail = f"{exc}"[:200] if isinstance(exc, (OSError, RuntimeError)) else type(exc).__name__
+                self.detail = _told(exc)
                 if self.bundle is not None:
                     self.ready.set()
-                self._settle("maintenance_failed")
+                try:
+                    _print_failure(exc)
+                    self._settle("maintenance_failed")
+                except MemoryError:  # who waits is told `timeout`
+                    pass
+                if isinstance(exc, MemoryError):
+                    self._no_memory(self.writer_memory, "writer", exc)
             ticks, self.last_tick = ticks + (full or not due_full), time.monotonic()
             wait = self.poll_s if changed or self.encoding or not wait else min(2 * wait, 12 * self.poll_s)  # 5 s -> 10 -> 20 -> 40 -> 60
-            due = time.monotonic() + wait
+            now, rest, later = time.monotonic(), self.writer_memory.until, self.encoding_memory.until
+            due = rest if rest > now else min(now + wait, later) if later > now else now + wait
+            while not self.stopping.is_set() and (left := rest - time.monotonic()) > 0:
+                self._serve(left)  # nothing but the end of the daemon shortens a rest for want of memory
             while not self.wake.is_set() and (left := due - time.monotonic()) > 0:
                 self._serve(left)
             self.wake.clear()

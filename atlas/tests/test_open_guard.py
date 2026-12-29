@@ -1,6 +1,10 @@
 """Delivery guard adversarial coverage and real-corpus false-positive receipt."""
+from datetime import date, timedelta
+import itertools
 from pathlib import Path
+import random
 import re
+import string
 import time
 from types import SimpleNamespace
 
@@ -390,3 +394,220 @@ def test_units_that_cannot_be_placed_are_not_shown():
     units[1].locator = "pdf:page=9"
     assert previews(b"%PDF", units, segments, "a.pdf") == ("", ("[REDACTED]",) * 2, "00", True)
     assert previews(b"KEY=1", chunk_bytes("a.md", b"KEY=1"), sid=".env") == ("", ("[REDACTED]",), "0", False)
+
+
+# --- numbers in tables, cards in any grouping, generated keys and print stamps ----------------------------
+
+def test_a_table_of_prices_keeps_every_number():
+    raw = b"1990-01-02,17.24,17.24,17.24,17.24"
+    assert chunk.redact_source_bytes_v3(raw) == (raw, ()) and guard.scan_secret_byte_intervals(raw) == ()
+    price = lambda n, k: f"{(n * 7919 + k * 104729) % 500000 / 100:.2f}"
+    rows = [f"{1990 + n % 35}-{n % 12 + 1:02}-{n % 28 + 1:02}," + ",".join(price(n, k) for k in range(4)) + f",{n * 99991 % 10**9}" for n in range(10_000)]
+    raw = ("Date,Open,High,Low,Close,Volume\n" + "\n".join(rows) + "\n").encode()
+    assert chunk.redact_source_bytes_v3(raw) == (raw, ()) and guard.scan_secret_byte_intervals(raw) == ()
+    made = previews(raw, units := chunk_bytes("prices.csv", raw), sid="prices.csv")
+    assert set(made.clean) == {"1"} and len(made.shown) == len(units) > 100 and "[REDACTED]" not in "".join(made.shown)
+
+
+@pytest.mark.parametrize("text", [
+    "1000 2000 3000 4000", "4111 1111 1111 1112", "4111\t1111\t1111\t1112", "1000 2000 3000 4000\n1001 2001 3001 4002", "697454855\n1990-01-02", "10.0.0.1:52100/8", "52.100.200.130:44321", "22:34:56.123456789", "1.3.6.1.4.1.311.21.8.1234567.1234567", "3782  822463  10006",
+    "4111,1111,1111,1112", "4111.1111,1111.1111", "4111.1111\t1111.1111", "1,234,567,890,123", "0.4111111111111111", "17.239999771118164",
+])
+def test_numbers_that_form_no_card_survive_both_guards(text):
+    assert chunk.redact_text_v3(text) == text and guard.scan_secret_char_intervals(text) == ()
+
+
+def card_with(day, rng):
+    """Eight digits that are a valid card number of 16 together with the digits of `day`."""
+    lead = rng.choice("3456") + "".join(rng.choices(string.digits, k=6))
+    return next(f"{lead}{d}" for d in range(10) if chunk._luhn_ok(f"{lead}{d}{day.replace('-', '')}"))
+
+
+def test_a_card_is_found_also_where_its_last_digits_look_like_a_date():
+    rng = random.Random(33)
+    for n in range(33):
+        day = (date(1950, 1, 1) + timedelta(n * 1499)).isoformat()
+        lead = card_with(day, rng)
+        for card in (f"{lead} {day}", f"{lead}-{day}", f"{lead[:4]} {lead[4:]} {day}", f"{lead[:4]}-{lead[4:]}-{day}"):
+            for before, after in (("", ""), ("card ", ", thanks"), ("id,", ",17.24"), ("a\n", "\nb")):
+                raw = f"{before}{card}{after}".encode()
+                assert guard.scan_secret_byte_intervals(raw) == ((len(before), len(before + card)),), raw
+                assert chunk.redact_source_bytes_v3(raw)[0] == f"{before}{' ' * len(card)}{after}".encode(), raw
+                made = previews(raw, chunk_bytes("a.md", raw))
+                assert made.clean == "0" and day not in "".join(made.shown), raw
+
+
+def test_a_card_that_ends_as_a_date_reaches_no_encoder_whatever_joins_it():
+    rng, seps = random.Random(34), " -/:_."
+    for n, (inner, outer) in itertools.product(range(12), itertools.product(("", *seps), seps)):
+        day = (date(1950, 1, 1) + timedelta(n * 1499)).isoformat()
+        lead = card_with(day, rng)
+        card = f"{lead[:4]}{inner}{lead[4:]}{outer}{day}"
+        for before, after in (("", ""), ("card ", ", thanks"), ("id,", ",17.24"), ("a\n", "\nb")):
+            text, hidden = before + card + after, range(len(before), len(before + card))
+            if (inner, outer) == (".", " "):  # a price, and the day of it
+                assert chunk.redact_text_v3(text) == text and guard.scan_secret_char_intervals(text) == (), text
+                continue
+            shown = chunk.redact_text_v3(text)
+            assert not any(shown[i].isdigit() for i in hidden), text
+            assert any(a <= hidden[0] and hidden[-1] < b for a, b in guard.scan_secret_char_intervals(text)), text
+
+
+@pytest.mark.parametrize("text", ["41111111 11111111", "411111 1111111111", "4111111111-111111", "4 111 1111 1111 1111"])
+def test_the_index_hides_a_card_in_groups_of_any_size(text):
+    assert chunk.redact_text_v3(f"card {text}, thanks") == f"card {' ' * len(text)}, thanks"
+    if "-" not in text:  # so many digits joined by a hyphen are hidden whatever their sum is
+        assert chunk.redact_text_v3(changed := f"card {text[:-1]}2, thanks") == changed
+
+
+def test_a_long_run_of_digit_groups_is_searched_in_linear_time():
+    for piece in ("4 ", "4111-", "4111111111 "):
+        took = []
+        for size in (40_000, 320_000):
+            text = (piece * (size // len(piece) + 1))[:size]
+            started = time.perf_counter()
+            chunk._spaced_card_spans_v3(text)
+            took.append(time.perf_counter() - started)
+        assert took[1] < max(24 * took[0], 0.25), (piece, took)  # linear would be 8, quadratic 64
+
+
+@pytest.mark.parametrize("eol, comma", [("\n", ","), ("\r\n", ","), ("\n", ";"), ("\n", "\t")])
+def test_rows_whose_volume_and_next_date_would_form_a_card_keep_every_number(eol, comma):
+    rng, days = random.Random(5), [(date(1990, 1, 2) + timedelta(n)).isoformat() for n in range(10_001)]
+    rows = [comma.join((day, *(f"{rng.randrange(50_000) / 100:.2f}" for _ in range(4)), card_with(after, rng))) for day, after in itertools.pairwise(days)]
+    raw = (eol.join(rows) + eol).encode()
+    assert chunk.redact_source_bytes_v3(raw) == (raw, ()) and guard.scan_secret_byte_intervals(raw) == ()
+    made = previews(raw, units := chunk_bytes("prices.csv", raw), sid="prices.csv")
+    assert set(made.clean) == {"1"} and len(made.shown) == len(units) > 100 and "[REDACTED]" not in "".join(made.shown)
+    assert "; 1990-01-03" in made.shown[0]  # one row is told from the next
+    assert all(guard.is_clean_passage(raw, u.byte_start, u.byte_end) for u in units[:40])
+
+
+def test_only_rows_of_a_table_are_told_apart_on_one_line():
+    for text in ("card 41111111\n11111111", "a, 41111111\n11111111, b", "x,y,41111111\n11111111,z", "x,41111111\n\n11111111,y"):
+        raw = text.encode()
+        made = previews(raw, chunk_bytes("a.md", raw))
+        assert "11111111" not in "".join(made.shown) and "0" in made.clean, text
+
+
+@pytest.mark.parametrize("before, after, rows", [
+    ("1990-01-02,17.24,41111111", "1990-01-03,17.25,5", True), ("1990-01-02,AAPL,17.24,41111111", "1990-01-03,AAPL,17.25,5", True),
+    ("1990-01-02 10:00:00;1.5;;5", "1990-01-02 10:01:00;1.5;2;6", True), ('999,"1,5",5', '1000,"1,6",6', True), ("1990-01-02|$5|-3%|1e5", "1990-01-03|$6|4%|2", True),
+    ("Kim paid,by card,41111111", "11111111,on Monday,thanks", False), ("x,y,41111111", "11111111,z,w", False), ("3, 4, 41111111", "11111111, 5, 6", False),
+    ("a,41111111", "11111111,b", False), ("1,2,41111111", "11111111,2,3", False), ("5,on,at,41111111", "6,by,to,5", False),
+    ("1990-01-02,1,2", "5,1,2", False), ("1990-01-02,paid by card,3,4", "1990-01-03,paid by card,3,4", False), ("1,2,3", "1,2,3,4", False)])
+def test_what_two_rows_of_a_table_are(before, after, rows):
+    assert guard._are_rows(before, after) is rows
+    assert guard._row_breaks(f"{before}\r\n{after}\n") == ({len(before)} if rows else set())
+
+
+@pytest.mark.parametrize("cut", [4, 6, 8, 10, 12, 13, 15])
+@pytest.mark.parametrize("eol", ["\n", "\r\n", " \n  "])
+@pytest.mark.parametrize("before, after", [
+    ("Kim paid,by card,", ",on Monday,thanks"), ("Kim paid, by card, ", ", on Monday, thanks"), ("a;b;", ";c;d"), ("x,y,", ",z,w"),
+    ("Kim paid ", " on Monday"), ("The first line of prose, here.\nPaid,with,", ",as,said\nand, so, on")])
+def test_a_card_that_prose_breaks_is_hidden_and_never_given(before, after, cut, eol):
+    card = "4111111111111111"
+    text = f"{before}{card[:cut]}{eol}{card[cut:]}{after}"
+    raw, middle = text.encode(), len(before) + cut + len(eol)
+    made = previews(raw, units := chunk_bytes("a.md", raw))
+    assert len(units) == 1 and made.clean == "0" and not re.search("[0-9]", "".join(made.shown)), made
+    assert not any(guard.is_clean_passage(raw, *span) for span in ((0, len(raw)), (0, middle), (middle, len(raw)), (0, middle - len(eol))))
+    assert guard.scan_secret_byte_intervals(raw) == ((len(before), len(text) - len(after)),)  # so it cannot be opened either
+
+
+@pytest.mark.parametrize("text", [
+    "Deposits\n41111111\n11111111\n", "41111111\n11111111", "30000001 begun 41111111\n11111111 done", "1990-01-02,17.24,41111111\n1990-01-03,17.25,5",
+    "Kim paid 41111111\n\n11111111 in all", "Kim paid 41111111\n11111112 in all", "Kim paid 1.41111111\n11111111 in all"])
+def test_numbers_on_lines_of_a_list_or_a_log_can_still_be_opened(text):
+    assert guard.scan_secret_char_intervals(text) == ()
+
+
+def test_a_card_in_pieces_beside_a_passage_keeps_it_back_and_a_secret_or_a_stamp_does_not():
+    prose = "".join(f"Line {n} tells of cranes, barges, and of the harbour.\n" for n in range(20))
+    for left, right in (("41111111", "11111111"), ("4111 11", "11 11111111"), ("411111", "1111111111"), ("4111111111111", "111"), ("41111111\n1111", "1111")):
+        raw, at = f"{prose}4 of {left}\n{right} was paid\n{prose}".encode(), len(f"{prose}4 of {left}\n")
+        for span in ((0, at), (at, len(raw)), (at - 9, at), (at, at + 9)):
+            assert not guard.is_clean_passage(raw, *span), (left, span)
+        assert guard.is_clean_passage(raw, 0, len(prose)) and guard.is_clean_passage(raw, raw.index(b"was"), len(raw))
+    for near in ("password = 'hunter2-Correct-Horse-9'", "password: hunter2-Correct-Horse-9", "password: str", "4111 1111 1111 1111", "card 41111111\n11111111.",
+                 "lotter on DSKJLZT7X2PROD with CFR"):
+        raw = f"{prose}{near}\n{prose}".encode()
+        assert guard.is_clean_passage(raw, 0, len(prose)) and guard.is_clean_passage(raw, len(raw) - len(prose), len(raw)), near
+
+
+MIXED = next(f"4111/11.11.11/1111-111{d}" for d in range(10) if chunk._luhn_ok(f"41111111111111111{d}"))  # as in `test_visual_open.py`
+
+
+@pytest.mark.parametrize("before, after", [("", ""), ("card ", " here"), ("id,", ",17.24"), ("2024/", "/x"), ("x-", "."), ("1990-01-02,17.24\n", "\n")])
+def test_a_card_with_mixed_separators_is_hidden_and_never_certified(before, after):
+    text = f"{before}{MIXED}{after}"
+    raw, hidden = text.encode(), range(len(before), len(before + MIXED))
+    assert not any(chunk.redact_source_bytes_v3(raw)[0][i:i + 1].isdigit() for i in hidden)
+    assert any(a <= hidden[0] and hidden[-1] < b for a, b in guard.scan_secret_byte_intervals(raw))
+    made = previews(raw, chunk_bytes("a.md", raw))
+    assert "0" in made.clean and "1111" not in "".join(made.shown)
+
+
+WRAPPED = ["4111 1111\n1111 1111", "4111-1111\n1111-1111", "4111 1111 1111\r\n1111", "4111\n  1111 1111 1111", "4111-1111-\n1111-1111", "3782 822463\n10005", "3782\n822463 10005",
+           "3782-822463\n10005"]
+
+
+@pytest.mark.parametrize("card", WRAPPED)
+def test_a_card_that_runs_over_a_line_break_is_found_by_both_guards(card):
+    for before, after in (("", ""), ("pay with ", " today"), ("12 ", " 34")):
+        text = f"{before}{card}{after}"
+        assert any(a <= len(before) and len(before + card) <= b for a, b in guard.scan_secret_char_intervals(text)), text
+        shown = chunk.redact_text_v3(text)
+        assert not any(shown[i].isdigit() for i in range(len(before), len(before + card))), text
+        assert not guard.is_clean_passage(f"{text}\nmore".encode(), 0, len(text))
+        assert not guard.is_clean_passage(f"{text}\nmore".encode(), 0, text.index("\n") + 1)  # nor is one half of it
+    assert guard.is_clean_passage(b"One harbour.\n" + card.encode(), 0, 13)
+
+
+def test_a_search_of_a_passage_that_fails_finds_something(monkeypatch):
+    assert guard.is_clean_passage(b"One harbour.", 0, 12)
+    monkeypatch.setattr(chunk, "redact_source_bytes_v3", lambda raw: 1 / 0)
+    assert not guard.is_clean_passage(b"One harbour.", 0, 12)
+
+
+@pytest.mark.parametrize("groups", [("4111", "1111", "1111", "1111"), ("5555", "5555", "5555", "4444"), ("3782", "822463", "10005")])
+def test_a_valid_card_is_found_across_every_separator_and_beside_other_fields(groups):
+    seps = [(s,) * (len(groups) - 1) for s in (" ", "  ", "\t", "-", ".", ",", "_", "/", ":")]
+    seps += [("-", " ", "\t")[:len(groups) - 1], (",", "-", ".")[:len(groups) - 1]]
+    for sep, (before, after) in itertools.product(seps, (("", ""), ("1990-01-02,", ",17.24"), ("x;", "\n"), ("12 ", " 34"), ("Card ", "."))):
+        card = "".join(g + s for g, s in zip(groups, (*sep, "")))
+        text, hidden = before + card + after, range(len(before), len(before + card))
+        shown = chunk.redact_text_v3(text)
+        assert not any(shown[i].isdigit() for i in hidden), text
+        found = guard.scan_secret_char_intervals(text)
+        assert not any(text[i].isdigit() and not any(a <= i < b for a, b in found) for i in hidden), text
+    text = "id,4111111111111111,17.24"
+    assert chunk.redact_text_v3(text) == "id," + " " * 16 + ",17.24" and guard.scan_secret_char_intervals(text) == ((3, 19),)
+
+
+STAMP = "DSKJLZT7X2PROD"
+
+
+def test_a_print_stamp_passes_only_where_it_stands_alone():
+    for text in (f"lotter on {STAMP} with CFR", f"{STAMP}\n", f"({STAMP}), {STAMP}."):
+        assert chunk.redact_text_v3(text) == text and guard.scan_secret_char_intervals(text) == (), text
+    assert not chunk.is_secret_like(STAMP, version=3) and chunk.is_secret_like(STAMP, version=2)
+    for text in (f"token={STAMP}", f"token: {STAMP}", f"api_key = '{STAMP}'", f"password:\n  {STAMP}", f"auth: {STAMP}", f"x_{STAMP}", f"{STAMP}-a", f"{STAMP}==",
+                 "AKIAX7BCDEF2GHIJKLMN", "ABCDEF1ABC2DEF"):
+        core = STAMP if STAMP in text else text
+        assert core not in chunk.redact_text_v3(text), text
+        if core == STAMP:
+            assert core not in guard.redact_text_for_delivery(text), text
+    assert chunk.is_secret_path_v3(f"notes/{STAMP}.md")  # the names of files are judged as before
+
+
+def test_generated_keys_are_found_by_both_guards_and_older_rules_stay_as_they_were():
+    rng = random.Random(23)
+    keys = ["".join(rng.choices(string.ascii_letters + string.digits, k=rng.randint(16, 40))) for _ in range(5000)]
+    assert sum(map(chunk._random_body_token_v3, keys)) / len(keys) > 0.99
+    key = next(k for k in keys if chunk._random_body_token_v3(k) and not _random_token_v3(k) and k.isalnum())
+    assert key not in chunk.redact_text_v3(f"see {key} here") and guard.redact_text_for_delivery(f"see {key} here") == "see [REDACTED] here"
+    assert not any(map(chunk._random_body_token_v3, ("PytestUnraisableExceptionWarning", "getHttpResponseFromServer", "a" * 40, "0123456789" * 3)))
+    for version in (1, 2):  # what an index of an older version hides and finds
+        assert chunk.scrub_secret_spans("1990-01-02,17.24,17.24,17.24,17.24 x", version=version).strip() == ("1990-01-02,17.24,17.24,17.24,17.24 x" if version == 1 else "x")

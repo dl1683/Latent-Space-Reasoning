@@ -195,15 +195,22 @@ def test_a09_focus_properties_utf8_emoji_crlf_bom_tiny_budgets_and_long_lines(ne
     assert long_line[body.start:body.end].decode() == body.text and len(body.text) <= 80
 
 
-def test_a10_withheld_gap_refuses_auto_but_safe_unit_fallback_remains(shop):
+def test_a10_withheld_gap_narrows_auto_to_the_safe_unit_and_credits_it_once(shop):
     pointers = pointers_of(shop, "leaky.js")
     safe = next(p for p in pointers if (unit := call(shop, "atlas_open", ptr_id=p, scope="unit")[0]).get("verified")
                 and "password" not in unit["text"])
+    held = pointers[-1]
+    credited = lambda ptr, session, **more: (mcp_living.atlas_open(shop, shop.bundle, {"ptr_id": ptr, "max_chars": 200, "max_pages": 1,
+        "render": False, "verify_semantic": False, "scope": "auto", **more}, session), len(shop.opens.get(session, {})))
     before = copy.deepcopy(shop.opens)
-    refused, _ = call(shop, "atlas_open", ptr_id=safe, max_chars=200)
+    with pytest.raises(mcp_living.ToolError, match="secret_refused"):
+        credited(held, "refused", max_chars=1)
     assert shop.opens == before
-    assert refused["error"] == "secret_refused" and 'scope="unit"' in refused["hint"] and "text" not in refused
+    given, credits = credited(safe, "given")
+    assert credits == 1 and given["verified"] and given["scope"]["fallback_reason"] == "withheld_neighbor"
+    assert given["scope"]["kind"] == "unit" and not given["scope"]["complete"] and "header" not in given["scope"]
     unit, _ = call(shop, "atlas_open", ptr_id=safe, scope="unit")
+    assert given["text"] in unit["text"]
     assert unit["verified"] and "password" not in unit["text"]
     assert "leaky.js" not in shop.bundle.code_bytes
 
@@ -361,10 +368,10 @@ def test_a19_ts_comment_between_decorator_and_method_stays_in_checked_scope(tmp_
     with running(tmp_path, "--encoder", "hash", "--poll-s", "60") as daemon:
         until(lambda: daemon.state == "watching" and daemon.bundle, "decorated source indexed")
         pointer = pointer_with(daemon, "decorated.ts", "return marker")
-        refused, _ = call(daemon, "atlas_open", ptr_id=pointer)
-        assert refused["error"] == "secret_refused" and 'retry with scope="unit"' in refused["hint"]
+        given, _ = call(daemon, "atlas_open", ptr_id=pointer)
         unit, _ = call(daemon, "atlas_open", ptr_id=pointer, scope="unit")
-        assert unit["verified"] and "hunter2-Correct-Horse-9" not in unit["text"]
+        assert given["scope"]["fallback_reason"] == "withheld_neighbor" and given["text"] == unit["text"]
+        assert unit["verified"] and "hunter2-Correct-Horse-9" not in json.dumps((unit, given))
 
 
 @pytest.mark.parametrize("suffix", ["js", "jsx"])

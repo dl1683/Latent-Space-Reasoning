@@ -1560,7 +1560,7 @@ def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), 
 
 
 def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
-    from ._open_guard import project_intervals
+    from ._open_guard import is_clean_passage, project_intervals
 
     if not 1 <= args["max_pages"] <= MAX_OPEN_PAGES:
         raise _no_pages("out of range")
@@ -1590,14 +1590,14 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         # Nobody chose what is around the passage, so where a part of it is withheld or not text the passage alone is given.
         if around != (start, end) and not is_protected(*around) and _is_utf8(data[slice(*around)]):
             scope = _scope_open.Scope("context", *around, False, scope.fallback_reason)
-    # Everything that was chosen is judged, also what `max_chars` will cut off. Nothing smaller is given instead.
+    # Everything that was chosen is judged, also what `max_chars` will cut off.
     if is_protected(at + scope.start, at + scope.end):
-        # The passage alone is named as a way on only if it can be opened: no part of it is secret, and all of it is UTF-8. Of a
-        # Word paragraph all is secret, if any of it is.
-        clean = not is_protected(at + start, at + end) and _is_utf8(data[start:end])
-        wider = {"hint": "something around the passage is withheld on purpose, the passage itself is not: retry with scope=\"unit\""
-                 } if auto and clean else {}
-        raise ToolError("secret_refused", source_id=sid, reason="the text contains credential-like text", **wider)
+        # The passage alone is given instead only if no part of it is secret and all of it is UTF-8. Of a Word paragraph all is
+        # secret, if any of it is. Nobody asked for the passage alone, so what only the guard of the index finds counts too.
+        if (not auto or is_protected(at + start, at + end) or not _is_utf8(data[start:end])
+                or not is_clean_passage(data, start, end)):
+            raise ToolError("secret_refused", source_id=sid, reason="the text contains credential-like text")
+        scope = _scope_open.Scope("unit", start, end, False, "withheld_neighbor")
     header = None
     try:
         data[start:end].decode("utf-8")

@@ -4,6 +4,7 @@ import contextlib
 import copy
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from atlas import _scope_open, daemon as daemon_module, embed, mcp_living, nli_worker
+from atlas import _open_guard, _scope_open, daemon as daemon_module, embed, mcp_living, nli_worker
 from atlas.daemon import Daemon
 from atlas.mcp_living import CHANGES_BUDGET, MAP_BUDGET, LivingSession, parse_place
 from atlas.mcp_orient import _reply_text
@@ -662,9 +663,10 @@ def test_a_mistaken_call_is_told_how_to_correct_itself(daemon):
 def test_a_refusal_never_counts_as_use(books, monkeypatch):
     noted = []
     monkeypatch.setattr(type(books), "buffer_coaccess", lambda self, *args: noted.append(args))
-    first = pointers_of(books, "leaky.py")[0]
-    assert call(books, "atlas_open", ptr_id=first)[0]["error"] == "secret_refused" and not noted
-    assert call(books, "atlas_open", ptr_id=first, scope="unit")[0]["verified"] and len(noted) == 1
+    first, *_, last = pointers_of(books, "leaky.py")
+    assert call(books, "atlas_open", ptr_id=last)[0]["error"] == "secret_refused" and not noted
+    assert call(books, "atlas_open", ptr_id=first)[0]["verified"] and len(noted) == 1
+    assert call(books, "atlas_open", ptr_id=first, scope="unit")[0]["verified"] and len(noted) == 2
 
 
 def test_the_second_passage_of_a_pdf_comes_from_another_page():
@@ -814,22 +816,25 @@ def test_a_passage_is_opened_with_the_whole_function_or_section_around_it(books)
     assert call(books, "atlas_open", ptr_id=last, scope="file")[0]["error"] == "invalid_arguments"
 
 
-def test_a_secret_anywhere_in_what_was_chosen_refuses_all_of_it(books):
+def test_a_secret_beside_the_passage_leaves_the_passage_alone_and_one_in_it_refuses_it(books):
     first, *_ = pointers = pointers_of(books, "leaky.py")
+    unit, _ = call(books, "atlas_open", ptr_id=first, scope="unit")
     for limit in (4000, 16000, 50):  # also where the secret would have been cut off
-        refused, _ = call(books, "atlas_open", ptr_id=first, max_chars=limit)
-        assert refused["error"] == "secret_refused" and 'scope="unit"' in refused["hint"]
-        assert refused.keys() <= {"error", "hint", "source_id", "reason"} and not re.search(r"hunter2|\d", json.dumps(refused))
-    assert call(books, "atlas_open", ptr_id=first, scope="unit")[0]["verified"]
-    for scope in ("unit", "auto"):  # the passage has the secret itself: asking for it alone would be refused too, so nobody is told to
-        refused, _ = call(books, "atlas_open", ptr_id=pointers[-1], scope=scope)
+        given, _ = call(books, "atlas_open", ptr_id=first, max_chars=limit)
+        assert given["verified"] and given["text"] == unit["text"][:len(given["text"])] and given["truncated"] == (limit == 50)
+        assert {**given["scope"], "line_start": 0, "line_end": 0} == {
+            "mode": "auto", "kind": "unit", "line_start": 0, "line_end": 0, "complete": False, "fallback_reason": "withheld_neighbor"}
+        assert given["total_chars"] == len(unit["text"]) and given["continuation"]["next_ptr_id"] and "hunter2" not in json.dumps(given)
+    for scope, limit in itertools.product(("unit", "auto"), (4000, 1)):  # the passage has the secret itself
+        refused, _ = call(books, "atlas_open", ptr_id=pointers[-1], scope=scope, max_chars=limit)
+        assert refused.keys() <= {"error", "hint", "source_id", "reason"}
         assert refused["error"] == "secret_refused" and "hunter2" not in json.dumps(refused)
         assert refused["hint"] == mcp_living.HINTS["secret_refused"] and "unit" not in json.dumps(refused)
     for more in ({"query": "password connect"}, {"view": "conflicts"}, {}):
         assert "hunter2" not in json.dumps(call(books, "atlas_map", **more)[0])
 
 
-def test_a_passage_that_cannot_be_opened_by_itself_is_not_named_as_a_way_on(tmp_path):
+def test_a_passage_that_cannot_be_opened_by_itself_is_not_given_instead(tmp_path):
     prose = [f"Paragraph {n} tells how invoices of region {n} are settled within the quarter.\n\n".encode() for n in range(40)]
     prose[2] = b"The caf\xe9 of region 2 settles its invoices by hand.\n\n"  # not UTF-8
     prose[30] = b"password = 'hunter2-Correct-Horse-9'\n\n"
@@ -846,8 +851,66 @@ def test_a_passage_that_cannot_be_opened_by_itself_is_not_named_as_a_way_on(tmp_
         assert told["error"] == "secret_refused" and told["hint"] == mcp_living.HINTS["secret_refused"] and "unit" not in json.dumps(told)
         assert call(daemon, "atlas_open", ptr_id=broken, scope="unit")[0]["error"] == "non_utf8_span"
         told = call(daemon, "atlas_open", ptr_id=sound)[0]
-        assert told["error"] == "secret_refused" and 'scope="unit"' in told["hint"]
-        assert call(daemon, "atlas_open", ptr_id=sound, scope="unit")[0]["verified"]
+        assert told["verified"] and told["scope"]["fallback_reason"] == "withheld_neighbor"
+        assert told["text"] == call(daemon, "atlas_open", ptr_id=sound, scope="unit")[0]["text"]
+
+
+@pytest.mark.parametrize("delivery_finds_it", [True, False])
+@pytest.mark.parametrize("card", ["4111 1111\n1111 1111", "3782 822463\n10005", "3782-822463\n10005", "4111/11.11.11/1111-1118"])
+def test_a_passage_with_a_card_is_never_given_instead_of_what_is_around_it(tmp_path, monkeypatch, card, delivery_finds_it):
+    if not delivery_finds_it:  # then the guard of the index alone keeps it back
+        scan = _open_guard._scan_secret_char_intervals
+        monkeypatch.setattr(_open_guard, "_scan_secret_char_intervals", lambda text, sid: tuple(
+            (a, b) for a, b in scan(text, sid) if not re.fullmatch(r"[0-9\s/.-]+", text[a:b])))
+    prose = [f"Paragraph {n} tells how invoices of region {n} are settled within the quarter.\n\n" for n in range(40)]
+    prose[2], prose[30] = f"Paid with {card} on Monday.\n\n", "password = 'hunter2-Correct-Horse-9'\n\n"
+    root = tmp_path / "paid"
+    put(root, {"guide.md": "# Guide\n\n" + "".join(prose)})
+    mcp_living._judged.cache_clear()
+    with running(root) as daemon:
+        until(lambda: daemon.current_bundle(0.1), "it is indexed")
+        raw, pin = (root / "guide.md").read_bytes(), daemon.bundle.pin
+        spans = {ptr_id: raw[p.byte_start:p.byte_end].decode() for ptr_id in pointers_of(daemon, "guide.md")
+                 for p in [pin.pointers[int(ptr_id.rpartition("_")[2])]]}
+        [paid] = [ptr_id for ptr_id, span in spans.items() if "Paid with" in span]
+        for limit in (16000, 40, 1):
+            told = call(daemon, "atlas_open", ptr_id=paid, max_chars=limit)[0]
+            assert told["error"] == "secret_refused" and "text" not in told and not re.search(r"1111|822463|10005", json.dumps(told))
+        assert "Paid with" not in json.dumps([told := call(daemon, "atlas_open", ptr_id=ptr_id)[0] for ptr_id, span in spans.items() if ptr_id != paid])
+        sound = next(ptr_id for ptr_id, span in spans.items() if "Paid" not in span and "hunter2" not in span)
+        assert call(daemon, "atlas_open", ptr_id=sound)[0]["scope"]["fallback_reason"] == "withheld_neighbor"
+    mcp_living._judged.cache_clear()
+
+
+@pytest.mark.parametrize("delivery_finds_it", [True, False])
+@pytest.mark.parametrize("left, right", [("Kim,paid,41111111", "11111111,on,time"), ("Kim paid 41111111", "11111111 on time"), ("Kim paid 411111", "1111111111 on time")])
+def test_neither_passage_with_a_half_of_a_card_is_given_instead_of_what_is_around_it(tmp_path, monkeypatch, left, right, delivery_finds_it):
+    from atlas.chunk import chunk_bytes
+
+    if not delivery_finds_it:  # then only what is near the passage tells
+        monkeypatch.setattr(_open_guard, "_wrapped_pan_intervals", lambda text: [])
+    lines = [f"Line {n} tells how the invoices of region {n} are settled in time" for n in range(60)]
+    plain = ("\n".join(lines) + "\n").encode()
+    at = plain[:chunk_bytes("guide.md", plain)[0].byte_end].count(b"\n")  # so many lines are in the first passage
+    lines[at - 1], lines[at] = left.rjust(len(lines[at - 1]), "."), right.ljust(len(lines[at]), ".")
+    lines[-1] = "password = 'hunter2-Correct-Horse-9'"
+    root = tmp_path / "halves"
+    put(root, {"guide.md": "\n".join(lines) + "\n"})
+    mcp_living._judged.cache_clear()
+    with running(root) as daemon:
+        until(lambda: daemon.state == "watching" and len(daemon.bundle.previews) == len(daemon.bundle.pin.active_ids), "it is indexed")
+        raw, pin = (root / "guide.md").read_bytes(), daemon.bundle.pin
+        units = {ptr_id: pin.pointers[int(ptr_id.rpartition("_")[2])] for ptr_id in pointers_of(daemon, "guide.md")}
+        first, second, *others = sorted(units, key=lambda ptr_id: units[ptr_id].byte_start)
+        assert raw[:units[first].byte_end].decode().endswith(left + "\n") and raw[units[second].byte_start:].decode().startswith(right)
+        assert not {int(ptr_id.rpartition("_")[2]) for ptr_id in (first, second)} & daemon.bundle.clean_units
+        for ptr_id, limit in itertools.product((first, second), (16000, 40, 1)):
+            told = call(daemon, "atlas_open", ptr_id=ptr_id, max_chars=limit)[0]
+            assert told["error"] == "secret_refused" and "text" not in told and "1111" not in json.dumps(told)
+        given = [call(daemon, "atlas_open", ptr_id=ptr_id)[0] for ptr_id in others]
+        assert given[0]["verified"] and given[0]["scope"]["fallback_reason"] == "withheld_neighbor" and given[-1]["error"] == "secret_refused"
+        assert "1111" not in json.dumps([given, call(daemon, "atlas_map", query="Kim paid on time")[0]])
+    mcp_living._judged.cache_clear()
 
 
 @pytest.mark.parametrize("inside, kind, first, last", [

@@ -193,7 +193,9 @@ def is_secret_like(term: str, *, version: int = TOKENIZER_VERSION_V1) -> bool:
     numerics (all-digit segments summing to >= 12 digits, after an optional leading `v` and trailing
     letter-led suffix) except the `_DATE_VER_RE` calendar version, dotted-quad IPv4 and ISO date-times,
     and treats a long hex run as secret only when it carries a-f letters or reaches 12 characters (so
-    <= 11-digit integers stay searchable)."""
+    <= 11-digit integers stay searchable).
+    v3 judges numbers field by field (`_numeric_secret_v3`), lets a bare print stamp pass (`_STAMP_RE_V3`)
+    and adds the random-token rules (`_random_body_token_v3`)."""
     _check_tokenizer_version(version)
     low = term.lower()
     if version == TOKENIZER_VERSION_V1:
@@ -215,11 +217,16 @@ def is_secret_like(term: str, *, version: int = TOKENIZER_VERSION_V1) -> bool:
         return True
     if _DATE_VER_RE.fullmatch(low) or _ISO_TS_RE.fullmatch(low):
         return False
+    v3 = version >= TOKENIZER_VERSION_V3
+    if v3 and _STAMP_RE_V3.fullmatch(term):
+        return False
     # An embedded ISO date-time is exempt; the rest of the term is still judged (masked to a separator).
     if "-" in low:
         low = _ISO_TS_EMBED_RE.sub("/", low)
-    if _numeric_secret_v2(low):
+    if (_numeric_secret_v3 if v3 else _numeric_secret_v2)(low):
         return True
+    if v3:
+        low = _DECIMAL_RE_V3.sub(r"\1", low)
     for seg in (s for s in _SEG_SPLIT_RE.split(low) if s):
         if not seg.isascii():  # `geschäftsführer`: its ASCII runs are judged alone (pass 1, per token)
             continue
@@ -229,9 +236,7 @@ def is_secret_like(term: str, *, version: int = TOKENIZER_VERSION_V1) -> bool:
             return True
         if len(seg) >= 14 and _shannon_bits(seg) >= 3.85:
             return True
-    if version >= TOKENIZER_VERSION_V3:
-        return any(_random_token_v3(s) for s in _SEG_SPLIT_RE.split(term) if len(s) >= 12)
-    return False
+    return v3 and any(_random_body_token_v3(s) for s in _SEG_SPLIT_RE.split(term) if len(s) >= 12)
 
 
 # v3 random-token rule (the fixed v1/v2 `H >= 3.85` test can never fire below 15 chars: log2(14) =
@@ -265,6 +270,42 @@ def _random_token_v3(seg: str) -> bool:
     return False
 
 
+# Text (never paths) is also held to a high-recall rule for generated mixed-case keys: >= 16 ASCII
+# alphanumerics, case-sensitive entropy >= 0.80 of the maximum, >= 6 upper / lower / digit runs, a
+# lowercase letter, and a run of >= 2 capitals together with a digit or with a second such run.
+_CASE_RUNS_V3 = re.compile(r"[A-Z]+|[a-z]+|[0-9]+")
+
+
+def _random_body_token_v3(seg: str) -> bool:
+    """`_random_token_v3`, or a generated mixed-case key: the one rule of index redaction and delivery."""
+    if _random_token_v3(seg):
+        return True
+    n = len(seg)
+    if n < 16 or not (seg.isascii() and seg.isalnum()) or seg == seg.upper():
+        return False
+    runs = _CASE_RUNS_V3.findall(seg)
+    capitals = sum(len(r) >= 2 and r.isupper() for r in runs)
+    return (len(runs) >= 6 and (capitals >= 2 or capitals == 1 and any(r.isdigit() for r in runs))
+            and _shannon_bits(seg) >= 0.80 * math.log2(n))
+
+
+# The 14-character stamp a typesetting system prints in the margin of every page (`DSKJLZT7X2PROD`): it
+# is vowel-poor and looks random, but only names a workstation. It passes only where it stands alone:
+# not joined to anything, and not as the value of a `name:` or `name =`.
+_STAMP_RE_V3 = re.compile(r"(?=[0-9A-Z]{14}(?![0-9A-Za-z]))(?=[0-9A-F]*[G-Z])[A-Z]+[0-9][A-Z]+[0-9][A-Z]+")
+_JOINED_AFTER_RE_V3 = re.compile(r"[=+]|[._\-:,/]*[A-Za-z0-9_]")
+
+
+def _is_bare_stamp_v3(text: str, start: int, end: int) -> bool:
+    if _STAMP_RE_V3.fullmatch(text[start:end]) is None or _JOINED_AFTER_RE_V3.match(text, end):
+        return False
+    if start and (text[start - 1].isalnum() or text[start - 1] in "._-:,/=+"):
+        return False
+    while start and (text[start - 1].isspace() or text[start - 1] in "\"'"):
+        start -= 1
+    return start == 0 or text[start - 1] not in "=:"
+
+
 def _strip_alnum_suffix(s: str) -> str:
     """`s` minus its trailing letter-led `[a-z][a-z0-9]*` suffix (the LEFTMOST letter of the maximal
     trailing `[a-z0-9]` run starts it), in strictly linear time (a regex `[a-z][a-z0-9]*$` retries
@@ -286,6 +327,122 @@ def _numeric_secret_v2(low: str) -> bool:
     if not (num_segs and all(s.isdigit() for s in num_segs) and sum(len(s) for s in num_segs) >= 12):
         return False
     return not (_IPV4_RE.fullmatch(low) or _ISO_TS_RE.fullmatch(low))
+
+
+# v3 numbers. `,` and `.` separate the fields of a table row and the parts of a decimal, so digits are
+# never added up across them. Only an explicit card is found across any connector: digit groups shaped
+# 4-4-4-4, 4-4-4-4-3 or 4-6-5 with a card IIN and a valid Luhn sum. A row of decimals (`4512.1111,1111.10`)
+# is none, nor is a window that is not joined by `.` but begins or ends inside a decimal.
+# In any other grouping (`4111/11.11.11/1111-1118`) a card needs two kinds of separators, and `,` is none of them, as it
+# ends a field: it is a whole run of digit groups, or begins at a group of four. An IPv4 address with a port is none.
+_CARD_SEP_V3 = r"(?:[ \t]++|[._\-:,/]++)"
+_CARD_RE_V3 = re.compile(
+    r"(?<![0-9])(?=((?P<four>[2-6][0-9]{3}(?:S[0-9]{4}){3})(?:S[0-9]{3})?(?![0-9])|[2-6][0-9]{3}S[0-9]{6}S[0-9]{5}(?![0-9])))"
+    .replace("S", _CARD_SEP_V3)
+)
+_MIXED_RUN_RE_V3 = re.compile(r"[0-9]++(?:[._\-:/]++[0-9]++)+")
+_ENDPOINT_RE_V3 = re.compile(_IPV4_RE.pattern + r"(?::[0-9]{2,5}|/[0-9]{1,2})")
+_FIELD_SPLIT_RE_V3 = re.compile(r"[,.]+")
+_DECIMAL_ROW_RE_V3 = re.compile(r"(?=[^.]*\.)[0-9]+(?:\.[0-9]+)?(?:[, \t]+[0-9]+(?:\.[0-9]+)?)+")
+_PLAIN_FIELD_RE_V3 = re.compile(r"[0-9\-:/]{1,11}(?:\.[0-9]+)?")  # a date, a time or a number that is never a secret
+_DECIMAL_RE_V3 = re.compile(r"(?<![0-9a-z_.])([0-9]++)\.[0-9]++(?![a-z_]|\.[0-9])", re.ASCII | re.IGNORECASE)
+
+
+# Eight digits of a card, in one group or two of four, and the other eight as a date, whatever joins them. A tab parts two
+# fields, and so does a space after a decimal (`4512.3301 1990-01-02`).
+_DATED_CARD_RE_V3 = re.compile(
+    r"(?<![0-9])(?<![0-9]\.)(?![0-9]{4}\.[0-9]{4} )[2-6][0-9]{3}(?: |[._\-:/]+)?[0-9]{4}(?: |[._\-:/]+)"
+    r"(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])(?![0-9])")
+_SPACED_GROUPS_RE_V3 = re.compile(r"(?<![A-Za-z0-9_])[0-9]+(?:[ -][0-9]+)*(?![A-Za-z0-9_])")
+
+
+def _spaced_card_spans_v3(text: str, least: int = 13, most: int = 19) -> list[tuple[int, int]]:
+    """Valid card numbers of `least` to `most` digits, in groups of any size with one space or hyphen between them."""
+    spans = []
+    for match in _SPACED_GROUPS_RE_V3.finditer(text):
+        start, end = match.span()
+        if end - start < least:
+            continue
+        groups = [m.span() for m in _DIGITS_RE.finditer(text, start, end)]
+        # A decimal excludes its own integer or fraction group, not a separate numeric run beside it.
+        if start >= 2 and text[start - 1] == "." and text[start - 2].isdigit():
+            groups = groups[1:]
+        if end + 1 < len(text) and text[end] == "." and text[end + 1].isdigit():
+            groups = groups[:-1]
+        # At most `most` digits are accumulated from each starting group: linear in the run length.
+        for first, (a, _) in enumerate(groups):
+            digits = ""
+            for c, d in groups[first:first + most]:
+                if len(digits) + d - c > most:
+                    break
+                digits += text[c:d]
+                if len(digits) >= least and _PATH_IIN_RE.match(digits) and _luhn_ok(digits):
+                    spans.append((a, d))
+    return spans
+
+
+def _mixed_card_spans_v3(text: str) -> list[tuple[int, int]]:
+    """Valid card numbers of 13..19 digits in any grouping, joined by at least two kinds of separators. At most 19
+    digits are read from each group, so this is linear in a run."""
+    spans = []
+    for run in _MIXED_RUN_RE_V3.finditer(text):
+        if run.end() - run.start() < 15 or _ENDPOINT_RE_V3.fullmatch(run[0]):
+            continue
+        groups = [m.span() for m in _DIGITS_RE.finditer(text, *run.span())]
+        for i, (start, first_end) in enumerate(groups):
+            four = first_end - start == 4
+            if i and not four:
+                continue
+            digits, seps, end = "", set(), 0
+            for j in range(i, len(groups)):
+                a, b = groups[j]
+                if len(digits) + b - a > 19:
+                    break
+                if j > i:
+                    seps.update(text[groups[j - 1][1]:a])
+                digits += text[a:b]
+                if (len(digits) >= 13 and len(seps) > 1 and (four or j == len(groups) - 1) and _PATH_IIN_RE.match(digits)
+                        and (digits[0] != "2" or len(digits) == 16) and _luhn_ok(digits)):  # `22:34:56.123456789` is a time
+                    end = b
+            if end:
+                spans.append((start, end))
+    return spans
+
+
+def _card_spans_v3(text: str) -> list[tuple[int, int]]:
+    """Every explicitly grouped, valid card number in `text`, in order of its beginning."""
+    if len(text) < 15:  # 13 digits and two separators
+        return []
+    spans = _mixed_card_spans_v3(text)
+    for m in _DATED_CARD_RE_V3.finditer(text):
+        digits = "".join(_DIGITS_RE.findall(m[0]))
+        if _PATH_IIN_RE.match(digits) and _luhn_ok(digits):
+            spans.append(m.span())
+    for m in _CARD_RE_V3.finditer(text):
+        for part in (1, "four"):
+            a, b = m.span(part)
+            if a < 0:
+                continue
+            card, digits = text[a:b], "".join(_DIGITS_RE.findall(text[a:b]))
+            if "." in card:
+                if _DECIMAL_ROW_RE_V3.fullmatch(card):
+                    continue
+            elif a > 1 and text[a - 1] == "." and text[a - 2].isdigit() or text[b:b + 1] == "." and text[b + 1:b + 2].isdigit():
+                continue
+            if _PATH_IIN_RE.match(digits) and _luhn_ok(digits):
+                spans.append((a, b))
+                break
+    return sorted(spans)
+
+
+def _numeric_secret_v3(low: str) -> bool:
+    """The v2 card rule, but for each `,` / `.` field by itself, and never for the fraction of a decimal;
+    or an explicit card (`_card_spans_v3`)."""
+    if _card_spans_v3(low):
+        return True
+    low = _DECIMAL_RE_V3.sub(r"\1", low)
+    return all(s.isdigit() for s in _SEG_SPLIT_RE.split(_strip_alnum_suffix(low.removeprefix("v"))) if s) and any(
+        _numeric_secret_v2(field) for field in _FIELD_SPLIT_RE_V3.split(low))
 
 
 def _scrub_num_subruns_v2(text: str) -> str:
@@ -673,16 +830,19 @@ def _has_luhn_card_v3(groups: list[str]) -> bool:
 
 
 def _scrub_spaced_pan_v3(m: re.Match[str]) -> str:
-    """v3 pass 0b over one maximal spaced digit run: a pure calendar-year run is kept whole; any
-    other run carrying a v2 spaced card shape (>= 4 four-digit groups or 4-6-5) is dropped WHOLE, so
-    no year prefix shields a card and no tail group is stranded. A run containing a tab is a TSV
-    row, dropped only if it also carries a Luhn-valid card window (`1000\t2000\t3000\t4001` stays)."""
-    run = m.group(0)
-    if _is_year_run_v3(run) or _SPACED_PAN_RE_V2.search(run) is None:
-        return run
-    if "\t" in run and not _has_luhn_card_v3(run.split()):
-        return run
-    return _FILL * len(run)
+    """v3 pass 0b over one maximal run of digit groups separated by spaces or tabs: a run with a valid
+    card (`_card_spans_v3`) is dropped WHOLE, so no tail group is stranded; any other is a table row."""
+    return _fill(m) if _card_spans_v3(m.group(0)) else m.group(0)
+
+
+def _scrub_grouped_pans_v3(text: str) -> str:
+    """v3 pass 0d: valid cards grouped by any connector, also across the fields of a row, and those of 16 digits in groups
+    of any size by spaces or hyphens (`41234567 1990-01-02`)."""
+    out, pos = [], 0
+    for a, b in sorted([*_card_spans_v3(text), *_spaced_card_spans_v3(text, 16, 16)]):
+        out += [text[pos:a], _FILL * (b - max(a, pos))]
+        pos = max(pos, b)
+    return "".join((*out, text[pos:]))
 
 
 def _scrub_num_subruns_v3(text: str) -> str:
@@ -690,11 +850,13 @@ def _scrub_num_subruns_v3(text: str) -> str:
 
 
 def _scrub_run_v3(run: str) -> str:
-    """`_scrub_run_v2` under v3 rules, same length as `run` (see `_FILL`)."""
-    if _DATE_VER_RE.fullmatch(run) or _ISO_TS_RE.fullmatch(run):
+    """`_scrub_run_v2` under v3 rules, same length as `run` (see `_FILL`), each `,` field by itself."""
+    if _PLAIN_FIELD_RE_V3.fullmatch(run) or _DATE_VER_RE.fullmatch(run) or _ISO_TS_RE.fullmatch(run):
         return run
-    if "/" in run and not _numeric_secret_v2(_ISO_TS_EMBED_RE.sub("/", run.lower())):
-        run = "/".join("/" * len(p) if p and is_secret_like(p, version=3) else p for p in run.split("/"))
+    if "," in run:
+        return ",".join(_scrub_run_v3(field) if field else field for field in run.split(","))
+    if "/" in run and not _numeric_secret_v3(_ISO_TS_EMBED_RE.sub("/", run.lower())):
+        run = "/".join("/" * len(p) if p and (is_secret_like(p, version=3) or _STAMP_RE_V3.fullmatch(p)) else p for p in run.split("/"))
     if is_secret_like(run, version=3):
         return _FILL * len(run)
     out, pos = [], 0
@@ -717,7 +879,9 @@ def _redaction_char_mask_v3(text: str) -> np.ndarray:
     out = _scrub_assignments_v3(out)
     out = _SPACED_NUM_RUN_RE_V3.sub(_scrub_spaced_pan_v3, out)
     out = _NUM_RUN_RE_V3.sub(_scrub_wrapped_pan_v3, out)
-    out = _RUN_RE.sub(lambda m: _scrub_run_v3(m.group(0)), out)
+    out = _scrub_grouped_pans_v3(out)
+    out = _RUN_RE.sub(lambda m: _fill(m) if _STAMP_RE_V3.fullmatch(m.group(0)) and not _is_bare_stamp_v3(m.string, *m.span())
+                      else _scrub_run_v3(m.group(0)), out)
     out = _PREFIX_SPAN_RE_V2.sub(lambda m: _fill(m) if is_secret_like(m.group(0), version=3) else m.group(0), out)
     out = _WIDE_SPAN_RE_V2.sub(
         lambda m: _fill(m) if is_secret_like(m.group(0).strip(".,:/+-"), version=3) else m.group(0), out,
@@ -1943,6 +2107,13 @@ def compile_exclude_globs(patterns: Iterable[str]) -> tuple[_PathRule, ...]:
     return tuple(rules)
 
 
+# What PowerShell appends to a file with `>>`: whole lines of ASCII as UTF-16LE, with or without a BOM. At least one
+# line is not blank, and all of them begin where a line does; any other NUL byte is damage.
+_WIDE_LINES_RE = re.compile(
+    rb"(?:\A|(?<=\n))(?=(?:\xff\xfe|[\r\n]\x00)*+(?:[\x09\x20-\x7e]\x00)++(?:\r\x00)?(?:\n\x00|\Z))"
+    rb"(?:(?:\xff\xfe)?(?:[\x09\x20-\x7e]\x00)*+(?:\r\x00)?(?:\n\x00|\Z))+"
+)
+
 # One directory's rules with the depth (component count) of that directory below the policy root.
 _IgnoreStack = tuple[tuple[int, tuple[_PathRule, ...]], ...]
 
@@ -1972,7 +2143,8 @@ class _ScanPolicy:
         return (*stack, (depth, rules)) if rules else stack
 
     def _read_gitignore(self, path: Path) -> tuple[_PathRule, ...]:
-        """Handle-bound, size-bounded, strict read of one enumerated `.gitignore`: UTF-8, or UTF-16 with a BOM."""
+        """Handle-bound, size-bounded, strict read of one enumerated `.gitignore`: UTF-8, in which whole
+        lines may be ASCII as UTF-16LE (`_WIDE_LINES_RE`), or UTF-16 with a BOM."""
         try:
             if _is_link_or_junction(path):
                 raise CustodyViolationError("is a symlink/junction")
@@ -1983,6 +2155,8 @@ class _ScanPolicy:
             if len(raw) > MAX_GITIGNORE_BYTES:
                 raise ValueError(f"exceeds {MAX_GITIGNORE_BYTES} bytes")
             wide = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+            if not wide:
+                raw = _WIDE_LINES_RE.sub(lambda m: m[0].replace(codecs.BOM_UTF16_LE, b"").replace(b"\0", b""), raw)
             rules = parse_gitignore(raw.decode("utf-16" if wide else "utf-8"), skipped := [])
         except (OSError, ValueError) as exc:
             what = "that line" if str(exc).startswith("line ") else "the file"

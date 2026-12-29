@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -1616,6 +1617,288 @@ def test_without_enough_memory_words_go_on_answering(shop, onnx, monkeypatch):
         assert daemon.bundle.encoder_mode == "hash" and ask(daemon, "atlas_map", query="refund")["hits"] and onnx.saved == ["hash-v2"]
         put(shop, {"policy.md": "# Refund policy\n\nWithin sixty days.\n"})
         until(lambda: "sixty" in repr(daemon.bundle.previews), "edits are followed")
+
+
+class Clock:
+    """In place of the module `time` of the daemon: `skew` is added to the real monotonic clock."""
+
+    def __init__(self):
+        self.skew = 0.0
+
+    def monotonic(self):
+        return time.monotonic() + self.skew
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+WAITS = (5.0, 15.0, 60.0, 300.0, 300.0)
+
+
+def rested(monkeypatch, clock):
+    """How long each rest for want of memory is, as they begin: `(which, seconds)`."""
+    seen, failed = [], daemon_module._MemoryRest.failed
+
+    def failing(rest):
+        began = clock.monotonic()
+        failed(rest)
+        seen.append((rest, round(rest.until - began, 1)))
+
+    monkeypatch.setattr(daemon_module._MemoryRest, "failed", failing)
+    return seen
+
+
+def diagnosis(root):
+    raw = (root / ".atlas" / "daemon_diag.json").read_bytes()
+    assert len(raw) <= 16_384
+    return json.loads(raw)
+
+
+def test_a_writer_without_memory_rests_ever_longer_and_still_answers(shop, monkeypatch):
+    monkeypatch.setattr(daemon_module, "time", clock := Clock())
+    seen, tick, broken, ticks = rested(monkeypatch, clock), Daemon._tick, threading.Event(), []
+
+    def ticking(self, full):
+        ticks.append(clock.monotonic())
+        if broken.is_set():
+            raise MemoryError("Unable to allocate 3.2 GiB \U0001f680" + "\U0001f680" * 5000)
+        return tick(self, full)
+
+    monkeypatch.setattr(Daemon, "_tick", ticking)
+    with running(shop, "--encoder", "hash") as daemon:
+        served = indexed(daemon)
+        broken.set()
+        for n, wait in enumerate(WAITS, 1):
+            until(lambda: len(seen) == n and daemon.writer_memory.until > clock.monotonic() and daemon.wake.set() is None, "it failed")
+            assert seen[-1] == (daemon.writer_memory, wait)
+            until((shop / ".atlas/daemon_diag.json").exists, "it is noted")
+            count = len(ticks)
+            for _ in range(200):
+                daemon.wake.set()
+            daemon.suspect("policy.md")
+            assert ask(daemon, "atlas_map", query="refund")["hits"] and daemon.bundle is served  # what is there is still served
+            time.sleep(0.05)
+            clock.skew += wait - 2.0
+            daemon.wake.set()
+            time.sleep(0.05)
+            assert len(ticks) == count, "a rest was cut short"
+            if n == len(WAITS):
+                broken.clear()
+            clock.skew += 2.0
+            daemon.wake.set()  # only so that the changed clock is looked at
+            until(lambda: len(ticks) > count, "it tries again")
+            assert daemon.state != "blocked" or daemon.detail == "Unable to allocate 3.2 GiB"
+        until(lambda: daemon.state == "watching" and daemon.writer_memory.failures == 0, "it has recovered")
+        kept = diagnosis(shop)
+        assert kept["exception"] == "MemoryError" and kept["message"] == "Unable to allocate 3.2 GiB" and kept["rss_bytes"] > 0
+        assert kept["available_physical_bytes"] > 0 and time.strptime(kept["utc"], daemon_module.UTC) and "Traceback" not in json.dumps(kept)
+        broken.set()
+        until(lambda: daemon.wake.set() or len(seen) == len(WAITS) + 1, "it fails anew")
+        assert seen[-1][1] == WAITS[0]
+
+
+def test_stopping_does_not_wait_for_a_rest_and_nothing_measured_or_written_is_needed(shop, monkeypatch):
+    tick, broken = Daemon._tick, threading.Event()
+
+    def ticking(self, full):
+        if broken.is_set():
+            raise MemoryError
+        return tick(self, full)
+
+    monkeypatch.setattr(Daemon, "_tick", ticking)
+    with running(shop, "--encoder", "hash") as daemon:
+        indexed(daemon)
+        monkeypatch.setattr(daemon_module, "_own_rss", lambda: 1 / 0)
+        monkeypatch.setattr(ram_guard, "_host_ram_bytes", lambda: 1 / 0)
+        broken.set()
+        until(lambda: (shop / ".atlas/daemon_diag.json").exists(), "it is noted")
+        assert daemon.detail == "MemoryError" and daemon.writer_memory.until - time.monotonic() > 1
+        assert {k: v for k, v in diagnosis(shop).items() if k not in ("utc", "schema")} == {
+            "phase": "writer", "exception": "MemoryError", "message": "", "rss_bytes": None, "available_physical_bytes": None}
+        began = time.monotonic()
+    assert time.monotonic() - began < 4
+    monkeypatch.setattr(daemon_module, "_write_private", lambda path, doc: 1 / 0)
+    rest, daemon = daemon_module._MemoryRest(), SimpleNamespace(index=shop / ".atlas")
+    before = (shop / ".atlas/daemon_diag.json").read_bytes()
+    Daemon._no_memory(daemon, rest, "writer", MemoryError("again"))
+    assert rest.failures == 1 and (shop / ".atlas/daemon_diag.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("fails", ["sanitizer", "message", "traceback", "settling", "note"])
+def test_a_writer_that_has_no_memory_even_for_telling_rests_and_lives_on(shop, monkeypatch, fails):
+    class Mute(MemoryError):
+        def __str__(self):
+            raise MemoryError("no room for a message")
+
+    def broken_too(*_args, **_kwargs):
+        raise MemoryError("no room either")
+
+    monkeypatch.setattr(daemon_module, "time", clock := Clock())
+    seen, tick, settle, broken, ticks = rested(monkeypatch, clock), Daemon._tick, Daemon._settle, threading.Event(), []
+
+    def ticking(self, full):
+        ticks.append(full)
+        if broken.is_set():
+            raise Mute if fails == "message" else MemoryError("Unable to allocate 3.2 GiB")
+        return tick(self, full)
+
+    def settling(self, why=""):
+        if fails == "settling" and why == "maintenance_failed":
+            broken_too()
+        settle(self, why)
+
+    monkeypatch.setattr(Daemon, "_tick", ticking)
+    monkeypatch.setattr(Daemon, "_settle", settling)
+    with running(shop, "--encoder", "hash") as daemon:
+        served = indexed(daemon)
+        with monkeypatch.context() as short:
+            if fails == "sanitizer":
+                short.setattr(daemon_module, "_MEMORY_MESSAGE", SimpleNamespace(search=broken_too))
+            elif fails == "traceback":
+                short.setattr(daemon_module.traceback, "print_exception", broken_too)
+            elif fails == "note":
+                for name in ("_write_private", "_own_rss"):
+                    short.setattr(daemon_module, name, broken_too)
+            broken.set()
+            for n, wait in enumerate(WAITS[:3], 1):
+                until(lambda: daemon.wake.set() or len(seen) == n, "it failed, and rests")
+                assert seen[-1] == (daemon.writer_memory, wait) and daemon.writer_memory.failures == n
+                assert daemon.detail == ("memory error" if fails in ("sanitizer", "message") else "Unable to allocate 3.2 GiB")
+                assert ask(daemon, "atlas_map", query="refund")["hits"] and daemon.bundle is served
+                if n == 3:
+                    if fails != "note":
+                        until(lambda: diagnosis(shop)["phase"] == "writer", "it is noted")
+                        assert diagnosis(shop)["message"] == daemon.detail
+                    broken.clear()
+                clock.skew += wait
+        until(lambda: daemon.wake.set() or (daemon.state == "watching" and daemon.writer_memory.failures == 0), "the writer lives and has recovered")
+        put(shop, {"notes.md": "# Notes\n\nRewritten.\n"})
+        until(lambda: daemon.wake.set() or "Rewritten" in repr(daemon.bundle.previews), "an edit is followed")
+
+
+def test_what_is_told_of_a_failure_never_fails():
+    class Mute(MemoryError):
+        def __str__(self):
+            raise MemoryError
+
+    class MuteToo(Mute, OSError):
+        pass
+
+    assert daemon_module._told(Mute()) == daemon_module._memory_message(Mute()) == daemon_module._told(MuteToo()) == "memory error"
+
+
+def test_the_message_of_the_real_guard_is_kept_also_when_less_than_nothing_would_be_free(monkeypatch):
+    monkeypatch.setattr(ram_guard, "_host_ram_bytes", lambda: (16 * 2**30, 2 * 2**30))
+    for size, free in ((3, "-1.00"), (1, "1.00")):
+        with pytest.raises(RuntimeError) as refused:
+            ram_guard.admit_host_ram_allocation(size * 2**30, "indexing CORPUS-SENTINEL")
+        told = daemon_module._told(MemoryError(str(refused.value)))
+        assert told.startswith(f"projected free host RAM {free} GiB < ") and told.endswith(" GiB reserve")
+
+
+def test_encoding_without_memory_rests_by_itself_and_starts_over_after_success(shop, onnx, monkeypatch):
+    monkeypatch.setattr(daemon_module, "time", clock := Clock())
+    seen, begun, short, build = rested(monkeypatch, clock), [], threading.Event(), Daemon._encode
+    short.set()
+
+    def encoding(self, job):
+        begun.append(clock.monotonic())
+        if short.is_set():
+            job.error = MemoryError("Unable to allocate 1.50 GiB for an array with shape (4096, 384) and data type float32")
+            job.over.set()
+            self.wake.set()
+        else:
+            build(self, job)
+
+    monkeypatch.setattr(Daemon, "_encode", encoding)
+    onnx.go.set()
+    with running(shop) as daemon:
+        for n, wait in enumerate(WAITS, 1):
+            until(lambda: len(seen) == n and daemon.encoding is None and daemon.encode_after == daemon.encoding_memory.until, "it failed")
+            assert seen[-1] == (daemon.encoding_memory, wait) and daemon.writer_memory.failures == 0
+            until(lambda: "has to wait: Unable to allocate 1.50 GiB" in daemon.watch_state().get("detail", ""), "it is told between two checks")
+            assert diagnosis(shop)["phase"] == "encoding"
+            assert daemon.encode_wait == daemon_module.RETRY_ENCODING_S[0]  # the ordinary schedule is left as it is
+            clock.skew += wait - 2.0
+            for _ in range(20):
+                daemon.wake.set()
+                time.sleep(0.005)
+            assert len(begun) == n and daemon.bundle.encoder_mode == "hash", "a rest was cut short"
+            if n == 1:  # an edit is followed meanwhile
+                put(shop, {"notes.md": "# Notes\n\nRewritten.\n"})
+                until(lambda: "Rewritten" in repr(daemon.bundle.previews), "an edit is followed")
+            if n == len(WAITS):
+                short.clear()
+            clock.skew += 2.0
+            until(lambda: daemon.wake.set() or len(begun) > n, "it is begun again")
+        by_meaning(daemon)
+        assert daemon.encoding_memory.failures == 0 and diagnosis(shop)["message"].endswith("(4096, 384) and data type float32")
+
+
+def test_encoding_that_finds_no_memory_for_its_thread_leaves_nothing_behind(shop, onnx, monkeypatch):
+    monkeypatch.setattr(daemon_module, "time", clock := Clock())
+    seen, short, tried, start = rested(monkeypatch, clock), threading.Event(), [], threading.Thread.start
+    short.set()
+
+    def starting(thread):
+        if thread.name == "atlas-encode":
+            tried.append(thread)
+            if short.is_set():
+                raise MemoryError("can't allocate lock")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", starting)
+    onnx.go.set()
+    with running(shop) as daemon:
+        for n, wait in enumerate(WAITS[:3], 1):
+            until(lambda: len(seen) == n and "has to wait" in daemon.encode_note and daemon.encode_after == daemon.encoding_memory.until, "it failed")
+            assert daemon.encoding is None and len(tried) == n and seen[-1] == (daemon.encoding_memory, wait) and daemon.writer_memory.failures == 0
+            until(lambda: daemon.watch_state().get("detail") == "ready (lexical); the ONNX index has to wait: can't allocate lock", "it is told")
+            assert (kept := diagnosis(shop))["phase"] == "encoding" and kept["message"] == "can't allocate lock"
+            assert ask(daemon, "atlas_map", query="refund")["hits"] and daemon.bundle.encoder_mode == "hash"
+            if n == 3:
+                short.clear()
+            clock.skew += wait
+            daemon.wake.set()
+        by_meaning(daemon)  # the next try succeeds
+        assert len(tried) == 4 and daemon.encoding_memory.failures == 0
+
+
+def test_stopping_after_encoding_found_no_memory_for_its_thread_does_not_wait_for_it(shop, onnx, monkeypatch):
+    start = threading.Thread.start
+
+    def starting(thread):
+        if thread.name == "atlas-encode":
+            raise MemoryError
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", starting)
+    with running(shop) as daemon:
+        until(lambda: daemon.encoding_memory.failures and (shop / ".atlas/daemon_diag.json").exists(), "it failed")
+        assert daemon.encoding is None
+        began = time.monotonic()
+    assert time.monotonic() - began < 4
+
+
+@pytest.mark.parametrize("message, kept", [
+    ("CORPUS-SENTINEL the harbour master earns 90 000", ""), ("cannot read 'CORPUS-SENTINEL' in C:\\Users\\kim\\CORPUS-SENTINEL.md", ""),
+    ("Traceback (most recent call last):\n  File \"/home/CORPUS-SENTINEL.py\", line 1\nMemoryError: Unable to allocate 1.0 GiB", ""),
+    ("Unable to allocate 2.50 GiB\nTraceback (most recent call last):\n  CORPUS-SENTINEL", "Unable to allocate 2.50 GiB"),
+    ("CORPUS-SENTINEL: Unable to allocate 2.50 GiB for an array with shape (3, 4) and data type CORPUS-SENTINEL", "Unable to allocate 2.50 GiB"),
+    ("Unable to allocate 2.50 GiB for an array with shape (4111111111111111, 3) and data type float32", None),
+    ("projected free host RAM 0.41 GiB < 1.00 GiB reserve before indexing CORPUS-SENTINEL; refusing (fail-closed)", "projected free host RAM 0.41 GiB < 1.00 GiB reserve"),
+    ("projected free host RAM -3.27 GiB < 2.00 GiB reserve before CORPUS-SENTINEL", "projected free host RAM -3.27 GiB < 2.00 GiB reserve"),
+    ("bad allocation", "bad allocation"), ("password=CORPUS-SENTINEL", ""), ("", ""),
+])
+def test_what_is_noted_of_a_failure_has_no_text_of_the_folder_and_no_traceback(shop, message, kept):
+    (shop / ".atlas").mkdir(exist_ok=True)
+    Daemon._no_memory(SimpleNamespace(index=shop / ".atlas"), daemon_module._MemoryRest(), "writer", MemoryError(message))
+    noted, told = diagnosis(shop), daemon_module._told(MemoryError(message))
+    for text in (json.dumps(noted), told):
+        assert not re.search(r"SENTINEL|Traceback|Users|home|harbour|1111", text)
+    assert len(noted["message"]) <= 200 and "\n" not in noted["message"] and noted["exception"] == "MemoryError"
+    if kept is not None:
+        assert noted["message"] == kept and told == (kept or "MemoryError")
 
 
 # --- what is kept of files, and what is said of those left out -----------------------------------

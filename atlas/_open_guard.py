@@ -10,12 +10,12 @@ from __future__ import annotations
 import bisect
 import collections
 import re
-from typing import Any, Iterable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 from xml.etree import ElementTree
 
 from . import chunk, extract
 
-GUARD_VERSION = "open-guard-v2"
+GUARD_VERSION = "open-guard-v3"
 EVERY_PART = "*"  # in `GuardedDocument.withheld`: also the parts that have no text of their own
 
 Intervals = tuple[tuple[int, int], ...]
@@ -84,7 +84,12 @@ _ENV_LOOKUP_RE = re.compile(
     re.IGNORECASE,
 )
 _SIMPLE_TYPES = frozenset({"str", "string", "bytes", "int", "bool", "any", "unknown"})
-_PAN_RE = re.compile(r"(?<![A-Za-z0-9_])[0-9]+(?:[ -][0-9]+)*(?![A-Za-z0-9_])")
+# A card grouped 4-4-4-4 or 4-6-5 by spaces or hyphens, with a line break beside one of them or in its place.
+_WRAPPED_PAN_RE = re.compile(
+    r"(?<![0-9])(?=([2-6][0-9]{3}(?:(?:S[0-9]{4}){3}|S[0-9]{6}S[0-9]{5})(?![0-9])))".replace("S", r"(?:[ -]++(?:\r?\n[ \t]*+)?|\r?\n[ \t]*+)"))
+# 16 digits of which each line has one group. In prose that is a card; in a list or a log every line begins with a number.
+_HALVED_PAN_RE = re.compile(r"(?<![\w.-])([2-6][0-9]{2,14})[ \t]*\r?\n[ \t]*([0-9]{1,13})(?![\w-]|\.[0-9])")
+_FOURS_ROW_RE = re.compile(r"\s*[0-9]{4}(?:[ \t]+[0-9]{4}){2,}\s*")
 _DIGIT_GROUP_RE = re.compile(r"[0-9]+")
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]+")
 
@@ -325,34 +330,33 @@ def _pem_intervals(text: str) -> list[tuple[int, int]]:
     return intervals
 
 
-def _pan_intervals(text: str) -> list[tuple[int, int]]:
+def _wrapped_pan_intervals(text: str) -> list[tuple[int, int]]:
+    """Valid cards that run over one line break. Two rows of a table of as many numbers of four digits, three or more, hold none."""
     intervals: list[tuple[int, int]] = []
-
-    def check(start: int, end: int, groups: Sequence[re.Match[str]] | None = None) -> None:
-        digits = "".join(part.group(0) for part in groups) if groups is not None else re.sub(r"[ -]", "", text[start:end])
-        if 13 <= len(digits) <= 19 and chunk._PATH_IIN_RE.match(digits) and chunk._luhn_ok(digits):
+    for match in _WRAPPED_PAN_RE.finditer(text):
+        (start, end), card = match.span(1), match[1]
+        digits = "".join(_DIGIT_GROUP_RE.findall(card))
+        if card.count("\n") != 1 or not chunk._PATH_IIN_RE.match(digits) or not chunk._luhn_ok(digits):
+            continue
+        stop = text.find("\n", end)
+        rows = text[text.rfind("\n", 0, start) + 1:stop if stop >= 0 else len(text)].split("\n")
+        if not all(map(_FOURS_ROW_RE.fullmatch, rows)) or len(rows[0].split()) != len(rows[1].split()):
             intervals.append((start, end))
-
-    for match in _PAN_RE.finditer(text):
-        start, end = match.span()
-        groups = list(_DIGIT_GROUP_RE.finditer(match.group(0)))
-        # A decimal excludes its own integer or fraction group, not a separate numeric run beside it.
-        if start >= 2 and text[start - 1] == "." and text[start - 2].isdigit():
-            groups = groups[1:]
-        if end + 1 < len(text) and text[end] == "." and text[end + 1].isdigit():
-            groups = groups[:-1]
-        # At most 19 digits are accumulated from each starting group: linear in the run length.
-        for first in range(len(groups)):
-            count = 0
-            for last in range(first, len(groups)):
-                count += len(groups[last].group(0))
-                if count > 19:
-                    break
-                if count >= 13:
-                    a = start + groups[first].start()
-                    b = start + groups[last].end()
-                    check(a, b, groups[first:last + 1])
+    for match in _HALVED_PAN_RE.finditer(text):
+        digits, first = match[1] + match[2], text.rfind("\n", 0, match.start()) + 1
+        if len(digits) != 16 or not chunk._PATH_IIN_RE.match(digits) or not chunk._luhn_ok(digits):
+            continue
+        stop = text.find("\n", match.end())
+        before, row = text[first:match.end(1)], text[match.start(2):stop if stop >= 0 else len(text)].removesuffix("\r")
+        led = _DIGIT_GROUP_RE.match(before)
+        if (re.search(r"[^\W\d_]", before) and not (led and len(led[0]) == len(match[2])) and not _are_rows(before, row)):
+            intervals.append(match.span())
     return intervals
+
+
+def _pan_intervals(text: str) -> list[tuple[int, int]]:
+    # Grouped as cards are, by any connector, or over a line break; below, by spaces or hyphens in any way.
+    return [*chunk._card_spans_v3(text), *_wrapped_pan_intervals(text), *chunk._spaced_card_spans_v3(text)]
 
 
 def _scan_secret_char_intervals(text: str, source_id: str) -> tuple[tuple[int, int], ...]:
@@ -364,7 +368,8 @@ def _scan_secret_char_intervals(text: str, source_id: str) -> tuple[tuple[int, i
     intervals.extend(_pem_intervals(text))
     intervals.extend(_assignment_intervals(text))
     intervals.extend(_pan_intervals(text))
-    intervals.extend(match.span() for match in _ALNUM_RE.finditer(text) if chunk._random_token_v3(match.group(0)))
+    intervals.extend(match.span() for match in _ALNUM_RE.finditer(text)
+                     if chunk._random_body_token_v3(match.group(0)) and not chunk._is_bare_stamp_v3(text, *match.span()))
     return _coalesce(intervals)
 
 
@@ -582,11 +587,49 @@ def project_intervals(intervals: Intervals, spans: Sequence[tuple[int, int]]) ->
 _MARKER = "[REDACTED]"
 _SPACE_RE = re.compile(rf"[{_GAP}]+")
 _FOLDED_RE = re.compile(rf"[{_GAP}]{{2,}}|(?! )[{_GAP}]")  # the white space that looks different on one line
-_MAX_EXCERPT_PASSES, _EDGE_CHARS = 8, 128
+_MAX_EXCERPT_PASSES, _EDGE_CHARS, _NEAR_BYTES = 8, 128, 4096
+_ROWS_APART = "; "  # where two rows of a table meet on one line: no rule reads a number across it
+# What a field of a table of numbers is: a number, a date or time, or one short word.
+_FIELD_KINDS = tuple((kind, re.compile(rule)) for kind, rule in (
+    ("number", r"[-+]?[$\u20ac\u00a3\u00a5]?(?:[0-9]+(?:[.,][0-9]+)*\.?|\.[0-9]+)(?:[eE][-+]?[0-9]{1,3})?%?"),
+    ("date", r"(?:[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}|[0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{2,4})(?:[T ][0-9]{1,2}:[0-9:.]+(?:Z|[-+][0-9:]+)?)?"
+             r"|[0-9]{1,2}:[0-9]{2}(?::[0-9.]+)?"),
+    ("word", r"[^\W\d][\w.&%+/-]{0,15}"), ("", r"")))
+
+
+def _are_rows(before: str, row: str) -> bool:
+    """Whether two lines are rows of one table of numbers, not prose with as many commas: three fields or more, each short, of
+    the same kind as the one above it, and most of them numbers or dates. Numbers that begin both are about as long."""
+    for mark in "\t|;,":
+        above, below = ([field.strip(" \"'") for field in line.split(mark)] for line in (before, row))
+        if len(above) != len(below) or len(above) < 3:
+            continue
+        kinds = [[next((kind for kind, rule in _FIELD_KINDS if rule.fullmatch(field)), None) for field in line] for line in (above, below)]
+        if (all(a is not None and b is not None and (a == b or not a or not b) for a, b in zip(*kinds))
+                and all(2 * sum(kind in ("number", "date") for kind in line) > len(line) for line in kinds)
+                and kinds[0][0] == kinds[1][0] and (kinds[0][0] != "number" or abs(len(above[0]) - len(below[0])) <= 1)):
+            return True
+    return False
+
+
+def _row_breaks(text: str) -> set[int]:
+    """Where the line breaks are that part two rows of a table: the number that ends one and the number or date that begins
+    the next are two fields, not one card."""
+    breaks: set[int] = set()
+    if re.search(r"[0-9]\r?\n[0-9]", text) is None:
+        return breaks
+    at, before = 0, ""
+    for line in text.split("\n"):
+        row = line.removesuffix("\r")
+        if before[-1:].isdigit() and row[:1].isdigit() and _are_rows(before, row):
+            breaks.add(end)
+        end, at, before = at + len(row), at + len(line) + 1, row
+    return breaks
 
 
 def _on_one_line(text: str) -> str:
-    return _SPACE_RE.sub(" ", text).strip()
+    breaks = _row_breaks(text)
+    return _SPACE_RE.sub(lambda gap: _ROWS_APART if gap.start() in breaks else " ", text).strip()
 
 
 def _cut_out(raw: bytes, cuts: Iterable[tuple[int, int]], marker: bytes = _MARKER.encode()) -> bytes:
@@ -602,33 +645,62 @@ def _findings_of_both(raw: bytes) -> Intervals:
     return _coalesce([*_searched(raw)[2], *chunk.redact_source_bytes_v3(raw)[1]])
 
 
-def _folded_findings(joined: bytes, found: Intervals) -> Intervals:
-    """What either guard finds only once the document is on one line, as excerpts are, in the bytes of `joined`. What was
-    `found` already is replaced by a mark that no rule reads as text, so that it neither counts again nor grows."""
-    masked, at = [], 0
-    for a, b in found:
-        masked += [joined[at:a], b"^" * (b - a)]
-        at = b
-    text = b"".join((*masked, joined[at:])).decode("utf-8", "surrogateescape")
+def _folded(raw: bytes) -> tuple[str, Callable[[int], int]] | None:
+    """`raw` on one line, as excerpts are, and what tells the place in `raw` of a byte of that; None if it is on one already."""
+    text = raw.decode("utf-8", "surrogateescape")
     size = len if text.isascii() else lambda part: len(part.encode("utf-8", "surrogateescape"))
     pieces, folded, original = [], [0], [0]  # the stretches left as they were begin at `folded` there, at `original` here
-    pos = 0
+    pos, breaks = 0, _row_breaks(text)
     for gap in _FOLDED_RE.finditer(text):
-        kept = text[pos:gap.start()]
-        pieces += [kept, " "]
+        kept, space = text[pos:gap.start()], _ROWS_APART if gap.start() in breaks else " "
+        pieces += [kept, space]
         length = size(kept)
-        folded.append(folded[-1] + length + 1)
+        folded.append(folded[-1] + length + len(space))
         original.append(original[-1] + length + size(gap[0]))
         pos = gap.end()
     if not pieces:
-        return ()  # it is on one line as it is
+        return None
     pieces.append(text[pos:])
 
     def place(at: int) -> int:
         i = bisect.bisect_right(folded, at) - 1
         return original[i] + at - folded[i]
 
-    return tuple((place(a), place(b)) for a, b in _findings_of_both("".join(pieces).encode("utf-8", "surrogateescape")))
+    return "".join(pieces), place
+
+
+def _folded_findings(joined: bytes, found: Intervals) -> Intervals:
+    """What either guard finds only once the document is on one line, in the bytes of `joined`. What was `found` already is
+    replaced by a mark that no rule reads as text, so that it neither counts again nor grows."""
+    masked, at = [], 0
+    for a, b in found:
+        masked += [joined[at:a], b"^" * (b - a)]
+        at = b
+    if (line := _folded(b"".join((*masked, joined[at:])))) is None:
+        return ()
+    text, place = line
+    return tuple((place(a), place(b)) for a, b in _findings_of_both(text.encode("utf-8", "surrogateescape")))
+
+
+def _folded_cards(joined: bytes) -> Intervals:
+    """The whole of every card that is one only on one line, also where a guard found a part of it (`411111111111\\n1111`)."""
+    if (line := _folded(joined)) is None:
+        return ()
+    text, place = line
+    return tuple((place(a), place(b)) for a, b in _byte_intervals(text, _coalesce(_pan_intervals(text))))
+
+
+def is_clean_passage(data: bytes, start: int, end: int) -> bool:
+    """Whether neither guard finds anything in these bytes, read by themselves, as they are or on one line, or together with
+    what is near them in `data`, so that no cut hides a number. Of what is near only cards are looked for on one line: no
+    other rule stops at a line break, and a value would run on into the passage. A search that fails finds something."""
+    try:
+        part, first = data[start:end], max(start - _NEAR_BYTES, 0)
+        near = data[first:end + _NEAR_BYTES]
+        return not (_findings_of_both(part) or _folded_findings(part, ())
+                    or any(project_intervals([*_findings_of_both(near), *_folded_cards(near)], [(start - first, end - first)])))
+    except Exception:
+        return False
 
 
 def _excerpt(text: str, cap: int, *, whole: bool) -> tuple[str, bool]:
@@ -653,7 +725,7 @@ def _guard_previews(document: GuardedDocument, units: Sequence[Any], title_rule:
     spans = [(begins[u.locator] + u.byte_start, begins[u.locator] + u.byte_end) for u in units]
     found = _coalesce([*secrets, *chunk.redact_source_bytes_v3(joined)[1]])
     protected: list[tuple[int, int]] = []
-    for a, b in _coalesce([*found, *_folded_findings(joined, found)]):
+    for a, b in _coalesce([*found, *_folded_findings(joined, found), *_folded_cards(joined)]):
         if protected and joined[protected[-1][1]:a].isspace():  # the index takes out the lines of a value, not the breaks
             a = protected.pop()[0]
         protected.append((a, b))

@@ -702,9 +702,9 @@ def test_every_passage_with_a_part_of_a_credential_is_refused(sealed, sid):
     assert all(a["hint"] == mcp_living.HINTS["secret_refused"] and "text" not in a for a in answers if "error" in a)
     around = opened_all(sealed, sid) + opened_all(sealed, sid, max_chars=60)
     assert not any(word in json.dumps(answers + around, ensure_ascii=False) for word in HIDDEN)
-    if sid == "section.md":  # the section is refused before it is cut, and the clean passage alone is named as a way on
-        first = around[0]
-        assert first["error"] == "secret_refused" and 'scope="unit"' in first["hint"] and verdicts(around[len(want):])[0] == "R"
+    if sid == "section.md":  # the section is withheld before it is cut, and the clean passage alone is given instead
+        assert verdicts(around) == want * 2 and around[0]["text"] == answers[0]["text"]
+        assert {a["scope"]["fallback_reason"] for a in around if "scope" in a} == {"withheld_neighbor"}
     clean = [int(at.rpartition("_")[2]) in b.clean_units for at in pointers_of(sealed, sid)]
     assert not any(ok and v == "R" for ok, v in zip(clean, want))  # what is certified can be opened
 
@@ -721,7 +721,8 @@ def test_the_parts_of_a_document_that_hold_a_credential_are_refused(sealed, monk
             noted.clear()
     assert verdicts(opened_all(sealed, "split.pdf")) == ".RR." == verdicts(opened_all(sealed, "split.pdf", scope="unit"))
     whole, alone = opened_all(sealed, "part.pdf"), opened_all(sealed, "part.pdf", scope="unit")
-    assert set(verdicts(whole)[:-1]) == {"R"} and verdicts(whole)[-1] == "." and 'scope="unit"' in whole[0]["hint"]
+    assert verdicts(whole) == verdicts(alone) and [a.get("text") for a in whole] == [a.get("text") for a in alone]
+    assert [a["scope"]["fallback_reason"] for a in whole if "scope" in a] == ["withheld_neighbor"] * (len(whole) - 2) + [None]
     assert verdicts(alone) == "." * (len(alone) - 2) + "R." and len(alone) >= 4  # the last passage of the page has it
     several = call(sealed, "atlas_open", ptr_id=pointers_of(sealed, "split.pdf")[0], max_pages=4)[0]
     assert "Before" in several["text"] and "following_pages" not in several and "After" not in repr(several)  # it stops, and skips none
@@ -789,6 +790,57 @@ def test_previews_made_by_other_rules_are_judged_again(folder, monkeypatch):
         assert daemon.sidecars["previews"] == "guard_mismatch" and certified(b) == {"a.md": [False]}
         assert set(b.previews.values()) == {"Cranes. [REDACTED]"}
     assert PreviewTable.SCHEMA == "atlas.previews.v4" and PreviewTable.FILENAME == "previews.v1.json"
+
+
+def test_previews_of_the_former_guard_are_made_again_once_and_then_reused(folder, monkeypatch):
+    prices = "Date,Open,High,Low,Close\n" + "1990-01-02,17.24,17.24,17.24,17.24\n" * 3
+    put(folder, {"prices.csv": prices})
+    assert _open_guard.GUARD_VERSION == "open-guard-v3"
+    with monkeypatch.context() as older:
+        older.setattr(_open_guard, "GUARD_VERSION", "open-guard-v2")
+        older.setattr(_open_guard, "guard_previews", lambda document, units, **_: _open_guard.GuardedPreviews("", ("[REDACTED]",) * len(units), "0" * len(units)))
+        with running(folder) as daemon:
+            assert not until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed").clean_units
+    with running(folder) as daemon:
+        b = until(lambda: daemon.state == "watching" and daemon.bundle.previews and daemon.bundle, "they are made again")
+        assert daemon.sidecars["previews"] == "guard_mismatch" and certified(b) == {"prices.csv": [True]}
+        assert "17.24,17.24" in "".join(b.previews.values()) and "[REDACTED]" not in repr(b.previews)
+    monkeypatch.setattr(Daemon, "_preview", lambda *a: pytest.fail("a file was read again"))
+    with running(folder) as daemon:
+        b = until(lambda: daemon.state == "watching" and daemon.bundle, "it is served again")
+        assert daemon.sidecars["previews"] == "ok" and certified(b) == {"prices.csv": [True]}
+
+
+STAMPED = "\n".join(f"Section {{n}}.{k} sets the limits for vessels in the northern harbour." for k in range(30)) + "\nlotter on DSKJLZT7X2PROD with CFR"
+
+
+def test_every_stamped_page_opens_and_a_secret_on_one_narrows_only_that_one(folder, monkeypatch):
+    noted = []
+    monkeypatch.setattr(Daemon, "buffer_coaccess", lambda self, *args: noted.append(args))
+    texts = [STAMPED.format(n=n) for n in range(64)]
+    leaky = [*texts[:5], texts[5] + f"\npassword = {SECRET}", texts[6]]
+    put(folder, {"cfr.pdf": pdf(*texts), "leaky.pdf": pdf(*leaky)})
+    with running(folder) as daemon:
+        b = until(lambda: daemon.state == "watching" and len(daemon.bundle.previews) == len(daemon.bundle.pin.active_ids) and daemon.bundle, "it is indexed")
+        assert all(certified(b)["cfr.pdf"])
+        at = {b.pin.pointers[int(ptr.rpartition("_")[2])].locator: ptr for ptr in pointers_of(daemon, "cfr.pdf")}
+        assert len(at) == 64
+        for ptr in at.values():
+            opened = call(daemon, "atlas_open", ptr_id=ptr)[0]
+            assert opened["verified"] and opened["scope"]["complete"] and "DSKJLZT7X2PROD" in opened["text"]
+        noted.clear()
+        places = [(b.pin.pointers[int(ptr.rpartition("_")[2])].locator, ptr) for ptr in pointers_of(daemon, "leaky.pdf")]
+        *near, held = [ptr for locator, ptr in places if locator == "pdf:page=5"]
+        assert near
+        for limit in (16000, 40, 1):
+            refused = call(daemon, "atlas_open", ptr_id=held, max_chars=limit)[0]
+            assert refused["error"] == "secret_refused" and "text" not in refused and not noted
+        for ptr in near:
+            alone, given = call(daemon, "atlas_open", ptr_id=ptr, scope="unit")[0], call(daemon, "atlas_open", ptr_id=ptr, max_pages=3)[0]
+            assert given["verified"] and given["text"] == alone["text"] and given["returned_span_sha256"] == alone["unit_span_sha256"]
+            assert given["scope"] == {"mode": "auto", "kind": "unit", "line_start": 0, "line_end": 0, "complete": False, "fallback_reason": "withheld_neighbor"}
+            assert "following_pages" not in given and "hunter2" not in json.dumps(given)
+        assert len(noted) == 2 * len(near)
 
 
 # --- 5, 6, 7. small folders, words only, and places to fill ---------------------------------------------
