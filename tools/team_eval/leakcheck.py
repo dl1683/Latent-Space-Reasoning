@@ -37,6 +37,7 @@ refresh_incomplete stale_cursor stale_media_pointer media_changed media_not_inde
 visual_input_too_large visual_payload_too_large visual_busy visual_uninspected_pixels visual_unsupported_type
 semantic_unsupported_type semantic_not_read unsupported_file_name
 hit hits budget cap table but spend counted retry included
+local
 """.split())
 EXTENSIONS = set("""
 kt kts ts tsx js jsx mjs cjs py pyi ipynb java go swift rb php vue dart scala cs rs c cc cpp cxx h hpp hh m mm svelte

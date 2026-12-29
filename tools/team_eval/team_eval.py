@@ -38,6 +38,7 @@ import concurrent.futures as cf
 import datetime as dt
 import difflib
 import filecmp
+import hashlib
 import itertools
 import json
 import os
@@ -49,6 +50,7 @@ import signal
 import statistics as st
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -266,28 +268,37 @@ def atlas_checkout() -> Path:
     return root
 
 
-def update_atlas() -> tuple[str, str]:
+def update_atlas() -> tuple[str, str, dict]:
+    """Pull the Atlas checkout and reinstall it into this Python when the commit changed. Returns the commit, the
+    setup guide's instruction, and {"pull_failed", "local_changes"}: when either is true, the commit alone does not
+    say exactly what a round tested."""
     checkout = atlas_checkout()
     if TOOL_REPO != checkout and (TOOL_REPO / ".git").exists():  # a separate clone of this script: update it too
-        sh(["git", "-C", TOOL_REPO, "pull", "-q", "--ff-only"], timeout=300)
+        if sh(["git", "-C", TOOL_REPO, "pull", "-q", "--ff-only"], timeout=300).returncode != 0:
+            log("git pull of this script's clone failed; running the copy already here")
     before = sh(["git", "-C", checkout, "rev-parse", "--short", "HEAD"]).stdout.strip()
     r = sh(["git", "-C", checkout, "pull", "-q", "--ff-only"], timeout=300)
     if r.returncode != 0:
         log("git pull failed (local changes or another branch?); testing the commit already here")
     commit = sh(["git", "-C", checkout, "rev-parse", "--short", "HEAD"]).stdout.strip()
-    marker = HOME / f".installed-{commit}"
+    status = sh(["git", "-C", checkout, "status", "--porcelain", "--untracked-files=no"])
+    state = {"pull_failed": r.returncode != 0, "local_changes": status.returncode != 0 or bool(status.stdout.strip())}
+    if state["local_changes"]:
+        log(f"the Atlas checkout has local changes: rounds test {commit} with them")
+    env = hashlib.sha256(os.path.realpath(sys.prefix).encode()).hexdigest()[:12]  # this Python environment
+    marker = HOME / f".installed-{env}-{commit}"
     if not marker.exists():
         log(f"installing Atlas {commit} (was {before})")
         r = sh([PY, "-m", "pip", "install", "-q", "-e", checkout], timeout=1200)
         if r.returncode != 0:
             raise RuntimeError("pip install of the latest commit failed")
-        for old in HOME.glob(".installed-*"):
+        for old in HOME.glob(f".installed-{env}-*"):
             old.unlink()
         marker.touch()
     guide = checkout / "docs" / "MCP_SETUP.md"
     text = guide.read_text(errors="replace") if guide.exists() else ""
     m = re.search(r"useful project instruction is:\s*\n\s*\n((?:> .*\n?)+)", text)
-    return commit, " ".join(x[2:].strip() for x in m.group(1).splitlines()) if m else FALLBACK_INSTRUCTION
+    return commit, " ".join(x[2:].strip() for x in m.group(1).splitlines()) if m else FALLBACK_INSTRUCTION, state
 
 
 def index_dir(work: Path) -> Path:
@@ -364,9 +375,15 @@ def stop_index(work: Path) -> bool:
 # ---------------------------------------------------------------- agents
 
 def opencode_bin() -> str:
+    """OpenCode's own program. On Windows npm puts it behind an opencode.cmd shim, which cuts a multi-line argument
+    at its first line break and, when stopped, leaves OpenCode running; the program the shim starts is used instead
+    when it is there."""
     exe = shutil.which("opencode")
     if not exe:
         raise SystemExit("OpenCode is not installed or not on PATH: see tools/team_eval/README.md")
+    native = Path(exe).parent / "node_modules" / "opencode-ai" / "bin" / "opencode.exe"
+    if WINDOWS and Path(exe).suffix.lower() in (".cmd", ".bat", ".ps1") and native.is_file():
+        return str(native)
     return exe
 
 
@@ -709,12 +726,22 @@ def kill_tree(p: subprocess.Popen, grace: float = 20) -> None:
         pass
 
 
-def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall: int, claude: bool = False):
+def run_watched(cmd: list, work: Path, env, fo, fe, out: Path, limit: int, stall: int, claude: bool = False,
+                stdin_text: str | None = None):
     """Stop the agent if its event stream stays silent for `stall` seconds (the free tier sometimes hangs), it runs
     past `limit`, OpenCode reports the free daily limit, or (Claude) the subscription is out of included usage or
     nearly so. The agent runs in a process group of its own, and whatever it leaves running is stopped with it.
-    Returns the exit code, "stalled", "timeout" or "limit"."""
-    p = subprocess.Popen(cmd, cwd=work, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=env, **group_kwargs())
+    stdin_text, when given, is the agent's whole stdin. Returns the exit code, "stalled", "timeout" or "limit"."""
+    fin = tempfile.TemporaryFile() if stdin_text is not None else None
+    try:
+        if fin:
+            fin.write(stdin_text.encode("utf-8"))
+            fin.seek(0)
+        p = subprocess.Popen(cmd, cwd=work, stdin=fin or subprocess.DEVNULL, stdout=fo, stderr=fe, env=env,
+                             **group_kwargs())
+    finally:
+        if fin:
+            fin.close()  # the agent has its own handle on it
     err = Path(str(out) + ".err")
     try:
         t0 = last = time.time()
@@ -824,9 +851,10 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
             if err:
                 meta.update(ok=False, error=err)
                 return meta
+            # the prompt goes on stdin, which `opencode run` reads as the message when no message argument is given
             cmd = [opencode_bin(), "run", "--dir", str(work), "-m", model, "--format", "json", "--auto",
-                   "--print-logs", "--log-level", "ERROR", prompt]
-            limit, stall = 900, 300
+                   "--print-logs", "--log-level", "ERROR"]
+            stdin_text, limit, stall = prompt, 900, 300
         else:
             cmd = [claude_bin(), "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
                    "--restricted", "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": servers}),
@@ -836,10 +864,11 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
             if servers:
                 cmd += ["--allowedTools", "mcp__atlas"]
             env = claude_env(cfg)
-            limit, stall = 2400, 900
+            stdin_text, limit, stall = None, 2400, 900
         t0 = time.time()
         with open(out, "w", encoding="utf-8") as fo, open(str(out) + ".err", "w", encoding="utf-8") as fe:
-            meta["exit"] = run_watched(cmd, work, env, fo, fe, out, limit, stall, claude=agent == "claude")
+            meta["exit"] = run_watched(cmd, work, env, fo, fe, out, limit, stall, claude=agent == "claude",
+                                       stdin_text=stdin_text)
         meta["wall_secs"] = round(time.time() - t0, 1)
         if agent == "claude" and hard_limit(usage_of(out)):
             meta["exit"] = "limit"
@@ -891,15 +920,17 @@ def plural(n: int, word: str, many: str | None = None) -> str:
 
 
 def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list[str], sums: list[dict],
-              dropped: list[str], when: dt.datetime, spend: dict | None = None, over: list[str] | None = None) -> str:
+              dropped: list[str], when: dt.datetime, spend: dict | None = None, over: list[str] | None = None,
+              atlas_note: str = "") -> str:
     """spend: what each way spent over the round, failed sessions and retries included (Claude); over: the sessions
-    that hit the budget cap, as "T02 with"."""
+    that hit the budget cap, as "T02 with"; atlas_note: " with local changes" and/or " (update failed)" after the
+    commit, when the commit alone does not say what was tested."""
     who = f"OpenCode with {model.split('/', 1)[1]}" if agent == "opencode" else f"Claude Code with {model}"
     n = len(sums)
     nf = sum(1 for s in sums if s["kind"] == "fix")
     what = " and ".join(x for x in (plural(nf, "bug fix", "bug fixes") if nf else "",
                                     plural(n - nf, "question") if n - nf else "") if x) or "No tasks finished"
-    lines = [f"### Round · Atlas `{commit}` · {who} · {OS_NAME} · {when:%d %b %H:%M}\n",
+    lines = [f"### Round · Atlas `{commit}`{atlas_note} · {who} · {OS_NAME} · {when:%d %b %H:%M}\n",
              f"{what}, each run three ways in a fresh copy of the same folder: without Atlas; with Atlas, not told to "
              "use it; with Atlas and the setup guide's instruction. Cells read without / with / told. Atlas keeps its "
              "index outside the folder the agent works in.\n"]
@@ -955,7 +986,7 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
 
 def render_runs(run_dir: Path, agent: str, model: str, commit: str, arms: list[str], pids: list[str],
                 dropped: list[str], when: dt.datetime, tasks: dict, spend: dict | None = None,
-                over: list[str] | None = None) -> tuple[str, list[dict]]:
+                over: list[str] | None = None, atlas_note: str = "") -> tuple[str, list[dict]]:
     blocks, sums = [], []
     for pid in pids:
         task = tasks[pid]
@@ -973,7 +1004,7 @@ def render_runs(run_dir: Path, agent: str, model: str, commit: str, arms: list[s
         block, summ = behavior.render_task(pid, task, parsed, metas, label, len(known), agent)
         blocks.append(block)
         sums.append(summ)
-    return build_log(agent, model, commit, arms, blocks, sums, dropped, when, spend, over), sums
+    return build_log(agent, model, commit, arms, blocks, sums, dropped, when, spend, over, atlas_note), sums
 
 
 def model_strip(models) -> list[str]:
@@ -1055,7 +1086,7 @@ def cycle(a: argparse.Namespace) -> int:
         return 0
     when = now()
     try:
-        commit, instr = update_atlas()
+        commit, instr, atlas_state = update_atlas()
     except Exception as e:  # no raw text: it can hold local paths
         log(f"Atlas update failed: {type(e).__name__}")
         return 1
@@ -1127,8 +1158,10 @@ def cycle(a: argparse.Namespace) -> int:
     if agent == "claude":
         log(f"{round_id}: Claude subscription usage before the round: {usage_text(usage_before)}; after: "
             f"{usage_text(usage_now)}")
+    note = (" with local changes" if atlas_state["local_changes"] else "") + \
+        (" (update failed)" if atlas_state["pull_failed"] else "")  # so the header names exactly what was tested
     text, sums = render_runs(run_dir, agent, shown, commit, arms, done, dropped, when, tasks,
-                             spend if agent == "claude" else None, over)
+                             spend if agent == "claude" else None, over, note)
     (HOME / "posts").mkdir(exist_ok=True)
     draft = HOME / "posts" / f"{round_id}.md"
     draft.write_text(text, encoding="utf-8")
@@ -1140,7 +1173,9 @@ def cycle(a: argparse.Namespace) -> int:
     state["cycles"].append({"when": when.isoformat(timespec="seconds"), "agent": agent, "model": shown,
                             "atlas": commit, "tasks": picked, "complete": done, "draft": draft.name,
                             "pending_post": bool(post and sums and not flagged),
-                            "spend_usd": {x: round(v, 4) for x, v in spend.items()}, "budget_exceeded": over})
+                            "spend_usd": {x: round(v, 4) for x, v in spend.items()}, "budget_exceeded": over,
+                            "atlas_pull_failed": atlas_state["pull_failed"],
+                            "atlas_local_changes": atlas_state["local_changes"]})
     save_state(state)
     if post:
         post_update(cfg, state)

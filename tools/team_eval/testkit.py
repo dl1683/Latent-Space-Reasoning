@@ -63,15 +63,17 @@ class Fakes(unittest.TestCase):
         fo.flush()
         return self.exit
 
-    def cycle(self, tasks: list[dict], agent: str = "claude", ids: str | None = None, **cfg) -> dict:
+    def cycle(self, tasks: list[dict], agent: str = "claude", ids: str | None = None, atlas_state: dict | None = None,
+              **cfg) -> dict:
         """One round of te.cycle over `tasks` (entries of a tasks file); returns the saved state."""
+        atlas_state = atlas_state or {"pull_failed": False, "local_changes": False}
         te.HOME.mkdir(parents=True, exist_ok=True)
         tasks_file = self.tmp / "tasks.json"
         tasks_file.write_text(json.dumps(tasks))
         (te.HOME / "config.json").write_text(json.dumps({"tasks": str(tasks_file), "post": False, **cfg}))
         self.patch(te, "mac_can_sleep", lambda: None)
         self.patch(te, "claude_wait", lambda cfg, state, paced: None)
-        self.patch(te, "update_atlas", lambda: ("abc1234", "Use Atlas."))
+        self.patch(te, "update_atlas", lambda: ("abc1234", "Use Atlas.", atlas_state))
         self.patch(te.time, "sleep", lambda s: None)
         model = "opencode/big-pickle" if agent == "opencode" else None
         te.cycle(argparse.Namespace(agent=agent, model=model, tasks=None, ids=ids, post=False))
