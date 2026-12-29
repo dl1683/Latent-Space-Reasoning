@@ -857,10 +857,14 @@ def run_arm(task: dict, pid: str, arm: str, agent: str, model: str, run_dir: Pat
         meta["ok"] = meta["exit"] == 0 and steps > 0
     else:
         res = claude_result(out) or {}
-        meta["ok"] = bool(res) and res.get("subtype") in ("success", "error_max_budget_usd")
+        meta["cost_usd"] = res.get("total_cost_usd")  # what it spent counts whether or not it finished
+        meta["status"] = ("completed" if res.get("subtype") == "success" and not res.get("is_error") else
+                          "budget_exceeded" if res.get("subtype") == "error_max_budget_usd" else "failed")
         problem = claude_tools_problem(out, arm)
         if problem:  # the session without Atlas had MCP tools, or the one with Atlas lacked them
-            meta.update(ok=False, error=problem)
+            meta.update(status="failed", error=problem)
+        meta["ok"] = meta["status"] == "completed"
+    meta.setdefault("status", "completed" if meta["ok"] else "failed")
     out.with_suffix(".meta.json").write_text(json.dumps(meta, indent=1))
     if stopped:  # else the folder stays for the daemon still watching it, and a later round cleans up
         shutil.rmtree(work, ignore_errors=True)
@@ -887,7 +891,9 @@ def plural(n: int, word: str, many: str | None = None) -> str:
 
 
 def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list[str], sums: list[dict],
-              dropped: list[str], when: dt.datetime) -> str:
+              dropped: list[str], when: dt.datetime, spend: dict | None = None, over: list[str] | None = None) -> str:
+    """spend: what each way spent over the round, failed sessions and retries included (Claude); over: the sessions
+    that hit the budget cap, as "T02 with"."""
     who = f"OpenCode with {model.split('/', 1)[1]}" if agent == "opencode" else f"Claude Code with {model}"
     n = len(sums)
     nf = sum(1 for s in sums if s["kind"] == "fix")
@@ -937,13 +943,19 @@ def build_log(agent: str, model: str, commit: str, arms: list[str], blocks: list
     if dropped:
         lines.append(f"- Left out: {plural(len(dropped), 'task')} where a session failed ({', '.join(dropped)}); a task "
                      "counts only when all three sessions finished on the same model.")
+    if over:
+        lines.append(f"- Hit the budget cap: {', '.join(over)}. A session that hits it is left out of the table, but "
+                     "its spend is counted.")
+    if spend:
+        lines.append(f"- Spend, every session and retry included: {' / '.join(fnum(spend[x], True) for x in arms)}.")
     lines.append("\nFiles are labelled F1, F2, … per task; ★ = a file the right answer or fix needs. No paths, code, "
                  "search terms, questions or answers are shown. Click a task for its step tables.\n")
     return "\n".join(lines) + "\n" + "\n".join(blocks)
 
 
 def render_runs(run_dir: Path, agent: str, model: str, commit: str, arms: list[str], pids: list[str],
-                dropped: list[str], when: dt.datetime, tasks: dict) -> tuple[str, list[dict]]:
+                dropped: list[str], when: dt.datetime, tasks: dict, spend: dict | None = None,
+                over: list[str] | None = None) -> tuple[str, list[dict]]:
     blocks, sums = [], []
     for pid in pids:
         task = tasks[pid]
@@ -961,7 +973,7 @@ def render_runs(run_dir: Path, agent: str, model: str, commit: str, arms: list[s
         block, summ = behavior.render_task(pid, task, parsed, metas, label, len(known), agent)
         blocks.append(block)
         sums.append(summ)
-    return build_log(agent, model, commit, arms, blocks, sums, dropped, when), sums
+    return build_log(agent, model, commit, arms, blocks, sums, dropped, when, spend, over), sums
 
 
 def model_strip(models) -> list[str]:
@@ -1065,6 +1077,7 @@ def cycle(a: argparse.Namespace) -> int:
     log(f"{round_id}: Atlas {commit}, {model}, tasks {', '.join(picked)}")
     done, dropped, arms = [], [], cfg["arms"]
     shown = model  # Claude: the model id the sessions report, not the alias
+    spend, over = {x: 0.0 for x in arms}, []  # Claude: what each way spent, every attempt included; budget hits
     for i, pid in enumerate(picked):
         block = usage_block(cfg, usage_now) if agent == "claude" and i else None
         if block:  # finish whole tasks only: check the usage before starting the next one
@@ -1072,7 +1085,7 @@ def cycle(a: argparse.Namespace) -> int:
             log(f"{round_id}: {block[0]}; ending this round, next Claude round after {fmt_epoch(block[1])}")
             break
         k = (len(state["cycles"]) + i) % len(arms)
-        ok = True
+        ok, task_spend = True, 0.0
         for arm in arms[k:] + arms[:k]:
             meta = {}
             for attempt in (1, 2):
@@ -1080,10 +1093,16 @@ def cycle(a: argparse.Namespace) -> int:
                     log(f"{round_id}: Mac going to sleep; stopping")
                     break
                 meta = run_arm(tasks[pid], pid, arm, agent, model, run_dir, commit, instr, cfg, attempt)
-                log(f"{round_id}: {pid} {arm} attempt {attempt}: ok={meta['ok']} exit={meta.get('exit')} "
-                    f"{meta.get('wall_secs', 0):.0f} s{' ' + meta['error'] if meta.get('error') else ''}")
+                spend[arm] += meta.get("cost_usd") or 0
+                task_spend += meta.get("cost_usd") or 0
+                log(f"{round_id}: {pid} {arm} attempt {attempt}: ok={meta['ok']} {meta.get('status', 'failed')} "
+                    f"exit={meta.get('exit')} {meta.get('wall_secs', 0):.0f} s"
+                    f"{' ' + meta['error'] if meta.get('error') else ''}")
                 if agent == "claude":
                     usage_now = usage_of(run_dir / f"{pid}.{arm}.jsonl") or usage_now
+                if meta.get("status") == "budget_exceeded":  # a retry would spend the budget again
+                    over.append(f"{pid} {arm}")
+                    break
                 if meta["ok"] or meta.get("exit") == "limit":
                     break
                 time.sleep(30)
@@ -1093,7 +1112,7 @@ def cycle(a: argparse.Namespace) -> int:
         if agent == "claude":
             shown = claude_model_id(run_dir) or model
         state["runs"].append({"round": round_id, "agent": agent, "model": shown, "atlas": commit, "task": pid,
-                              "complete": ok})
+                              "complete": ok, "spend_usd": round(task_spend, 4)})
         (done if ok else dropped).append(pid)
         if meta.get("exit") == "limit":
             if agent == "opencode":
@@ -1108,7 +1127,8 @@ def cycle(a: argparse.Namespace) -> int:
     if agent == "claude":
         log(f"{round_id}: Claude subscription usage before the round: {usage_text(usage_before)}; after: "
             f"{usage_text(usage_now)}")
-    text, sums = render_runs(run_dir, agent, shown, commit, arms, done, dropped, when, tasks)
+    text, sums = render_runs(run_dir, agent, shown, commit, arms, done, dropped, when, tasks,
+                             spend if agent == "claude" else None, over)
     (HOME / "posts").mkdir(exist_ok=True)
     draft = HOME / "posts" / f"{round_id}.md"
     draft.write_text(text, encoding="utf-8")
@@ -1119,7 +1139,8 @@ def cycle(a: argparse.Namespace) -> int:
         log(f"{round_id}: leak check flagged {len(flagged)} lines; it will not be posted")
     state["cycles"].append({"when": when.isoformat(timespec="seconds"), "agent": agent, "model": shown,
                             "atlas": commit, "tasks": picked, "complete": done, "draft": draft.name,
-                            "pending_post": bool(post and sums and not flagged)})
+                            "pending_post": bool(post and sums and not flagged),
+                            "spend_usd": {x: round(v, 4) for x, v in spend.items()}, "budget_exceeded": over})
     save_state(state)
     if post:
         post_update(cfg, state)

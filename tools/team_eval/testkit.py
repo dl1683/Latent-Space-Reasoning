@@ -1,5 +1,6 @@
 """Fakes shared by the tests: a temporary ATLAS_TEAM_EVAL_HOME, a small task folder, and an agent that writes a
 canned event stream instead of running. Nothing here starts an agent, Atlas or a network call."""
+import argparse
 import json
 import shutil
 import sys
@@ -10,6 +11,17 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import team_eval as te  # noqa: E402
+
+
+def claude_events(arm: str, subtype: str = "success", cost: float = 0.5) -> list[dict]:
+    """A Claude Code session that called no tools: its start event, with the tools the arm should have, and its
+    result."""
+    atlas = arm != "without"
+    return [{"type": "system", "subtype": "init", "model": "claude-sonnet-5",
+             "tools": ["Read", "Grep", "Glob"] + (["mcp__atlas__atlas_map"] if atlas else []),
+             "mcp_servers": [{"name": "atlas", "status": "connected"}] if atlas else []},
+            {"type": "result", "subtype": subtype, "is_error": subtype != "success", "total_cost_usd": cost,
+             "duration_ms": 1000, "usage": {"input_tokens": 1, "output_tokens": 1}}]
 
 
 class Fakes(unittest.TestCase):
@@ -43,10 +55,27 @@ class Fakes(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def fake_run(self, cmd, work, env, fo, fe, out, limit, stall, claude=False, **kw):
+        """self.events: the events to write, or a function of the session's folder (named <task>-<arm>) that
+        returns them."""
         self.sessions.append({"cmd": cmd, "work": work, "env": env, **kw})
-        fo.write("".join(json.dumps(e) + "\n" for e in self.events))
+        events = self.events(work) if callable(self.events) else self.events
+        fo.write("".join(json.dumps(e) + "\n" for e in events))
         fo.flush()
         return self.exit
+
+    def cycle(self, tasks: list[dict], agent: str = "claude", ids: str | None = None, **cfg) -> dict:
+        """One round of te.cycle over `tasks` (entries of a tasks file); returns the saved state."""
+        te.HOME.mkdir(parents=True, exist_ok=True)
+        tasks_file = self.tmp / "tasks.json"
+        tasks_file.write_text(json.dumps(tasks))
+        (te.HOME / "config.json").write_text(json.dumps({"tasks": str(tasks_file), "post": False, **cfg}))
+        self.patch(te, "mac_can_sleep", lambda: None)
+        self.patch(te, "claude_wait", lambda cfg, state, paced: None)
+        self.patch(te, "update_atlas", lambda: ("abc1234", "Use Atlas."))
+        self.patch(te.time, "sleep", lambda s: None)
+        model = "opencode/big-pickle" if agent == "opencode" else None
+        te.cycle(argparse.Namespace(agent=agent, model=model, tasks=None, ids=ids, post=False))
+        return te.load_state()
 
     def task(self, kind="question", **kw) -> dict:
         body = "Fix the bug." if kind == "fix" else "Where is x set?"
