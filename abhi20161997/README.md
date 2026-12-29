@@ -1,10 +1,10 @@
 # Atlas eval logs · abhi20161997
 
-Each round runs tasks three ways in fresh copies of the same folder: without Atlas; with Atlas, not told to use it; with Atlas and the setup guide's instruction. Bug fixes (T01-T35) run in a snapshot at the real fix's parent commit; questions (Q001-Q400) ask about a repo copy; questions E01-E10 ask about four public Enron mailboxes (email text and attachments converted to text); questions M01-M38 ask about PDFs, scanned pages, images, Word files, speech recordings and videos (Enron attachments plus made-up recordings and videos), for which Atlas runs with its OCR, video and speech add-ons; questions D001-D180 ask about public documents in 6 fields (finance, government, insurance, legal, manufacturing, medical). Files are labelled F1, F2, … per task; ★ = a file the real fix changed or the answer key cites. No paths, code, search terms, questions or answers are shown. Hourly updates: https://github.com/dl1683/Latent-Space-Reasoning/issues/16
+Each round runs tasks two ways in fresh copies of the same folder: without Atlas; with Atlas, not told to use it. Rounds before 30 Dec also ran a third way: with Atlas and the setup guide's instruction. Bug fixes (T01-T35) run in a snapshot at the real fix's parent commit; questions (Q001-Q400) ask about a repo copy; questions E01-E10 ask about four public Enron mailboxes (email text and attachments converted to text); questions M01-M38 ask about PDFs, scanned pages, images, Word files, speech recordings and videos (Enron attachments plus made-up recordings and videos), for which Atlas runs with its OCR, video and speech add-ons; questions D001-D180 ask about public documents in 6 fields (finance, government, insurance, legal, manufacturing, medical). Files are labelled F1, F2, … per task; ★ = a file the real fix changed or the answer key cites. No paths, code, search terms, questions or answers are shown. Hourly updates: https://github.com/dl1683/Latent-Space-Reasoning/issues/16
 
 ## Totals per Atlas version
 
-Cells read without / with / told; medians per session. Graded right counts tasks graded blind against the answer key or the real fix.
+Cells read without / with, or without / with / told where every round on that version ran three ways; medians per session. Graded right counts tasks graded blind against the answer key or the real fix.
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
