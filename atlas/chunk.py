@@ -11,7 +11,9 @@ import contextlib
 from dataclasses import dataclass, field
 import functools
 import hashlib
+import itertools
 import math
+import operator
 import os
 from pathlib import Path
 import re
@@ -142,7 +144,7 @@ class RawUnit:
     """One parser-free span from a source document (internal staging record, never a public pointer).
 
     `kind == "raw"`: `[byte_start, byte_end)` are raw file byte offsets and `sha256` hashes those raw
-    bytes. `kind == "derived"` (a PDF / DOCX container unit): the SAME three slots privately carry the
+    bytes. `kind == "derived"` (a PDF / DOCX / XLSX container unit): the SAME three slots privately carry the
     UTF-8 span `[utf8_start, utf8_end)` inside the extracted text of `locator` and its
     `derived_span_sha256`, bound to the container by `file_sha256` (full 64-hex) and the pinned
     `extractor_spec_sha256`; they are never raw file offsets (`snapshot.DerivedPointer` exposes them
@@ -185,6 +187,10 @@ def _shannon_bits(seg: str) -> float:
     return -sum((cnt / n) * math.log2(cnt / n) for cnt in Counter(seg).values())
 
 
+# A number, date or time with at most 11 digits beside those of a decimal: no v3 rule finds a secret in one.
+_FEW_DIGITS_RE_V3 = re.compile(r"[0-9\-:/]{1,11}|[0-9]{1,11}\.[0-9]+")
+
+
 def is_secret_like(term: str, *, version: int = TOKENIZER_VERSION_V1) -> bool:
     """Credential-shaped or high-entropy: key prefixes, long hex runs, or random-looking segments.
 
@@ -197,6 +203,8 @@ def is_secret_like(term: str, *, version: int = TOKENIZER_VERSION_V1) -> bool:
     v3 judges numbers field by field (`_numeric_secret_v3`), lets a bare print stamp pass (`_STAMP_RE_V3`)
     and adds the random-token rules (`_random_body_token_v3`)."""
     _check_tokenizer_version(version)
+    if version == TOKENIZER_VERSION_V3 and _FEW_DIGITS_RE_V3.fullmatch(term):
+        return False
     low = term.lower()
     if version == TOKENIZER_VERSION_V1:
         if low.startswith(_SECRET_PREFIXES) or _SECRET_PREFIX_RE.search(low) is not None:
@@ -218,12 +226,14 @@ def is_secret_like(term: str, *, version: int = TOKENIZER_VERSION_V1) -> bool:
     if _DATE_VER_RE.fullmatch(low) or _ISO_TS_RE.fullmatch(low):
         return False
     v3 = version >= TOKENIZER_VERSION_V3
+    if v3 and len(low) < 8:  # no rule below reads fewer characters
+        return False
     if v3 and _STAMP_RE_V3.fullmatch(term):
         return False
     # An embedded ISO date-time is exempt; the rest of the term is still judged (masked to a separator).
     if "-" in low:
         low = _ISO_TS_EMBED_RE.sub("/", low)
-    if (_numeric_secret_v3 if v3 else _numeric_secret_v2)(low):
+    if (len(low) > 11 and _numeric_secret_v3(low)) if v3 else _numeric_secret_v2(low):  # v3 takes 12 digits or more
         return True
     if v3:
         low = _DECIMAL_RE_V3.sub(r"\1", low)
@@ -868,24 +878,47 @@ def _scrub_run_v3(run: str) -> str:
     return "".join(out)
 
 
+_JUDGED_TOKENS_V3 = 1 << 16  # tokens of one text that are looked at together, and of which the judgment is kept while it is read
+# Without 12 digits that only these characters part, no rule finds a card number: each reads 13 or more, over no other character.
+_CARD_DIGITS_RE_V3 = re.compile(r"[0-9](?:[ \t\r\n._\-:,/]*+[0-9]){11}")
+_PREFIXES_V3 = ("sk_", "sk-", "pk_", "pk-", "rk_", "rk-", "ghp_", "gho_", "ghs_", "xoxb_", "xoxp_", "akia", "apikey", "api_key", "api-key")
+
+
+def _fill_judged(rule: re.Pattern[str], text: str, judge: Callable[[str], bool], fill: Callable[[re.Match[str]], str] = _fill) -> str:
+    """`text` with `fill` in place of every match of `rule` that `judge` finds something in. `judge` is asked once for all equal
+    matches among many, as it goes by nothing but their text; `fill` may still look at where one stands."""
+    found, every, whole = set(), rule.finditer(text), operator.itemgetter(0)
+    while some := set(map(whole, itertools.islice(every, _JUDGED_TOKENS_V3))):
+        found.update(filter(judge, some))
+    out, pos = [], 0
+    for m in rule.finditer(text) if found else ():
+        if m[0] in found:
+            out += [text[pos:m.start()], fill(m)]
+            pos = m.end()
+    return "".join((*out, text[pos:])) if out else text
+
+
 def _utf32(text: str) -> np.ndarray:
     return np.frombuffer(text.encode("utf-32-le", "surrogatepass"), dtype=np.uint32)
 
 
 def _redaction_char_mask_v3(text: str) -> np.ndarray:
     """Bool mask over the chars of `text` that v3 custody drops (never a `\n`). EMPTY when no pass
-    changed anything: a clean text allocates no UTF-32 copy."""
+    changed anything: a clean text allocates no UTF-32 copy. What a run or span is judged to be depends on nothing but
+    itself, so those met lately are not judged again."""
+    scrub_run = functools.lru_cache(_JUDGED_TOKENS_V3)(_scrub_run_v3)
+    is_secret = functools.lru_cache(_JUDGED_TOKENS_V3)(functools.partial(is_secret_like, version=TOKENIZER_VERSION_V3))
     out = _scrub_pem_v3(text)
     out = _scrub_assignments_v3(out)
-    out = _SPACED_NUM_RUN_RE_V3.sub(_scrub_spaced_pan_v3, out)
-    out = _NUM_RUN_RE_V3.sub(_scrub_wrapped_pan_v3, out)
-    out = _scrub_grouped_pans_v3(out)
-    out = _RUN_RE.sub(lambda m: _fill(m) if _STAMP_RE_V3.fullmatch(m.group(0)) and not _is_bare_stamp_v3(m.string, *m.span())
-                      else _scrub_run_v3(m.group(0)), out)
-    out = _PREFIX_SPAN_RE_V2.sub(lambda m: _fill(m) if is_secret_like(m.group(0), version=3) else m.group(0), out)
-    out = _WIDE_SPAN_RE_V2.sub(
-        lambda m: _fill(m) if is_secret_like(m.group(0).strip(".,:/+-"), version=3) else m.group(0), out,
-    )
+    if _CARD_DIGITS_RE_V3.search(out):
+        out = _SPACED_NUM_RUN_RE_V3.sub(_scrub_spaced_pan_v3, out)
+        out = _NUM_RUN_RE_V3.sub(_scrub_wrapped_pan_v3, out)
+        out = _scrub_grouped_pans_v3(out)
+    out = _fill_judged(_RUN_RE, out, lambda run: _STAMP_RE_V3.fullmatch(run) is not None or scrub_run(run) != run,
+                       lambda m: _fill(m) if _STAMP_RE_V3.fullmatch(m[0]) and not _is_bare_stamp_v3(m.string, *m.span()) else scrub_run(m[0]))
+    if not out.isascii() or any(map(out.lower().__contains__, _PREFIXES_V3)):  # else the rule, which ignores case, has no match
+        out = _fill_judged(_PREFIX_SPAN_RE_V2, out, is_secret)
+    out = _fill_judged(_WIDE_SPAN_RE_V2, out, lambda span: is_secret(span.strip(".,:/+-")))
     if out == text:
         return np.zeros(0, dtype=bool)
     orig = _utf32(text)
@@ -1336,13 +1369,16 @@ def utf8_chunk_spans(
     return spans
 
 
-CONTAINER_SUFFIXES = {".pdf": "pdf", ".docx": "docx"}
+CONTAINER_SUFFIXES = {".pdf": "pdf", ".docx": "docx", ".xlsx": "xlsx"}  # no other spreadsheet format is read
 DERIVED_SEGMENT_JOINER = b"\n\n"  # logical-document separator between extracted segments
 
 
 def container_kind(source_id: str | Path) -> str | None:
-    """"pdf" / "docx" for a container source path (case-insensitive suffix), else None."""
-    return CONTAINER_SUFFIXES.get(Path(str(source_id)).suffix.lower())
+    """"pdf" / "docx" / "xlsx" for a container source path (case-insensitive suffix), else None. The `~$name.xlsx` that Excel
+    keeps beside an open workbook is none: it only names who has it open."""
+    path = Path(str(source_id))
+    kind = CONTAINER_SUFFIXES.get(path.suffix.lower())
+    return None if kind == "xlsx" and path.name.startswith("~$") else kind
 
 
 def derived_logical_document(segments: Any) -> tuple[bytes, tuple[int, ...]]:
@@ -1846,7 +1882,7 @@ def _read_scanned_file(
             _verify_scanned_handle(again, path, root, excludes)
 
         if expected_sha256 is None:
-            raw = stream.read(max_file_bytes + 1)
+            raw = stream.read(st.st_size + 1)  # a read reserves all it may return, so not the whole cap
             recheck_handle()
             now = os.fstat(stream.fileno())
             if (now.st_mtime_ns, now.st_size) != (st.st_mtime_ns, st.st_size):
@@ -2373,7 +2409,7 @@ def scan_directory_sources(
     SHA-256 instead of holding their bytes: an exact match is listed in `unchanged` (no bytes),
     anything else is classified exactly as an ordinary read.
 
-    `include_containers` (default False: the legacy text-only policy) admits `.pdf` / `.docx`
+    `include_containers` (default False: the legacy text-only policy) admits `.pdf` / `.docx` / `.xlsx`
     files (`container_kind`) as container sources: their raw bytes are returned in `sources`
     unclassified (callers extract them), capped by the pinned `extract.MAX_CONTAINER_BYTES` instead
     of `max_file_bytes` on both the streamed-digest and the full-read path. With `defer_containers` an
@@ -2398,7 +2434,7 @@ def scan_directory_sources(
     `scan_stats` (optional, diagnostic only) is filled with `oversized` and `binary` exclusion
     counts and `excluded_by_ext` (lowercased extension -> count over every excluded file, `""` for
     none), plus `excluded_containers` (only when non-empty: canonical absolute path -> source_id of
-    every excluded `.pdf` / `.docx`, so callers can dedupe overlapping scans and drop withheld paths);
+    every excluded `.pdf` / `.docx` / `.xlsx`, so callers can dedupe overlapping scans and drop withheld paths);
     it never changes what is scanned or excluded. Its counters are per scan: callers merging scans
     dedupe them by `DirectoryScan.excluded_records`.
     """

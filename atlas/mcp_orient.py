@@ -72,8 +72,9 @@ _RECEIPT_FIELDS = {
     "epoch_id": {"type": "integer", "minimum": 0},
     "data_version": {"type": "integer", "minimum": 0},
 }
-# A DERIVED receipt (PDF / DOCX unit): the exact derived identity, never raw offsets.
-_LOCATOR_PATTERN = r"^(pdf:page|docx:para)=(0|[1-9][0-9]*)$"
+# A DERIVED receipt (PDF / DOCX / XLSX unit): the exact derived identity, never raw offsets.
+_LOCATOR_PATTERN = (r"^((pdf:page|docx:para)=(0|[1-9][0-9]*)"
+                    r"|xlsx:sheet=(0|[1-9][0-9]{0,2});rows=[1-9][0-9]{0,6}-[1-9][0-9]{0,6})$")
 _DERIVED_RECEIPT_FIELDS = {
     "source_id": {"type": "string", "minLength": 1, "pattern": r"\S"},
     "file_sha256": _DIGEST,
@@ -294,7 +295,7 @@ def _custody_fields(p: dict[str, Any]) -> dict[str, Any]:
 
 
 def _location(source: str, p: dict[str, Any], *, line_sep: str = ":L", line_mid: str = "-L") -> str:
-    """Human location: `[pdf:page=N]` / `[docx:para=N]` + UTF-8 span for derived, lines or bytes for raw."""
+    """Human location: `[pdf:page=N]` / `[docx:para=N]` / `[xlsx:sheet=S;rows=A-B]` + UTF-8 span for derived, lines or bytes for raw."""
     if _is_derived(p):
         return f"{source} [{p['locator']}] utf8=[{p['utf8_start']}:{p['utf8_end']}]"
     if "line_start" in p:

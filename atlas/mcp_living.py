@@ -19,6 +19,7 @@ from ._mcp_wire import AUTH_TIMEOUT_S, PROTOCOLS, RpcError, _encode_frame, _read
 from .traces import _MEDIA_PTR, MAX_EVENT_UNITS, MediaRef, UnitRef, endpoint_key, make_ptr_id
 
 READY_TIMEOUT_S, PDF_WAIT_S = 15.0, 30.0
+XLSX_TURN_S = 60.0  # for a thread that reads workbooks to be free; `PDF_WAIT_S` counts from then on
 FIRST_INDEX_WAIT_S = 1.2  # a call is answered within 1.5 s: the rest is for waking up and writing the reply
 LOCK_HELD_EXIT = 3  # exit code of a daemon that found another one already serving the folder
 MAX_TEXT_BYTES = 2_000_000  # the corpus scanner's own limit for a text file
@@ -31,6 +32,7 @@ MAX_TRIED, HEADER_ROOM, LEAST_RECORD = 256, 1500, 100  # records of one list tri
 MAX_OPEN_PAGES = 5  # of a PDF in one answer
 MAX_OPEN_PARAGRAPHS, PARAGRAPHS_BUDGET = 12, 65_536  # of a Word file in one answer; bytes of the reply line they may make
 MAX_REDLINES = 16  # tracked changes shown with one opened paragraph
+MAX_OUTLINED = 8  # sheets of one workbook that are listed
 MAX_EXTRA, MAX_WIDER = 256, 3  # a search looks at so many more passages, in so many further steps, if some are not certified
 MAX_LINED_FILES, LEADING_FILES = 10, 2  # files of a search told with their length; those that may show a second passage
 MAX_BRIDGE_UNITS, KEPT_BRIDGES = 20_000, 3  # passages in an index whose bridges are looked for; bridges given up last
@@ -109,7 +111,7 @@ def parse_place(prog: str, argv: Sequence[str], *, options: bool = False) -> tup
     parser.add_argument("--index", metavar="PATH", help="where the index is kept (default: DIR/.atlas)")
     if options:
         parser.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
-                            help="index PDF and Word files (default: yes for a new index)")
+                            help="index PDF, Word and Excel files (default: yes for a new index)")
         parser.add_argument("--encoder", choices=("hash", "onnx"), help="default: hash, which needs no model file")
         parser.add_argument("--onnx-model", metavar="PATH", type=_model_path, help="local BGE ONNX model, for search by meaning")
         parser.add_argument("--nli", action=argparse.BooleanOptionalAction, default=None,
@@ -479,6 +481,93 @@ def _preview(bundle: Any, p: Any) -> dict[str, str]:
     return {"preview": _safe(text, p.source_id)} if text else {}
 
 
+class _Block(NamedTuple):
+    """A block of rows of a workbook, as the index has it."""
+    sheet: int
+    first: int
+    last: int
+    head: int  # its first passage, the only one that can hold the name of the sheet
+    lead: int | None  # its first passage that can be opened, None if there is no such
+
+
+def _is_workbook(p: Any) -> bool:
+    return atlas.snapshot.is_derived_pointer(p) and p.locator.startswith("xlsx:")
+
+
+def _blocks(bundle: Any, sid: str) -> list[_Block]:
+    """The blocks of a workbook in order, from the index alone. A passage in which something is protected is no way in; one that
+    was not judged yet is: opening it judges it."""
+    found: list[_Block] = []
+    at = None
+    for u in map(int, bundle.pin._generation.source_to_units.get(sid, ())):
+        locator, lead = bundle.pin.pointers[u].locator, u if u in bundle.clean_units or u not in bundle.previews else None
+        if locator != at:
+            at = locator
+            found.append(_Block(*atlas.extract.parse_xlsx_locator(locator), u, lead))
+        elif found[-1].lead is None and lead is not None:
+            found[-1] = found[-1]._replace(lead=lead)
+    return found
+
+
+def _sheet_name(bundle: Any, block: _Block) -> dict[str, str]:
+    """The name of a block's sheet, read from what may be shown of its first passage. Nothing if that does not have all of it."""
+    from ._xlsx import shown_header
+
+    text = bundle.previews.get(block.head)
+    shown = shown_header(_safe(text, bundle.pin.pointers[block.head].source_id)) if text else None
+    return {"sheet_name": shown[1]} if shown and shown[0] == block.sheet else {}
+
+
+def _lead(bundle: Any, blocks: Iterable[_Block]) -> str | None:
+    """The pointer of the first of `blocks` that can be opened."""
+    return next((make_ptr_id(bundle.cursor, b.lead) for b in blocks if b.lead is not None), None)
+
+
+def _add_sheets(bundle: Any, group: dict[str, Any], passages: Sequence[Any]) -> None:
+    """Say in a search hit of a workbook which sheet and rows each passage is in, and which sheets there are: those with rows
+    first, and of one without any only its number, since the index knows no more. They are counted as `_sheets_around` does."""
+    sheets = {n: list(blocks) for n, blocks in itertools.groupby(_blocks(bundle, group["source_id"]), lambda b: b.sheet)}
+    for p, span in zip(passages, group["spans"], strict=True):
+        n, first, last = atlas.extract.parse_xlsx_locator(p.locator)
+        span |= {"sheet_index": n, **_sheet_name(bundle, sheets[n][0]), "row_range": [first, last]}
+    count = bundle.pin.source_obs[group["source_id"]].get("sheet_count") or max(sheets) + 1
+    listed = sorted(itertools.islice(itertools.chain(sheets, (n for n in range(count) if n not in sheets)), MAX_OUTLINED))
+    group["sheet_outline"] = [
+        {"sheet_index": n, **_sheet_name(bundle, blocks[0]), "row_range": [blocks[0].first, blocks[-1].last],
+         **({"ptr_id": ptr_id} if (ptr_id := _lead(bundle, blocks)) else {})} if (blocks := sheets.get(n)) else
+        {"sheet_index": n, "row_range": None} for n in listed]
+    group |= {"sheet_count": count, "populated_sheets": len(sheets)}
+    if count > len(listed):
+        group["sheets_omitted"] = count - len(listed)
+
+
+def _sheets_around(bundle: Any, p: Any, sheets: Sequence[Any]) -> dict[str, Any]:
+    """Where in its workbook the opened passage is, and where to go from there. `sheets` are all tabs, as the file just read has
+    them. Navigation passes over blocks of which nothing can be opened, and counts those right before and after this one."""
+    here, first, last = atlas.extract.parse_xlsx_locator(p.locator)
+    blocks, of = _blocks(bundle, p.source_id), {}
+    for block in blocks:
+        of.setdefault(block.sheet, []).append(block)
+    beside = of.get(here, [])
+    before, after = [b for b in beside if b.last < first][::-1], [b for b in beside if b.first > last]
+    passed = {name: n for name, some in (("previous", before), ("next", after)) if (
+        n := sum(1 for _ in itertools.takewhile(lambda b: b.lead is None, some)))}
+    nav = {"previous_block_ptr_id": _lead(bundle, before), "next_block_ptr_id": _lead(bundle, after),
+           "first_block_ptr_id": _lead(bundle, beside),
+           "previous_sheet_ptr_id": next(filter(None, (_lead(bundle, of[n]) for n in sorted(of, reverse=True) if n < here)), None),
+           "next_sheet_ptr_id": next(filter(None, (_lead(bundle, of[n]) for n in sorted(of) if n > here)), None),
+           **({"withheld_blocks_passed": passed} if passed else {})}
+    told = lambda sheet: {"sheet_index": sheet.index, **({"sheet_name": sheet.name} if sheet.name is not None else {})}
+    begin = max(0, min(here - MAX_OUTLINED // 2, len(sheets) - MAX_OUTLINED))  # those around this one
+    outline = [{**told(sheet), "row_range": list(sheet.rows) if sheet.rows else None, **{name: value for name, value, usual in (
+        ("visibility", sheet.visibility, "visible"), ("kind", sheet.kind, "worksheet"),
+        ("ptr_id", _lead(bundle, of.get(sheet.index, ())), None)) if value != usual}}
+        for sheet in sheets[begin:begin + MAX_OUTLINED]]
+    return {**told(sheets[here]), "visibility": sheets[here].visibility, "row_range": [first, last], "sheet_nav": nav,
+            "sheet_outline": outline, "sheet_count": len(sheets),
+            **({"sheets_omitted": len(sheets) - len(outline)} if len(sheets) > len(outline) else {})}
+
+
 # What each kind of relationship is called for the source at either end of it; None: not worth telling there.
 _RELATIONS = {"explicit_supersession": ("supersedes", "superseded_by"), "ast_deprecation_witness": ("deprecated_call", None),
               "ooxml_track_changes": ("track_changes", None), "explicit_reference": ("references", None),
@@ -514,7 +603,7 @@ def _matching(bundle: Any, edges: Sequence[dict[str, Any]], query: str, shares: 
 
 
 def _part(end: Mapping[str, Any], detail: Mapping[str, Any]) -> str:
-    """The page or paragraph an end is in, if it is in a document."""
+    """The page, paragraph or block of rows an end is in, if it is in a document."""
     return end.get("derived", {}).get("locator") or detail.get("locator", "")
 
 
@@ -758,6 +847,8 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
                 cues["about"] = [t for t in terms if t not in words][:4]
             cue = _safe("; ".join(f"{label}: {', '.join(short(terms))}" for label, terms in cues.items() if terms), sid)
             group["spans"].append(_entry(bundle, p, **shown, **({"cue": cue} if cue else {})))
+        if _is_workbook(passages[0]):
+            _add_sheets(bundle, group, passages)
     for sid, relations in _relations(bundle, list(groups), args["query"]).items():
         groups[sid].update(relations)
     lost = {"terms_found_nowhere": short(found.zero_hit_terms)[:6]} if found.zero_hit_terms else {}
@@ -895,9 +986,30 @@ def _pack(payload: dict[str, Any], lists: Mapping[str, tuple[Sequence[Any], Any]
             del payload[name]
 
 
+def _unlist_sheets(payload: Mapping[str, Any]) -> Iterator[None]:
+    """Remove one thing at a time that is told of workbooks beside their passages: first the sheets of the outlines, then what the
+    locators or previews of the passages say too. `atlas_open` tells all of it, so no passage makes way for any."""
+    for hit in payload.get("hits", [])[::-1]:
+        while outline := hit.get("sheet_outline"):
+            outline.pop()
+            hit["sheets_omitted"] = hit.get("sheets_omitted", 0) + 1
+            if not outline:
+                del hit["sheet_outline"]
+            yield
+    for hit in payload.get("hits", [])[::-1]:
+        if hit.pop("populated_sheets", None):
+            for name in ("sheet_count", "sheets_omitted"):
+                hit.pop(name, None)
+            for span in hit["spans"]:
+                for name in ("sheet_index", "sheet_name", "row_range"):
+                    span.pop(name, None)
+            yield
+
+
 def _uncount(payload: Mapping[str, Any]) -> Iterator[None]:
-    """Remove one count of near-duplicates at a time: nothing else in a reply is worth less."""
-    return (None for hit in payload.get("hits", [])[::-1] if hit.pop("similar_omitted", None))
+    """Remove one thing beside the passages of workbooks, then one count of near-duplicates at a time: nothing else in a reply is worth less."""
+    yield from _unlist_sheets(payload)
+    yield from (None for hit in payload.get("hits", [])[::-1] if hit.pop("similar_omitted", None))
 
 
 def _shed(payload: dict[str, Any]) -> Iterator[None]:
@@ -1098,6 +1210,20 @@ def _code_pointer(bundle: Any, sid: str, start: int, end: int) -> Any | None:
     return max((p for p in eligible if overlap(p) > 0), key=lambda p: (overlap(p), -int(p.unit_id)), default=None)
 
 
+def _fits_without_sheets(payload: dict[str, Any], rid: Any) -> bool:
+    """Whether a reply fits, once as much of the outlines of workbooks as need be is left out."""
+    return any(_excess(payload, MAP_BUDGET, rid) <= 0 for _ in itertools.chain([None], _unlist_sheets(payload)))
+
+
+def _hint_at_sheets(payload: dict[str, Any], rid: Any) -> None:
+    """Say how to read a workbook, if one was found and there is room for it."""
+    plain = payload.get("hint", "")
+    if any(atlas.chunk.container_kind(hit["source_id"]) == "xlsx" for hit in payload.get("hits", ())):
+        payload["hint"] = plain + " XLSX: atlas_open gives whole rows; go on with its sheet_nav."
+        if _excess(payload, MAP_BUDGET, rid) > 0:
+            payload["hint"] = plain
+
+
 def _enrich_code(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any,
                  memo: tuple[dict[str, Any], dict[str, int]] | None = None) -> dict[str, Any]:
     """Bounded request-local code structure, added only in space left by every incumbent answer component."""
@@ -1144,7 +1270,7 @@ def _enrich_code(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], 
             hit["spans"][0]["cue"] = "; ".join(x for x in (hit["spans"][0].get("cue"), f"scope: L{first}-L{last}") if x)
     seed_hit, seed_data = chosen[0]
     if seed_hit["source_id"] not in facts:
-        return before if _excess(payload, MAP_BUDGET, rid) > 0 else payload
+        return payload if _fits_without_sheets(payload, rid) else before
     p = _resolve(bundle, seed_hit["spans"][0]["ptr_id"])
     seed = struct_code.Anchor(p.source_id, p.byte_start, p.byte_end)
     for lead in () if seed_hit.get("relations") else struct_code.neighbors(args["query"], seed, facts):
@@ -1156,7 +1282,7 @@ def _enrich_code(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], 
         first, last = _scope_open.line_range(data, lead.target_start, lead.target_end)
         seed_hit.setdefault("relations", []).append({"kind": lead.kind, "channel": "candidate", "source_id": lead.target_id,
             "ptr_id": make_ptr_id(bundle.cursor, target.unit_id), "symbol": lead.name, "witness": f"L{first}-L{last}"})
-    return before if _excess(payload, MAP_BUDGET, rid) > 0 else payload
+    return payload if _fits_without_sheets(payload, rid) else before
 
 def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
     import numpy as np
@@ -1215,6 +1341,7 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         answer = copy.deepcopy(payload)
         _add_media(answer, bundle, args, rid, text_matched)
         answer = _enrich_code(answer, bundle, args, rid, parsed)
+        _hint_at_sheets(answer, rid)
         now = _require_current(daemon, bundle, records=not asked, stats=stats, cited=[
             m["source_id"] for m in answer.get("media", {}).get("found", ())])
         if args["modality"] in ("text", "code", "config") or (
@@ -1682,9 +1809,12 @@ def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), 
     """The text of `raw` that a passage is in, where it is there, and `Daemon.derived_part`'s account of the rest, once the
     passage is found to be exactly what was indexed. What of it is protected is for the caller to look at."""
     sid = p.source_id
-    if atlas.snapshot.is_derived_pointer(p):  # the one page or paragraph the pointer names, and its place among the secrets
-        job = daemon.pdf.submit(daemon.derived_part, raw, p, bundle.generation, following, limit, paragraphs)
+    if atlas.snapshot.is_derived_pointer(p):  # the one page, paragraph or block of rows the pointer names, and its place among the secrets
+        job, begun = (daemon.pdf.submit_book if p.locator.startswith("xlsx:") else lambda *a: (daemon.pdf.submit(*a), None))(
+            daemon.derived_part, raw, p, bundle.generation, following, limit, paragraphs)
         try:
+            if begun is not None and not begun.wait(XLSX_TURN_S):
+                raise TimeoutError
             data, *rest = job.result(PDF_WAIT_S)
         except TimeoutError:
             job.cancel()
@@ -1718,7 +1848,7 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
     beside, paragraphs = _next_paragraphs(bundle, p) if by_paragraph else ([], None)  # None: only the one opened is given
     data, start, end, at, protected, pages, more, withheld, after = _passage(daemon, bundle, p, raw, following, limit, paragraphs)
     file_sha256, unit_sha256 = bundle.pin.source_obs[sid]["content_sha256"], atlas.snapshot.pointer_content_sha256(p)
-    how = ("page" if p.locator.startswith("pdf:") else "paragraph") if derived else "python" if sid.lower().endswith(".py") else (
+    how = {"pdf": "page", "docx": "paragraph", "xlsx": "rows"}[atlas.extract.parse_locator(p.locator)[0]] if derived else "python" if sid.lower().endswith(".py") else (
         "prose" if modality_of(sid) == "text" else "unit")
     auto = args["scope"] == "auto"
     scope = _scope_open.resolve_scope(data, start, end, how) if auto else _scope_open.Scope("unit", start, end, True)
@@ -1776,6 +1906,7 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
               "returned_span": returned, "truncated": window.truncated, "total_chars": window.total_chars,
               "continuation": None if complete else _continuation(bundle, p, window, len(data)),
               **({"page_nav": _page_nav(bundle, p, pages)} if derived and how == "page" else {}),
+              **(_sheets_around(bundle, p, pages) if derived and how == "rows" else {}),
               **({"track_changes": redlines[:MAX_REDLINES]} if redlines else {}),
               **({"more_track_changes": n} if (n := len(redlines) - MAX_REDLINES) > 0 else {})}
     opened, room = [p], limit - len(window.text)

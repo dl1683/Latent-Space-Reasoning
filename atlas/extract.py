@@ -1,8 +1,8 @@
-"""Deterministic, bounded PDF/DOCX text extraction with derived-span custody.
+"""Deterministic, bounded PDF/DOCX/XLSX text extraction with derived-span custody.
 
-A container file (PDF, DOCX) is never pointed into by raw byte offsets. Instead a
+A container file (PDF, DOCX, XLSX) is never pointed into by raw byte offsets. Instead a
 *derived* pointer names the whole-file SHA-256, the SHA-256 of a pinned extractor
-spec, a stable locator (`pdf:page=N`, `docx:para=N`), a UTF-8 byte span inside that
+spec, a stable locator (`pdf:page=N`, `docx:para=N`, `xlsx:sheet=S;rows=A-B`), a UTF-8 byte span inside that
 locator's extracted text, and the span's SHA-256. `verify_derived_span` re-derives
 the span from the raw container bytes and checks every link of that chain.
 
@@ -27,6 +27,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 from xml.etree import ElementTree as ET
+
+from . import _xlsx
 
 MAX_CONTAINER_BYTES = 64 * 1024 * 1024
 # PDF output/structural limits.
@@ -90,7 +92,7 @@ class DerivedSegment:
 
 @dataclass(frozen=True, slots=True)
 class ContainerExtract:
-    container: str  # "pdf" | "docx"
+    container: str  # "pdf" | "docx" | "xlsx"
     status: str  # "ok" | "empty_container"
     file_sha256: str
     extractor_spec_sha256: str
@@ -104,6 +106,7 @@ class ContainerExtract:
     extracted_paragraphs: int | None = None
     excluded_parts: tuple[tuple[str, int], ...] | None = None
     kind: str = "derived"
+    sheets: tuple[_xlsx.Sheet, ...] = ()  # every tab of a workbook, also those without populated cells
 
 
 def _sha256(data: bytes) -> str:
@@ -118,11 +121,18 @@ def spec_sha256(spec: Mapping[str, Any]) -> str:
     return _sha256(canonical_json(dict(spec)))
 
 
+LARGE_BOOK_BYTES = 256 * 1024  # of the file; the text of such a workbook may be thirty times as much
+
+
 class PdfWorker:
-    """One dedicated thread for PyMuPDF, which must not be used from several threads, not even in turns."""
+    """One dedicated thread for PyMuPDF, which must not be used from several threads, not even in turns; Word files are opened
+    there too. A large workbook takes seconds, so workbooks have two threads of their own, and nothing else waits for them: one for
+    the large ones and one for all others. Two large ones at once would not end sooner, as Python runs one thread at a time, and
+    would need twice the memory."""
 
     def __init__(self) -> None:
         self._pool, self._ident = ThreadPoolExecutor(max_workers=1, thread_name_prefix="atlas-pdf"), 0
+        self._books = tuple(ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"atlas-xlsx-{size}") for size in ("small", "large"))
 
     def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future:
         def job() -> Any:
@@ -130,14 +140,25 @@ class PdfWorker:
             return fn(*args, **kwargs)
         return self._pool.submit(job)
 
+    def submit_book(self, fn: Callable[..., Any], raw: bytes, *args: Any, **kwargs: Any) -> tuple[Future, threading.Event]:
+        """`fn(raw, ...)`, which reads the workbook `raw` and never a PDF. The event is set when a thread takes it up."""
+        begun = threading.Event()
+
+        def job() -> Any:
+            begun.set()
+            return fn(raw, *args, **kwargs)
+        return self._books[len(raw) >= LARGE_BOOK_BYTES].submit(job), begun
+
     def run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if threading.get_ident() == self._ident:  # already there: queueing behind ourselves would never end
             return fn(*args, **kwargs)
         return self.submit(fn, *args, **kwargs).result()
 
     def close(self) -> None:
-        """Finish what was submitted, then end the thread."""
+        """Finish what was submitted, then end the threads."""
         self._pool.shutdown(wait=True)
+        for pool in self._books:
+            pool.shutdown(wait=True)
 
 
 pdf_worker: PdfWorker | None = None  # set by a process that extracts from several threads; else calls run in place
@@ -163,11 +184,30 @@ def _pdf_flags(fitz) -> int:
 
 
 def parse_locator(locator: Any) -> tuple[str, int]:
-    """`(container, index)` of a canonical `pdf:page=N` / `docx:para=N` locator, else ValueError."""
+    """`(container, index)` of a canonical `pdf:page=N` / `docx:para=N` locator, else ValueError. The index of
+    `xlsx:sheet=S;rows=A-B` is that of its sheet; `parse_xlsx_locator` gives the rows too."""
+    if isinstance(locator, str) and locator.startswith("xlsx:"):
+        return "xlsx", parse_xlsx_locator(locator)[0]
     m = _LOCATOR_RE.fullmatch(locator) if isinstance(locator, str) else None
     if m is None:
         raise ValueError(f"non-canonical derived locator {locator!r}")
     return ("pdf", int(m.group(2))) if m.group(1) else ("docx", int(m.group(4)))
+
+
+parse_xlsx_locator = _xlsx.parse_locator  # (sheet index, first row, last row)
+
+
+def locator_place(locator: str) -> tuple[str, int]:
+    """A canonical locator as `(what it counts, one number)`. The numbers of one file have the order of its parts."""
+    container, index = parse_locator(locator)
+    if container == "xlsx":
+        return "xlsx:sheet", _xlsx.pack_place(*parse_xlsx_locator(locator))
+    return locator.partition("=")[0], index
+
+
+def locator_at(kind: str, place: int) -> str:
+    """The locator that `locator_place` made this of."""
+    return _xlsx.make_locator(*_xlsx.unpack_place(place)) if kind == "xlsx:sheet" else f"{kind}={place}"
 
 
 @_on_pdf_worker
@@ -206,6 +246,60 @@ def docx_extractor_spec() -> dict[str, Any]:
         "include_ins": True,
         "exclude_del": True,
         "excluded_parts": list(EXCLUDED_PART_CATEGORIES),
+        "encoding": "utf-8",
+    }
+
+
+def xlsx_extractor_spec() -> dict[str, Any]:
+    x = _xlsx
+    return {
+        "name": "xlsx_xml_v1",
+        "policy_version": EXTRACTOR_POLICY_VERSION,
+        "max_container_bytes": MAX_CONTAINER_BYTES,
+        "max_zip_entries": x.MAX_ZIP_ENTRIES,
+        "max_zip_directory_bytes": x.MAX_DIRECTORY_BYTES,
+        "max_declared_archive_bytes": x.MAX_DECLARED_BYTES,
+        "max_xml_bytes": x.MAX_XML_BYTES,
+        "max_sheet_xml_bytes": x.MAX_SHEET_BYTES,
+        "max_shared_strings_xml_bytes": x.MAX_STRINGS_BYTES,
+        "max_package_xml_bytes": x.MAX_PACKAGE_BYTES,
+        "max_compression_ratio": x.MAX_RATIO,
+        "read_chunk_bytes": x.READ_BYTES,
+        "max_xml_depth": x.MAX_XML_DEPTH,
+        "max_xml_elements": x.MAX_XML_ELEMENTS,
+        "max_xml_names": x.MAX_XML_NAMES,
+        "max_xml_tag_chars": x.MAX_TAG_CHARS,
+        "max_worksheets": x.MAX_SHEETS,
+        "max_tabs": x.MAX_TABS,
+        "max_sheet_name_chars": x.MAX_NAME_CHARS,
+        "max_rows": x.MAX_ROWS,
+        "max_cells": x.MAX_CELLS,
+        "max_shared_strings": x.MAX_STRINGS,
+        "max_shared_strings_text_bytes": x.MAX_STRINGS_TEXT,
+        "max_cell_bytes": x.MAX_CELL_BYTES,
+        "max_row_bytes": x.MAX_ROW_BYTES,
+        "max_extracted_bytes": x.MAX_DOCUMENT_BYTES,
+        "max_segments": x.MAX_SEGMENTS,
+        "last_row": x.LAST_ROW,
+        "last_column": x.LAST_COLUMN,
+        "joiner_bytes": x.JOINER_BYTES,
+        "error_values": sorted(x.ERRORS),
+        "cell_types": sorted(x.TYPES_OF_CELLS),
+        "syntax": {"number": x._NUMBER.pattern, "date": x._DATE.pattern, "escape": x._ESCAPED.pattern},
+        "limits": "inclusive_whole_workbook",
+        "namespaces": "transitional_only",
+        "missing_or_foreign_tables": "whole_workbook_refused",
+        "accepted_xml_encoding": "utf-8",
+        "relationships": "internal_only_no_traversal",
+        "sheet_index": "workbook_order_of_all_tabs_from_0",
+        "sheets_without_cells": "listed_not_read",
+        "locator": "xlsx:sheet=S;rows=A-B",
+        "serialization": "json_arrays_sheet_line_then_rows_lf",
+        "cells": "stored_values_exact_lexical_no_formulas",
+        "formula_results": "cached:<type>_or_uncalculated",
+        "blank_cells": "omitted",
+        "packing": {"max_rows": x.BLOCK_ROWS, "max_bytes": x.BLOCK_BYTES, "splits_rows": False, "crosses_sheets": False},
+        "guard_revision": x.GUARD_REVISION,
         "encoding": "utf-8",
     }
 
@@ -457,6 +551,43 @@ def extract_docx(raw: bytes) -> ContainerExtract:
     )
 
 
+def extract_xlsx(raw: bytes) -> ContainerExtract:
+    """Extract the stored cell values of a workbook as blocks of whole rows (`_xlsx`)."""
+    raw = _require_bytes(raw, "resource_limit_xlsx")
+    try:
+        book = _xlsx.read_workbook(raw)
+    except _xlsx.WorkbookError as exc:
+        raise ContainerExtractionError(exc.reason, exc.detail) from exc
+    kinds = [sheet.kind for sheet in book.sheets]
+    return ContainerExtract(
+        container="xlsx",
+        status="ok" if book.blocks else "empty_container",
+        file_sha256=_sha256(raw),
+        extractor_spec_sha256=spec_sha256(xlsx_extractor_spec()),
+        segments=tuple(DerivedSegment(locator, data) for locator, data in book.blocks),
+        excluded_parts=tuple((f"{kind}s", kinds.count(kind)) for kind in ("chartsheet", "dialogsheet")),
+        sheets=book.sheets,
+    )
+
+
+_READERS = {kind: (f"{kind}_extractor_spec", f"extract_{kind}") for kind in ("pdf", "docx", "xlsx")}
+
+
+def container_reader(container: Any, names: Mapping[str, Any] | None = None,
+                     ) -> tuple[Callable[[], dict[str, Any]], Callable[[bytes], ContainerExtract]]:
+    """`(spec, extractor)` of one kind of container: the only place where one is chosen. A kind that is not known has none: it
+    is never read as another one. A module that has functions of these names itself passes its `names`, and those are used."""
+    if not isinstance(container, str) or container not in _READERS:
+        raise ValueError(f"unknown container kind {container!r}")
+    spec, extract = ((names or {}).get(name) or globals()[name] for name in _READERS[container])
+    return spec, extract
+
+
+def active_spec_sha256(container: Any, names: Mapping[str, Any] | None = None) -> str:
+    """Digest of the spec under which a container of this kind is read now."""
+    return spec_sha256(container_reader(container, names)[0]())
+
+
 # Salon R5 section 5 canonical pointer identities (exact key sets).
 _POINTER_FIELDS = {
     "raw": ("kind", "source_id", "file_sha256", "epoch_id", "data_version", "byte_start", "byte_end",
@@ -534,16 +665,13 @@ def verify_derived_span(
 ) -> bytes:
     """Re-derive and return the exact span bytes, or raise `SpanVerificationError`.
 
-    Always a FULL re-extraction (cumulative output limits, every sibling page / paragraph, lazy
+    Always a FULL re-extraction (cumulative output limits, every sibling page / paragraph / row, lazy
     repair anywhere in the document): safe for arbitrary untrusted pointers."""
     # (1) whole-file identity; (2) the canonical locator selects the extractor and the pointer must
-    # name its exact active spec. DOCX never touches PyMuPDF; only `pdf:` locators need it.
+    # name its exact active spec. Only `pdf:` locators need PyMuPDF.
     raw, container, _index = _check_identity(raw_container_bytes, file_sha256, locator)
-    if container == "docx":
-        expected_spec, extractor = docx_extractor_spec(), extract_docx
-    else:
-        expected_spec, extractor = pdf_extractor_spec(), extract_pdf
-    if not isinstance(extractor_spec_sha256, str) or extractor_spec_sha256 != spec_sha256(expected_spec):
+    expected_spec, extractor = container_reader(container)
+    if not isinstance(extractor_spec_sha256, str) or extractor_spec_sha256 != spec_sha256(expected_spec()):
         raise SpanVerificationError("extractor_spec_mismatch")
     # (3) deterministic re-extraction from the same bytes.
     try:

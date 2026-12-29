@@ -61,13 +61,10 @@ from .embed import (
 from .extract import (
     ContainerExtractionError,
     ExtractorUnavailableError,
+    active_spec_sha256,
     canonical_pointer_identity,
-    docx_extractor_spec,
-    extract_docx,
-    extract_pdf,
+    container_reader,
     parse_locator,
-    pdf_extractor_spec,
-    spec_sha256,
 )
 from .quant import Int8UnitRows, dequantize_unit_int8, quantize_unit_int8, validate_unit_int8_chunk
 
@@ -190,15 +187,32 @@ def _redact_units_and_lines(
 
 # Census keys only a container (derived) source entry carries; a raw entry never has any of them.
 # `ocr_candidates` is the one key an older manifest may lack: it then loads as 0.
+# `sheet_count` is of a workbook only: all its tabs, also those without cells, or None if it could not be read.
 _CONTAINER_CENSUS_KEYS = ("kind", "container", "extractor_spec_sha256", "container_status", "uncovered_pages",
-                          "ocr_candidates")
+                          "ocr_candidates", "sheet_count")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+GUARD_FAILED = "excluded:guard_failed_xlsx"
+# What only says that a file could not be read or judged at that moment. Nothing is known of it, so it is staged again each
+# time it is met, whether or not a byte, its size or its time changed.
+_UNSETTLED_STATUSES = frozenset({"extractor_unavailable", GUARD_FAILED})
 
 
 def _active_extractor_spec(container: str) -> str:
     """Pinned spec digest of the ACTIVE extractor for `container` (ExtractorUnavailableError for a
     PDF without PyMuPDF)."""
-    return spec_sha256(pdf_extractor_spec() if container == "pdf" else docx_extractor_spec())
+    return active_spec_sha256(container)
+
+
+def _redact_container(source_id: str, extracted: Any, joined: bytes) -> tuple[bytes, Sequence[tuple[int, int]]]:
+    """`redact_source_bytes_v3` of the joined text of a container. Of a workbook, all that `_open_guard.workbook_findings`
+    protects is blanked in the same way, so that nothing made from the text for the index ever holds it."""
+    if extracted.container != "xlsx":
+        return redact_source_bytes_v3(joined)
+    from ._open_guard import masked, workbook_findings
+
+    intervals = workbook_findings(extracted.segments, source_id=source_id, file_sha256=extracted.file_sha256,
+                                  extractor_spec_sha256=extracted.extractor_spec_sha256)
+    return masked(joined, intervals), intervals
 
 
 def source_unchanged(snapshot: "AtlasSnapshot", source_id: str, file_sha256: str, *, include_containers: bool) -> bool:
@@ -207,7 +221,8 @@ def source_unchanged(snapshot: "AtlasSnapshot", source_id: str, file_sha256: str
     extractor spec (spec drift re-extracts). Never a truncated-version comparison: a raw census entry
     without a full 64-hex `content_sha256` (legacy / precomputed) is "changed" and re-staged.
     A container whose extractor is unavailable is "changed" (its re-staging then aborts the sync when
-    it was indexed), except a record that was itself only ever `extractor_unavailable`."""
+    it was indexed), except a record that was itself only ever `extractor_unavailable`. So is a workbook on
+    which the search for credentials failed: that may pass."""
     entry = snapshot.source_census.get(source_id) or {}
     container = container_kind(source_id) if include_containers else None
     if container is None:
@@ -224,7 +239,7 @@ def source_unchanged(snapshot: "AtlasSnapshot", source_id: str, file_sha256: str
         spec = _active_extractor_spec(container)
     except ExtractorUnavailableError:
         return entry.get("container_status") == "extractor_unavailable"
-    return entry.get("container_status") != "extractor_unavailable" and entry.get("extractor_spec_sha256") == spec
+    return entry.get("container_status") not in _UNSETTLED_STATUSES and entry.get("extractor_spec_sha256") == spec
 
 
 def _stage_source(
@@ -234,7 +249,7 @@ def _stage_source(
     """`(units, line digests | None, container census fields | None)` of ONE source.
 
     Raw sources (any source while `include_containers` is off): `chunk_bytes` + whole-source v3
-    redaction, exactly as before. A container source (`.pdf` / `.docx` under `include_containers`):
+    redaction, exactly as before. A container source (`.pdf` / `.docx` / `.xlsx` under `include_containers`):
     full fail-closed extraction, UTF-8-safe derived chunking per segment, and ONE v3 redaction over the
     WHOLE logical document (all segments joined, so a secret crossing a page / paragraph boundary is
     caught); unit `text` is the redacted slice while each unit's `derived_span_sha256` stays bound to
@@ -242,7 +257,8 @@ def _stage_source(
     bytes). A deterministic extraction failure (corrupt / encrypted / oversized / unsafe) yields zero
     units and an explicit `excluded:<reason>` status (the source is retired, never served stale). A
     missing extractor aborts the transaction (ExtractorUnavailableError) when the source was already
-    indexed, and is recorded as `extractor_unavailable` (zero units) otherwise."""
+    indexed, and is recorded as `extractor_unavailable` (zero units) otherwise. A workbook whose search for
+    credentials fails is excluded too, until a later sync can judge it: what was not judged is not indexed."""
     container = container_kind(source_id) if include_containers else None
     if container is None:
         return (*_redact_units_and_lines(
@@ -254,9 +270,10 @@ def _stage_source(
         raise ValueError("container (derived) sources require a tokenizer-v3 lineage (fail-closed)")
     lines: tuple[bytes, ...] | None = None if is_withheld_path(source_id) else ()
     info: dict[str, Any] = {"kind": "derived", "container": container, "extractor_spec_sha256": "",
-                            "container_status": "", "uncovered_pages": None, "ocr_candidates": 0}
+                            "container_status": "", "uncovered_pages": None, "ocr_candidates": 0,
+                            **({"sheet_count": None} if container == "xlsx" else {})}
     try:
-        extracted = extract_pdf(data) if container == "pdf" else extract_docx(data)
+        extracted = container_reader(container)[1](data)
     except ExtractorUnavailableError:
         if previously_indexed:
             raise  # never retire / revoke an indexed container because the extractor vanished
@@ -271,12 +288,20 @@ def _stage_source(
     if container == "pdf":
         info["uncovered_pages"] = int(extracted.uncovered_pages or 0)
         info["ocr_candidates"] = int(extracted.ocr_candidates or 0)
+    elif container == "xlsx":
+        info["sheet_count"] = len(extracted.sheets)
     units = chunk_derived(
         source_id, extracted, min_bytes=min_bytes, max_bytes=max_bytes, overlap_bytes=overlap_bytes,
     )
     joined, offsets = derived_logical_document(extracted.segments)
     if joined:
-        redacted, intervals = redact_source_bytes_v3(joined)
+        try:
+            redacted, intervals = _redact_container(source_id, extracted, joined)
+        except Exception as exc:
+            if container != "xlsx" or isinstance(exc, MemoryError):  # memory may be there the next time
+                raise
+            info["container_status"] = GUARD_FAILED
+            return [], lines, info
         if intervals:
             seg_off = {seg.locator: off for seg, off in zip(extracted.segments, offsets)}
             units = [
@@ -1511,7 +1536,7 @@ class Pointer:
     """Dumb verified RAW source pointer emitted by orient(). Never opened by Atlas.
 
     `[byte_start, byte_end)` are raw file byte offsets and `sha256` hashes those raw bytes. A PDF /
-    DOCX container unit is a `DerivedPointer` instead (no raw offsets at all)."""
+    DOCX / XLSX container unit is a `DerivedPointer` instead (no raw offsets at all)."""
 
     unit_id: int
     source_id: str
@@ -1560,10 +1585,10 @@ _RAW_WIRE_FIELDS = ("unit_id", "source_id", "source_version", "byte_start", "byt
 
 @dataclass(frozen=True)
 class DerivedPointer:
-    """Dumb verified DERIVED pointer into a PDF / DOCX container. Never opened by Atlas.
+    """Dumb verified DERIVED pointer into a PDF / DOCX / XLSX container. Never opened by Atlas.
 
     `[utf8_start, utf8_end)` is a UTF-8 byte span of the extracted text of `locator` (`pdf:page=N` /
-    `docx:para=N`) under the pinned extractor `extractor_spec_sha256`, `derived_span_sha256` hashes
+    `docx:para=N` / `xlsx:sheet=S;rows=A-B`) under the pinned extractor `extractor_spec_sha256`, `derived_span_sha256` hashes
     that span, and `file_sha256` (full 64-hex) is the container file's identity. There are NO raw
     file offsets: `.byte_start` / `.byte_end` / `.sha256` raise AttributeError (as `.utf8_start`,
     `.locator`, ... do on a raw `Pointer`). `source_version` (= `file_sha256[:16]`) is display /
@@ -2367,8 +2392,9 @@ def _census_from_json(raw: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 def _check_container_census(sid: str, e: Mapping[str, Any]) -> dict[str, Any]:
     """The validated container fields of one persisted census entry (ValueError: fail closed)."""
-    fields = {"ocr_candidates": 0, **_container_fields(e)}
-    if set(fields) != set(_CONTAINER_CENSUS_KEYS) or fields["kind"] != "derived":
+    workbook = container_kind(sid) == "xlsx"
+    fields = {"ocr_candidates": 0, **({"sheet_count": None} if workbook else {}), **_container_fields(e)}
+    if set(fields) != set(_CONTAINER_CENSUS_KEYS) - ({"sheet_count"} if not workbook else set()) or fields["kind"] != "derived":
         raise ValueError(f"census entry {sid!r} has incomplete container metadata")
     if fields["container"] != container_kind(sid):
         raise ValueError(f"census entry {sid!r} container {fields['container']!r} does not match its path")
@@ -2383,6 +2409,8 @@ def _check_container_census(sid: str, e: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"census entry {sid!r} has an invalid uncovered_pages")
     if type(fields["ocr_candidates"]) is not int or fields["ocr_candidates"] < 0:
         raise ValueError(f"census entry {sid!r} has an invalid ocr_candidates")
+    if workbook and not (fields["sheet_count"] is None or type(fields["sheet_count"]) is int and fields["sheet_count"] > 0):
+        raise ValueError(f"census entry {sid!r} has an invalid sheet_count")
     if not _HEX64_RE.fullmatch(str(e.get("content_sha256", ""))):
         raise ValueError(f"census entry {sid!r} container lacks its full file_sha256")
     return fields
@@ -2642,7 +2670,7 @@ class AtlasSnapshot:
         self._active_dense_only_persistence: bool = False
         # Lexical tokenizer pinned for this lineage's whole life (vocab, postings, query terms).
         self._tokenizer_version: int = _check_tokenizer_version(tokenizer_version)
-        # Persisted container policy (`.pdf` / `.docx` as derived sources); every maintain() inherits it.
+        # Persisted container policy (`.pdf` / `.docx` / `.xlsx` as derived sources); every maintain() inherits it.
         if type(include_containers) is not bool:
             raise ValueError(f"include_containers must be a bool (got {include_containers!r})")
         if include_containers and self._tokenizer_version != TOKENIZER_VERSION_V3:

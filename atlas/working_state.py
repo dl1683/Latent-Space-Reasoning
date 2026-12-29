@@ -59,13 +59,11 @@ from .chunk import (
 from .extract import (
     MAX_CONTAINER_BYTES,
     ContainerExtractionError,
+    active_spec_sha256,
     canonical_json,
-    docx_extractor_spec,
-    extract_docx,
-    extract_pdf,
+    container_reader,
     parse_locator,
-    pdf_extractor_spec,
-    spec_sha256,
+    pdf_extractor_spec,  # `container_reader` is given this module's names, so what stands here is what is used
 )
 
 SCHEMA_VERSION = "atlas.working_state.v1"
@@ -182,8 +180,7 @@ def scan_corpus(corpus_root: str | Path, *, exclude_dirs: Iterable[str] = DEFAUL
         entry = {"kind": "derived" if container else "raw", "file_sha256": digest, "byte_len": size}
         if container:
             if container not in specs:
-                spec = pdf_extractor_spec() if container == "pdf" else docx_extractor_spec()
-                specs[container] = spec_sha256(spec)
+                specs[container] = active_spec_sha256(container, globals())
             entry["extractor_spec_sha256"] = specs[container]
         manifest[source_id] = entry
     return dict(sorted(manifest.items()))
@@ -201,7 +198,8 @@ def create_working_state(corpus_root: str | Path) -> WorkingState:
 
 
 def _load_regions(root: Path, source_id: str, entry: Mapping[str, Any]) -> dict[str | None, bytes]:
-    """`{None: raw bytes}` for a raw file, `{locator: text bytes}` for a container.
+    """`{None: raw bytes}` for a raw file, `{locator: text bytes}` for a container. In the text of a workbook every
+    protected cell is blank, of its own length, so no evidence, watched term or quote is ever taken from one.
 
     The bytes must be exactly those named by the manifest entry. At most `MAX_RAW_READ_BYTES + 1` bytes are
     read, even when the file grows after its size was checked."""
@@ -219,12 +217,19 @@ def _load_regions(root: Path, source_id: str, entry: Mapping[str, Any]) -> dict[
     if container is None:
         return {None: raw}
     try:
-        extracted = (extract_pdf if container == "pdf" else extract_docx)(raw)
+        extracted = container_reader(container, globals())[1](raw)
     except ContainerExtractionError as exc:
         raise WorkingStateError("extraction_failed", f"{source_id}: {exc.reason}") from exc
     _require(extracted.extractor_spec_sha256 == entry["extractor_spec_sha256"], "stale_manifest",
              f"extractor for {source_id} changed; run maintenance")
-    return {s.locator: s.utf8_bytes for s in extracted.segments}
+    if container != "xlsx":
+        return {s.locator: s.utf8_bytes for s in extracted.segments}
+    from ._open_guard import guard_document, masked
+
+    document = guard_document(raw, source_id=source_id, segments=extracted.segments)
+    _require(not document.failed, "extraction_failed", f"{source_id} could not be searched for credentials")
+    text = masked(document.joined, document.secrets)
+    return {s.locator: text[at:at + len(s.utf8_bytes)] for s in extracted.segments for at in [document.begins[s.locator]]}
 
 
 # --- credential detection ---
@@ -412,7 +417,7 @@ def _resolve_evidence(state: WorkingState, root: Path, spec: Any) -> dict[str, A
     if entry["kind"] == "derived":
         _require(keys == {"locator", "exact_quote"}, "invalid_evidence", "containers need locator and exact_quote")
         locator = spec["locator"]
-        _require(_is_locator(locator), "invalid_locator", "expected pdf:page=N or docx:para=N")
+        _require(_is_locator(locator), "invalid_locator", "expected pdf:page=N, docx:para=N or xlsx:sheet=S;rows=A-B")
         region = _load_regions(root, source_id, entry).get(locator)
         _require(region is not None, "invalid_locator", f"{source_id} has no text at {locator}")
         start, end = _find_unique(region, quote, f"{source_id} {locator}")

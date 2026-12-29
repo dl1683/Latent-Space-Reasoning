@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from hashlib import sha256
-import re
 import threading
 from typing import Any, Callable, Sequence
 
+from .extract import parse_locator
+
 MAX_FORWARDED_RECEIPTS = 16  # the bounded `opened` view forwarded to Atlas.orient (MCP maxItems)
 _RECEIPT_FIELDS = ("source_id", "byte_start", "byte_end", "sha256", "epoch_id", "data_version")
-# Complete derived (PDF / DOCX) receipt identity: never collapsed onto a raw key.
+# Complete derived (PDF / DOCX / XLSX) receipt identity: never collapsed onto a raw key.
 _DERIVED_RECEIPT_FIELDS = (
     "source_id", "file_sha256", "extractor_spec_sha256", "locator", "utf8_start", "utf8_end",
     "derived_span_sha256", "epoch_id", "data_version",
@@ -23,7 +24,6 @@ DERIVED_RECEIPT_OPTIONAL = frozenset({
     "unit_id", "kind", "snapshot_lineage_id", "loaded_manifest_sha256", "generation_instance_id"})
 RAW_RECEIPT_ONLY_KEYS = (RAW_RECEIPT_KEYS - DERIVED_RECEIPT_KEYS) | {"chunk_sha256s"}
 DERIVED_ONLY_KEYS = DERIVED_RECEIPT_KEYS - RAW_RECEIPT_KEYS
-_LOCATOR_RE = re.compile(r"(pdf:page|docx:para)=(0|[1-9][0-9]*)")  # used with fullmatch: no \n slack
 _HEX = frozenset("0123456789abcdef")
 
 
@@ -94,10 +94,9 @@ def normalize_json_opened_receipts(
         strict_int(r, end, r[start] + 1)
         if derived:
             digests = [r["file_sha256"], r["extractor_spec_sha256"], r["derived_span_sha256"]]
-            loc_match = _LOCATOR_RE.fullmatch(r["locator"]) if isinstance(r["locator"], str) else None
-            if r.get("kind", "derived") != "derived" or loc_match is None:
+            if r.get("kind", "derived") != "derived":
                 raise ValueError("derived receipt needs kind='derived' and a canonical locator")
-            int(loc_match.group(2))  # enforce Python int string-digit limit parity with extract.parse_locator
+            parse_locator(r["locator"])  # the rules of the extractors themselves, also on how long an index may be
         else:
             chunks = r.get("chunk_sha256s", [])
             if not isinstance(chunks, list) or ("chunk_sha256s" in r and not chunks):
@@ -381,7 +380,7 @@ class CoreReadSession:
             if derived:
                 start, end, want = int(pinned.utf8_start), int(pinned.utf8_end), pinned.derived_span_sha256
                 if self._verified_reader is None:
-                    raise ValueError("derived (PDF/DOCX) pointers need a verified_reader, not a raw fetch_range")
+                    raise ValueError("derived (PDF/DOCX/XLSX) pointers need a verified_reader, not a raw fetch_range")
             else:
                 start, end, want = int(pinned.byte_start), int(pinned.byte_end), pinned.sha256
             expected_size = end - start

@@ -128,13 +128,15 @@ class SourceFacts(NamedTuple):
 
 class _Source:
     """The searched bytes of one active source: a text file's own, or the text extracted from a container. Character
-    positions index `text`, and witnesses are in bytes of `data`."""
+    positions index `text`, and witnesses are in bytes of `data`. Of a workbook `text` has blanks for all that is protected,
+    of the same length, so that no name, title or reference is ever read from it."""
 
     def __init__(self, source_id: str, raw: bytes | None, container: str | None, extracted: Any = None,
                  budget: _Budget | None = None):
         self.source_id, self.raw, self.container, self.budget = source_id, raw or b"", container, budget or _Budget()
         self.sha256 = _digest(raw) if raw is not None else str(getattr(extracted, "file_sha256", ""))
         self._secrets: dict[int, tuple] = {}
+        self._cells: tuple[tuple[int, int], ...] | None = None  # of a workbook, what is protected in `data`
         self.data, self.segments = b"", []  # of a container: (start, end, locator) of each part of the text
         self.cut = False  # is it a document too long to search to its end
         if container is None:
@@ -143,7 +145,12 @@ class _Source:
             self._extracted(raw, extracted)
         _require(len(self.data) <= MAX_TEXT_BYTES, "too_large")
         self.base = 3 if self.data.startswith(b"\xef\xbb\xbf") else 0
-        self.text = self.data[self.base:].decode("utf-8")
+        shown = self.data
+        if self._cells:
+            from ._open_guard import masked
+
+            shown = masked(shown, self._cells)
+        self.text = shown[self.base:].decode("utf-8")
         self.ascii, self._marks = self.text.isascii(), [self.base]
 
     def _extracted(self, raw: bytes | None, extracted: Any) -> None:
@@ -151,6 +158,8 @@ class _Source:
         beside it can bind to one."""
         from .chunk import DERIVED_SEGMENT_JOINER, derived_logical_document
 
+        if self.container == "xlsx":  # plain text does not say where its cells are, so nothing could judge them
+            _require(hasattr(extracted, "segments"), "unjudged_text")
         if isinstance(extracted, (str, bytes)):
             _require(raw is not None, "unbound_text")
             self.data = extracted.encode("utf-8") if isinstance(extracted, str) else extracted
@@ -168,6 +177,18 @@ class _Source:
             parts.append(part)
         self.data, offsets = derived_logical_document(parts)
         self.segments = [(at, at + len(part.utf8_bytes), part.locator) for at, part in zip(offsets, parts)]
+        if self.container == "xlsx":
+            from ._open_guard import workbook_findings
+
+            self.budget.check(sum(len(part.utf8_bytes) for part in extracted.segments) * SECRETS_S)
+            try:
+                found = workbook_findings(extracted.segments, source_id=self.source_id, file_sha256=extracted.file_sha256,
+                                          extractor_spec_sha256=extracted.extractor_spec_sha256)
+            except MemoryError:
+                raise
+            except Exception as exc:
+                raise TraceError("unjudged_text") from exc
+            self._cells = tuple((a, min(b, len(self.data))) for a, b in found if a < len(self.data))
 
     def byte(self, char: int) -> int:
         if self.ascii:
@@ -185,6 +206,8 @@ class _Source:
         from .chunk import redact_source_bytes_v3
 
         size = limit or len(self.data)
+        if self._cells is not None:
+            self._secrets[size] = self._cells
         if size not in self._secrets:
             from ._open_guard import scan_secret_char_intervals
 

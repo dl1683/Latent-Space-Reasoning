@@ -9,7 +9,7 @@ Commands:
       [--[no-]containers] [--exclude <pattern>...] [--no-gitignore] [--include-secrets]
   python -m atlas info     <atlas_dir>
 
-`.pdf` / `.docx` files are indexed as derived container sources (extracted text, pointers carry
+`.pdf` / `.docx` / `.xlsx` files are indexed as derived container sources (extracted text, pointers carry
 `locator` + `utf8_start/utf8_end` + `derived_span_sha256`) when the container policy is on: a fresh
 `build` defaults to on; an in-place `build` and `maintain` inherit the index's persisted policy;
 `--containers` / `--no-containers` override it.
@@ -53,7 +53,7 @@ from .engine import Atlas, _normalize_orient_options
 from .extract import MAX_CONTAINER_BYTES, ExtractorUnavailableError
 from .snapshot import (
     _ABSENT_MANIFEST_TOKEN, _INT8_FORMATS, DENSE_STORAGE_MODES, AtlasSnapshot, SnapshotConflict,
-    _active_extractor_spec, _disk_key, _manifest_token_from_bytes, _read_manifest_bytes,
+    _UNSETTLED_STATUSES, _active_extractor_spec, _disk_key, _manifest_token_from_bytes, _read_manifest_bytes,
     is_withheld_path, source_unchanged,
 )
 
@@ -298,9 +298,10 @@ def _census_skip_sha256(meta: Mapping[str, Any], include_containers: bool = Fals
     `content_sha256` and a non-empty `byte_len`; legacy manifests yield {} (no skipping).
 
     Only entries whose variant this sync would stage IDENTICALLY may skip: a raw entry stays raw
-    (never a `.pdf` / `.docx` under `include_containers`), and a derived entry needs the policy on
-    and the ACTIVE extractor spec it was extracted under (spec drift, an unavailable extractor or an
-    `extractor_unavailable` record re-reads the file, so drift reaches the full identity check)."""
+    (never a `.pdf` / `.docx` / `.xlsx` under `include_containers`), and a derived entry needs the policy on
+    and the ACTIVE extractor spec it was extracted under (spec drift, an unavailable extractor or a record
+    that only says the file could not be read or judged at that moment, `_UNSETTLED_STATUSES`, re-reads the
+    file, so it reaches the full identity check)."""
     census = meta.get("source_census")
     if not isinstance(census, Mapping):
         return {}
@@ -321,7 +322,7 @@ def _census_skip_sha256(meta: Mapping[str, Any], include_containers: bool = Fals
         container = container_kind(str(sid)) if include_containers else None
         if entry.get("kind") == "derived":
             if (container is None or entry.get("container") != container
-                    or entry.get("container_status") == "extractor_unavailable"
+                    or entry.get("container_status") in _UNSETTLED_STATUSES
                     or entry.get("extractor_spec_sha256") != active_spec(container)):
                 continue
         elif container is not None:
@@ -435,7 +436,7 @@ def coverage_summary(
 ) -> dict[str, Any]:
     """Diagnostic coverage report over the published snapshot (never changes what is indexed):
     `top_contributors` (the 3 sources holding the most active units) and `coverage_warnings` when
-    the container policy skipped `.pdf` / `.docx` files the scan saw, or when at most 2 of >= 5
+    the container policy skipped `.pdf` / `.docx` / `.xlsx` files the scan saw, or when at most 2 of >= 5
     indexed sources hold over half of the active units. Withheld (credential-shaped) paths count
     toward the unit total only: they are never named. `allow_containers_hint=False` (a pre-v3 index) never recommends an incompatible `--containers`."""
     counts = {sid: len(uids) for sid, uids in snap.source_to_units.items() if uids}
@@ -450,7 +451,7 @@ def coverage_summary(
         # Not extracted = excluded by the scan (binary / oversized, deduped by canonical path) + indexed
         # as raw bytes (a PDF whose bytes happen to classify as UTF-8 text); "indexed" counts derived
         # census entries only. Withheld paths are never counted.
-        found = {"pdf": 0, "docx": 0}
+        found = {"pdf": 0, "docx": 0, "xlsx": 0}
         for sid in ((scan_stats or {}).get("excluded_containers") or {}).values():
             if (kind := container_kind(sid)) in found and not is_withheld_path(sid):
                 found[kind] += 1
@@ -462,12 +463,15 @@ def coverage_summary(
                 n_derived += 1
             elif (kind := container_kind(sid)) in found:
                 found[kind] += 1
-        if found["pdf"] or found["docx"]:
+        if any(found.values()):
             why = {"explicit": "--no-containers", "inherited": "inherited policy"}.get(policy_origin, "default policy")
             fix = ("Re-run with --containers to include them." if allow_containers_hint else
                    "Container indexing is unavailable for a pre-v3 index.")
+            files = f"{found['pdf']} .pdf and {found['docx']} .docx files"
+            if found["xlsx"]:
+                files = f"{found['pdf']} .pdf, {found['docx']} .docx and {found['xlsx']} .xlsx files"
             warnings.append(
-                f"Container indexing disabled by {why}: {found['pdf']} .pdf and {found['docx']} .docx files "
+                f"Container indexing disabled by {why}: {files} "
                 f"found but not extracted ({n_derived} container sources indexed). {fix}"
             )
     dominant = top_contributors[:2]

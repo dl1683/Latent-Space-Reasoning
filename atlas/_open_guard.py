@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import bisect
 import collections
+import decimal
+import functools
+import hashlib
 import re
+import threading
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 from xml.etree import ElementTree
 
-from . import chunk, extract
+from . import _xlsx, chunk, extract
 
 GUARD_VERSION = "open-guard-v3"
 EVERY_PART = "*"  # in `GuardedDocument.withheld`: also the parts that have no text of their own
@@ -23,7 +27,7 @@ Intervals = tuple[tuple[int, int], ...]
 
 class GuardedDocument(NamedTuple):
     """One document as it was searched for credentials."""
-    joined: bytes  # a raw file as it is, or the parts of a PDF or Word file as one text
+    joined: bytes  # a raw file as it is, or the parts of a PDF, Word file or workbook as one text
     begins: Mapping[str, int]  # locator of a part -> where it begins in `joined`; of a raw file "" -> 0
     secrets: Intervals  # in `joined`
     withheld: frozenset[str]  # locators of the parts of which nothing is given
@@ -91,7 +95,7 @@ _WRAPPED_PAN_RE = re.compile(
 _HALVED_PAN_RE = re.compile(r"(?<![\w.-])([2-6][0-9]{2,14})[ \t]*\r?\n[ \t]*([0-9]{1,13})(?![\w-]|\.[0-9])")
 _FOURS_ROW_RE = re.compile(r"\s*[0-9]{4}(?:[ \t]+[0-9]{4}){2,}\s*")
 _DIGIT_GROUP_RE = re.compile(r"[0-9]+")
-_ALNUM_RE = re.compile(r"[A-Za-z0-9]+")
+_LONG_ALNUM_RE = re.compile(r"[A-Za-z0-9]{12,}")  # in a shorter one no rule finds a random token
 
 
 def is_secret_path(source_id: str) -> bool:
@@ -355,6 +359,8 @@ def _wrapped_pan_intervals(text: str) -> list[tuple[int, int]]:
 
 
 def _pan_intervals(text: str) -> list[tuple[int, int]]:
+    if chunk._CARD_DIGITS_RE_V3.search(text) is None:
+        return []
     # Grouped as cards are, by any connector, or over a line break; below, by spaces or hyphens in any way.
     return [*chunk._card_spans_v3(text), *_wrapped_pan_intervals(text), *chunk._spaced_card_spans_v3(text)]
 
@@ -368,7 +374,7 @@ def _scan_secret_char_intervals(text: str, source_id: str) -> tuple[tuple[int, i
     intervals.extend(_pem_intervals(text))
     intervals.extend(_assignment_intervals(text))
     intervals.extend(_pan_intervals(text))
-    intervals.extend(match.span() for match in _ALNUM_RE.finditer(text)
+    intervals.extend(match.span() for match in _LONG_ALNUM_RE.finditer(text)
                      if chunk._random_body_token_v3(match.group(0)) and not chunk._is_bare_stamp_v3(text, *match.span()))
     return _coalesce(intervals)
 
@@ -428,6 +434,719 @@ def redact_text_for_delivery(text: str, *, source_id: str = "") -> str:
         pos = end
     out.append(text[pos:])
     return "".join(out)
+
+
+# ---------------------------------------------------------------------- workbooks
+# A cell is protected whole or not at all. The text of its block is searched as any document is; besides, every value is searched
+# as it reads in the sheet, before JSON escapes anything in it, and so is what neighbouring cells only say together. Numbers of
+# different cells are put together in one way only: groups that have the exact shape of a printed card number.
+_PROVIDER_STARTS = ("sk-", "sk_", "pk_", "rk_", "pk-", "rk-", "xoxb_", "xoxp_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "AKIA", "ASIA", "AIza",
+                    "xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-", "Bearer", "eyJ")
+_MAY_GO_ON_RE = re.compile("(?<![A-Za-z0-9])(?:" + "|".join(map(re.escape, _PROVIDER_STARTS)) + "|(?:" + "|".join(
+    sorted({re.escape(start[:n]) for start in _PROVIDER_STARTS for n in range(1, len(start))}, key=len, reverse=True)) + ")$)")
+# What either guard takes for the token of a provider.
+_PROVIDER_OF_BOTH_RE = re.compile(_PROVIDER_RE.pattern + r"|(?<![A-Za-z0-9])(?:[pr]k_test_[A-Za-z0-9]|[pr]k-[A-Za-z0-9_-]{4}|xox[bp]_)[A-Za-z0-9_-]*")
+_TOKEN_CHARS_RE = re.compile(r"[A-Za-z0-9_\-./+=~&%$#@!^*]+")
+_PEM_OPENS_RE = re.compile(r"-----(?:B(?:E(?:G(?:I(?:N[A-Z ]{0,64})?)?)?)?)?-{0,4}\s*$|(?<!-)-{1,4}\s*$")
+_LABEL_RE = re.compile(r"key|secret|passw(?:or)?d|token", re.IGNORECASE)
+_LABEL_WORDS_RE = re.compile(r"\b(api|access|auth|client|private|secret)[ \t]+(key|token|secret)\b", re.IGNORECASE)
+_DELIMITER_RE = re.compile(r"\s*(?::=|=>|={1,2}|:)\s*")
+_ENDS_WITH_DELIMITER_RE = re.compile(r"[\s*]*(?::=|=>|={1,2}|:)\s*$")
+_DIGITS_AT_END_RE = re.compile(r"(?<![\w.,/-])(?<![0-9][ -])[0-9]{1,15}(?:[ -][0-9]{1,15}){0,4}(?=[ -]?$)")
+_DIGITS_AT_START_RE = re.compile(r"[0-9]{1,15}(?:[ -][0-9]{1,15}){0,4}(?![\w-]|[.,/ ][0-9])")
+_CARD_BEGINS_RE = re.compile(r"[3-6]|2(?:[2-7]|\Z)")
+_CARD_LABEL_RE = re.compile(r"\b(?:card|pan|visa|master ?card|amex|maestro|rupay|credit|debit|cc)\b", re.IGNORECASE)
+_NAME_GOES_ON_RE = re.compile(r"\s*[A-Za-z_-]{0,40}[\"']?\s*(?::=|=>|=|:)")  # the rest of a name, if any, and its delimiter
+_RUN_AT_END_RE, _RUN_AT_START_RE = re.compile(r"[A-Za-z0-9]+$"), re.compile(r"[A-Za-z0-9]+")
+_REGULAR_CODE_RE = re.compile(r"[A-Z0-9]+|[a-z0-9]+|[A-Z][a-z]{2,}[0-9]{1,4}[A-Z]?")
+_CAMEL_WORD_RE = re.compile(r"[a-z]{0,2}(?:Mc|[A-Z][a-z]*[aeiouy][a-z]*){0,2}[A-Z][a-z]*[aeiouy][a-z]+|PhD|[BM]Sc|[kMG]Hz|[kMGT]Wh?")  # `MacBook`, `iPad`, `McDonald`
+# The name of a product or a place: words and short capitals, then perhaps a number and what may follow it: `iPad`, `PS5`, `ZBook15`,
+# `LatitudeE7450`, `iPhone15Pro`, `RTX4070Ti`, `WH1000XM5`, `LabA`; `Pixel9a`, `iPhone5S`; `S24`, `M3Pro`; or a model's number alone, `14700K`.
+_WORD = r"(?:(?=[A-Z][a-z]{2})(?:[AEIOUY]|[A-Z][a-z]*[aeiouy])[a-z]*|[A-Z][aeiouy])(?![a-z])"
+_NAME_RE = re.compile(
+    rf"(?=[A-Za-z]*(?:[A-Z][a-z]{{2}}|[A-Z]{{2}}))(?:[a-z]|[A-Z](?=[A-Z][a-z]))?(?:{_WORD}(?:[A-Z](?![A-Za-z]))?|[A-Z]{{2,4}}(?![a-z]|[A-Z](?![a-z]))){{1,4}}"
+    rf"(?:[0-9]{{1,5}}(?:{_WORD}){{0,2}}|[0-9]{{2,5}}[A-Z]{{1,2}}|[0-9]{{4}}[A-Z]{{2}}[0-9])?"
+    rf"|(?=[a-z]?(?:[A-Z][a-z]+)*[A-Z][a-z]{{3}})[a-z]?(?:{_WORD}){{1,3}}[0-9]{{1,3}}(?:[a-z]|[A-Z]{{1,2}})|[A-Za-z][0-9]{{1,3}}|[A-Z][0-9]{{1,4}}{_WORD}|[0-9][A-Z]|[0-9]{{2,5}}(?:[A-Z]{{1,2}}|Ti|Pro)|[0-9]{{4}}[A-Z]{{2}}[0-9]")
+# What else is a name among names: more numbers and capitals between words, or a maker's code: `AppleTV4K`, `WD40EFRX`, `STM32F103`.
+_NAME_AMONG_NAMES_RE = re.compile(rf"(?=[A-Za-z0-9]*?[A-Z][a-z]{{2}})[a-z]?(?:{_WORD}|[A-Z]{{1,4}}(?![a-z])|[0-9]{{1,5}}){{1,6}}[a-z]?|[A-Z]{{1,4}}[0-9]{{1,5}}[A-Z]{{0,4}}[0-9]{{0,4}}")
+_NAME_WORD_RE = re.compile(_WORD)
+_CONSONANTS_RE = re.compile(r"[b-df-hj-np-tv-xz]{5}")
+_NO_WORD_RE = re.compile(r"[^aeiouy]{5}|\A[a-f]+\Z", re.IGNORECASE)
+_PLAIN_START_RE = re.compile(r"(?:[A-Z]?[a-z]+|[A-Z]+|[0-9]+)(?![A-Za-z0-9])")
+_SHAPE = str.maketrans(dict.fromkeys("0123456789", "9") | dict.fromkeys("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", "A"))
+_HEX_RE = re.compile(r"[0-9a-f]+|[0-9A-F]+")
+_VOWEL_RE = re.compile(r"[aeiouy]", re.IGNORECASE)
+_PERIOD_RE = re.compile(r"(?:[1-4]Q|Q[1-4]|[12]H|H[12]|[0-9]{1,2}M|FY|CY)(?:FY|CY)?(?:(?:19|20)?[0-9]{2}[AEFBP]?)?", re.IGNORECASE)
+_CARD_SHAPES = {(4, 4, 4, 4), (4, 6, 5)}
+_TEXTS, _NUMBERS = ("text", "cached:text"), ("number", "cached:number")
+_MAX_LABEL_CHARS, _MAX_PIECES, _MAX_JOINED_CHARS, _ROWS_LOOKED_AT, _MAX_RUN, _MAX_NAME = 80, 4, 512, 25, 64, 24
+
+
+def _is_card(digits: str) -> bool:
+    return (len(digits) == 16 or len(digits) == 15 and digits[:2] in ("34", "37")) and bool(
+        chunk._PATH_IIN_RE.match(digits)) and chunk._luhn_ok(digits)
+
+
+def _is_card_as_decimal(value: str) -> bool:
+    """Whether a number that is not written as an integer (`4.111111111111111E+15`, `4111111111111111.0`) is a card number."""
+    if value.isdigit() or sum(map(str.isdigit, value)) < 13:
+        return False
+    number = decimal.Decimal(value)
+    if not number.is_finite() or not 12 <= number.adjusted() <= 18:  # so many digits, and no more: `1E999999` is never written out
+        return False
+    if number != number.to_integral_value():
+        return False
+    digits = str(int(number)).lstrip("-")
+    return len(digits.rstrip("0")) >= 8 and chunk._PATH_IIN_RE.match(digits) is not None and chunk._luhn_ok(digits)
+
+
+def _is_secret_value(value: str) -> bool:
+    """Whether either guard finds anything in one text by itself."""
+    raw = value.encode("utf-8")
+    if found := _findings_of_both(raw):
+        return True
+    return _FOLDED_RE.search(value) is not None and bool(_folded_findings(raw, found) or _folded_cards(raw))
+
+
+# Only what has one of these names and, after it, a delimiter can assign a credential.
+_ASSIGNS_RE = re.compile(r"api[_-]?key|private[_-]?key|secret|passw(?:or)?d|token", re.IGNORECASE)
+_ESCAPED_RE = re.compile(r'["\\\x00-\x1f]')  # what JSON writes in another way than it reads
+_WIDE_STAMP_RE = re.compile(r"[0-9A-Z]{14}")
+_VALUES_APART = '"\n"'  # as in the text of a block no rule reads a number, a name or a token across a quotation mark
+
+
+def _values_to_judge(values: Iterable[str]) -> set[str]:
+    """Those of these texts in which a guard may find something when it reads them by themselves that it does not find where they
+    stand in the text of their block. There a value stands between quotation marks as it is, so what is a credential by its own
+    characters is found there. Left are: a value that may assign one or begin a private key, whose end counts; one that JSON
+    writes with escapes; and one that reads otherwise on one line. The latter two are searched together, not one by one."""
+    judge: set[str] = set()
+    alone: list[tuple[str, str]] = []  # (what is to be searched, the value it is of)
+    for value in values:
+        delimiter = max(value.rfind("="), value.rfind(":"))
+        if "-----" in value or delimiter > 0 and (name := _ASSIGNS_RE.search(value)) and delimiter > name.start():
+            judge.add(value)
+            continue
+        if _ESCAPED_RE.search(value):
+            alone.append((value, value))
+        if _FOLDED_RE.search(value) and ("Bearer" in value or _WIDE_STAMP_RE.search(value) or sum(map(value.count, "0123456789")) > 11):
+            alone.append((_folded(value.encode("utf-8"))[0], value))
+    if alone:
+        begins, at = [], 1
+        for text, _ in alone:
+            begins.append(at)
+            at += len(text.encode("utf-8")) + len(_VALUES_APART)
+        for a, b in _findings_of_both(f'"{_VALUES_APART.join(text for text, _ in alone)}"'.encode("utf-8")):
+            judge.update(value for _, value in alone[max(bisect.bisect_right(begins, a) - 1, 0):bisect.bisect_left(begins, b)])
+    return judge
+
+
+class _SheetCells:
+    """The populated cells of one sheet in reading order, and how they lie to each other."""
+
+    def __init__(self, cells: Sequence[_xlsx.Cell]):
+        self.cells = cells
+        self.row_of: list[int] = []  # of each cell, which populated row it is in
+        self.starts: list[int] = []  # the first cell of each populated row
+        self.below: dict[int, int] = {}  # the next cell of the same column, if no more than one row is left out
+        self.above: dict[int, int] = {}
+        last: dict[str, int] = {}
+        for i, cell in enumerate(cells):
+            if i == 0 or cells[i - 1].row != cell.row:
+                self.starts.append(i)
+            self.row_of.append(len(self.starts) - 1)
+            if (j := last.get(cell.column)) is not None and cell.row - cells[j].row <= 2:
+                self.below[j], self.above[i] = i, j
+            last[cell.column] = i
+        self.starts_set = frozenset(self.starts)
+
+    def row(self, n: int) -> range:
+        return range(self.starts[n], self.starts[n + 1] if n + 1 < len(self.starts) else len(self.cells))
+
+    def right(self, i: int) -> int | None:
+        return i + 1 if i + 1 < len(self.cells) and self.cells[i + 1].row == self.cells[i].row else None
+
+    def chains(self, i: int) -> Iterable[list[int]]:
+        """What may go on after a cell: the next ones as they are read, also in the next row, and those below it."""
+        yield self.along(i)
+        if len(down := self.down(i)) > 1:
+            yield down
+
+    def along(self, i: int) -> list[int]:
+        return list(range(i, min(i + _MAX_PIECES, len(self.cells))))
+
+    def down(self, i: int) -> list[int]:
+        chain = [i]
+        while len(chain) < _MAX_PIECES and (j := self.below.get(chain[-1])) is not None:
+            chain.append(j)
+        return chain
+
+
+def _is_cased_as_a_word(piece: str) -> bool:
+    return piece.islower() or piece.isupper() or piece.istitle() or _CAMEL_WORD_RE.fullmatch(piece) is not None
+
+
+@functools.lru_cache(1 << 14)
+def _looks_cut(piece: str) -> bool:
+    """Whether letters and digits look like a part of a key rather than like a word or a number: they are mixed, or change
+    between capitals and small letters as no word does, or are too few to tell, or have too few vowels, or are all hex digits."""
+    if len(piece) <= 2 or not piece.isalpha():
+        return len(piece) <= 2 or not piece.isdigit()
+    return not _is_cased_as_a_word(piece) or _NO_WORD_RE.search(piece) is not None or (
+        5 * len(_VOWEL_RE.findall(piece)) < len(piece))
+
+
+@functools.lru_cache(1 << 14)
+def _is_name(piece: str) -> bool:
+    return len(piece) <= _MAX_NAME and _NAME_RE.fullmatch(piece) is not None and _CONSONANTS_RE.search(piece) is None and not (len(piece) > 5 and _HEX_RE.fullmatch(piece))
+
+
+@functools.lru_cache(1 << 14)
+def _may_be_name(piece: str) -> bool:
+    return len(piece) <= _MAX_NAME and _NAME_AMONG_NAMES_RE.fullmatch(piece) is not None
+
+
+def _said_by_names(piece: str) -> int:
+    """How many characters of a piece are a name, or words of four letters and more in what is perhaps one: `Apple` of `AppleTV4K`."""
+    return len(piece) if _is_name(piece) else sum(len(word) for word in _NAME_WORD_RE.findall(piece) if len(word) > 3)
+
+
+def _is_plain(piece: str) -> bool:
+    """Whether a piece says nothing for a key: digits, a name, or a word, unless it is a long one of hex digits."""
+    return piece.isdigit() or _is_name(piece) or piece.isalpha() and _is_cased_as_a_word(piece) and not (len(piece) > 5 and _HEX_RE.fullmatch(piece))
+
+
+def _goes_on(cell: _xlsx.Cell) -> bool:
+    """Whether a cell beside or below a credential that reaches the edge of its cell looks like more of it."""
+    value = cell.value.strip()
+    if cell.kind in _NUMBERS:
+        return value.isdigit() and len(value) <= 2
+    if cell.kind not in _TEXTS or _TOKEN_CHARS_RE.fullmatch(value) is None:
+        return False
+    piece = "".join(_RUN_AT_START_RE.findall(value))
+    return bool(piece) and (value.isdigit() or _looks_cut(piece))
+
+
+def _more_of(sheet: _SheetCells, i: int, step: Callable[[int], int | None]) -> list[int]:
+    """The cells after `i`, one `step` at a time, that look like more of the credential that ends it."""
+    more: list[int] = []
+    while len(more) < _MAX_PIECES - 1 and (j := step(more[-1] if more else i)) is not None and _goes_on(sheet.cells[j]):
+        more.append(j)
+    return more
+
+
+def _split_tokens(sheet: _SheetCells, i: int) -> Iterable[int]:
+    """The cells that make a provider's token together with the end of cell `i`, in which `_MAY_GO_ON_RE` is found."""
+    for chain in sheet.chains(i):
+        if len(chain) < 2:  # the last cell of the sheet: nothing goes on
+            continue
+        as_they_are = [sheet.cells[j].value for j in chain]
+        first, *rest = ways = [value.strip() for value in as_they_are]
+        for first, *rest in (ways, [f"{first} ", *rest]) if first.endswith("Bearer") else (ways, as_they_are) if ways != as_they_are else (ways,):
+            begins, text = [0], first[-_MAX_JOINED_CHARS:]
+            for value in rest:
+                begins.append(len(text))
+                text += value[:_MAX_JOINED_CHARS]
+            for match in _PROVIDER_OF_BOTH_RE.finditer(text):
+                a, b = match.span()
+                if not a < begins[1] < b:
+                    continue
+                told = match[0]
+                if told.startswith(("AKIA", "ASIA")) and (b not in begins and text[b:b + 1].isalnum() or told[4:].isalpha() or told[4:].isdigit()):
+                    continue  # names of regions and periods in a row, not a key
+                if told.startswith("Bearer") and not any(map(str.isdigit, told)):
+                    continue
+                for n in range(1, len(chain)):  # each that is needed, then those that look like more of it
+                    needed = _PROVIDER_OF_BOTH_RE.match(text[:begins[n]], a) is None
+                    if begins[n] >= b or not needed and not _goes_on(sheet.cells[chain[n]]):
+                        break
+                    yield from (i, chain[n])
+
+
+def _split_key_block(sheet: _SheetCells, i: int) -> Iterable[int]:
+    """All cells of a private key whose first line is divided between cells; to the end of the sheet if it has no last line."""
+    if _PEM_OPENS_RE.search(sheet.cells[i].value) is None:
+        return
+    for chain in sheet.chains(i):
+        for gap in ("", " "):
+            if (match := _PEM_BEGIN_RE.search(gap.join(sheet.cells[j].value for j in chain))) and match.start() < len(sheet.cells[i].value):
+                end = next((j for j in range(i, len(sheet.cells)) if "-----END" in sheet.cells[j].value), len(sheet.cells) - 1)
+                yield from range(i, end + 1)
+                return
+
+
+def _has_cut_edge(value: str) -> bool:
+    """Whether what begins or ends this text looks cut, but not only for being short: no key is looked for without such a piece."""
+    if (word := _PLAIN_START_RE.match(value)) and _HEX_RE.fullmatch(word[0]) is None:  # as most of them begin
+        if word.end() == len(value) or value[-1] in ".,;:!?)%":
+            return False
+        last = value[value.rfind(" ") + 1:]
+        if last.isalpha() and (last.islower() or last.isupper()) and _HEX_RE.fullmatch(last) is None:
+            return False
+    value = value.strip(" \t\r\n\"'")
+    first, last = _RUN_AT_START_RE.match(value[:_MAX_RUN]), value[-1:].isalnum() and _RUN_AT_END_RE.search(value[-_MAX_RUN:])
+    return any(m and not _is_plain(m[0]) for m in (first, last))
+
+
+class _SplitKeys:
+    """Keys without a prefix that are divided between neighbouring cells. Letters and digits that end a cell are read on with
+    those that begin the next one, if anything of them looks cut out of a key, and the rules of both guards for a random token judge
+    what that makes. So numbers, words and So numbers, words and names of products are never joined with each other. What a table is made of is no
+    part of a key: a word, number or code among others of its kind in its column, one of a series (`1Q24`, `2Q24`), or a word of a sentence. never joined with each other. What a table is made of is no part of a key:
+    a word, number or code among others of its kind in its column, one of a series (`1Q24`, `2Q24`), or a word of a sentence."""
+
+    def __init__(self, sheet: _SheetCells):
+        self.sheet, self.cells = sheet, sheet.cells
+        self.runs: dict[tuple[int, bool], str] = {}
+        self.ordinary: dict[tuple[int, bool, bool], bool] = {}
+        self.columns: dict[str, list[int]] = {}
+        self.place: list[int] = []  # of each cell, in its column
+        self.of_names: dict[int, bool] = {}
+        self.alike: dict[tuple[str, bool], dict[Any, list[int]]] = {}  # of a column, by what its cells are like: where they are
+
+    def run(self, i: int, at_end: bool) -> str:
+        """The letters and digits at an edge of a cell."""
+        if (found := self.runs.get((i, at_end))) is None:
+            cell, found = self.cells[i], ""
+            value = cell.value.strip(" \t\r\n\"'")
+            if cell.kind in _TEXTS:
+                match = _RUN_AT_END_RE.search(value[-_MAX_RUN:]) if at_end else _RUN_AT_START_RE.match(value[:_MAX_RUN])
+                found = match[0] if match else ""
+            elif cell.kind in _NUMBERS and value.isdigit() and len(value) <= _MAX_RUN:
+                found = value
+            self.runs[i, at_end] = found
+        return found
+
+    def column(self, i: int) -> tuple[list[int], int]:
+        """The cells of the column of a cell, and where it is among them."""
+        if not self.columns:
+            for j, cell in enumerate(self.cells):
+                self.place.append(len(column := self.columns.setdefault(cell.column, [])))
+                column.append(j)
+        return self.columns[self.cells[i].column], self.place[i]
+
+    def is_whole(self, i: int, run: str) -> bool:
+        return len(run) == len(self.cells[i].value.strip(" \t\r\n\"'"))
+
+    @staticmethod
+    def kind(run: str) -> str:
+        if run.isdigit():
+            return "number"
+        if run.isalpha():
+            return "word" if _is_cased_as_a_word(run) else ""
+        return "code" if _REGULAR_CODE_RE.fullmatch(run) else ""
+
+    def is_ordinary(self, i: int, at_end: bool, down: bool) -> bool:
+        if (known := self.ordinary.get((i, at_end, down))) is None:
+            known = self.ordinary[i, at_end, down] = self._is_ordinary(i, at_end, down)
+        return known
+
+    def _is_ordinary(self, i: int, at_end: bool, down: bool) -> bool:
+        run = self.run(i, at_end)
+        if not (kind := self.kind(run)):
+            return False
+        if _PERIOD_RE.fullmatch(run) and kind == "code" or kind != "code" and not self.is_whole(i, run):
+            return True
+        beside = (j for j in (i - 1, i + 1) if 0 <= j < len(self.cells) and self.cells[j].row == self.cells[i].row)
+        near = (self.run(j, at_end) for j in (*beside, self.sheet.above.get(i), self.sheet.below.get(i)) if j is not None)
+        if kind == "word" and _HEX_RE.fullmatch(run) and any(not other.isdigit() and _HEX_RE.fullmatch(other) for other in near):
+            return False  # `dead` beside `beefcafe12`
+        name, (_, n) = self.cells[i].column, self.column(i)
+        if (places := self.alike.get((name, at_end))) is None:
+            places = self.alike[name, at_end] = {}
+            for at, j in enumerate(self.columns[name]):
+                other = self.run(j, at_end)
+                like = self.kind(other)
+                for what in (like, (like, len(other), other.isupper()) if like == "word" else other.translate(_SHAPE) if like == "code" else None):
+                    places.setdefault(what, []).append(at)
+        if kind == "word" and _looks_cut(run):  # `GBP` among `USD` and `EUR`, but not `dea` or `A` among words of any length
+            same = [(kind, len(run) + more, run.isupper()) for more in (-1, 0, 1)]
+        else:
+            same = [run.translate(_SHAPE) if kind == "code" and not down and len(run) > 5 else kind]
+        apart = _MAX_PIECES if down else 1  # what may be a part of the same key says nothing
+        windows = (max(n - _ROWS_LOOKED_AT, 0), max(n - apart + 1, 0)), (n + apart, max(min(n + _ROWS_LOOKED_AT + 1, len(self.columns[name])), n + apart))
+        alike = sum(bisect.bisect_left(at, stop) - bisect.bisect_left(at, start) for what in same if (at := places.get(what)) for start, stop in windows)
+        if alike >= 2 and 2 * alike > sum(stop - start for start, stop in windows):
+            return True
+        return kind == "code" and any(len(other) == len(run) and self.kind(other) == kind  # one of a series
+                                      and 1 <= sum(map(str.__ne__, other, run)) <= len(run) // 2 for other in near)
+
+    def is_among_names(self, i: int) -> bool:
+        """Whether most cells near this one in its column are names, those not counted that may be a part of the same key."""
+        if (known := self.of_names.get(i)) is None:
+            column, n = self.column(i)
+            near = (*column[max(n - _ROWS_LOOKED_AT, 0):max(n - _MAX_PIECES + 1, 0)], *column[n + _MAX_PIECES:n + _ROWS_LOOKED_AT + 1])
+            names = sum(_is_name(run) and not run.istitle() for run in (self.run(j, True) for j in near))
+            known = self.of_names[i] = names >= 2 and 2 * names > len(near)
+        return known
+
+    def is_key(self, pieces: Sequence[str], held: Sequence[int]) -> bool:
+        """The rule for a random token judges any of them; the others of the index, which take many a code or pair of words for a
+        key, only what is made of text cells and is for the greater part cut out of something."""
+        text = "".join(pieces)
+        if len(text) < 8 or chunk._STAMP_RE_V3.fullmatch(text):
+            return False
+        doubtful = [(piece, j) for piece, j in zip(pieces, held) if not _is_plain(piece)]
+        if all(_may_be_name(piece) for piece, _ in doubtful) and (
+                2 * sum(map(_said_by_names, pieces)) >= len(text) or all(self.is_among_names(j) for _, j in doubtful)):
+            return False  # names, words and numbers: what may be a name is one if the rest of it, or of its column, are names
+        return chunk._random_body_token_v3(text) or (
+            2 * sum(len(piece) for piece in pieces if _looks_cut(piece)) > len(text) and all(self.cells[j].kind in _TEXTS for j in held)
+            and chunk.is_secret_like(text, version=3))
+
+    def beginning_at(self, first: int, chain: Iterable[int], down: bool) -> list[int]:
+        """The cells of a key that begins at the end of `first` and goes on along `chain`."""
+        if not (piece := self.run(first, True)) or self.is_ordinary(first, True, down):
+            return []
+        pieces, held = [piece], [first]
+        done = alone = self.is_key(pieces, held)
+        chain, scrambled = list(chain), lambda j, at_end: bool(run := self.run(j, at_end)) and not self.kind(run)
+        for n, j in enumerate(chain):
+            between = n + 1 < len(chain) and scrambled(held[-1], True) and scrambled(chain[n + 1], False) and not (  # then it is no word of its own
+                _is_name(pieces[-1]) or _may_be_name(pieces[-1]) and self.is_among_names(held[-1]))
+            if len(held) > 1 and not self.is_whole(held[-1], pieces[-1]) or not (piece := self.run(j, False)):
+                break
+            if done and not (_looks_cut(piece) or piece.isdigit() and self.cells[j].kind in _TEXTS) or not between and self.is_ordinary(j, False, down):
+                break
+            if not down and self.cells[j].row != self.cells[held[-1]].row and not (_looks_cut(piece) and _looks_cut(pieces[-1])):
+                break  # the end of one row and the beginning of the next
+            pieces.append(piece)
+            held.append(j)
+            # Four short codes in a row make a random token too easily, so a fourth piece counts only if capitals and small letters mix.
+            done = done or (len(pieces) < _MAX_PIECES or not ("".join(pieces).isupper() or "".join(pieces).islower())) and self.is_key(pieces, held)
+        if not done or len(held) < 2:
+            return []
+        if not alone and not _looks_cut(pieces[0]) and self.is_key(pieces[1:], held[1:]):
+            held = held[1:]  # a word before a key that is whole without it
+        return held
+
+    def cells_of_keys(self) -> Iterable[int]:
+        tried: set[tuple[int, bool]] = set()
+        for i, cell in enumerate(self.cells):
+            if cell.kind not in _TEXTS or not _has_cut_edge(cell.value):
+                continue
+            along, up = list(range(max(i - _MAX_PIECES + 1, 0), i + 1)), [i]
+            while len(up) < _MAX_PIECES and (j := self.sheet.above.get(up[-1])) is not None:
+                up.append(j)
+            for first, down in (*((j, False) for j in along), *((j, True) for j in up)):
+                if (first, down) not in tried:
+                    tried.add((first, down))
+                    yield from self.beginning_at(first, (self.sheet.down if down else self.sheet.along)(first)[1:], down)
+
+
+def _credential_name(text: str) -> str:
+    """The name of a credential that a label ends with (`Database password:`, `API key`), else ""."""
+    if len(text) > _MAX_LABEL_CHARS or _LABEL_RE.search(text) is None:
+        return ""
+    label = _LABEL_WORDS_RE.sub(r"\1_\2", _ENDS_WITH_DELIMITER_RE.sub("", text).rstrip(" \t*")) + ": "
+    return next((m["name"] for m in _ASSIGN_RE.finditer(label) if m.end() == len(label)), "")
+
+
+def _is_named_secret(name: str, cell: _xlsx.Cell, *, delimited: bool, plain: bool) -> bool:
+    """Whether the value beside the label `name` is what it names. After `Password:` that is anything the guards take for a
+    value. A label without a colon may just as well be the title of a column, so there the value has to look like a credential;
+    under a password in a list of settings (`plain`) one word is enough."""
+    if not delimited:
+        word = cell.value.split(maxsplit=1)[0] if cell.value.strip() else ""
+        mixed = len(word) >= 7 and any(map(str.isdigit, word)) and any(map(str.isalpha, word)) and cell.kind in _TEXTS
+        one = plain and name.lower().startswith("passw") and word == cell.value.strip() and len(word) >= 6
+        if not (mixed or one):
+            return False
+    text = f"{name}: {cell.value}"
+    return bool(_scan_secret_char_intervals(text, "") or chunk.redact_source_bytes_v3(text.encode("utf-8"))[1])
+
+
+def _named_secrets(sheet: _SheetCells) -> Iterable[int]:
+    columns: dict[str, str] = {}  # column -> the credential its cells are, by the last label in it
+
+    def value_at(name: str, i: int, step: Callable[[int], int | None], **how: bool) -> list[int]:
+        """The cells from `i` on that are the value of `name`, which may be divided between them."""
+        cell, more = sheet.cells[i], _more_of(sheet, i, step)
+        if _is_named_secret(name, cell, **how):
+            return [i, *more]
+        whole = cell._replace(value=cell.value.strip() + "".join(sheet.cells[j].value.strip() for j in more))
+        series = any(_PERIOD_RE.fullmatch(sheet.cells[j].value.strip()) for j in (i, *more))
+        return [i, *more] if more and not series and _goes_on(cell) and _is_named_secret(name, whole, **how) else []
+
+    for i, cell in enumerate(sheet.cells):
+        name = _credential_name(cell.value) if cell.kind in _TEXTS else ""
+        if not name:
+            if (over := columns.get(cell.column)) and cell.kind in _TEXTS and _is_named_secret(over, cell, delimited=False, plain=False):
+                yield i
+            continue
+        columns[cell.column] = name
+        delimited, beside, below = _ENDS_WITH_DELIMITER_RE.search(cell.value) is not None, sheet.right(i), sheet.below.get
+        if beside is not None and _DELIMITER_RE.fullmatch(sheet.cells[beside].value):
+            delimited, beside = True, sheet.right(beside)
+        if beside is None:  # nothing beside it: what is below it is its value
+            under = below(i)
+            if under is not None and _DELIMITER_RE.fullmatch(sheet.cells[under].value):
+                delimited, under = True, below(under)
+            if under is not None:
+                yield from value_at(name, under, below, delimited=delimited, plain=delimited)
+        elif not _credential_name(sheet.cells[beside].value):
+            yield from (found := value_at(name, beside, sheet.right, delimited=delimited, plain=sheet.row_of[i] > 0))
+            if found and sheet.right(found[-1]) is None:  # it may go on below, in rows that have nothing before it
+                yield from _more_of(sheet, found[-1], lambda j: k if (k := below(j)) in sheet.starts_set else None)
+
+
+def _split_names(sheet: _SheetCells, i: int) -> Iterable[int]:
+    """The cells of an assignment whose name is divided before cell `i`, which has the rest of it and its delimiter (`pass`,
+    `word: ...`), or nothing but the delimiter and the value."""
+    for back, step in ((lambda j: j - 1 if j else None, sheet.right), (sheet.above.get, sheet.below.get)):
+        chain = [i]
+        while len(chain) < _MAX_PIECES and (j := back(chain[0])) is not None and sheet.cells[j].kind in _TEXTS:
+            chain.insert(0, j)
+            first, *rest = (sheet.cells[k].value.strip() for k in chain)
+            first = first[-_MAX_LABEL_CHARS:]
+            for gap in ("", " "):
+                text = _LABEL_WORDS_RE.sub(r"\1_\2", gap.join((first, *rest)))  # which keeps the length
+                for match in _ASSIGN_RE.finditer(text):
+                    if not match.start() < len(first) or match.end("delimiter") <= len(text) - len(rest[-1]):
+                        continue
+                    if match.end() < len(text):  # the value begins here
+                        if (end := _assignment_end(text, match, len(text))) is not None:
+                            yield from chain
+                            if end == len(text):
+                                yield from _more_of(sheet, i, step)
+                    elif (value := step(i)) is not None and _is_named_secret(match["name"], sheet.cells[value], delimited=True, plain=True):
+                        yield from (*chain, value, *_more_of(sheet, value, step))
+
+
+def _split_values(sheet: _SheetCells, i: int) -> Iterable[int]:
+    """What goes on in the next cells of a credential that cell `i` assigns and that reaches the end of it."""
+    value = sheet.cells[i].value.rstrip()
+    if not (found := _assignment_intervals(value)) or found[-1][1] < len(value):
+        return
+    named = max(_ASSIGN_RE.finditer(value), key=re.Match.start)
+    quote = _OPENING_QUOTE_RE.match(value, named.end())
+    for step in (sheet.right, sheet.below.get):
+        if quote and _TO_CLOSING_QUOTE[quote[1]].match(value, quote.end()) is None:  # to where the quotation ends, if it does soon
+            chain, j = [], step(i)
+            while j is not None and len(chain) < _MAX_PIECES - 1:
+                chain.append(j)
+                if quote[1] in sheet.cells[j].value:
+                    yield from chain
+                    break
+                j = step(j)
+        yield from _more_of(sheet, i, step)
+
+
+class _Digits(NamedTuple):
+    """Digits at an edge of a cell that may be a part of a card number."""
+    groups: tuple[str, ...]
+    whole: bool  # are they all of the cell
+    text: bool  # and stored as text
+
+
+def _edge_digits(cell: _xlsx.Cell, at_end: bool) -> _Digits | None:
+    value = cell.value
+    if cell.kind in _NUMBERS:
+        return _Digits((value,), True, False) if value.isdigit() and len(value) <= 15 else None
+    if value[-1 if at_end else 0:][:1].isalpha():
+        return None
+    if cell.kind not in _TEXTS or not (value := value.strip(" \t\r\n-")):
+        return _Digits((), True, True) if "-" in cell.value and cell.kind in _TEXTS else None  # a hyphen between two groups
+    if not value[-1 if at_end else 0].isdigit():
+        return None
+    match = (_DIGITS_AT_END_RE.search if at_end else _DIGITS_AT_START_RE.match)(value)
+    return match and _Digits(tuple(_DIGIT_GROUP_RE.findall(match[0])), match[0] == value, True)
+
+
+def _is_split_card(pieces: Sequence[_Digits], labelled: bool = False) -> bool:
+    """Whether the digits of neighbouring cells are a valid card number, and are divided as one is: into its printed groups, also
+    when a group is cut in two, or stored as nothing but digits in text cells. Beside or below a label that names a card (`labelled`)
+    it is one however it is divided and stored."""
+    groups = [group for piece in pieces for group in piece.groups]
+    if not 15 <= sum(map(len, groups)) <= 16 or not _is_card("".join(groups)):
+        return False
+    if labelled or tuple(map(len, groups)) in _CARD_SHAPES or all(p.whole and p.text for p in pieces):
+        return True
+    if not all(p.text for p in pieces):
+        return False
+    joined = list(pieces[0].groups)
+    for head, *tail in (piece.groups for piece in pieces[1:] if piece.groups):  # as if a group that is not full were cut
+        joined[-1:] = [joined[-1] + head] if len(joined[-1]) < 4 else [joined[-1], head]
+        joined += tail
+    return tuple(map(len, joined)) in _CARD_SHAPES
+
+
+def _split_cards(sheet: _SheetCells) -> Iterable[int]:
+    cells = sheet.cells
+    ends, at_start = [_edge_digits(cell, True) for cell in cells], functools.cache(lambda j: _edge_digits(cells[j], False))
+
+    def pieces(chain: Sequence[int]) -> list[_Digits] | None:
+        found = [ends[chain[0]], *(at_start(j) for j in chain[1:])]
+        return None if None in found or not all(p.whole for p in found[1:-1]) else found
+
+    @functools.cache
+    def names_a_card(i: int) -> bool:
+        """Whether the cell itself, the one before it in its row or the nearest text above it says that this is a card."""
+        beside = (i - 1) if i and cells[i - 1].row == cells[i].row else None
+        over = sheet.above.get(i)
+        for _ in range(_MAX_PIECES):
+            if over is None or ends[over] is None or not ends[over].whole:
+                break
+            over = sheet.above.get(over)
+        return any(j is not None and cells[j].kind in _TEXTS and _CARD_LABEL_RE.search(cells[j].value[:_MAX_LABEL_CHARS]) for j in (i, beside, over))
+
+    def is_one_of_many(chain: Sequence[int]) -> bool:
+        """Whether the cells above and below are numbers too, of which most are no card: then this is a table, and chance."""
+        columns, n = [cells[j].column for j in chain], sheet.row_of[chain[0]]
+        cards = others = 0
+        for step in (-1, 1):
+            for m in range(n + step, n + step * (_ROWS_LOOKED_AT + 1), step):
+                if not 0 <= m < len(sheet.starts):
+                    break
+                place = {cells[j].column: j for j in sheet.row(m)}
+                beside = [place.get(column) for column in columns]
+                if None in beside or not all(cells[j].value.strip().replace(" ", "").isdigit() for j in beside):
+                    break
+                found = pieces(beside)
+                cards, others = (cards + 1, others) if found and _is_split_card(found) else (cards, others + 1)
+        return others > cards
+
+    size = lambda j: sum(map(len, piece.groups)) if (piece := at_start(j)) is not None else 99
+    for i in range(len(cells)):
+        if ends[i] is None or not ends[i].groups or not _CARD_BEGINS_RE.match("".join(ends[i].groups)):
+            continue
+        row, held = [i], sum(map(len, ends[i].groups))
+        while len(row) < _MAX_PIECES and (j := sheet.right(row[-1])) is not None and (held := held + size(j)) <= 16:
+            row.append(j)
+            if held > 14 and (found := pieces(row)) and (_is_split_card(found) and not is_one_of_many(row)
+                                                         or _is_split_card(found, True) and names_a_card(i)):
+                yield from row
+        down, held = [i], sum(map(len, ends[i].groups))
+        while len(down) < _MAX_PIECES and (j := sheet.below.get(down[-1])) is not None and (held := held + size(j)) <= 16:
+            down.append(j)
+            if held < 15 or not (found := pieces(down)):
+                continue
+            if _is_split_card(found, True) and names_a_card(i):
+                yield from down
+            elif all(p.text for p in found) and _is_split_card(found):  # a column of numbers is no card number, whatever they are
+                # A part of a longer column of digits is none either, unless it is written in groups as only a card is.
+                over, under = sheet.above.get(i), sheet.below.get(j)
+                longer = any(k is not None and (piece := ends[k]) and piece.text and piece.whole for k in (over, under))
+                if not longer or any(len(p.groups) > 1 for p in found):
+                    yield from down
+        if ends[i].text and sheet.right(i) is None and i + 1 < len(cells) and cells[i + 1].column != cells[i].column and at_start(i + 1) is not None and at_start(i + 1).text:
+            here, there = ([cells[j].column for j in sheet.row(n)] for n in (sheet.row_of[i], sheet.row_of[i + 1]))
+            if not (len(here) >= 3 and here == there) and (found := pieces([i, i + 1])) and _is_split_card(found):
+                yield from (i, i + 1)
+
+
+_KEPT_JUDGMENTS = 8
+_judgments: collections.OrderedDict[tuple[str, ...], Intervals] = collections.OrderedDict()  # of the workbooks judged last
+_judgments_lock = threading.Lock()
+_being_judged: dict[tuple[str, ...], threading.Lock] = {}
+
+
+def workbook_findings(segments: Sequence[Any], *, source_id: str = "", file_sha256: str, extractor_spec_sha256: str) -> Intervals:
+    """`_judge_workbook` of these segments. The index, its previews, the search for relationships and a delivery all ask for the
+    same judgment of the same bytes, so those that came to their end are kept: by the file and the extractor the segments are of,
+    the revisions of the guard, and the digest of all that was judged. When any of these is another, it is judged anew."""
+    digest = hashlib.sha256()
+    for part in segments:
+        digest.update(f"{part.locator} {len(part.utf8_bytes)}\n".encode())
+        digest.update(part.utf8_bytes)
+    key = source_id, file_sha256, extractor_spec_sha256, GUARD_VERSION, _xlsx.GUARD_REVISION, digest.hexdigest()
+    with _judgments_lock:
+        if (known := _judgments.get(key)) is not None:
+            _judgments.move_to_end(key)
+            return known
+        mine = _being_judged.setdefault(key, threading.Lock())
+    with mine:  # who asks for the same meanwhile waits for it, and judges only if this fails
+        try:
+            with _judgments_lock:
+                if (known := _judgments.get(key)) is not None:
+                    return known
+            found = _judge_workbook(segments, source_id)
+            with _judgments_lock:
+                _judgments[key] = found
+                while len(_judgments) > _KEPT_JUDGMENTS:
+                    _judgments.popitem(last=False)
+            return found
+        finally:
+            with _judgments_lock:
+                if _being_judged.get(key) is mine:
+                    del _being_judged[key]
+
+
+def _judge_workbook(segments: Sequence[Any], source_id: str) -> Intervals:
+    """What is protected in the joined text of the blocks of a workbook, by the guard of deliveries and that of the index together:
+    the whole of every cell and sheet name that holds a credential or a part of one, or stands for one beside its label. Both the
+    index and every delivery use exactly this. Raises when a search does not end: then nothing was judged."""
+    joined, offsets = chunk.derived_logical_document(segments)
+    if not joined:
+        return ()
+    found = _coalesce([*_searched(joined, source_id)[2], *chunk.redact_source_bytes_v3(joined)[1]])
+    protected: list[tuple[int, int]] = list(found)
+    places: list[tuple[int, int]] = []  # every cell and sheet line, in order
+    sheets: dict[int, list[_xlsx.Cell]] = {}
+    names: dict[str, bool] = {}
+
+    for part, at in zip(segments, offsets, strict=True):
+        block = _xlsx.read_block(part.utf8_bytes, at)
+        places.append((at, block.header_end))
+        if block.name not in names:
+            names[block.name] = _is_secret_value(block.name)
+        if names[block.name]:
+            protected.append(places[-1])
+        places += [(cell.start, cell.end) for cell in block.cells]
+        sheets.setdefault(block.index, []).extend(block.cells)
+    texts = {cell.value for cells in sheets.values() for cell in cells if cell.kind in _TEXTS}
+    secret = {value for value in _values_to_judge(texts) if _is_secret_value(value)}
+    labelled = _LABEL_RE.search("\0".join(texts)) is not None  # else no cell names a credential
+    names_on = {value for value in texts if (":" in value or "=" in value) and _NAME_GOES_ON_RE.match(value)}
+    for cells in sheets.values():
+        sheet = _SheetCells(cells)
+        protected += [(cell.start, cell.end) for cell in cells if (
+            cell.value in secret if cell.kind in _TEXTS else cell.kind in _NUMBERS and len(cell.value) > 12 and _is_card_as_decimal(cell.value))]
+        block_end = -1  # of the private key found last: nothing before that is looked through again
+        for i, cell in enumerate(cells):
+            if cell.kind in _TEXTS:
+                if _MAY_GO_ON_RE.search(cell.value):
+                    protected += [(cells[j].start, cells[j].end) for j in _split_tokens(sheet, i)]
+                if i > block_end and ("-----" in cell.value or cell.value.rstrip().endswith("-")):
+                    for block_end in _split_key_block(sheet, i):
+                        protected.append((cells[block_end].start, cells[block_end].end))
+                if cell.value in secret:
+                    protected += [(cells[j].start, cells[j].end) for j in _split_values(sheet, i)]
+                if cell.value in names_on:
+                    protected += [(cells[j].start, cells[j].end) for j in _split_names(sheet, i)]
+        protected += [(cells[j].start, cells[j].end) for j in (
+            *(_named_secrets(sheet) if labelled else ()), *_split_cards(sheet), *_SplitKeys(sheet).cells_of_keys())]
+    ends = [end for _, end in places]
+    for a, b in found:  # what was found in the text of the blocks takes in all of each cell that it touches
+        for n in range(bisect.bisect_right(ends, a), len(places)):
+            if places[n][0] >= b:
+                break
+            protected.append(places[n])
+    return _coalesce(protected)
+
+
+def masked(joined: bytes, intervals: Iterable[tuple[int, int]]) -> bytes:
+    """`joined` with blanks in place of `intervals`: of the same length, with the same lines."""
+    out = bytearray(joined)
+    for a, b in intervals:
+        out[a:b] = b"\n".join(b" " * len(line) for line in joined[a:b].split(b"\n"))
+    return bytes(out)
+
+
+def shown_sheet_names(document: GuardedDocument, sheets: Sequence[_xlsx.Sheet]) -> tuple[str | None, ...]:
+    """The name of each tab as it may be told, None for one that is protected, or all if not everything was judged."""
+    if not sheets:  # of a PDF or Word file
+        return ()
+    if document.failed:
+        return (None,) * len(sheets)
+    lines: dict[int, list[tuple[int, int]]] = {}
+    for locator, at in document.begins.items():
+        lines.setdefault(_xlsx.parse_locator(locator)[0], []).append((at, document.joined.index(b"\n", at)))
+    try:
+        return tuple(None if _is_secret_value(sheet.name) or any(project_intervals(document.secrets, lines.get(sheet.index, ())))
+                     else sheet.name for sheet in sheets)
+    except Exception:
+        return (None,) * len(sheets)
 
 
 # ---------------------------------------------------------------------- one judgment per document
@@ -541,7 +1260,8 @@ def _tracked_findings(document: str, segments: Sequence[Any], begins: Mapping[st
 def guard_document(raw: bytes, *, source_id: str, segments: Sequence[Any] | None = None) -> GuardedDocument:
     """Search one document for credentials, once and whole: a raw file, or the extracted `segments` of the container `raw`
     joined to one text, so that no boundary of a page or paragraph hides one. Every paragraph of a Word file that holds a
-    part of a credential, now or before its tracked changes, is withheld. A search that fails protects everything."""
+    part of a credential, now or before its tracked changes, is withheld; of a workbook, whole cells are protected
+    (`workbook_findings`). A search that fails protects everything."""
     if segments is None:
         joined, offsets, begins = raw, (), {"": 0}
     else:
@@ -549,6 +1269,10 @@ def guard_document(raw: bytes, *, source_id: str, segments: Sequence[Any] | None
         begins = {part.locator: at for part, at in zip(segments, offsets)}
     whole = ((0, len(joined)),) if joined else ()
     try:
+        if segments is not None and chunk.container_kind(source_id) == "xlsx":
+            found = workbook_findings(segments, source_id=source_id, file_sha256=hashlib.sha256(raw).hexdigest(),
+                                      extractor_spec_sha256=extract.active_spec_sha256("xlsx"))
+            return GuardedDocument(joined, begins, found, frozenset())
         whole_text, found, secrets = _searched(joined, source_id)
         withheld: set[str] = set()
         if segments is not None and chunk.container_kind(source_id) == "docx":
@@ -723,7 +1447,8 @@ def _guard_previews(document: GuardedDocument, units: Sequence[Any], title_rule:
                     preview_chars: int, scope_chars: int) -> GuardedPreviews:
     joined, begins, secrets, withheld, _ = document
     spans = [(begins[u.locator] + u.byte_start, begins[u.locator] + u.byte_end) for u in units]
-    found = _coalesce([*secrets, *chunk.redact_source_bytes_v3(joined)[1]])
+    workbook = next(iter(begins), "").startswith("xlsx:")  # then `secrets` has what the guard of the index finds already
+    found = secrets if workbook else _coalesce([*secrets, *chunk.redact_source_bytes_v3(joined)[1]])
     protected: list[tuple[int, int]] = []
     for a, b in _coalesce([*found, *_folded_findings(joined, found), *_folded_cards(joined)]):
         if protected and joined[protected[-1][1]:a].isspace():  # the index takes out the lines of a value, not the breaks

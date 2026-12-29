@@ -159,69 +159,76 @@ class PreviewTable(_Sidecar):
 
 
 class _Parts:
-    """Where every page or paragraph is in the text of its document, in three numbers each: a Word file has one for every line, and
+    """Where every page, paragraph or block of rows is in the text of its document, in three numbers each: a Word file has one for every line, and
     as tuples they would need several times the memory of their text."""
 
     def __init__(self, parts: Iterable[tuple[str, int, int]]):
         self.kind, self.numbers, self.starts, self.ends = "", *(array.array("q") for _ in range(3))
         for locator, start, end in parts:
-            self.kind, _, number = locator.partition("=")
-            for column, value in ((self.numbers, int(number)), (self.starts, start), (self.ends, end)):
+            self.kind, number = atlas.extract.locator_place(locator)
+            for column, value in ((self.numbers, number), (self.starts, start), (self.ends, end)):
                 column.append(value)
 
     def __len__(self) -> int:
         return len(self.numbers)
 
     def __getitem__(self, i: int) -> tuple[str, int, int]:
-        return f"{self.kind}={self.numbers[i]}", self.starts[i], self.ends[i]
+        return atlas.extract.locator_at(self.kind, self.numbers[i]), self.starts[i], self.ends[i]
 
     def find(self, locator: str) -> list[int]:
         """The places in this list of the parts of that name. There should be one."""
-        number = locator.rpartition("=")[2]
-        return [i for i, n in enumerate(self.numbers) if n == int(number)] if number.isdecimal() and (
-            locator == f"{self.kind}={int(number)}") else []
+        try:
+            kind, number = atlas.extract.locator_place(locator)
+        except ValueError:
+            return []
+        return [i for i, n in enumerate(self.numbers) if n == number] if kind == self.kind else []
 
 
 class _Extract(NamedTuple):
-    """The verified text of one PDF or Word file: its parts joined as they were when it was searched for secrets."""
+    """The verified text of one PDF, Word file or workbook: its parts joined as they were when it was searched for secrets."""
     joined: bytes
     parts: _Parts | tuple[()]
     secrets: tuple[tuple[int, int], ...]
     withheld: frozenset = frozenset()  # the parts of which nothing is given
     pages: int = 0  # of a PDF, also those without text
+    sheets: tuple[Any, ...] = ()  # of a workbook, all its tabs; the name of one is None if it is protected
 
     @property
     def size(self) -> int:
         """Bytes it is counted as: its text, and about what Python needs for the rest."""
-        return len(self.joined) + 24 * len(self.parts) + 120 * (len(self.secrets) + len(self.withheld))
+        return len(self.joined) + 24 * len(self.parts) + 120 * (len(self.secrets) + len(self.withheld)) + 600 * len(self.sheets)
 
 
 class _Extracts:
-    """The documents opened last, in memory only. The limits are on what is kept here, not on what the process uses. Only the
-    PDF thread touches it, and what it returns is checked again each time: see `Daemon.derived_part`."""
+    """The documents opened last, in memory only. The limits are on what is kept here, not on what the process uses. The
+    threads that open documents share it, and what it returns is checked again each time: see `Daemon.derived_part`."""
 
     def __init__(self) -> None:
         self._kept: collections.OrderedDict[tuple[str, ...], _Extract] = collections.OrderedDict()
         self.size = 0
+        self._lock = threading.Lock()
 
     def __len__(self) -> int:
         return len(self._kept)
 
     def get(self, key: tuple[str, ...]) -> _Extract | None:
-        if (found := self._kept.get(key)) is not None:
-            self._kept.move_to_end(key)
-        return found
+        with self._lock:
+            if (found := self._kept.get(key)) is not None:
+                self._kept.move_to_end(key)
+            return found
 
     def put(self, key: tuple[str, ...], extract: _Extract) -> None:
-        if extract.size > MAX_ONE_EXTRACT or key in self._kept:
-            return
-        while self._kept and (len(self._kept) >= MAX_EXTRACTS or self.size + extract.size > MAX_EXTRACT_BYTES):
-            self.size -= self._kept.popitem(last=False)[1].size
-        self._kept[key], self.size = extract, self.size + extract.size
+        with self._lock:
+            if extract.size > MAX_ONE_EXTRACT or key in self._kept:
+                return
+            while self._kept and (len(self._kept) >= MAX_EXTRACTS or self.size + extract.size > MAX_EXTRACT_BYTES):
+                self.size -= self._kept.popitem(last=False)[1].size
+            self._kept[key], self.size = extract, self.size + extract.size
 
     def clear(self) -> None:
-        self._kept.clear()
-        self.size = 0
+        with self._lock:
+            self._kept.clear()
+            self.size = 0
 
 
 class _Encoding:
@@ -323,13 +330,12 @@ class _Files(collections.abc.Mapping):
 
 
 def _extract(sid: str, raw: bytes) -> Any:
-    """The text of a PDF or Word file, part by part, naming the file it was made from."""
-    e = atlas.extract
-    return (e.extract_pdf if atlas.chunk.container_kind(sid) == "pdf" else e.extract_docx)(raw)
+    """The text of a PDF, Word file or workbook, part by part, naming the file it was made from."""
+    return atlas.extract.container_reader(atlas.chunk.container_kind(sid))[1](raw)
 
 
 class _Texts(_Files):
-    """The text of the PDF and Word files among the indexed files, each read and extracted when it is asked for."""
+    """The text of the PDF files, Word files and workbooks among the indexed files, each read and extracted when it is asked for."""
 
     def __init__(self, daemon: "Daemon", names: Iterable[str]):
         super().__init__(daemon, (s for s in names if atlas.chunk.container_kind(s)))
@@ -356,7 +362,7 @@ def _changed(before: Mapping[str, Any], after: Mapping[str, Any]) -> tuple[set[s
 def _similar_pairs(pin: Any, latest: Iterable[str], scored: Iterable[tuple[int, int]], below: int | None,
                    ) -> tuple[list[tuple[int, int]], tuple[tuple[int, int] | None, int | None]]:
     """Up to `MAX_SCORED` pairs of unit ids that are worth scoring: similar passages of different prose files (text, PDF or
-    Word), none of them in `scored`. Each of up to `MAX_SEEDS` passages gives its nearest one. Pairs that touch a source in
+    Word; the rows of a workbook are none), none of them in `scored`. Each of up to `MAX_SEEDS` passages gives its nearest one. Pairs that touch a source in
     `latest` lead, then the most similar.
 
     A quarter of the seeds is for the other, older passages, so that no stream of edits keeps them waiting for good; seeds
@@ -370,7 +376,7 @@ def _similar_pairs(pin: Any, latest: Iterable[str], scored: Iterable[tuple[int, 
     import numpy as np
 
     names, latest, raw = pin._src_names, set(latest), pin._generation._X
-    prose = np.array([modality_of(s) in ("text", "pdf") for s in names] or [False])
+    prose = np.array([modality_of(s) in ("text", "pdf") and atlas.chunk.container_kind(s) != "xlsx" for s in names] or [False])
     at = np.flatnonzero(prose[pin._pos_src_idx] & pin._pos_safe_mask) if len(pin._pos_src_idx) else np.empty(0, int)
     ids = pin.active_ids[at]
     source, text = pin._pos_src_idx[at], pin.p_sha[ids]
@@ -630,7 +636,7 @@ class Daemon:
         self.refreshing, self.refusal = threading.Lock(), threading.local()
         self.pending: list[_Waiter] = []
         self.captured: list[_Waiter] = []
-        self.pdf: Any = None  # the one PyMuPDF thread, while `run` is running
+        self.pdf: Any = None  # the one PyMuPDF thread and those that open workbooks, while `run` is running
         self.bundle: Bundle | None = None
         # Session -> `endpoint_key` of all it opened in this generation, oldest first: what it may confirm. Changed under the fence.
         self.opens: dict[str, dict[tuple[Any, ...], None]] = {}
@@ -660,6 +666,7 @@ class Daemon:
         # Enrichment of the generation being served. Only the writer thread touches these.
         self.table: PreviewTable | None = None
         self.unread: list[str] = []  # indexed sources whose previews are missing
+        self.guard_rest, self.guard_after = 0.0, 0.0  # before workbooks are staged again on which the guard failed, and until when
         self.code_bytes: collections.OrderedDict[str, tuple[str, bytes]] = collections.OrderedDict()
         self.code_wanted: list[str] = []  # cold-start candidates, at most sixteen, refilled only by the writer
         self.backfilled: Generation | None = None
@@ -932,9 +939,9 @@ class Daemon:
 
     def derived_part(self, raw: bytes, p: Any, generation: Generation, following: Iterable[list] = (),
                      max_chars: int = 16000, paragraphs: Sequence[Sequence[Any]] | None = None) -> tuple:
-        """Runs on `self.pdf`. The whole page or paragraph that a pointer of `generation` is in, where it begins in the text of
+        """Runs on `self.pdf`, for a workbook on its other threads. The whole page, paragraph or block of rows that a pointer of `generation` is in, where it begins in the text of
         its document, and the secrets of that text; a part that is withheld is one from end to end. Then how many pages there
-        are, and the eligible text and place of the parts of `following`, one list for each part, within `max_chars` altogether.
+        are, or of a workbook its sheets, and the eligible text and place of the parts of `following`, one list for each part, within `max_chars` altogether.
         Last the locators of all parts that are withheld, judged from these very bytes and not from what was saved.
         Verification stops at the first blank, protected, unverifiable or non-fitting part. A document read lately is not extracted
         again, but everything the pointers say of it is checked again, against the bytes just read.
@@ -944,7 +951,8 @@ class Daemon:
 
         e, refuse = atlas.extract, atlas.extract.SpanVerificationError
         raw, container, _ = e._check_identity(raw, p.file_sha256, p.locator)
-        spec = e.spec_sha256(e.pdf_extractor_spec() if container == "pdf" else e.docx_extractor_spec())
+        spec_of, extract = e.container_reader(container)
+        spec = e.spec_sha256(spec_of())
         if p.extractor_spec_sha256 != spec:
             raise refuse("extractor_spec_mismatch")
         served = lambda: self.bundle is not None and self.bundle.generation == generation
@@ -956,7 +964,7 @@ class Daemon:
             failed = False
         else:
             try:
-                extracted = (e.extract_pdf if container == "pdf" else e.extract_docx)(raw)
+                extracted = extract(raw)
             except e.ContainerExtractionError as exc:
                 raise refuse("extraction_failed", exc.reason) from exc
             if (extracted.file_sha256, extracted.extractor_spec_sha256) != made_of:
@@ -965,7 +973,8 @@ class Daemon:
             secrets = _open_guard._coalesce([*text.secrets, *self._long_keys(text.joined)]) if container == "docx" else text.secrets
             found = _Extract(text.joined, _Parts((part.locator, at, at + len(part.utf8_bytes)) for part in extracted.segments
                                                  for at in [text.begins[part.locator]]), secrets, text.withheld,
-                             extracted.total_pages or 0)
+                             extracted.total_pages or 0, tuple(sheet._replace(name=name) for sheet, name in zip(
+                                 extracted.sheets, _open_guard.shown_sheet_names(text, extracted.sheets), strict=True)))
             failed = text.failed
 
         def part(q: Any) -> tuple[bytes, int, int]:
@@ -1018,7 +1027,7 @@ class Daemon:
         after = None if paragraphs is None else self._paragraphs_after(
             found, p, made_of, paragraphs, lambda *of: protected(*of, max(room, 0)))
         whole = p.locator in found.withheld or refused and container == "docx"
-        return text, start, ((start, end),) if whole else found.secrets, found.pages, more, found.withheld, after
+        return text, start, ((start, end),) if whole else found.secrets, found.sheets or found.pages, more, found.withheld, after
 
     @staticmethod
     def _to_judge(q: Any, start: int, end: int, ahead: int = 0) -> tuple[int, int, int]:
@@ -1312,7 +1321,7 @@ class Daemon:
             self.docs, self.texts = None, {}
         elif self.docs is not None:
             kind, size, text = atlas.chunk.container_kind(sid), len(raw), None
-            if kind == "pdf":  # only its text is searched; of a Word file the tracked changes too
+            if kind in ("pdf", "xlsx"):  # only its text is searched; of a Word file the tracked changes too
                 size = 0
             if kind and size <= self.room:
                 with contextlib.suppress(ValueError, RuntimeError):  # encrypted, damaged, or no extractor is installed
@@ -1320,7 +1329,7 @@ class Daemon:
                     size += sum(len(part.utf8_bytes) for part in text.segments)
             if size <= self.room:  # else quiet time searches it
                 self.room -= size
-                if kind != "pdf":
+                if kind not in ("pdf", "xlsx"):
                     self.docs[sid] = raw
                 if text is not None:
                     self.texts[sid] = text
@@ -1379,7 +1388,7 @@ class Daemon:
         document = _open_guard.guard_document(raw, source_id=sid, segments=segments)
         if kind == "docx" and units and segments is not None:
             withheld = sorted(document.withheld)
-        rule = _FIRST_LINE if kind else _TITLE if modality_of(sid) == "text" else None
+        rule = None if kind == "xlsx" else _FIRST_LINE if kind else _TITLE if modality_of(sid) == "text" else None
         title, shown, clean, failed = _open_guard.guard_previews(document, units, source_id=sid, title_rule=rule,
                                                                  preview_chars=PREVIEW_CHARS, scope_chars=SCOPE_CHARS)
         if failed:
@@ -1440,7 +1449,8 @@ class Daemon:
         large = sorted(s for s, (_, size) in stats.items() if modality_of(s) not in ("image", "audio", "video") and size > (
             MAX_TEXT_BYTES if c.container_kind(s) is None else c._MAX_CONTAINER_BYTES if self.policy else size))
         named = (s for s in large if not is_secret_path(s) and not atlas.snapshot.is_withheld_path(s))
-        switch = ["PDF and Word files are switched off here. To add them: `atlas stop`, then `atlas start --containers`."]
+        kinds = "PDF, Word and Excel" if off and any(c.container_kind(s) == "xlsx" for s in stats) else "PDF and Word"
+        switch = [f"{kinds} files are switched off here. To add them: `atlas stop`, then `atlas start --containers`."]
         more = {"unextractable_documents": sum(e["container_status"] not in ("ok", "empty_container") for e in derived),
                 "unreadable_files": len(self.retry), **self.skipped, "oversized_files_skipped": len(large),
                 "oversized_samples": list(itertools.islice(named, MAX_SAMPLES)), "notices": self.notices + self.ignore_notices + switch * bool(off),
@@ -1502,7 +1512,7 @@ class Daemon:
             return TensionStore(generation)
 
     def _step_details(self, was: tuple, now: tuple, pin: Any) -> dict[str, Any]:
-        """The pointer ids a step retired and made current, and the changed pages or paragraphs of documents, for what can
+        """The pointer ids a step retired and made current, and the changed pages, paragraphs or rows of documents, for what can
         still be looked up: the bundle being replaced and the generation about to be served. A pointer opens only with the
         cursor being served, so those of an edit that a rotation followed are the ones that hold after the rotation."""
         from .tensions import MAX_INLINE_DOCS
@@ -1527,7 +1537,7 @@ class Daemon:
         if old is not None and old.generation == from_:
             more["retired_ptr_ids"] = {s: ids(old.pin, from_, s) for s in (*changed, *removed) if s in before}
             documents = [s for s in final if after[s].get("kind") == "derived" and before.get(s, {}).get("kind") == "derived"]
-            differ = {s: sorted({p[0] for p in parts(old.pin, s) ^ parts(pin, s)}, key=lambda at: int(at.rpartition("=")[2]))
+            differ = {s: sorted({p[0] for p in parts(old.pin, s) ^ parts(pin, s)}, key=lambda at: atlas.extract.locator_place(at)[1])
                       for s in documents}
             more["changed_locators"] = {s: found or "unknown" for s, found in differ.items()}
         return more
@@ -1709,7 +1719,8 @@ class Daemon:
         if self.last_quiet is None or time.monotonic() - self.last_quiet > QUIET_EVERY_S:
             self._fade()
         self.asked = len(self.retry)
-        for step in (self._merge_scores, self._merge_media, self._backfill, self._refill_code, self._reconcile, self._list_media, self._start_worker):
+        for step in (self._merge_scores, self._merge_media, self._judge_again, self._backfill, self._refill_code, self._reconcile,
+                     self._list_media, self._start_worker):
             try:
                 step()
             except InterruptedError:
@@ -1728,6 +1739,18 @@ class Daemon:
             self._save_optional(store)
             self.bundle = now._replace(**fields)
             return True
+
+    def _judge_again(self) -> None:
+        """Have the workbooks read again that are not indexed because the guard failed on them: that may pass while nothing in
+        the files changes. It is tried after ever longer rests, and a failure that repeats publishes nothing."""
+        failed = {s for s, e in self.bundle.pin.source_obs.items() if e.get("container_status") == atlas.snapshot.GUARD_FAILED}
+        if self.read_only or not (failed := failed & self.stats.keys()):
+            self.guard_rest = self.guard_after = 0.0
+        elif time.monotonic() >= self.guard_after:
+            self.guard_rest = min(max(2 * self.guard_rest, self.poll_s), MAX_JUDGE_REST_S)
+            self.guard_after = time.monotonic() + self.guard_rest
+            self.retry |= failed
+            self.wake.set()
 
     def _backfill(self) -> None:
         """Read the files whose previews are missing: those of an index that some other command built. Once per generation,
@@ -1781,7 +1804,7 @@ class Daemon:
             return
         census, tensions = seen.pin.source_obs, copy.deepcopy(seen.tensions)
         try:
-            files = _Files(self, (s for s in census if atlas.chunk.container_kind(s) != "pdf"))
+            files = _Files(self, (s for s in census if atlas.chunk.container_kind(s) not in ("pdf", "xlsx")))
             tensions.reconcile_full(files, _active(census), generation=seen.generation, extracted_text=_Texts(self, census))
         finally:
             self.rest_until = time.monotonic() + REST * (time.monotonic() - began)
