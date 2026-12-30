@@ -1,4 +1,4 @@
-"""Reads PDF pages, images, WAV audio and video keyframes once, in a process that then exits.
+"""Reads PDF pages, images, WAV audio and parts of videos once, in a process that then exits.
 
 Run as `python -m atlas.media_worker`: one JSON request on stdin, one JSON answer on stdout, exit code 0 for every answer.
     {"custody": {"generation": ..., "media_rev": ..., "policy_digest": ...},
@@ -14,6 +14,11 @@ with a line that was found but not read is `partial`.
 An audio file is first asked for without `start_sample`: that tells where there is sound, and needs no model. Each later
 request with one transcribes the next few windows, and says in `next_sample` where to go on. So nothing that goes wrong with
 speech can cost what is known of the sound.
+A video names also the `corpus_root` it is in and the `index_dir` it must not be in, and is read only while the open file is exactly
+that one. It is asked for in three ways, one per request, so that what each needs in memory is never held together. As it is: some
+of its keyframes, and the text in them. With `task_start_ms`: the numbers of `temporal.py` for the next `slice_ms`, written to
+`shard_dir`, or without one sent back as `shard_b64`; `complete_until_ms` says where to go on. With `start_sample`: what is said
+in it, as for an audio file. All its times count from the first moment of any of its streams, in every answer.
 RapidOCR (as `rapidocr` or `rapidocr-onnxruntime`) and PyAV are optional: without them the status is `unavailable`.
 """
 from __future__ import annotations
@@ -23,8 +28,11 @@ import os
 if __name__ == "__main__":
     os.environ["OPENBLAS_NUM_THREADS"] = "1"  # unused here, and each extra thread commits tens of MiB
 
+import base64
+import contextlib
 import hashlib
 import io
+import itertools
 import json
 import math
 import re
@@ -32,13 +40,15 @@ import struct
 import sys
 import time
 import unicodedata
+from collections import deque
+from fractions import Fraction
 from importlib import import_module, metadata
 from pathlib import Path
-from typing import Any, Iterator, NamedTuple
+from typing import Any, BinaryIO, Callable, Iterator, NamedTuple, Protocol
 
 import numpy as np
 
-from . import _moonshine, extract
+from . import _moonshine, chunk, extract, ram_guard, temporal
 from .extract import canonical_json
 from .media_obs import (MAX_EXCERPT_CHARS, MAX_ITEMS, MIN_LINE_SCORE, OCR_PACKAGES, TRUST_TIER, canonical_rect,
                         canonicalize_pdf_link, ocr_backend)
@@ -58,6 +68,17 @@ MAX_XOBJ_DEPTH, MAX_XOBJ_COUNT, MAX_XOBJ_STREAM_BYTES = 16, 256, 8 * 1024 * 1024
 # With MAX_UNITS these keep the answer below MAX_BYTES even if every character needs a six-byte JSON escape.
 MAX_FIELD, MAX_OBJECT_BYTES = 500, 48 * 1024
 MAX_KEYFRAMES, KEYFRAME_EDGE, KEYFRAME_EXCERPT = 12, 1024, 500
+# One request measures so much of a video, or up to the last whole second it gets to in time. The pictures get `VISUAL_SHARE`
+# of the time, for the sound of the same seconds is read after them.
+VIDEO_SLICE_MS, MAX_SLICE_MS, MAX_VIDEO_MS, VISUAL_SHARE = 30_000, 120_000, 6 * 3_600_000, 0.8
+# This process may not grow by more than `MAX_CLIP_BYTES` while it reads a video, with the models that it loads for it. A decoder
+# holds several whole pictures: this many are assumed, and a video whose would not fit is refused before it is begun. What they may
+# take leaves room for the rest: 4K at 10 bits, 174 MB by this count, really takes from 183 to 231 MB, and at 8 bits up to 142 MB.
+DECODER_PICTURES, MAX_DECODER_BYTES, MAX_CLIP_BYTES = 7, 160_000_000, 200_000_000
+SEEK_BACK_MS = 0, 2_000, 10_000, 60_000  # how much further back to look for a place from which decoding can begin
+# Sound: how much is kept to be read again, how far ahead is decoded rather than jumped to, what is decoded before a place so that
+# the codec has settled, and how much the last frame of a codec may reach beyond the end of a part that is the last one.
+PCM_KEEP_S, PCM_JUMP_S, PCM_SETTLE_MS, PCM_PAD_S = 30.0, 10.0, 300, 0.05
 
 N_FFT, HOP, EPS, BLOCK_FRAMES = 512, 256, 1e-20, 65_536
 FLATNESS_MAX, NCC_MIN, FLUX_MIN, PEAK_RATIO, PEAK_GAP_S = 0.74, 0.26, 0.02, 0.85, 0.5
@@ -66,7 +87,9 @@ MAX_QUERY_FRAMES = 4096
 # One request transcribes up to `STT_WINDOWS` windows, and reads the one before and the one after them to find secrets that
 # run across. A window ends in the longest pause of its last `STT_SEEK_S`, if there is one.
 STT_WINDOW_S, STT_SEEK_S, STT_WINDOWS, STT_LEAST_S = 25.0, 2.0, 3, 0.1
-SCANNED = ("ok", "no_speech")  # windows of which all that was said is known; one that gave no text for its sound is not
+# Windows of which all that was said is known. One that gave no text for its sound is not, nor `audio_gap`: some of its sound could
+# not be read, and nobody knows what was said there.
+SCANNED = ("ok", "no_speech")
 UNFINISHED = ("deadline", "inference_error")  # those that another try may read
 
 TASKS = ("pdf_pages", "images", "audio_wavs", "videos")
@@ -93,12 +116,19 @@ def extractor_spec() -> str:
               MAX_ITEMS, MAX_FIELD, MAX_OBJECT_BYTES, MAX_KEYFRAMES, KEYFRAME_EDGE, KEYFRAME_EXCERPT, MIN_LINE_SCORE,
               MAX_XOBJ_DEPTH, MAX_XOBJ_COUNT, MAX_XOBJ_STREAM_BYTES]
     audio = [N_FFT, HOP, EPS, FLATNESS_MAX, NCC_MIN, FLUX_MIN, PEAK_RATIO, PEAK_GAP_S, MIN_FRAMES]
-    return f"media.v3:{hashlib.sha256(canonical_json([limits, audio, versions])).hexdigest()[:16]}"
+    return f"media.v4:{hashlib.sha256(canonical_json([limits, audio, versions])).hexdigest()[:16]}"
 
 
 def stt_spec() -> str:
     """Identifies what a transcript depends on, apart from `extractor_spec`: another model makes only transcripts obsolete."""
     return _moonshine.stt_spec(STT_WINDOW_S, STT_SEEK_S, STT_LEAST_S, SCANNED, N_FFT, HOP, EPS, FLATNESS_MAX, NCC_MIN, FLUX_MIN, MIN_FRAMES)
+
+
+def video_stt_spec(audio_stream: int | None, origin_us: int, base: str | None = None) -> str:
+    """As `stt_spec`, which is `base`, for the sound of a video: also which of its streams, from which moment its times count, and how
+    it is made into samples."""
+    made = [base or stt_spec(), audio_stream, origin_us, temporal.RESAMPLING, temporal.JITTER_S, temporal.EDGE_S, PCM_SETTLE_MS]
+    return "video_stt.v1:" + _sha(canonical_json(made))[:16]
 
 
 def _sha(data: bytes) -> str:
@@ -202,14 +232,17 @@ class Recognizer:
             self.held += len(data)
             self.waiting.append((observation, data))
 
-    def run(self) -> None:
+    def run(self, first: int = 0, check: Callable[[], None] = lambda: None) -> None:
+        """Read what waits, from the `first` on. `check` is called around each reading, and what it raises ends this."""
         from PIL import Image
-        for observation, data in self.waiting:
+        waiting, self.waiting = self.waiting[first:], self.waiting[:first]
+        for observation, data in waiting:
             key = observation["render_png_sha256"]
             if key not in self.texts:
                 start = time.monotonic()
                 if start + self.slowest >= self.deadline:
                     continue
+                check()
                 try:
                     pixels = np.asarray(Image.open(io.BytesIO(data), formats=["PNG"]).convert("RGB"))
                     lines = ocr_records(self.engine(pixels[:, :, ::-1].copy()))  # the models expect BGR
@@ -220,8 +253,8 @@ class Recognizer:
                 except Exception:  # noqa: BLE001 - one unreadable raster must not cost the others
                     self.texts[key] = "failed", ""
                 self.slowest = max(self.slowest, time.monotonic() - start)
+                check()
             observation["metadata"]["ocr_status"], observation["text_excerpt"] = self.texts[key]
-        self.waiting.clear()
 
 
 def _finish_text(observations: list[dict[str, Any]]) -> None:
@@ -490,46 +523,376 @@ def read_image(raw: bytes, task: dict[str, Any], result: dict[str, Any], ocr: Re
     result["observations"].append(observation)
 
 
-def read_video(raw: bytes, task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) -> None:
-    """Up to `MAX_KEYFRAMES` keyframes spread over the video."""
-    # Naming the container keeps the library from guessing one, such as a playlist, that opens other files.
-    container = {".mp4": "mp4", ".mkv": "matroska", ".webm": "matroska"}.get(Path(task["source_id"]).suffix.lower())
-    if container is None:
-        raise Refused("unsupported_video")
-    import av
-    with av.open(io.BytesIO(raw), format=container) as video:
-        if not video.streams.video:
+class Bounded:
+    """An open file of which nothing beyond `MAX_INPUT_BYTES` is ever read, however much it grows meanwhile."""
+
+    def __init__(self, stream: BinaryIO):
+        self.stream, self.seek, self.tell = stream, stream.seek, stream.tell
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.stream.read(min(size, MAX_INPUT_BYTES + 1) if size >= 0 else MAX_INPUT_BYTES + 1)
+        if data and self.stream.tell() > MAX_INPUT_BYTES:
+            raise Refused("input_too_large")
+        return data
+
+
+class Envelope:
+    """How much this process has grown since a video was opened. More than `MAX_CLIP_BYTES`, or not to be told, ends it."""
+
+    def __init__(self) -> None:
+        self.base, self.next = ram_guard.process_rss_bytes(), 0.0
+
+    def check(self, now: bool = True) -> None:
+        if not now and time.monotonic() < self.next:
+            return
+        self.next, held = time.monotonic() + 0.05, ram_guard.process_rss_bytes()
+        if self.base is None or held is None or held - self.base > MAX_CLIP_BYTES:
+            raise Refused("memory_budget_exceeded")
+
+
+@contextlib.contextmanager
+def open_source(task: dict[str, Any]) -> Iterator[Bounded]:
+    """An open handle on exactly the file and the bytes asked for, digested a part at a time and never held whole. No link leads
+    to it. Both are looked at again at the end, also after a failure, so that nothing that was read from another file, or from one
+    that was written to meanwhile, gets out, and no failure to read it is put down to this one."""
+    path = Path(task["path"])
+    custody = path, Path(task.get("corpus_root") or path.parent), (Path(task["index_dir"]),) if task.get("index_dir") else ()
+
+    def check() -> None:
+        chunk._verify_scanned_handle(chunk._canonical_handle_path(stream.fileno()), *custody)
+        # Windows lets nobody put another file in the place of an open one, and may number its volumes in two ways.
+        if os.name != "nt" and not os.path.samestat(os.fstat(stream.fileno()), os.stat(path, follow_symlinks=False)):
+            raise Refused("stale_source")
+        source.seek(0)
+        digest = hashlib.sha256()
+        while part := source.read(1 << 20):
+            digest.update(part)
+        if digest.hexdigest() != task["raw_sha256"]:
+            raise Refused("stale_source")
+        source.seek(0)
+
+    try:
+        if _moonshine._safe_local_path(path) is None:
+            raise Refused("network_path")
+        stream, about, _ = chunk._open_handle_bound(path)
+        with stream:
+            source = Bounded(stream)
+            if about.st_size > MAX_INPUT_BYTES:
+                raise Refused("input_too_large")
+            check()
+            try:
+                yield source
+            finally:
+                check()
+    except chunk.CustodyViolationError as exc:
+        raise Refused("stale_source", "it is not the file that was listed") from exc
+    except OSError as exc:
+        raise Refused("failed" if type(exc).__module__.startswith("av") else "unreadable", type(exc).__name__) from exc
+
+
+class Video:
+    """A video being decoded from an open handle, with one thread. All times are in milliseconds from the first moment of its
+    first video or audio stream, so that a stream that begins later keeps its distance."""
+
+    def __init__(self, handle: Bounded, source_id: str, envelope: Envelope | None = None):
+        # Naming the container keeps the library from guessing one, such as a playlist, that opens other files.
+        self.format = {".mp4": "mp4", ".mkv": "matroska", ".webm": "matroska"}.get(Path(source_id).suffix.lower())
+        if self.format is None:
+            raise Refused("unsupported_video")
+        self.handle, self.container, self.envelope, self.admitted = handle, None, envelope or Envelope(), None
+        self.sound_read: Fraction | None = None  # up to which second the file was seen to hold sound, whether or not it can be decoded
+        self.rewind()
+        streams = [s for s in (self.picture, self.sound) if s is not None]
+        begins = [s.start_time * s.time_base for s in streams if s.start_time is not None]
+        if not begins:
+            begins = [p.pts * p.time_base for p in itertools.islice(self.container.demux(streams), 256) if p.pts is not None]
+            self.rewind()
+        self.origin: Fraction = min(begins, default=Fraction(0))
+        size = self.picture.codec_context.width * self.picture.codec_context.height
+        if not 0 < size <= MAX_INPUT_PIXELS:
+            raise Refused("visual_input_too_large", f"{size} pixels")
+        if (self.declared_ms or 0) > MAX_VIDEO_MS:
+            raise Refused("video_too_long")
+        codec = self.picture.codec_context
+        self.admit(codec.width, codec.height, codec.format)
+
+    def rewind(self) -> None:
+        import av
+        self.close()
+        self.handle.seek(0)
+        self.container = av.open(self.handle, format=self.format, metadata_errors="ignore")
+        if not self.container.streams.video:
             raise Refused("no_video_stream")
-        stream = video.streams.video[0]
-        codec = stream.codec_context
-        if not 0 < codec.width * codec.height <= MAX_INPUT_PIXELS:
-            raise Refused("visual_input_too_large", f"{codec.width}x{codec.height} pixels")
+        self.picture = self.container.streams.video[0]
+        self.sound = next(iter(self.container.streams.audio), None)
+        codec = self.picture.codec_context
         codec.options = {"max_pixels": str(MAX_INPUT_PIXELS)}  # also holds if the size changes mid-stream
-        codec.thread_count, codec.skip_frame = THREADS, "NONKEY"
-        marks = sorted({p.pts for p in video.demux(stream) if p.is_keyframe and p.pts is not None})
-        spread = {round(i * (len(marks) - 1) / (MAX_KEYFRAMES - 1)) for i in range(MAX_KEYFRAMES)} if marks else ()
-        seen = set()
+        codec.thread_count = THREADS
+        if self.sound is not None:
+            self.sound.codec_context.thread_count = THREADS
+
+    def close(self) -> None:
+        if self.container is not None:
+            self.container.close()
+            self.container = None
+
+    @property
+    def origin_us(self) -> int:
+        return round(self.origin * 1_000_000)
+
+    def ms(self, pts: int, base: Fraction) -> int:
+        return round(1000 * (pts * base - self.origin))
+
+    def span_ms(self, stream: Any) -> tuple[int, int | None]:
+        """When a stream begins, and when it ends if the file says so."""
+        begin = self.ms(stream.start_time, stream.time_base) if stream.start_time is not None else 0
+        return begin, begin + round(1000 * stream.duration * stream.time_base) if stream.duration else None
+
+    @property
+    def declared_ms(self) -> int | None:
+        """How long the video is by its own account."""
+        ends = [end for s in (self.picture, self.sound) if s is not None and (end := self.span_ms(s)[1]) is not None]
+        if ends or not self.container.duration:
+            return max(ends, default=None)
+        # A Matroska file counts its length from zero, wherever its first frame is.
+        return round(self.container.duration / 1000 - (1000 * self.origin if self.format == "matroska" else 0))
+
+    def admit(self, width: int, height: int, form: Any) -> None:
+        """Refuse pictures of which a decoder could not hold as many as it needs. They may become larger in the middle."""
+        shape = width, height, form.name if form else ""
+        if shape != self.admitted:
+            bits = form.padded_bits_per_pixel if form else 12  # padded: a number of more than 8 bits takes two bytes
+            if width * height * bits // 8 * DECODER_PICTURES > MAX_DECODER_BYTES:
+                raise Refused("visual_input_too_large", f"{width}x{height} pixels at {bits} bits")
+            self.admitted = shape
+
+    def frames(self, sound: bool, from_ms: int) -> Iterator[tuple[Fraction, Any]]:
+        """`(seconds, frame)` of everything that can be decoded of the sound or of the pictures, beginning with a frame at or
+        before `from_ms` if there is one. What is damaged or has no time is left out. It may open the file anew: no stream that
+        was taken from this object before may be used after."""
+        import av
+        index = (self.sound if sound else self.picture).index
+
+        def decoded() -> Iterator[tuple[Fraction, Any]]:
+            for packet in self.container.demux(self.container.streams[index]):
+                if sound and packet.pts is not None:
+                    end = (packet.pts + (packet.duration or 0)) * packet.time_base - self.origin
+                    self.sound_read = end if self.sound_read is None else max(self.sound_read, end)
+                try:
+                    found = packet.decode()
+                except av.FFmpegError:
+                    continue
+                self.envelope.check(now=False)
+                for frame in found:
+                    if not sound:
+                        self.admit(frame.width, frame.height, frame.format)
+                    if frame.pts is not None and not frame.is_corrupt:
+                        yield frame.pts * frame.time_base - self.origin, frame
+
+        for back in SEEK_BACK_MS:
+            if (at := from_ms - back) <= 0:
+                break
+            stream = self.container.streams[index]
+            try:
+                self.container.seek(int((Fraction(at, 1000) + self.origin) / stream.time_base), stream=stream)
+                found = decoded()
+                first = next(found, None)
+            except (av.FFmpegError, OSError):
+                break
+            if first is not None and first[0] * 1000 <= from_ms:
+                yield first
+                yield from found
+                return
+        self.rewind()
+        yield from decoded()
+
+
+@contextlib.contextmanager
+def open_video(task: dict[str, Any]) -> Iterator[Video]:
+    with open_source(task) as handle:
+        import av  # noqa: F401 - what it takes to load is not this video's
+        video = Video(handle, task["source_id"], Envelope())
+        try:
+            yield video
+            video.envelope.check()
+        finally:
+            video.close()
+
+
+def read_video(task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) -> None:
+    with open_video(task) as video:
+        if task.get("start_sample") is not None:
+            read_video_speech(video, task, result, ocr.deadline)
+        elif task.get("task_start_ms") is not None:
+            read_slice(video, task, result, ocr.deadline)
+        else:
+            read_keyframes(video, result, ocr)
+
+
+def read_keyframes(video: Video, result: dict[str, Any], ocr: Recognizer) -> None:
+    """Up to `MAX_KEYFRAMES` keyframes spread over the video."""
+    from PIL import Image
+
+    first, ready = len(ocr.waiting), ocr.ready()
+    video.envelope.check()
+    stream, container = video.picture, video.container
+    stream.codec_context.skip_frame = "NONKEY"
+    marks = sorted({p.pts for p in container.demux(stream) if p.is_keyframe and p.pts is not None})
+    spread = {round(i * (len(marks) - 1) / (MAX_KEYFRAMES - 1)) for i in range(MAX_KEYFRAMES)} if marks else ()
+    seen = set()
+    try:
         for mark in (marks[i] for i in sorted(spread)):
             if time.monotonic() >= ocr.deadline:
                 break
-            video.seek(mark, stream=stream)
-            frame = next(video.decode(stream), None)
+            container.seek(mark, stream=stream)
+            frame = next(container.decode(stream), None)
             if frame is None or frame.pts is None or frame.pts in seen:
                 continue
             seen.add(frame.pts)
-            at = float(frame.pts * stream.time_base)
+            video.admit(frame.width, frame.height, frame.format)
+            video.envelope.check()
+            at = max(0.0, float(frame.pts * stream.time_base - video.origin))
             observation = _observation("video_keyframe", f"video:t={at:.3f}", metadata={
                 "time_s": round(at, 6), "width": frame.width, "height": frame.height, "keyframes": len(marks)})
             result["observations"].append(observation)
-            if ocr.ready():
-                image = frame.to_image().convert("RGB")
-                image.thumbnail((KEYFRAME_EDGE, KEYFRAME_EDGE))
-                ocr.add(observation, image)
+            if ready:  # made small while it is converted: it never exists as a whole RGB picture
+                ratio = min(1.0, KEYFRAME_EDGE / max(frame.width, frame.height))
+                width, height = (max(1, round(edge * ratio)) for edge in (frame.width, frame.height))
+                ocr.add(observation, Image.fromarray(frame.reformat(
+                    width=width, height=height, format="rgb24", interpolation="AREA").to_ndarray()))
+                video.envelope.check()
             else:
                 observation["metadata"]["ocr_status"] = ocr.missing
+    except Exception:
+        del ocr.waiting[first:]  # nothing of a refused video is read later
+        raise
+    video.close()  # what the decoder holds is not needed to read them
+    ocr.run(first, video.envelope.check)
+
+
+def _missing(rows: np.ndarray, missing: np.ndarray, reason: str) -> list[list[Any]]:
+    """Flag the rows in which a stream was to have something and nothing was read, and list them as spans of time."""
+    rows["flags"][missing] |= temporal.FLAG_GAP
+    ends = rows["start_ms"].astype(np.int64) + rows["duration_ms"]
+    return [[int(rows["start_ms"][a]), int(ends[b - 1]), reason] for a, b in temporal._runs(missing)]
+
+
+def read_slice(video: Video, task: dict[str, Any], result: dict[str, Any], deadline: float) -> None:
+    """Measure the seconds from `task_start_ms` on. The end of the video is where nothing more could be decoded, whatever its
+    header says; what the header promises beyond that is a gap. If time runs out, only whole seconds that were seen count."""
+    from av.video.reformatter import VideoReformatter
+
+    start, spec = task["task_start_ms"], temporal.temporal_spec()
+    end, begun = start + task.get("slice_ms", VIDEO_SLICE_MS), time.monotonic()
+    before = np.zeros(0, temporal.TEMPORAL_ROW_V1)
+    identity = [task[k] for k in ("source_id", "occurrence_id", "raw_sha256")]
+    if task.get("context"):
+        try:
+            before = np.concatenate([temporal.load_reference(task["shard_dir"], identity, spec, s) for s in task["context"]])
+        except temporal.TemporalError as exc:
+            raise Refused("shard_redirected" if exc.reason == "shard_redirected" else "shard_invalid", exc.reason) from exc
+        before = before[(before["start_ms"] >= start - temporal.BASE_MAX * 1000) & (before["start_ms"] < start)]
+
+    # The pictures. Those a little before the first second are only what its first one is compared with.
+    track, scale, stop = temporal.VisualTrack(start), VideoReformatter(), begun + VISUAL_SHARE * (deadline - begun)
+    last, shown, late, over = None, 40, False, True
+    for seconds, frame in video.frames(False, max(0, start - temporal.MAX_PAIR_MS)):
+        at = max(0, round(seconds * 1000))
+        if time.monotonic() >= stop:
+            end, late = min(end, at // 1000 * 1000), True
+            if end <= start:
+                raise Refused("deferred")
+        if at >= end:
+            over = False
+            break
+        if last is not None and at <= last:
+            continue  # its time runs backwards: there is no place for it
+        last, shown = at, shown if last is None else min(1000, at - last)
+        if at >= start - temporal.MAX_PAIR_MS and any(wanted := track.wants(at)):
+            size = lambda *edges: scale.reformat(frame, *edges, format="rgb24", interpolation="AREA").to_ndarray()
+            ratio = min(1.0, temporal.LOOK_EDGE / max(frame.width, frame.height))
+            look = size(*(max(1, round(edge * ratio)) for edge in (frame.width, frame.height))) if wanted[1] else None
+            track.add(at, size(*temporal.TINY[::-1]), look)
+    promised = video.span_ms(video.picture)[1] or 0  # how long the last picture is shown is only known from the header
+    pictures_end = 0 if last is None else min(end, promised if last < promised <= last + 1000 else last + shown)
+
+    # The sound of the same seconds, and as much around them as it takes to judge the first and the last of them.
+    pcm, sound_end, edge = None, 0, end * 16
+    if video.sound is not None:
+        pcm = VideoPcm(video, deadline=deadline)
+        first = max(0, start * 16 - temporal.CONTEXT_ROWS * temporal.RATE)
+        sound, covered = pcm.read(first, edge + (temporal.AHEAD + 4) * temporal.HOP)
+        over = over and pcm.over and pcm.last <= edge + PCM_PAD_S * temporal.RATE
+        heard = np.flatnonzero(covered[:edge - first])
+        sound_end = -(-(first + int(heard[-1]) + 1) // 16) if heard.size else 0
+
+    complete, declared = over and not late, video.declared_ms or 0
+    seen_until = min(end, max(start, pictures_end, sound_end)) if complete else end
+    gaps: list[list[Any]] = []
+    shard = None
+    if seen_until > start:
+        rows = temporal.empty_rows(start, seen_until)
+        track.fill(rows)
+        starts = rows["start_ms"].astype(np.int64)
+        ends = starts + rows["duration_ms"]
+        begins, stops = video.span_ms(video.picture)
+        stops = stops or (pictures_end if over else end)
+        gaps += _missing(rows, (rows["sample_counts"][:, 0] == 0) & (starts >= begins) & (ends <= stops), "no_video")
+        if pcm is not None:
+            temporal.fill_acoustic(rows, sound, covered, first)
+            absent = np.concatenate([[0], np.cumsum(pcm.missing(first, covered))])
+            a, b = (np.clip(at * 16 - first, 0, covered.size) for at in (starts, ends))
+            gaps += _missing(rows, absent[b] > absent[a], "no_audio")
+        temporal.fill_cross_modal(rows, before)
+        if folder := task.get("shard_dir"):
+            shard = temporal.save_temporal_shard(folder, identity, spec, rows, start, seen_until)
+        else:
+            data = temporal.encode_shard(rows)
+            shard = temporal.shard_reference(rows, data, start, seen_until)
+            result["shard_b64"] = base64.b64encode(data).decode("ascii")
+    until = seen_until
+    if complete and declared > seen_until + 1000:
+        gaps.append([seen_until, declared, "missing"])
+        until = declared
+    # Transcribing can begin at once if the file says how much sound there is, else when all of it was found.
+    promised = video.span_ms(video.sound)[1] if video.sound is not None else 0
+    samples = max((promised or 0) * 16, (sound_end * 16 or (0 if promised else until * 16)) if complete else 0) if pcm else 0
+    result.update(schema=temporal.SCHEMA, temporal_spec=spec, task_start_ms=start, complete_until_ms=until, complete=complete,
+                  duration_ms=until if complete else max(until, declared), origin_us=video.origin_us,
+                  video_stream=video.picture.index, audio_stream=video.sound.index if video.sound is not None else None,
+                  shard=shard, gaps=sorted(gaps), stt_rate=temporal.RATE, stt_samples=samples)
 
 
 # --- Audio ------------------------------------------------------------------------------------------------------------
+class PcmSource(Protocol):
+    """Mono sound that can be read a part at a time: a WAV file, the sound of a video, or a part of either."""
+    rate: int
+
+    @property
+    def samples(self) -> int: ...
+
+    def mono_slice(self, start: int, stop: int) -> np.ndarray:
+        """The samples from `start` to `stop`, or to the end if that is earlier."""
+
+
+class Part(NamedTuple):
+    """The first `samples` samples of `whole` from `start` on."""
+    whole: PcmSource
+    start: int
+    samples: int
+
+    @property
+    def rate(self) -> int:
+        return self.whole.rate
+
+    def mono_slice(self, start: int, stop: int) -> np.ndarray:
+        return self.whole.mono_slice(self.start + start, self.start + min(stop, self.samples))
+
+
+def frame_count(pcm: PcmSource) -> int:
+    return 1 + (pcm.samples - N_FFT) // HOP if pcm.samples >= N_FFT else 0
+
+
 class Wav(NamedTuple):
     pcm: memoryview
     channels: int
@@ -539,10 +902,6 @@ class Wav(NamedTuple):
     @property
     def samples(self) -> int:
         return len(self.pcm) // (self.channels * self.width)
-
-    @property
-    def frames(self) -> int:
-        return 1 + (self.samples - N_FFT) // HOP if self.samples >= N_FFT else 0
 
     def mono_slice(self, start: int, stop: int) -> np.ndarray:
         """The samples from `start` to `stop` as one channel. Of all the channels no more than `BLOCK_FRAMES` samples are held
@@ -561,6 +920,129 @@ class Wav(NamedTuple):
                 x = raw.view(f"<i{self.width}").astype(np.float32) / 2.0 ** (8 * self.width - 1)
             some[:] = x.reshape(-1, self.channels).mean(axis=1)
         return out
+
+
+class VideoPcm:
+    """The sound of a video as mono samples at `temporal.RATE`, counted from the first moment of the video, so that a sample
+    number is a time. It is decoded in order as it is asked for, and only the last `PCM_KEEP_S` that were asked for are kept.
+    Where nothing was decoded, or no number, it reads as zeros, and `missing` tells where that was not to be expected."""
+    rate = temporal.RATE
+
+    def __init__(self, video: Video, *, samples: int | None = None, deadline: float = math.inf):
+        self.video, self.deadline = video, deadline
+        self.begins, self.ends = (at * 16 if at is not None else None for at in video.span_ms(video.sound))
+        self.samples = samples if samples is not None else self.ends or 16 * (video.declared_ms or 0)
+        self.kept: deque[tuple[int, np.ndarray]] = deque()
+        self.blocks: Iterator[tuple[int, np.ndarray]] | None = None
+        self.low = self.last = 0  # decoded from here, up to here
+        self.heard: int | None = None  # where the last sound ends that was really decoded on the way
+        self.over = False  # is there nothing after `last`
+
+    def _decode(self, from_ms: int) -> Iterator[tuple[int, np.ndarray]]:
+        """`(first sample, samples)` in blocks. The time of a frame is believed over the count of samples only once they differ
+        by more than `temporal.JITTER_S`: many files round it. Then what lies between two blocks is a hole. A sample that is no
+        finite number stays NaN."""
+        import av
+
+        def resampler() -> Any:
+            return av.AudioResampler(format="fltp", layout="mono", rate=self.rate)
+
+        make, at, start, held, size = resampler(), None, 0, [], 0
+
+        def take(out: Any) -> None:
+            nonlocal size, at
+            for part in out:
+                x = part.to_ndarray().reshape(-1)
+                x = np.where(np.isfinite(x), np.clip(x, -1, 1), np.nan).astype(np.float32)
+                held.append(x)
+                size, at = size + x.size, at + x.size
+
+        def flush() -> Iterator[tuple[int, np.ndarray]]:
+            nonlocal held, size, start
+            if size:
+                yield start, np.concatenate(held)
+            held, size, start = [], 0, at
+
+        # What the resampler still holds of the frames given to it does not count as drift.
+        given = Fraction(0)
+        for seconds, frame in self.video.frames(True, from_ms):
+            if time.monotonic() >= self.deadline:
+                raise Refused("deferred")
+            if at is None or abs(seconds - given) > temporal.JITTER_S:
+                if at is not None:
+                    take(make.resample(None))
+                    yield from flush()
+                    make = resampler()
+                at = start = round(seconds * self.rate)
+                given = seconds
+            given += Fraction(frame.samples, frame.sample_rate)
+            frame.pts = None  # the resampler is not to correct what is corrected here
+            try:
+                take(make.resample(frame))
+            except ValueError:  # the format changed in the middle
+                take(make.resample(None))
+                make = resampler()
+                take(make.resample(frame))
+            if size >= self.rate:
+                yield from flush()
+        if at is not None:
+            take(make.resample(None))
+            yield from flush()
+
+    def read(self, start: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+        """The samples from `start` to `stop`, and which of them were decoded. What was decoded before the first sample ever asked
+        for is let go of at once, for decoding may have had to begin long before it."""
+        if self.blocks is None or start < self.low or start > self.last + PCM_JUMP_S * self.rate and not self.over:
+            from_ms = max(0, start // 16 - PCM_SETTLE_MS)
+            self.kept.clear()
+            self.blocks, self.low, self.last, self.over, self.heard = self._decode(from_ms), start, start, False, None
+        while not self.over and self.last < stop:
+            if (block := next(self.blocks, None)) is None:
+                self.over = True
+            else:
+                self.heard = max(self.heard or 0, block[0] + block[1].size)
+                self.last = max(self.last, self.heard)
+                if block[0] + block[1].size > self.low:
+                    self.kept.append(block)
+            self._let_go(start)
+        self._let_go(start)
+        out, covered = np.zeros(stop - start, np.float32), np.zeros(stop - start, bool)
+        for at, x in self.kept:
+            a, b = max(at, start), min(at + x.size, stop)
+            if a < b:
+                known = np.isfinite(x[a - at:b - at])
+                out[a - start:b - start][known] = x[a - at:b - at][known]
+                covered[a - start:b - start] |= known
+        return out, covered
+
+    def _let_go(self, start: int) -> None:
+        while self.kept and self.kept[0][0] + self.kept[0][1].size < start - PCM_KEEP_S * self.rate:
+            at, x = self.kept.popleft()
+            self.low = max(self.low, at + x.size)
+
+    def mono_slice(self, start: int, stop: int) -> np.ndarray:
+        return self.read(start, max(start, min(stop, self.samples)))[0]
+
+    def missing(self, start: int, covered: np.ndarray) -> np.ndarray:
+        """Which samples from `start` on were to be there, of those that `read` said were not `covered`. Where the stream begins and
+        where it ends up to `temporal.EDGE_S` may be absent, but nowhere between. If the file does not say where it ends, that is
+        only known once all of it was read and some of it decoded. Where none was, all of it is missing."""
+        out, edge, at = ~covered, int(temporal.EDGE_S * self.rate), lambda sample: min(max(0, sample - start), covered.size)
+        out[:at(self.begins)] = False
+        lead = slice(at(self.begins), at(self.begins + edge))
+        if covered[lead].any():
+            out[lead][:int(covered[lead].argmax())] = False
+        done = self.over and self.heard is not None
+        ends = self.ends or (max(self.heard, round((self.video.sound_read or 0) * self.rate)) if done else None)
+        if ends is not None:
+            out[at(ends):] = False
+            if done and ends - self.heard <= edge:
+                out[at(self.heard):] = False
+        return out
+
+    def torn(self, start: int, stop: int) -> bool:
+        """Whether any sound from `start` to `stop` could not be read."""
+        return bool(self.missing(start, self.read(start, stop)[1]).any())
 
 
 def parse_wav(raw: bytes) -> Wav:
@@ -599,12 +1081,12 @@ def parse_wav(raw: bytes) -> Wav:
     raise Refused("malformed_wav", "no audio data")
 
 
-def _spectra(wav: Wav) -> Iterator[tuple[int, np.ndarray, np.ndarray, np.ndarray]]:
+def _spectra(wav: PcmSource) -> Iterator[tuple[int, np.ndarray, np.ndarray, np.ndarray]]:
     """`(first frame, shape, flatness, valid)` in blocks of at most `BLOCK_FRAMES` samples. A row of `shape` is a power
     spectrum minus its mean, scaled to length 1, so loudness cancels; a frame without any shape is not `valid`."""
     window, step = np.hanning(N_FFT), (BLOCK_FRAMES - N_FFT) // HOP + 1
-    for first in range(0, wav.frames, step):
-        last = min(first + step, wav.frames) - 1
+    for first in range(0, frame_count(wav), step):
+        last = min(first + step, frame_count(wav)) - 1
         x = wav.mono_slice(first * HOP, last * HOP + N_FFT)
         power = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(x, N_FFT)[::HOP] * window, axis=1)) ** 2 + EPS
         mean = power.mean(axis=1)
@@ -616,9 +1098,9 @@ def _spectra(wav: Wav) -> Iterator[tuple[int, np.ndarray, np.ndarray, np.ndarray
         yield first, (power / np.where(valid, norm, 1.0)[:, None]).astype(np.float32), flatness, valid
 
 
-def _frame_track(wav: Wav) -> tuple[np.ndarray, np.ndarray]:
+def _frame_track(wav: PcmSource) -> tuple[np.ndarray, np.ndarray]:
     """Per frame: whether it is a candidate (valid and not flat), and its coherence with the frame before."""
-    candidate, coherence = np.zeros(wav.frames, bool), np.zeros(wav.frames, np.float32)
+    candidate, coherence = np.zeros(frame_count(wav), bool), np.zeros(frame_count(wav), np.float32)
     before = np.zeros((1, N_FFT // 2 + 1), np.float32)  # an invalid row is all zeros, so its coherence is 0
     for first, shape, flatness, valid in _spectra(wav):
         block = slice(first, first + len(shape))
@@ -667,7 +1149,7 @@ def _heard(status: str, found: list[tuple[int, int, float]], rate: int) -> dict[
             "transcript_text": None, "abstention": "acoustic_activity_only"}
 
 
-def audio_activity(wav: Wav) -> dict[str, Any]:
+def audio_activity(wav: PcmSource) -> dict[str, Any]:
     """Where the recording holds structured, changing sound. An occurrence is an active span that contains a peak of
     the frame-to-frame coherence; silence, white noise and steady tones give none. It says nothing about words."""
     candidate, coherence = _frame_track(wav)
@@ -691,7 +1173,7 @@ def match_audio_query_clip(query_wav_bytes: bytes, target_wav_bytes: bytes) -> d
     query, target = parse_wav(query_wav_bytes), parse_wav(target_wav_bytes)
     if query.rate != target.rate:
         return _heard("sample_rate_mismatch", [], target.rate)
-    if query.frames > MAX_QUERY_FRAMES:
+    if frame_count(query) > MAX_QUERY_FRAMES:
         return _heard("query_too_long", [], target.rate)
     candidate, coherence = _frame_track(query)
     frames = np.flatnonzero(candidate)
@@ -702,7 +1184,7 @@ def match_audio_query_clip(query_wav_bytes: bytes, target_wav_bytes: bytes) -> d
         return _heard("stationary", [], target.rate)
     shape = np.concatenate([part for _, part, _, _ in _spectra(query)])[frames]
     offsets = frames - frames[0]
-    score = np.zeros(max(0, target.frames - int(offsets[-1])), np.float32)
+    score = np.zeros(max(0, frame_count(target) - int(offsets[-1])), np.float32)
     for first, block, _, _ in _spectra(target):  # invalid target frames are zero rows: they add nothing
         for t, row in enumerate(block @ shape.T, first):
             start = t - offsets
@@ -713,27 +1195,23 @@ def match_audio_query_clip(query_wav_bytes: bytes, target_wav_bytes: bytes) -> d
     return _heard("matched" if found else "no_match", found, target.rate)
 
 
-def speech_window(wav: Wav, start: int) -> tuple[int, bool]:
+def speech_window(wav: PcmSource, start: int) -> tuple[int, bool]:
     """`(end, whether it holds structured, changing sound)` of the window that begins at sample `start`."""
-    def part(stop: int) -> Wav:
-        step = wav.channels * wav.width
-        return wav._replace(pcm=wav.pcm[start * step:stop * step])
-
     end = min(start + int(STT_WINDOW_S * wav.rate), wav.samples)
     if end < wav.samples:
-        whole = part(end)
-        first = max(0, whole.frames - int(STT_SEEK_S * wav.rate / HOP))
-        quiet = np.ones(whole.frames, np.int8)
+        whole = Part(wav, start, end - start)
+        first = max(0, frame_count(whole) - int(STT_SEEK_S * wav.rate / HOP))
+        quiet = np.ones(frame_count(whole), np.int8)
         for a, b in _active(*_frame_track(whole))[0]:
             quiet[a:b] = 0
         edges = np.flatnonzero(np.diff(np.concatenate([[0], quiet[first:], [0]])))
         if edges.size:
             a, b = max(zip(edges[::2], edges[1::2]), key=lambda run: run[1] - run[0])
             end = start + (first + int(a + b) // 2) * HOP + N_FFT // 2
-    return end, audio_activity(part(end))["activity_status"] == "active"
+    return end, audio_activity(Part(wav, start, end - start))["activity_status"] == "active"
 
 
-def _speech_input(wav: Wav, start: int, end: int) -> np.ndarray:
+def _speech_input(wav: PcmSource, start: int, end: int) -> np.ndarray:
     sound = wav.mono_slice(start, end)
     if wav.rate != _moonshine.RATE:
         from scipy.signal import resample_poly
@@ -749,7 +1227,15 @@ class Heard(NamedTuple):
     text: str = ""
 
 
-def read_speech(wav: Wav, task: dict[str, Any], result: dict[str, Any], deadline: float) -> None:
+class Spoken(NamedTuple):
+    """How a transcript is kept."""
+    modality: str = "audio_transcript"
+    locator: str = "audio:t={}-{}"
+    about: dict[str, Any] = {}
+    spec: str = ""  # instead of `stt_spec`
+
+
+def read_speech(wav: PcmSource, task: dict[str, Any], result: dict[str, Any], deadline: float, kept: Spoken = Spoken()) -> None:
     """Transcribe from `start_sample` on. A window is released only once both of its neighbours were read too, because half
     of a secret may be in either; next to one that could not be read it is withheld. Silence keeps nothing apart: what was said
     before it still counts as the neighbour. So `context_sample` is where the last window with words before `start_sample`
@@ -757,23 +1243,40 @@ def read_speech(wav: Wav, task: dict[str, Any], result: dict[str, Any], deadline
     hold speech. If `next_sample` is `start_sample`, nothing was achieved."""
     start, before, most = task["start_sample"], task.get("context_sample"), task.get("windows", STT_WINDOWS)
     status, folder = _moonshine.find_model()
-    result.update(stt_status=status, stt_spec=stt_spec(), next_sample=start, context_sample=before,
+    result.update(stt_status=status, stt_spec=kept.spec or stt_spec(), next_sample=start, context_sample=before,
                   complete=start >= wav.samples, gaps=[])
     if folder is None:
         return
 
+    check = wav.video.envelope.check if isinstance(wav, VideoPcm) else lambda: None
+
     def hear(at: int) -> Heard:
-        end, lively = speech_window(wav, at)
+        try:
+            end, lively = speech_window(wav, at)
+            if isinstance(wav, VideoPcm) and wav.torn(at, end):
+                return Heard(at, end, "audio_gap")
+        except Refused as exc:
+            if exc.reason != "deferred":
+                raise
+            return Heard(at, at, "deadline")  # there was no time to decode it
+        return listen(at, end, lively)
+
+    def listen(at: int, end: int, lively: bool) -> Heard:
         if not lively or end - at < STT_LEAST_S * wav.rate:
             return Heard(at, end, "no_speech")
         try:
-            text = _moonshine.load(folder).transcribe(_speech_input(wav, at, end), deadline)
+            model = _moonshine.load(folder)
+            check()
+            text = model.transcribe(_speech_input(wav, at, end), deadline)
+            check()
             return Heard(at, end, "ok", unicodedata.normalize("NFKC", text))
         except _moonshine.Abstained as exc:
             return Heard(at, end, exc.reason)
         except (OSError, _moonshine.NotPinned):  # its files changed since they were looked for
             result["stt_status"] = "model_invalid"
             return Heard(at, end, "inference_error")
+        except Refused:
+            raise
         except Exception:  # noqa: BLE001 - e.g. no memory for the model
             return Heard(at, end, "inference_error")
 
@@ -804,10 +1307,10 @@ def read_speech(wav: Wav, task: dict[str, Any], result: dict[str, Any], deadline
         if w.status == "ok" and clear and (last or windows[i + 1].status in SCANNED):
             text, hits = texts[i]
             result["observations"].append(_observation(
-                "audio_transcript", f"audio:t={ms(w.start)}-{ms(w.end)}", extractor_spec=result["stt_spec"],
+                kept.modality, kept.locator.format(ms(w.start), ms(w.end)), extractor_spec=result["stt_spec"],
                 text_excerpt=text[:MAX_EXCERPT_CHARS],
                 metadata={"start_ms": ms(w.start), "end_ms": ms(w.end), "stt_status": "ok", "secret_hits": hits,
-                          "excerpt_truncated": len(text) > MAX_EXCERPT_CHARS}))
+                          "excerpt_truncated": len(text) > MAX_EXCERPT_CHARS, **kept.about}))
         elif w.status != "no_speech":
             result["gaps"].append([ms(w.start), ms(w.end), "context_unscanned" if w.status == "ok" else w.status])
         if w.status == "ok":
@@ -817,6 +1320,16 @@ def read_speech(wav: Wav, task: dict[str, Any], result: dict[str, Any], deadline
         elif clear and not spoken:
             before = w.start
         result.update(next_sample=w.end, context_sample=before, complete=last)
+
+
+def read_video_speech(video: Video, task: dict[str, Any], result: dict[str, Any], deadline: float) -> None:
+    """Transcribe the sound of a video. `samples` is how much of it there is, as an earlier answer said."""
+    if video.sound is None:
+        raise Refused("no_audio_stream")
+    pcm = VideoPcm(video, samples=task.get("samples"), deadline=deadline)
+    result.update(stt_rate=pcm.rate, stt_samples=pcm.samples)
+    read_speech(pcm, task, result, deadline, Spoken("video_transcript", "video:t={}..{}", {
+        "audio_stream": video.sound.index, "transcript_verified": False}, video_stt_spec(video.sound.index, video.origin_us)))
 
 
 def read_audio(raw: bytes, task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) -> None:
@@ -833,7 +1346,28 @@ def read_audio(raw: bytes, task: dict[str, Any], result: dict[str, Any], ocr: Re
 
 
 # --- One request ------------------------------------------------------------------------------------------------------
-READERS = dict(zip(TASKS, (read_pdf, read_image, read_audio, read_video)))
+READERS = dict(zip(TASKS, (read_pdf, read_image, read_audio)))  # a video is never held whole: `read_video` opens it itself
+
+
+def _check_video_task(task: dict[str, Any]) -> None:
+    count = lambda name, low=0: task.get(name) is None or type(task[name]) is int and task[name] >= low
+    start, size, folder, context = task.get("task_start_ms"), task.get("slice_ms", VIDEO_SLICE_MS), task.get("shard_dir"), task.get("context", [])
+    if not count("task_start_ms") or (start or 0) % 1000 or type(size) is not int or size % 1000 or not 1000 <= size <= MAX_SLICE_MS:
+        raise ValueError(f"task_start_ms and slice_ms must be whole seconds, and slice_ms at most {MAX_SLICE_MS}")
+    if not count("samples", 1) or start is not None and task.get("start_sample") is not None:
+        raise ValueError("samples must be a number of samples, and task_start_ms and start_sample are for separate requests")
+    if folder is not None and not (isinstance(folder, str) and Path(folder).is_absolute() and Path(folder).name == temporal.FOLDER
+                                   and _moonshine._safe_local_path(folder) is not None):
+        raise ValueError(f"shard_dir must be an absolute path on this computer that ends in {temporal.FOLDER}")
+    root, index = task.get("corpus_root"), task.get("index_dir")
+    if any(at is not None and not (isinstance(at, str) and Path(at).is_absolute()) for at in (root, index)) or (
+            root is not None and Path(root, task["source_id"]) != Path(task["path"])) or (
+            None not in (index, folder) and Path(index, temporal.FOLDER) != Path(folder)):
+        raise ValueError("corpus_root and index_dir must be absolute, the path that of the source in corpus_root, and shard_dir in index_dir")
+    if not (isinstance(context, list) and len(context) <= MAX_UNITS and (folder or not context) and all(
+            isinstance(s, dict) and all(type(s.get(k)) is int for k in ("start_ms", "end_ms", "rows")) and isinstance(s.get("sha256"), str)
+            for s in context)):
+        raise ValueError("context must list shards in shard_dir")
 
 
 def parse_request(raw: bytes) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
@@ -864,7 +1398,9 @@ def parse_request(raw: bytes) -> tuple[dict[str, Any], list[tuple[str, dict[str,
                 if not (isinstance(pages, list) and all(type(p) is int and p >= 0 for p in pages)
                         and len(set(pages)) == len(pages) and (pages or task.get("signatures"))):
                     raise ValueError("pages must be a list of distinct page numbers from 0, empty only with signatures")
-            if kind == "audio_wavs":
+            if kind == "videos":
+                _check_video_task(task)
+            if kind in ("audio_wavs", "videos"):
                 start, before = task.get("start_sample"), task.get("context_sample")
                 if any(at is not None and not (type(at) is int and at >= 0) for at in (start, before)) or (
                         before is not None and (start is None or before >= start)):
@@ -903,11 +1439,16 @@ def answer(raw: bytes) -> dict[str, Any]:
             result = {**{k: task[k] for k in ("source_id", "occurrence_id", "raw_sha256")}, "task": kind,
                       "status": "ok", "observations": []}
             results.append(result)
+            queued = len(ocr.waiting)
             try:
                 if time.monotonic() >= ocr.deadline:
                     raise Refused("deferred")
-                READERS[kind](read_source(task), task, result, ocr)
+                if kind == "videos":
+                    read_video(task, result, ocr)
+                else:
+                    READERS[kind](read_source(task), task, result, ocr)
             except Exception as exc:  # noqa: BLE001 - one bad file must not cost the others
+                del ocr.waiting[queued:]
                 missing = isinstance(exc, (ImportError, extract.ExtractorUnavailableError))
                 reason = getattr(exc, "reason", "failed")
                 # Only the type: a library's message may quote the file.

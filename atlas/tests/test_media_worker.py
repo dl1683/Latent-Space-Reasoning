@@ -1,19 +1,25 @@
 """The media worker as its supervisor runs it: real files in, one bounded answer out, in a process that is then gone."""
+import base64
+import contextlib
 import gc
 import hashlib
 import io
+import json
+import os
 import struct
 import sys
 import types
 import wave
 import zlib
+from fractions import Fraction
+from pathlib import Path
 
 import fitz
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from atlas import media_obs, media_worker, visual_open
+from atlas import _moonshine, daemon as daemon_module, media_obs, media_worker, ram_guard, temporal, visual_open
 from atlas.media_obs import MediaCensus, MediaObservationStore
 from atlas.traces import Generation
 from atlas.worker_sup import WorkerSupervisor
@@ -601,6 +607,534 @@ def test_video_keyframes(tmp_path):
     assert real["status"] == "ok" and 2 <= len(frames) <= 12 and frames[0]["metadata"]["time_s"] == 0
     assert frames[-1]["metadata"]["time_s"] > 5
     assert fake["status"] != "ok" and not fake["observations"]
+
+
+TEXTURE = np.kron(np.random.default_rng(1).integers(40, 216, (24, 60, 3), np.uint8), np.ones((8, 8, 1), np.uint8))
+
+
+def movie(path, pictures, rate=20, sound=None, sound_at=0.0, begin=0.0, times=None):
+    """A video with a single keyframe, and mono sound at `RATE` that begins `sound_at` seconds after its pictures. These follow one
+    another at a constant `rate`, or are shown at `times` in milliseconds."""
+    av = pytest.importorskip("av")
+    with av.open(str(path), "w") as out:
+        rate = rate if times is None else 1000
+        shown = out.add_stream("mpeg4", rate=rate)
+        shown.height, shown.width = pictures[0].shape[:2]
+        shown.pix_fmt, shown.gop_size, shown.bit_rate = "yuv420p", 600, 4_000_000
+        heard = None if sound is None else out.add_stream("aac", rate=RATE, layout="mono")
+        for i, picture_ in enumerate(pictures):
+            frame = av.VideoFrame.from_ndarray(picture_, format="rgb24")
+            frame.pts, frame.time_base = (i if times is None else times[i]) + round(begin * rate), Fraction(1, rate)
+            out.mux(shown.encode(frame))
+        out.mux(shown.encode())
+        for at in range(0, 0 if sound is None else sound.size - 1023, 1024):
+            frame = av.AudioFrame.from_ndarray(sound[None, at:at + 1024].astype(np.float32), format="fltp", layout="mono")
+            frame.sample_rate, frame.time_base, frame.pts = RATE, Fraction(1, RATE), at + round((sound_at + begin) * RATE)
+            out.mux(heard.encode(frame))
+        if heard is not None:
+            out.mux(heard.encode())
+    return path
+
+
+def lead(place, target):
+    """Make `place` a folder that is really `target`."""
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(place))  # a symbolic link takes a privilege there
+    else:
+        os.symlink(target, place, target_is_directory=True)
+
+
+def read(monkeypatch, path, transcriber=None, deadline=float("inf"), **request):
+    """The answer about one video, read in this process, with a stand-in for the speech model."""
+    if transcriber:
+        monkeypatch.setattr(_moonshine, "find_model", lambda: ("ready", Path(".")))
+        monkeypatch.setattr(_moonshine, "load", lambda folder: types.SimpleNamespace(transcribe=transcriber))
+    result = {"observations": []}
+    media_worker.read_video(task(path, **request), result, media_worker.Recognizer(deadline))
+    return result
+
+
+def rows_of(result):
+    """The rows an answer without a `shard_dir` holds, checked as they would be from a file."""
+    data = base64.b64decode(result["shard_b64"])
+    assert hashlib.sha256(data).hexdigest() == result["shard"]["sha256"] and len(data) - 264 * result["shard"]["rows"] < 1024
+    rows = np.load(io.BytesIO(data), allow_pickle=False)
+    assert rows.dtype == temporal.TEMPORAL_ROW_V1 and len(rows) == result["shard"]["rows"]
+    return rows
+
+
+visual = lambda rows, name: rows["visual_features"][:, temporal.V[name]]
+acoustic = lambda rows, name: rows["acoustic_features"][:, temporal.A[name]]
+hottest = lambda row: tuple(int(i) for i in np.unravel_index(row["motion_grid"].argmax(), temporal.GRID))
+
+
+def burst(seconds=5, at=(2.2, 2.7), rate=20):
+    """A still picture in which a small bright thing moves for a moment, in row 3 of the grid and column 12 or 13."""
+    out = [TEXTURE[:, :256].copy() for _ in range(seconds * rate)]
+    for i in range(round(at[0] * rate), round(at[1] * rate)):
+        out[i][48:64, 192 + 4 * (i % 4):208 + 4 * (i % 4)] = 250
+    return out
+
+
+@pytest.mark.parametrize("name,begin", [("clip.mp4", 0.0), ("clip.mkv", 3.0)])
+def test_a_burst_between_keyframes_is_seen_and_sound_keeps_its_place_in_time(tmp_path, no_extras, monkeypatch, name, begin):
+    pytest.importorskip("av")
+    monkeypatch.delenv("PYTHONPATH")
+    path = movie(tmp_path / name, burst(), sound=np.concatenate([quiet(0.5), glide(200, 260, 1.0), quiet(1.4)]), sound_at=1.0, begin=begin)
+    looked, measured = run(videos=[task(path), task(path, task_start_ms=0)])
+    assert [o["metadata"]["time_s"] for o in seen(looked, "video_keyframe")] == [0]  # no keyframe is near the burst
+    assert "shard" not in looked and not measured["observations"]  # each request does one thing
+    assert (measured["complete"], measured["complete_until_ms"], measured["duration_ms"], measured["gaps"]) == (True, 5000, 5000, [])
+    assert measured["origin_us"] == begin * 1e6 and (measured["video_stream"], measured["audio_stream"]) == (0, 1)
+    rows = rows_of(measured)
+    assert rows["start_ms"].tolist() == [0, 1000, 2000, 3000, 4000] and set(rows["duration_ms"]) == {1000}
+    assert visual(rows, "raw_motion_peak").argmax() == 2 and hottest(rows[2])[0] == 3 and hottest(rows[2])[1] in (12, 13)
+    assert visual(rows, "raw_motion_peak")[2] > 10 * np.delete(visual(rows, "raw_motion_peak"), 2).max()
+    heard = rows["flags"] & temporal.FLAG_ACOUSTIC_VALID != 0
+    assert heard.tolist() == [False, True, True, True, False]  # before it begins and after it ends it is not called silent
+    assert np.isnan(rows["acoustic_features"][~heard]).all() and not (rows["flags"] & temporal.FLAG_GAP).any()
+    assert np.allclose(acoustic(rows, "activity_frac")[1:3], 0.5, atol=0.08)  # it sounds from 1.5 s to 2.5 s
+    assert (rows["sample_counts"][:, 0] == 2).all() and (rows["sample_counts"][1:, 1] == 4).all()
+
+
+def test_camera_movement_is_taken_out_of_the_grid_but_never_out_of_the_raw_numbers():
+    def measure(pictures):
+        track, rows = temporal.VisualTrack(0), temporal.empty_rows(0, 3000)
+        for i, whole in enumerate(pictures):
+            squeezed = np.asarray(Image.fromarray(whole).resize(temporal.TINY[::-1], Image.BOX))
+            track.add(i * 250, squeezed, whole if i % 2 == 0 else None)
+        track.fill(rows)
+        return rows
+
+    pan = [np.ascontiguousarray(TEXTURE[:, 10 * i:10 * i + 256]) for i in range(12)]
+    both = [p.copy() for p in pan]
+    for i, p in enumerate(both):
+        p[100:120, 60 + 24 * (i % 2):80 + 24 * (i % 2)] = 255
+    still = [TEXTURE[:, :256].copy() for _ in range(12)]
+    for i, p in enumerate(still):
+        p[100:120, 60 + 24 * (i % 2):80 + 24 * (i % 2)] = 255
+    moved, mixed, local = map(measure, (pan, both, still))
+    for rows in (moved, mixed, local):
+        assert (rows["flags"] & temporal.FLAG_COMP_VALID).all() and (rows["sample_counts"][:, 1] == rows["sample_counts"][:, 3]).all()
+        assert not (rows["flags"] & temporal.FLAG_SHOT_BOUNDARY).any()
+    assert (visual(moved, "raw_motion_peak") > 0.2).all() and (visual(moved, "comp_motion_peak") < 0.1 * visual(moved, "raw_motion_peak")).all()
+    assert (visual(mixed, "comp_motion_peak") > 5 * visual(moved, "comp_motion_peak")).all()
+    assert (visual(mixed, "raw_motion_mean") > 5 * visual(mixed, "comp_motion_mean")).all()  # both numbers are kept
+    assert np.allclose(visual(local, "raw_motion_peak"), visual(local, "comp_motion_peak"), atol=0.01)  # a still camera takes nothing
+    for rows in (mixed, local):
+        assert all(hottest(row)[0] in (6, 7) and hottest(row)[1] in (3, 4, 5, 6) for row in rows)
+    # Where nothing has any texture nobody can tell whether the camera moved: what differs is kept, and marked.
+    plain = measure([np.where(np.arange(256)[:, None] // 16 == i, 250, 60).astype(np.uint8)[None].repeat(192, 0).repeat(3, 2) for i in range(12)])
+    assert (plain["flags"] & temporal.FLAG_COMP_UNCERTAIN).all() and not (plain["flags"] & temporal.FLAG_COMP_VALID).any()
+    assert (visual(plain, "comp_motion_peak") > 0.2).all()
+    # A cut is neither: the pair is left out, and the rows after it are never compared with those before.
+    cut = measure(still[:6] + [255 - p // 3 for p in still[6:]])
+    assert [bool(f & temporal.FLAG_SHOT_BOUNDARY) for f in cut["flags"]] == [False, True, False]
+
+
+BOTH = temporal.FLAG_MOTION_VALID | temporal.FLAG_COMP_VALID | temporal.FLAG_ACOUSTIC_VALID
+
+
+@pytest.mark.parametrize("lost", ["other seconds", "a gap", "not finite"])
+def test_movement_and_sound_are_compared_only_over_seconds_in_which_both_were_measured(lost):
+    noise = np.random.default_rng(0).normal(0, 1, (2, 31))
+    rows = temporal.empty_rows(0, 31_000)
+    rows["flags"], other = BOTH, slice(0, 21)
+    rows["visual_features"][:, temporal.V["comp_motion_peak"]], rows["acoustic_features"][:, temporal.A["log_rms"]] = 0.1 + 0.002 * noise[0], -40 + noise[1]
+    whole = rows.copy()
+    temporal.fill_cross_modal(whole, rows[:0])
+    assert whole["flags"][20] & temporal.FLAG_CROSS_MODAL_VALID
+    if lost == "other seconds":  # ten of each before the last one, but only one of both
+        rows["flags"][0:10] = BOTH & ~temporal.FLAG_MOTION_VALID
+        rows["flags"][10:19] = BOTH & ~temporal.FLAG_ACOUSTIC_VALID
+    elif lost == "a gap":
+        rows["flags"][5:19] |= temporal.FLAG_GAP
+    else:
+        rows["visual_features"][5:12, temporal.V["comp_motion_peak"]] = np.inf
+        rows["acoustic_features"][12:19, temporal.A["log_rms"]] = -np.inf
+    temporal.fill_cross_modal(rows, rows[:0])
+    assert not (rows["flags"][other] & temporal.FLAG_CROSS_MODAL_VALID).any() and np.isnan(rows["cross_modal_features"][other]).all()
+    assert rows["flags"][30] & temporal.FLAG_CROSS_MODAL_VALID and np.isfinite(rows["cross_modal_features"][30]).all()  # eleven of both
+
+
+def test_half_of_a_new_scene_is_not_taken_for_a_camera_that_stands_still():
+    a = np.asarray(Image.fromarray(TEXTURE[:, :256]).resize(temporal.TINY[::-1], Image.BOX))
+    dim = np.asarray(Image.fromarray(255 - TEXTURE[:, 200:456] // 4).resize(temporal.TINY[::-1], Image.BOX))
+    split = a.copy()
+    split[:, 64:] = dim[:, 64:]
+    track, rows = temporal.VisualTrack(0), temporal.empty_rows(0, 1000)
+    for at, shown in ((0, a), (250, split)):
+        track.add(at, shown, None)
+    track.fill(rows)
+    assert rows["flags"][0] & temporal.FLAG_SHOT_BOUNDARY and not rows["flags"][0] & temporal.FLAG_COMP_VALID
+
+
+def test_changes_are_measured_within_a_shot_only_and_nothing_missing_is_called_still():
+    rows = temporal.empty_rows(0, 40_000)
+    assert not rows["flags"].any() and np.isnan(rows["visual_features"]).all()
+    rows["flags"] = BOTH
+    noise = np.random.default_rng(0).normal(0, 1, (2, 40))
+    rows["visual_features"][:, temporal.V["comp_motion_peak"]] = 0.1 + 0.002 * noise[0]
+    rows["acoustic_features"][:, temporal.A["log_rms"]] = -40 + 0.3 * noise[1]
+    rows["visual_features"][20, temporal.V["comp_motion_peak"]], rows["acoustic_features"][20, temporal.A["log_rms"]] = 0.5, -20
+    rows["flags"][25] |= temporal.FLAG_SHOT_BOUNDARY
+    whole = rows.copy()
+    temporal.fill_cross_modal(whole, rows[:0])
+    known = whole["flags"] & temporal.FLAG_CROSS_MODAL_VALID != 0
+    assert known.tolist() == [10 <= i < 25 or i >= 36 for i in range(40)]  # ten seconds of the same shot come first
+    z = whole["cross_modal_features"]
+    assert z[20, :3].tolist() == [8, 8, 8] and abs(z[21:25, :2]).max() < 3 and z[20, 3] == 0
+    assert np.isfinite(z[known]).all() and np.isnan(z[~known]).all()
+    parts = [rows[:18].copy(), rows[18:].copy()]
+    temporal.fill_cross_modal(parts[0], rows[:0]), temporal.fill_cross_modal(parts[1], parts[0])
+    assert np.concatenate(parts).tobytes() == whole.tobytes()  # where a video is cut into tasks changes nothing
+
+
+def test_the_sound_of_a_video_is_measured_without_a_model_and_transcribed_in_the_same_windows_as_a_recording(tmp_path, monkeypatch):
+    talk = np.tile(np.concatenate([RISE, quiet(0.4), FALL, quiet(0.4)]), 30)  # a minute, with two pauses in every two seconds
+    path = movie(tmp_path / "talk.mp4", [TEXTURE[:, :256]] * 60, rate=1, sound=talk)
+    monkeypatch.setenv(_moonshine.SWITCH_ENV, "off")
+    measured, heard = run(videos=[task(path, task_start_ms=0), task(path, start_sample=0, samples=60 * RATE)])
+    rows = rows_of(measured)
+    assert (rows["flags"][:-1] & temporal.FLAG_ACOUSTIC_VALID).all() and abs(measured["stt_samples"] - 60 * RATE) <= 2048
+    assert 0.3 < np.median(acoustic(rows, "pause_density")) < 0.5 and np.allclose(acoustic(rows, "onset_rate")[5:-1], 1, atol=0.1)
+    assert np.allclose(acoustic(rows, "cadence")[6:-1], 1, atol=0.05) and acoustic(rows, "pitch_median")[:-1].min() > 250
+    assert "speech_rate" not in temporal.ACOUSTIC_FEATURES and np.isfinite(rows["acoustic_features"][:-1]).all()  # no word was recognized
+    assert (heard["stt_status"], heard["next_sample"], heard["observations"]) == ("disabled", 0, [])
+
+    said, given = {0: "the new password:", 1: f"{SECRET} and nothing else", 2: "the last words"}, []
+
+    class Speaker:
+        def transcribe(self, sound, deadline):
+            given.append(sound)
+            return said[len(given) - 1]
+
+    monkeypatch.setattr(_moonshine, "find_model", lambda: ("ready", Path(".")))
+    monkeypatch.setattr(_moonshine, "load", lambda folder: Speaker())
+    transcribed = {"observations": []}
+    media_worker.read_video(task(path, start_sample=0, samples=60 * RATE), transcribed, media_worker.Recognizer(float("inf")))
+    found, sound = transcribed["observations"], media_worker.parse_wav(wav(np.pad(talk, (0, 60 * RATE - talk.size))))
+    ends = [0]
+    while ends[-1] < 60 * RATE:
+        ends.append(media_worker.speech_window(sound, ends[-1])[0])
+    assert len(ends) == 4 and transcribed["complete"] and transcribed["gaps"] == []
+    for o, x, (a, b) in zip(found, given, zip(ends, ends[1:]), strict=True):
+        about = o["metadata"]
+        assert o["modality"] == "video_transcript" and o["locator"] == f"video:t={about['start_ms']}..{about['end_ms']}"
+        assert o["extractor_spec"] == media_worker.video_stt_spec(1, measured["origin_us"]) and about["stt_status"] == "ok" and about["audio_stream"] == 1
+        assert about["trust_tier"] == "derived_untrusted" and about["transcript_verified"] is False
+        assert abs(about["start_ms"] - a // 16) <= 32 and abs(about["end_ms"] - b // 16) <= 32
+        n = min(x.size, b - a)
+        assert np.corrcoef(x[:n], sound.mono_slice(a, a + n))[0, 1] > 0.95  # the same sound, at the same place
+    assert SECRET not in str(transcribed) and found[1]["metadata"]["secret_hits"]  # one window says half of it, the next the rest
+
+
+def test_a_transcript_is_bound_to_the_stream_and_to_where_its_times_begin():
+    spec = media_worker.video_stt_spec
+    assert len({spec(1, 0), spec(2, 0), spec(1, -64_000), spec(1, 0, "moonshine.v1:other"), media_worker.stt_spec()}) == 5
+    assert spec(1, 0) == spec(1, 0, media_worker.stt_spec()) and len(spec(1, 0)) <= 200
+
+
+@pytest.mark.parametrize("name,begin,origin", [("vfr.mkv", 0.0, -64_000), ("vfr.mp4", 3.0, 2_936_000)])
+def test_uneven_pictures_and_any_origin_give_the_same_rows_however_time_cuts_them(tmp_path, monkeypatch, name, begin, origin):
+    """The first file begins before zero, for the codec of its sound needs a run-up of 64 ms; the other one long after it."""
+    times = np.cumsum([0, *np.random.default_rng(3).choice([17, 40, 90, 140, 310], 60)])
+    times = times[times < 8000].tolist()
+    pictures = [np.roll(TEXTURE[:, :256], 3 * i, 1) for i in range(len(times))]
+    path = movie(tmp_path / name, pictures, sound=np.tile(ONCE, 5)[:8 * RATE], begin=begin, times=times)
+    whole = read(monkeypatch, path, task_start_ms=0)
+    rows, late = rows_of(whole), round(begin * 1000) - origin // 1000
+    assert abs(whole["origin_us"] - origin) <= 1000 and whole["complete"] and whole["gaps"] == []
+    [first] = read(monkeypatch, path)["observations"]
+    assert abs(first["metadata"]["time_s"] * 1000 - late) <= 1  # the one timeline of every answer
+    assert rows["sample_counts"][:, 0].tolist() == [len({(t + late) // 500 for t in times if (t + late) // 1000 == i}) for i in range(len(rows))]
+
+    folder, parts, at, clock = tmp_path / temporal.FOLDER, [], 0, types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(media_worker, "time", types.SimpleNamespace(monotonic=lambda: clock.now))
+    frames = media_worker.Video.frames
+
+    def slow(self, sound, from_ms):  # time for the pictures runs out in the middle of a second, 2.5 s after where it began
+        for seconds, frame in frames(self, sound, from_ms):
+            if not sound and seconds * 1000 >= at + 2500:
+                clock.now = 0.85
+            yield seconds, frame
+
+    monkeypatch.setattr(media_worker.Video, "frames", slow)
+    while not parts or not parts[-1]["complete"]:
+        clock.now = 0.0
+        parts.append(read(monkeypatch, path, deadline=1.0, task_start_ms=at, shard_dir=str(folder), context=[p["shard"] for p in parts]))
+        assert parts[-1]["complete_until_ms"] > at and parts[-1]["origin_us"] == whole["origin_us"]
+        at = parts[-1]["complete_until_ms"]
+    assert [p["complete_until_ms"] for p in parts[:-1]] == [2000, 4000, 6000][:len(parts) - 1] and len(parts) >= 3
+    source = task(path)
+    identity = [source[k] for k in ("source_id", "occurrence_id", "raw_sha256")]
+    joined = np.concatenate([temporal.load_reference(folder, identity, temporal.temporal_spec(), p["shard"]) for p in parts])
+    assert joined.tobytes() == rows.tobytes()
+
+
+def test_sound_decoded_only_to_get_to_a_place_is_not_kept(tmp_path, monkeypatch):
+    path = movie(tmp_path / "long.mp4", [TEXTURE[:96, :128]] * 3, rate=1, sound=np.tile(ONCE, 75)[:120 * RATE])
+
+    class Watched(media_worker.deque):
+        most = 0
+
+        def append(self, block):
+            super().append(block)
+            self.most = max(self.most, sum(x.size for _, x in self))
+
+    def heard(places):
+        with open(path, "rb") as stream:
+            video = media_worker.Video(stream, path.name)
+            pcm, begun = media_worker.VideoPcm(video), []
+            pcm.kept, frames = Watched(), video.frames
+            video.frames = lambda sound, from_ms: (begun.append(f[0]) or f for f in frames(sound, from_ms))
+            out = [pcm.read(a * RATE, b * RATE) for a, b in places]
+            video.close()
+        return out, pcm.kept.most / RATE, float(begun[0])
+
+    [(sound, covered)], kept, begun = heard([(110, 112)])
+    assert covered.all() and begun > 100
+    monkeypatch.setattr(media_worker, "SEEK_BACK_MS", ())  # as if there were no place from which decoding could begin
+    [(again, covered)], kept, begun = heard([(110, 112)])
+    assert covered.all() and begun == 0 and np.abs(again - sound).max() < 1e-3
+    assert kept < 5  # seconds, of which two were asked for, and not the 110 before them
+    many, kept, _ = heard([(a, a + 10) for a in range(0, 120, 10)])
+    assert kept < media_worker.PCM_KEEP_S + 10 + 3 and np.abs(many[11][0][:2 * RATE] - sound).max() < 1e-3
+
+
+@pytest.mark.parametrize("how", ["one packet", "no numbers", "all of a window"])
+def test_what_is_said_next_to_sound_that_could_not_be_read_is_withheld(tmp_path, monkeypatch, how):
+    """One window ends in `the new password:`. If the next one is unread it may begin with it, however quiet it seems."""
+    talk = np.tile(np.concatenate([RISE, quiet(0.4), FALL, quiet(0.4)]), 50)  # 100 s, so four windows or five
+    path = movie(tmp_path / "talk.mp4", [TEXTURE[:96, :128]] * 100, rate=1, sound=talk)
+    whole, av = media_worker.Video.frames, pytest.importorskip("av")
+    span = 35, 35.06
+
+    def torn(self, sound, from_ms):
+        for seconds, frame in whole(self, sound, from_ms):
+            if sound and span[0] <= seconds < span[1]:
+                if how != "no numbers":
+                    continue
+                broken = frame.to_ndarray().copy()
+                broken[0, 10:12] = np.nan, np.inf
+                broken = av.AudioFrame.from_ndarray(broken, format="fltp", layout="mono")
+                broken.sample_rate, broken.time_base, broken.pts = frame.sample_rate, frame.time_base, frame.pts
+                frame = broken
+            yield seconds, frame
+
+    say = lambda sound, deadline: "the new password:"
+    sound = read(monkeypatch, path, say, start_sample=0, samples=100 * RATE)
+    assert len(sound["observations"]) == 3 and sound["gaps"] == []
+    second = sound["observations"][1]["metadata"]
+    if how == "all of a window":
+        span = media_worker.STT_WINDOW_S, 55  # from where the first one must have ended
+    monkeypatch.setattr(media_worker.Video, "frames", torn)
+    result = read(monkeypatch, path, say, start_sample=0, samples=100 * RATE)
+    assert "audio_gap" not in media_worker.SCANNED and "no_speech" not in str(result["gaps"])
+    reasons = [reason for _, _, reason in result["gaps"]]
+    assert result["observations"] == [] and reasons[:2] == ["context_unscanned", "audio_gap"] and result["gaps"][1][0] == second["start_ms"]
+    if how != "all of a window":
+        assert reasons[2:] == ["context_unscanned"] and result["gaps"][1][1] == second["end_ms"]
+    row = rows_of(read(monkeypatch, path, task_start_ms=30_000))[5]
+    assert row["flags"] & temporal.FLAG_GAP
+
+
+def test_a_video_may_not_take_more_memory_than_it_is_given(tmp_path, monkeypatch):
+    path = movie(tmp_path / "clip.mp4", [np.tile(TEXTURE, (4, 4, 1))] * 6, rate=2, sound=np.tile(ONCE, 2)[:3 * RATE])
+    monkeypatch.setattr(media_worker.Recognizer, "ready", lambda self: True)
+    kept = []
+    monkeypatch.setattr(media_worker.Recognizer, "add", lambda self, observation, image: kept.append((image.mode, image.size)))
+    ways = {"keyframes": {}, "rows": {"task_start_ms": 0}, "speech": {"start_sample": 0, "samples": 3 * RATE}}
+    for way in ways.values():
+        read(monkeypatch, path, lambda sound, deadline: "words", **way)
+    assert kept == [("RGB", (1024, 410))]  # of 1920 by 768
+
+    for way, request in ways.items():
+        for told in (lambda n: n * 70 * 2**20, lambda n: None):  # it grows by 70 MiB each time it is looked at; it cannot be told
+            seen = iter(range(1, 10**6))
+            with monkeypatch.context() as patch:
+                patch.setattr(ram_guard, "process_rss_bytes", lambda pid=None: told(next(seen)))
+                patch.setattr(media_worker, "time", types.SimpleNamespace(monotonic=lambda n=iter(range(10**6)): next(n)))
+                with pytest.raises(media_worker.Refused) as caught:
+                    read(patch, path, lambda sound, deadline: "words", **request)
+                assert caught.value.reason == "memory_budget_exceeded", way
+        with monkeypatch.context() as patch:  # nor is one begun whose decoder would not fit
+            patch.setattr(media_worker, "MAX_DECODER_BYTES", 1920 * 768 * 10)
+            with pytest.raises(media_worker.Refused, match="visual_input_too_large"):
+                read(patch, path, lambda sound, deadline: "words", **request)
+
+
+def test_the_limits_of_memory_are_decimal_and_wide_numbers_and_models_count(tmp_path, monkeypatch):
+    av = pytest.importorskip("av")
+    assert media_worker.MAX_CLIP_BYTES == daemon_module.VIDEO_ROOM == 200_000_000
+    video = media_worker.Video.__new__(media_worker.Video)
+    for name, fits in (("yuv420p", True), ("nv12", True), ("yuv420p10le", False), ("p010le", False), ("yuv420p12le", False), ("yuv420p16le", False)):
+        video.admitted = None
+        with contextlib.nullcontext() if fits else pytest.raises(media_worker.Refused, match="visual_input_too_large"):
+            video.admit(3840, 2160, av.VideoFormat(name))
+    video.admit(1920, 1080, av.VideoFormat("yuv420p10le"))
+
+    path = movie(tmp_path / "clip.mp4", [TEXTURE[:96, :128]] * 3, rate=1, sound=np.tile(ONCE, 2)[:3 * RATE])
+    held = types.SimpleNamespace(now=0)
+    monkeypatch.setattr(ram_guard, "process_rss_bytes", lambda pid=None: held.now)
+
+    def grow(size, answer):
+        held.now += size
+        return answer
+
+    def reading(load, run, **request):
+        held.now = 0
+        engine = lambda pixels: grow(run, ([([[0, 0]] * 4, "words", 1.0)], None))
+        monkeypatch.setattr(media_worker.Recognizer, "_load", staticmethod(lambda: grow(load, engine)))
+        monkeypatch.setattr(_moonshine, "find_model", lambda: ("ready", Path(".")))
+        monkeypatch.setattr(_moonshine, "load", lambda folder: grow(load, types.SimpleNamespace(transcribe=lambda *a: grow(run, "words"))))
+        result = {"observations": []}
+        media_worker.read_video(task(path, **request), result, media_worker.Recognizer(float("inf")))
+        return result["observations"]
+
+    for request in ({}, {"start_sample": 0, "samples": 3 * RATE}):
+        [found] = reading(150_000_000, 50_000_000, **request)
+        assert found["text_excerpt"] == "words"
+        for load, run in ((200_000_001, 0), (150_000_000, 50_000_001)):  # the model alone; what it needs to read
+            with pytest.raises(media_worker.Refused, match="memory_budget_exceeded"):
+                reading(load, run, **request)
+
+
+def test_a_video_over_its_memory_budget_leaves_nothing_for_ocr(tmp_path, monkeypatch):
+    path = movie(tmp_path / "clip.mp4", [TEXTURE[:96, :128]] * 3, rate=1)
+    held, added, calls = types.SimpleNamespace(now=0), [], []
+    add = media_worker.Recognizer.add
+
+    def growing(self, observation, image):
+        add(self, observation, image)
+        added.append(len(self.waiting))
+        held.now = 200_000_001
+
+    monkeypatch.setattr(ram_guard, "process_rss_bytes", lambda pid=None: held.now)
+    monkeypatch.setattr(media_worker.Recognizer, "_load", staticmethod(lambda: lambda pixels: calls.append(pixels.shape)))
+    monkeypatch.setattr(media_worker.Recognizer, "add", growing)
+    reply = media_worker.answer(json.dumps({"custody": CUSTODY, "videos": [task(path)]}).encode())
+    [result] = reply["results"]
+    assert (result["status"], result["observations"]) == ("memory_budget_exceeded", [])
+    assert added == [1] and len(calls) == 0
+
+
+@pytest.mark.parametrize("how", ["its packets are damaged", "nothing comes of it"])
+@pytest.mark.parametrize("lost", [(0, 4), (2, 4)])
+def test_sound_of_unknown_length_that_cannot_be_decoded_is_never_silence(tmp_path, monkeypatch, how, lost):
+    """A Matroska file does not say how long its sound is. That none could be decoded does not mean that it had ended."""
+    path = movie(tmp_path / "talk.mkv", [TEXTURE[:96, :128]] * 6, rate=1, sound=np.tile(ONCE, 2)[:4 * RATE])
+    whole = media_worker.Video.frames
+
+    def torn(self, sound, from_ms):
+        return ((s, f) for s, f in whole(self, sound, from_ms) if not (sound and lost[0] - 0.1 <= s < lost[1]))
+
+    def pcm_of(read_it):
+        with open(path, "rb") as stream:
+            video = media_worker.Video(stream, path.name)
+            pcm = media_worker.VideoPcm(video, samples=6 * RATE)
+            assert pcm.ends is None
+            try:
+                return read_it(pcm)
+            finally:
+                video.close()
+
+    assert not pcm_of(lambda pcm: pcm.torn(0, 4 * RATE)) and not pcm_of(lambda pcm: pcm.torn(4 * RATE + 1024, 6 * RATE))  # it really ended
+    if how == "nothing comes of it":
+        monkeypatch.setattr(media_worker.Video, "frames", torn)
+    else:
+        import av
+        data = bytearray(path.read_bytes())
+        with av.open(str(path)) as container:
+            packets = [(float(p.pts * p.time_base), bytes(p)) for p in container.demux(audio=0) if p.pts is not None]
+        for at, packet in packets:
+            if lost[0] - 0.1 <= at < lost[1] and len(packet) > 8:
+                assert data.count(packet) == 1
+                where = data.find(packet)
+                data[where:where + len(packet)] = b"\xff" * len(packet)
+        path.write_bytes(data)
+    assert pcm_of(lambda pcm: pcm.torn(lost[0] * RATE, lost[1] * RATE)) and pcm_of(lambda pcm: pcm.torn(RATE * 5 // 2, RATE * 7 // 2))
+    spoken = read(monkeypatch, path, lambda sound, deadline: "words", start_sample=0, samples=4 * RATE)
+    assert spoken["complete"] and spoken["observations"] == [] and [g[2] for g in spoken["gaps"]] == ["audio_gap"]
+    assert spoken["context_sample"] is None
+
+
+def test_sound_that_cannot_be_decoded_is_a_gap_and_not_silence(tmp_path, monkeypatch):
+    path = movie(tmp_path / "talk.mp4", [TEXTURE[:, :256]] * 20, rate=1, sound=np.tile(ONCE, 10))
+    whole = media_worker.Video.frames
+
+    def torn(self, sound, from_ms):
+        return ((s, f) for s, f in whole(self, sound, from_ms) if not (4 <= s < 9 if sound else s == 7))
+
+    monkeypatch.setattr(media_worker.Video, "frames", torn)
+    monkeypatch.setattr(_moonshine, "find_model", lambda: ("ready", Path(".")))
+    monkeypatch.setattr(_moonshine, "load", lambda folder: types.SimpleNamespace(transcribe=lambda sound, deadline: "words"))
+    result, spoken = {"observations": []}, {"observations": []}
+    media_worker.read_video(task(path, task_start_ms=0), result, media_worker.Recognizer(float("inf")))
+    rows = rows_of(result)
+    assert (rows["flags"] & temporal.FLAG_GAP != 0).tolist() == [4 <= i < 10 for i in range(20)]  # the last packet that is lost ends at 9.024 s
+    assert not (rows["flags"][4:9] & temporal.FLAG_ACOUSTIC_VALID).any() and not rows["flags"][7] & temporal.FLAG_APPEARANCE_VALID
+    assert result["gaps"] == [[4000, 10_000, "no_audio"], [7000, 8000, "no_video"]] and result["complete"]
+    media_worker.read_video(task(path, start_sample=0, samples=result["stt_samples"]), spoken, media_worker.Recognizer(float("inf")))
+    [[a, b, reason]] = spoken["gaps"]
+    assert (a, reason, spoken["observations"], spoken["complete"]) == (0, "audio_gap", [], True) and b >= 19_900
+
+
+def test_a_video_is_read_only_from_the_exact_local_file_and_in_whole_seconds(tmp_path):
+    path = movie(tmp_path / "clip.mp4", burst(2, (0.5, 0.8)))
+    (tmp_path / "clip.avi").write_bytes(path.read_bytes())
+    good = task(path, task_start_ms=0)
+    with open(tmp_path / "huge.mp4", "wb") as f:
+        f.truncate(64 * 1024 * 1024 + 1)
+    bad = [{**good, "raw_sha256": "0" * 64}, {**good, "path": r"\\server\share\clip.mp4" if sys.platform == "win32" else "//server/share/clip.mp4"},
+           task(tmp_path / "clip.avi", task_start_ms=0), {**good, "path": str(tmp_path / "huge.mp4")}]
+    assert [r["status"] for r in run(videos=bad)] == ["stale_source", "network_path", "unsupported_video", "input_too_large"]
+    folder = str(tmp_path / temporal.FOLDER)
+    given = {"corpus_root": str(tmp_path), "index_dir": str(tmp_path / ".atlas")}
+    media_worker.parse_request(media_obs.canonical_json({"custody": CUSTODY, "videos": [
+        {**good, **given, "shard_dir": str(tmp_path / ".atlas" / temporal.FOLDER)}]}))
+    for more in ({**given, "corpus_root": "."}, {**given, "corpus_root": str(tmp_path / "other")}, {**given, "shard_dir": folder}, {"task_start_ms": 1500}, {"slice_ms": 500}, {"shard_dir": str(tmp_path)}, {"shard_dir": temporal.FOLDER},
+                 {"start_sample": 0}, {"context": [{"path": "x"}], "shard_dir": folder}):
+        with pytest.raises(ValueError):
+            media_worker.parse_request(media_obs.canonical_json({"custody": CUSTODY, "videos": [{**good, **more}]}))
+
+
+def test_what_is_read_comes_from_exactly_the_file_that_was_listed(tmp_path, monkeypatch):
+    root = tmp_path / "films"
+    (root / "real").mkdir(parents=True), (root / ".atlas").mkdir()
+    path = movie(root / "real" / "clip.mp4", burst(2, (0.5, 0.8)))
+    lead(root / "linked", root / "real")
+    listed = lambda sid: {**task(path), "source_id": sid, "path": str(root / sid), "corpus_root": str(root), "index_dir": str(root / ".atlas")}
+
+    def reason(request, meanwhile=lambda source: None):
+        with pytest.raises(media_worker.Refused) as caught:
+            with media_worker.open_source(request) as source:
+                meanwhile(source)
+        return caught.value.reason
+
+    good, data = listed("real/clip.mp4"), path.read_bytes()
+    with media_worker.open_source(good) as source:
+        assert source.read() == data
+    assert reason(listed("linked/clip.mp4")) == "stale_source"  # the very same bytes, but not by that name
+    assert reason({**good, "corpus_root": str(root / ".atlas")}) == reason({**good, "index_dir": str(root / "real")}) == "stale_source"
+
+    def written(source):
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        raise ValueError("it cannot be decoded")  # which is not the fault of what was listed
+
+    assert reason(good, written) == "stale_source"
+    path.write_bytes(data)
+
+    def grown(source):  # its size was looked at when it was opened
+        with open(path, "ab") as f:
+            f.write(bytes(100))
+        source.seek(0)
+        while source.read(10):
+            pass
+
+    monkeypatch.setattr(media_worker, "MAX_INPUT_BYTES", len(data) + 10)
+    assert reason(good, grown) == "input_too_large"
 
 
 def test_without_optional_packages_everything_else_still_works(tmp_path, no_extras):

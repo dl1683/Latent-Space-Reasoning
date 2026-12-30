@@ -1,19 +1,25 @@
 """The media census and the observations bound to it, over real media bytes and a real index generation."""
+import collections
 import copy
 import hashlib
 import io
 import json
+import types
 import wave
 
 import fitz
+import numpy as np
 import pytest
 from PIL import Image
 
-from atlas import media_obs as mo, traces, visual_open as vo
+from atlas import _moonshine, daemon as daemon_module, embed, media_obs as mo, media_worker, nli_worker, temporal, traces, visual_open as vo
 from atlas.embed import HashingEncoder
 from atlas.engine import Atlas
 from atlas.media_obs import MediaCensus, MediaObservationStore
 from atlas.traces import Generation, TraceError
+from atlas.worker_sup import WorkerSupervisor
+from test_media_worker import BOTH, RATE, TEXTURE, burst, glide, lead, movie, quiet
+from test_v2b_e2e import ask, put, read_all, running, until
 
 GEN = Generation("ab" * 8, 1, 1, "c" * 64)
 DONE = {"pixels_inspected": True, "full_page_inspected": True, "secret_hits": 0}  # all of a page was read
@@ -169,7 +175,7 @@ def test_records_are_canonical_untrusted_and_redacted(world, tmp_path):
     spec = ('{"audio_params":{"flux_min":0.02,"hop":256,"n_fft":512,"ncc_min":0.26,"peak_ratio":0.85,"wiener_max":0.74},'
             '"max_dpi":150,"max_edge":2048,"max_input_pixels":16000000,"max_pixels":3000000,"max_png_bytes":737280,'
             f'"max_wav_bytes":67108864,"min_line_score":0.5,"ocr_backend":{backend},"pixel_coverage":"full_page",'
-            '"schema_ver":"media_obs.v3","secret_policy_ver":"v2b.2"}')
+            '"schema_ver":"media_obs.v4","secret_policy_ver":"v2b.2"}')
     assert store.policy_digest == hashlib.sha256(spec.encode()).hexdigest()
     note = {"kind": "annot", "content": "password=hunter2hunter2", "value_digest": "ab" * 32}
     obs_id = observe(store, census, text="Total 24/13.03.00/2024-2025 " + "x " * 2000 + "secret: s3cr3tvalue99", semantic_objects=[note])
@@ -432,6 +438,432 @@ def test_shedding_is_deterministic_and_keeps_notes_and_sound(world, tmp_path, mo
     left = [i for i in ids if i in store.observations]
     assert keep <= set(store.observations) and left == ids[-len(left):] and store.shed_records == 40 - len(left) > 0
     assert MediaObservationStore.load(tmp_path, GEN).load_status == "ok"
+
+
+# ---------------------------------------------------------------------- videos
+SPEC, STT = "temporal.v1:x", "moonshine.v1:x"
+
+
+def measured(store, census, at, until, *, sid="tour.mp4", spec=SPEC, complete=False, gaps=(), **more):
+    store.advance_video_temporal(census, census.sources[sid], temporal_spec=spec, task_start_ms=at, complete_until_ms=until, **{
+        "duration_ms": 5000, "origin_us": -23, "video_stream": 0, "audio_stream": 1, "complete": complete, "stt_spec": STT,
+        "shard": {"start_ms": at, "end_ms": until, "rows": -(-(until - at) // 1000), "sha256": f"{at:064x}"}, "gaps": gaps,
+        "stt_rate": RATE, "stt_samples": 80_000, **more})
+
+
+@pytest.fixture
+def tour():
+    census = MediaCensus(GEN)
+    census.update(GEN, {"tour.mp4": ("1" * 64, 10), "b.mp4": ("2" * 64, 10)})
+    return census, MediaObservationStore(GEN)
+
+
+def test_a_video_is_finished_only_by_its_own_progress_and_goes_on_where_it_was_left(tour, tmp_path):
+    census, store = tour
+    source, place = census.sources["tour.mp4"], lambda s: s.video_temporal_state(source, SPEC)
+    store.save(tmp_path)
+    assert b"video_temporal_progress" not in (tmp_path / store.FILENAME).read_bytes()  # so files of earlier versions still check out
+    store.mark_page_extracted(census, source, 0, "unknown")  # its keyframes were read, which says nothing of the rest
+    assert place(store) is None
+    measured(store, census, 0, 2000, gaps=[[1000, 2000, "no_video"]])
+    for wrong in ({"at": 0, "until": 2000}, {"at": 3000, "until": 4000}, {"at": 2000, "until": 2000}, {"at": 2000, "until": 4000, "origin_us": 0},
+                  {"at": 2000, "until": 4000, "shard": {"start_ms": 2000, "end_ms": 9000, "rows": 7, "sha256": "0" * 64}},
+                  {"at": 2000, "until": 4000, "shard": None}, {"at": 2000, "until": 4000, "complete": True},  # it is said to go on to 5000
+                  {"at": 2000, "until": 4000, "shard": None, "gaps": [[2000, 3000, "failed"]]},
+                  {"at": 2000, "until": 4000, "gaps": [[3000, 6000, "failed"]]}, {"at": 2000, "until": 4000, "gaps": [[0, 2000, "failed"]]},
+                  {"at": 2000, "until": 5000, "shard": {"start_ms": 2000, "end_ms": 3000, "rows": 1, "sha256": "0" * 64}, "gaps": [[4000, 5000, "x"]]},
+                  {"at": 2000, "until": 4000, "shard": {"start_ms": 2000, "end_ms": 4000, "rows": 2, "sha256": "../../x"}}):
+        refused("invalid_progress", measured, store, census, wrong.pop("at"), wrong.pop("until"), **wrong)
+    measured(store, census, 2000, 4000)
+    store.save(tmp_path)
+    store = MediaObservationStore.load(tmp_path, GEN)
+    assert store.load_status == "ok" and not place(store)["complete"] and place(store)["complete_until_ms"] == 4000
+    measured(store, census, 4000, 5000, complete=True)
+    assert place(store)["complete"] and [s["start_ms"] for s in place(store)["shards"]] == [0, 2000, 4000]
+    refused("invalid_progress", measured, store, census, 5000, 6000)
+    assert store.video_temporal_state(source, "temporal.v1:y") is None and store.video_temporal_state(census.sources["b.mp4"], SPEC) is None
+
+    before = copy.deepcopy(place(store))
+    for _ in range(12):  # how far it was read is never given up while the file is there
+        store._shed()
+    assert place(store) == before and not store.page_progress
+    assert {k: v for k, v in before.items() if k in ("schema", "gaps")} == {"schema": "atlas.video.v1", "gaps": [[1000, 2000, "no_video"]]}
+
+
+def test_transcripts_and_measurements_of_a_video_are_retired_apart_and_both_with_its_bytes(tour, tmp_path):
+    census, store = tour
+    source = census.sources["tour.mp4"]
+    measured(store, census, 0, 5000, complete=True)
+    assert store.transcript_state(source) is None and store.video_stt_state(source)["samples"] == 80_000
+    said = store.add(census, source, modality="video_transcript", locator="video:t=0..2500", extractor_spec=STT, text_excerpt="the revenue rose",
+                     metadata={"start_ms": 0, "end_ms": 2500, "secret_hits": 1})
+    assert not store.pixel_verdicts and store.search("revenue", census) == []  # there is no way to open a span of a video yet
+    for bad in ("video:t=5..5", "video:t=0-9", "video"):
+        refused("invalid_observation", store.add, census, source, modality="video_transcript", locator=bad, extractor_spec=STT)
+    store.advance_video_stt(census, source, STT, next_sample=40_000, context_sample=0, gaps=[[1000, 2000, "no_audio"]])
+    refused("invalid_progress", store.advance_video_stt, census, source, STT, next_sample=40_000, context_sample=None)
+    store.save(tmp_path)
+    store = MediaObservationStore.load(tmp_path, GEN)
+    kept, shards = store.video_stt_state(source), store.video_temporal_state(source, SPEC)["shards"]
+    assert store.load_status == "ok" and (kept["next_sample"], kept["context_sample"], kept["gaps"]) == (40_000, 0, [[1000, 2000, "no_audio"]])
+
+    store.retire_transcripts(STT)
+    assert said in store.observations and store.video_stt_state(source) == kept
+    other = copy.deepcopy(store)
+    store.retire_transcripts("moonshine.v1:y")
+    assert not store.observations and store.video_stt_state(source) == {
+        "stt_spec": "moonshine.v1:y", "rate": RATE, "samples": 80_000, "next_sample": 0, "context_sample": None, "gaps": []}
+    assert store.video_temporal_state(source, SPEC)["complete"] and store.video_temporal_state(source, SPEC)["shards"] == shards
+    other.retire_video_temporal("temporal.v1:y")  # the other way round
+    assert other.video_temporal_state(source, SPEC) is None and list(other.video_shards()) == [] and said in other.observations
+    begun = other.video_temporal_state(source, "temporal.v1:y")
+    assert (begun["complete_until_ms"], begun["origin_us"], begun["video_stream"], begun["audio_stream"]) == (0, None, None, None)
+    assert other.video_stt_state(source) is None  # until it is known again which sound that was
+    other.retire_transcripts("moonshine.v1:z", lambda stream, origin: "video_stt.v1:z")
+    other.save(tmp_path)
+    other = MediaObservationStore.load(tmp_path, GEN)
+    assert other.load_status == "ok"
+    moved = copy.deepcopy(other)
+    measured(other, census, 0, 2000, spec="temporal.v1:y")
+    assert other.video_stt_state(source) == kept and said in other.observations  # it was the same: nothing is transcribed twice
+    measured(moved, census, 0, 2000, spec="temporal.v1:y", origin_us=0, audio_stream=2, stt_spec="moonshine.v1:0,2")
+    assert moved.video_entry(source)["origin_us"] == 0 and moved.video_stt_state(source) == {
+        "stt_spec": "moonshine.v1:0,2", "rate": RATE, "samples": 80_000, "next_sample": 0, "context_sample": None, "gaps": []} and not moved.observations
+    moved.retire_transcripts("moonshine.v1", lambda stream, origin: f"moonshine.v1:{origin},{stream}")
+    assert moved.video_stt_state(source)["stt_spec"] == "moonshine.v1:0,2"
+
+    other._shed()
+    assert not other.observations and other.video_stt_state(source)["gaps"] == [[0, 2500, "not_kept"], [1000, 2000, "no_audio"]]
+    census.update(later(1), {"tour.mp4": ("3" * 64, 10), "b.mp4": ("2" * 64, 10)})  # an edit
+    store.on_corpus_delta(later(1), census)
+    assert store.video_temporal_progress == {} and list(store.video_shards()) == []
+
+
+def test_a_summary_of_measurements_is_bound_to_how_and_to_the_files_they_are_in(tour):
+    census, store = tour
+    say = lambda **about: store.observations[store.add(census, census.sources["tour.mp4"], modality="video_temporal", locator="video",
+                                                       extractor_spec="t.v1", text_excerpt="more movement", metadata=about)]["obs_id"]
+    first = say(temporal_spec=SPEC, shard_sha256=["a" * 64])
+    assert len({first, say(temporal_spec=SPEC, shard_sha256=["b" * 64]), say(temporal_spec="temporal.v1:y", shard_sha256=["a" * 64])}) == 3
+    assert say(temporal_spec=SPEC, shard_sha256=["a" * 64]) == first
+    for about in ({}, {"temporal_spec": SPEC}, {"temporal_spec": SPEC, "shard_sha256": ["x"]}):
+        refused("invalid_observation", say, **about)
+
+
+def test_only_so_many_videos_are_followed_as_fit(tmp_path):
+    census, store = MediaCensus(GEN), MediaObservationStore(GEN)
+    census.update(GEN, {f"{'a' * 200}/{n:05}.mp4": (f"{n:064x}", 10) for n in range(1500)})
+    first = next(iter(census.sources))
+    measured(store, census, 0, 5000, sid=first, complete=True)
+    [entry] = store.video_temporal_progress.values()
+    for sid, source in census.sources.items():
+        if store.video_overflow(source):
+            break
+        store.video_temporal_progress[sid] = [*source[1:3], entry[2]]
+    assert 300 < len(store.video_temporal_progress) < 1500
+    refused("too_many_videos", measured, store, census, 0, 5000, sid=sid)
+    assert not store.video_overflow(census.sources[first])
+    assert len(json.dumps(store.video_temporal_progress)) < mo.MAX_VIDEO_PROGRESS_BYTES < mo.MAX_SIDECAR_BYTES - mo.MAX_STT_PROGRESS_BYTES
+
+
+def test_a_shard_is_read_only_if_every_byte_is_the_expected_one(tmp_path):
+    folder, identity = tmp_path / temporal.FOLDER, ("../../tour.mp4", 7, "1" * 64)
+    rows = temporal.empty_rows(4000, 6500)
+    assert temporal.TEMPORAL_ROW_V1.itemsize == 264 and rows["duration_ms"].tolist() == [1000, 1000, 500]
+    shard = temporal.save_temporal_shard(folder, identity, SPEC, rows, 4000, 6500)
+    path = temporal.shard_path(folder, identity, SPEC, 4000, 6500)
+    assert path.parent == folder and [p.name for p in folder.iterdir()] == [path.name] and shard["rows"] == 3
+    back = temporal.load_reference(folder, identity, SPEC, shard)
+    assert back.tobytes() == rows.tobytes() and not back.flags.writeable
+    del back
+    good = path.read_bytes()
+
+    def reason(data, sha=None, count=3):
+        path.write_bytes(data)
+        with pytest.raises(temporal.TemporalError) as caught:
+            temporal.load_temporal_shard(path, expected_sha256=sha or hashlib.sha256(data).hexdigest(), expected_rows=count)
+        return caught.value.reason
+
+    def saved(array):
+        out = io.BytesIO()
+        np.save(out, array, allow_pickle=True)
+        return out.getvalue()
+
+    backwards = rows[::-1].copy()
+    assert reason(good[:-1] + bytes([good[-1] ^ 1]), shard["sha256"]) == "shard_digest_mismatch"
+    assert reason(good, count=2) == reason(good[:-264]) == reason(good + b"x") == reason(b"\x93NUMPY" + good[6:].replace(b"start_ms", b"start_mz")) == "shard_malformed"
+    assert reason(saved(backwards)) == reason(saved(rows.reshape(1, 3))) == reason(saved(np.array([{}] * 100, object))) == "shard_malformed"
+    path.unlink()
+    with pytest.raises(temporal.TemporalError, match="shard_missing"):
+        temporal.load_reference(folder, identity, SPEC, shard)
+    for wrong in ((tmp_path, identity), (folder, (*identity[:2], "../x"))):
+        with pytest.raises(temporal.TemporalError):
+            temporal.shard_path(*wrong, SPEC, 0, 1000)
+
+    rows["flags"], rows["visual_features"], rows["acoustic_features"], rows["cross_modal_features"] = 0, np.nan, np.nan, np.nan
+    groups = {temporal.FLAG_APPEARANCE_VALID: ("visual_features", range(6)), temporal.FLAG_MOTION_VALID: ("visual_features", range(6, 9)),
+              temporal.FLAG_COMP_VALID: ("visual_features", range(9, 12)), temporal.FLAG_ACOUSTIC_VALID: ("acoustic_features", range(12)),
+              temporal.FLAG_CROSS_MODAL_VALID: ("cross_modal_features", range(4))}
+    for flag, (name, fields) in groups.items():
+        for field in fields:
+            for value, flags in ((np.nan, flag), (np.inf, flag), (-np.inf, 0)):  # infinite is never right, measured or not
+                bad = rows.copy()
+                bad["flags"][1] = flags
+                bad[name][1, list(fields)] = 0.5
+                bad[name][1, field] = value
+                assert reason(saved(bad)) == "shard_not_finite"
+                with pytest.raises(temporal.TemporalError, match="shard_not_finite"):
+                    temporal.save_temporal_shard(folder, identity, SPEC, bad, 4000, 6500)
+    late = temporal.empty_rows(4000, 6000)
+    late["duration_ms"][0] = 500  # half a second of which nothing is said
+    with pytest.raises(temporal.TemporalError, match="shard_malformed"):
+        temporal.load_reference(folder, identity, SPEC, temporal.save_temporal_shard(folder, identity, SPEC, late, 4000, 6000))
+
+    pieces = [temporal.save_temporal_shard(folder, identity, SPEC, temporal.empty_rows(a, a + 30_000), a, a + 30_000) for a in range(0, 900_000, 30_000)]
+    assert temporal.join_shards(folder, identity, SPEC, pieces[:5], finished=False) == pieces[:5]
+    joined = temporal.join_shards(folder, identity, SPEC, pieces, finished=False)
+    assert [(s["start_ms"], s["end_ms"], s["rows"]) for s in joined] == [(0, 600_000, 600), (600_000, 900_000, 300)]
+    assert np.concatenate([temporal.load_reference(folder, identity, SPEC, s) for s in joined])["start_ms"].tolist() == list(range(0, 900_000, 1000))
+
+
+@pytest.mark.parametrize("which", ["the folder", "the index"])
+def test_files_of_measurements_are_only_touched_in_the_index_itself_and_only_those_that_are_ours(tmp_path, which):
+    index, away, identity = tmp_path / ".atlas", tmp_path / "away", ("tour.mp4", 7, "1" * 64)
+    folder, rows = index / temporal.FOLDER, temporal.empty_rows(0, 2000)
+    kept = away if which == "the folder" else away / temporal.FOLDER
+    kept.mkdir(parents=True)
+    ours, half = "a" * 32 + ".npy", "b" * 32 + ".npy.tmp." + "c" * 32
+    others = {"a" * 64 + ".npy", "weights.npy", "x.tmp", "D" * 32 + ".npy", "a" * 32 + ".npy.bak", ".npy",
+              "b" * 32 + ".npy.tmp.c", "b" * 32 + ".npy.tmp." + "c" * 33}  # we end them in exactly 32 digits
+    for name in {ours, half, *others}:
+        (kept / name).write_bytes(b"x")
+    if which == "the folder":
+        index.mkdir()
+        lead(folder, away)
+    else:
+        lead(index, away)
+    before = {p.name for p in kept.iterdir()}
+    daemon = daemon_module.Daemon.__new__(daemon_module.Daemon)
+    daemon.index, daemon.shards_due, daemon.media_job, daemon._bg_unreaped, daemon.read_only = index, True, None, False, False
+    daemon.bundle = types.SimpleNamespace(media_obs=MediaObservationStore(GEN), media_census=None)
+    for act in (lambda: temporal.save_temporal_shard(folder, identity, SPEC, rows, 0, 2000), lambda: temporal.shard_files(folder),
+                lambda: temporal.load_reference(folder, identity, SPEC, {"start_ms": 0, "end_ms": 2000, "rows": 2, "sha256": "0" * 64}),
+                lambda: temporal.delete_shards(folder, [ours]), lambda: temporal.own_folder(folder, create=True)):
+        with pytest.raises(temporal.TemporalError, match="shard_redirected"):
+            act()
+    daemon._sweep_shards()
+    assert {p.name for p in kept.iterdir()} == before and daemon.shards_due  # it is still due
+    source, daemon.media_waits = mo.MediaSource("tour.mp4", 7, "1" * 64, 10, "video"), {}
+    daemon._media_task = lambda seen: (source, daemon_module.Slice(0))
+    assert daemon._start_media() is False and daemon.media_waits[source][2] == "shard_redirected"  # no process is even begun
+
+    daemon.index = kept.parent if which == "the index" else tmp_path / "plain"
+    real = daemon.shard_folder
+    if not real.exists():
+        real.mkdir(parents=True)
+        for name in before:
+            (real / name).write_bytes(b"x")
+    deleted, unlink = [], type(real).unlink
+    with pytest.MonkeyPatch.context() as patch:  # somebody still reads one of them
+        patch.setattr(type(real), "unlink", lambda self, **more: (_ for _ in ()).throw(PermissionError(self)))
+        daemon._sweep_shards()
+    assert daemon.shards_due and {p.name for p in real.iterdir()} == before
+    daemon._sweep_shards()
+    assert {p.name for p in real.iterdir()} == others and not daemon.shards_due
+    lead(real / ours, tmp_path)  # a name of ours that is really something else
+    assert temporal.shard_files(real) == {}
+    with pytest.raises(temporal.TemporalError):
+        temporal.delete_shards(real, ["weights.npy"])
+    for digits in (1, 31, 33):
+        with pytest.raises(temporal.TemporalError):
+            temporal.delete_shards(real, ["b" * 32 + ".npy.tmp." + "c" * digits])
+
+
+@pytest.fixture
+def merging(tour):
+    """A daemon that is given answers about a video of which two seconds of five are measured, without any process."""
+    census, store = tour
+    source, spec = census.sources["tour.mp4"], temporal.temporal_spec()
+    daemon = daemon_module.Daemon.__new__(daemon_module.Daemon)
+    daemon.media_tries, daemon.media_waits, daemon.suspect = collections.Counter(), {}, lambda sid: None
+    daemon._release_worker, daemon.index = lambda result: True, None
+    custody = {"generation": [*GEN], "media_rev": census.media_rev, "policy_digest": store.policy_digest, "extractor_spec": media_worker.extractor_spec(),
+               "stt_spec": media_worker.stt_spec(), "temporal_spec": spec, "task_start_ms": 2000}
+
+    def publish(seen, census, store):
+        daemon.bundle = types.SimpleNamespace(**{**vars(seen), "media_obs": store})
+        return True
+
+    daemon._publish_media = publish
+
+    def merge(duration=5000, ok=True, answer=(), replies=({},) * (daemon_module.MEDIA_TRIES + 2), **found):
+        """The state after these replies, each of which is `answer` and `found` but for what it says itself."""
+        fresh = copy.deepcopy(store)
+        measured(fresh, census, 0, 2000, spec=spec, duration_ms=duration, stt_spec=media_worker.video_stt_spec(1, -23))
+        daemon.bundle = types.SimpleNamespace(generation=GEN, media_census=census, media_obs=fresh)
+        daemon.media_tries.clear(), daemon.media_waits.clear()
+        for reply in replies:
+            result = types.SimpleNamespace(ok=ok, status="ok" if ok else "failed", error=None, payload={
+                "custody": custody, "extractor_spec": custody["extractor_spec"], **dict(answer),
+                "results": [{**dict(zip(("source_id", "occurrence_id", "raw_sha256"), source)), "observations": [], **found, **reply}]})
+            daemon.media_job = types.SimpleNamespace(done=lambda: True, result=lambda result=result: result), custody, source, daemon_module.Slice(2000)
+            daemon._merge_media()
+        return daemon.bundle.media_obs.video_temporal_state(source, spec)
+
+    merge.tries = lambda: daemon.media_tries[source, daemon_module.Slice(2000)]
+    merge.waits = lambda: daemon._waits(source)
+    return merge, custody
+
+
+def test_only_an_answer_about_exactly_this_part_of_this_file_ever_moves_it_on(merging, monkeypatch):
+    merge, custody = merging
+    fine = {"status": "ok", "temporal_spec": custody["temporal_spec"], "task_start_ms": 2000, "complete_until_ms": 5000, "complete": True, "duration_ms": 5000,
+            "origin_us": -23, "video_stream": 0, "audio_stream": 1, "gaps": [], "stt_rate": RATE, "stt_samples": 80_000,
+            "shard": {"start_ms": 2000, "end_ms": 5000, "rows": 3, "sha256": "0" * 64}}
+    monkeypatch.setattr(temporal, "load_reference", lambda *a: None), monkeypatch.setattr(temporal, "join_shards", lambda folder, identity, spec, shards, **k: shards)
+    monkeypatch.setattr(daemon_module.Daemon, "shard_folder", None)
+    done = merge(**fine)
+    assert done["complete"] and done["complete_until_ms"] == 5000 and done["gaps"] == []
+
+    where = lambda state: (state["complete_until_ms"], state["complete"], state["gaps"])
+    failed, still = {"status": "failed"}, (2000, False, [])
+    for other in ({"generation": ["other", 1, 1, "c"]}, {"media_rev": 99}, {"task_start_ms": 0}, {"temporal_spec": "temporal.v1:other"}):
+        for found in (failed, fine):
+            assert where(merge(answer={"custody": {**custody, **other}}, **found)) == still, other
+    for other in ({"source_id": "b.mp4"}, {"occurrence_id": 1}, {"raw_sha256": "9" * 64}):
+        assert where(merge(**{**failed, **other})) == where(merge(**{**fine, **other})) == still
+    assert where(merge(ok=False, **failed)) == where(merge(answer={"extractor_spec": "media.v0:x"}, **failed)) == still  # it crashed; it is another program
+    for status in ("stale_source", "unreadable", "deferred", "network_path", "input_too_large", "shard_redirected", "unavailable"):
+        assert where(merge(status=status)) == still, status
+    # An answer that is about this part, but leaves some of it out without a word.
+    for wrong in ({"task_start_ms": 0}, {"shard": None}, {"shard": {**fine["shard"], "end_ms": 4000, "rows": 2}}, {"gaps": [[0, 5000, "x"]]},
+                  {"shard": {**fine["shard"], "start_ms": 3000, "rows": 2}}):
+        assert where(merge(**{**fine, **wrong})) == still, wrong
+
+    # Only what was said about this very part counts, and that there was no time says nothing about it.
+    foreign, late = {"raw_sha256": "9" * 64}, {"status": "deferred"}
+    for replies, tries in (([foreign, {}], 1), ([{}, foreign], 1), ([foreign] * 2, 0), ([late] * 2, 0), ([late, {}, late], 1)):
+        assert where(merge(replies=replies, **failed)) == still and merge.tries() == tries, replies
+    for reply in (foreign, late):  # nor is it asked for over and over without a pause
+        merge(replies=[reply] * 2, **failed)
+        assert merge.waits() and merge.tries() == 0
+    assert where(merge(replies=[foreign, late, {}, {}], **failed)) == (5000, True, [[2000, 5000, "failed"]])
+
+    assert where(merge(**failed)) == (5000, True, [[2000, 5000, "failed"]])  # what is in the file cannot be read, and it says where it ends
+    assert where(merge(duration=90_000, **failed)) == (32_000, False, [[2000, 32_000, "failed"]])
+    assert where(merge(duration=0, **failed)) == still  # how long it is is not known: nobody said that this is the end
+    assert where(merge(duration=0, **{**fine, "complete_until_ms": 2000, "duration_ms": 2000, "shard": None})) == (2000, True, [])  # now somebody did
+
+
+@pytest.fixture
+def cinema(tmp_path, monkeypatch):
+    """A folder with one video of five seconds, which is measured two seconds at a time, and every request that was made for it."""
+    pytest.importorskip("av")
+    workers, root, asked, start = tmp_path / "workers", tmp_path / "films", [], WorkerSupervisor.try_start
+    put(workers, {"speaking_video.py": """
+import types
+from atlas import _moonshine, media_worker
+_moonshine.find_model = lambda: ("ready", ".")
+_moonshine.load = lambda folder: types.SimpleNamespace(transcribe=lambda sound, deadline: "welcome to the harbour")
+raise SystemExit(media_worker.main())
+"""})
+    monkeypatch.setenv("PYTHONPATH", str(workers))
+    monkeypatch.setenv(embed.BGE_ONNX_ENV, str(workers / "none"))
+    monkeypatch.setenv(nli_worker.MODEL_DIR_ENV, str(workers / "none"))
+    monkeypatch.setattr(media_worker, "VIDEO_SLICE_MS", 2000)
+    monkeypatch.setattr(WorkerSupervisor, "try_start", lambda self, module, request: asked.extend(request.get("videos", ())) or start(self, module, request))
+    put(root, {"readme.md": "# Films\n"})
+    movie(root / "tour.mp4", burst(), sound=np.concatenate([quiet(0.5), glide(200, 400, 1.5), quiet(2.0)]), sound_at=0.5)
+    return root, asked
+
+
+def test_a_video_is_measured_part_by_part_over_restarts_and_nothing_of_it_outlives_its_bytes(cinema, monkeypatch):
+    root, asked = cinema
+    monkeypatch.setenv(_moonshine.SWITCH_ENV, "off")
+    folder, starts = root / ".atlas" / temporal.FOLDER, lambda: [t["task_start_ms"] for t in asked if "task_start_ms" in t]
+    files = lambda: {p.name for p in folder.iterdir()}
+    state = lambda daemon, sid="tour.mp4": (daemon.bundle and daemon.bundle.media_obs.video_temporal_state(
+        daemon.bundle.media_census.sources[sid], temporal.temporal_spec()))
+    monkeypatch.setattr(daemon_module.Daemon, "_slice_task", lambda self, seen, real=daemon_module.Daemon._slice_task: (
+        None if starts() else real(self, seen)))  # one part, then no more
+    with running(root) as daemon:
+        until(lambda: daemon.bundle and "tour.mp4" in daemon.bundle.media_census.sources and state(daemon), "the first part is measured")
+        assert state(daemon)["complete_until_ms"] == 2000 and not state(daemon)["complete"]
+        assert daemon.bundle.media_obs.page_progress["tour.mp4"][2] == [0]  # what was once taken for all of it
+    monkeypatch.undo()
+    monkeypatch.setenv(_moonshine.SWITCH_ENV, "off")
+    monkeypatch.setattr(media_worker, "VIDEO_SLICE_MS", 2000)
+    start = WorkerSupervisor.try_start
+    monkeypatch.setattr(WorkerSupervisor, "try_start", lambda self, module, request: asked.extend(request.get("videos", ())) or start(self, module, request))
+    with running(root) as daemon:
+        served = read_all(daemon)
+        done = state(daemon)
+        assert starts() == [0, 2000, 4000] and sum("task_start_ms" not in t for t in asked) == 1  # its keyframes were read once
+        assert (done["complete"], done["complete_until_ms"], done["duration_ms"], done["gaps"], done["audio_stream"]) == (True, 5000, 5000, [], 1)
+        [shard] = done["shards"]  # joined, and the parts are gone
+        source = served.media_census.sources["tour.mp4"]
+        until(lambda: files() == {temporal.shard_path(folder, source[:3], temporal.temporal_spec(), 0, 5000).name}, "the files are swept")
+        rows = temporal.load_reference(folder, source[:3], temporal.temporal_spec(), shard)
+        whole = {"observations": []}
+        media_worker.read_video({**asked[-1], "task_start_ms": 0, "slice_ms": 30_000, "shard_dir": None, "context": []}, whole, media_worker.Recognizer(float("inf")))
+        assert whole["shard"]["sha256"] == shard["sha256"]  # the same rows as if it had been measured at once
+        assert rows["visual_features"][:, temporal.V["raw_motion_peak"]].argmax() == 2 and (rows["flags"][1:4] & temporal.FLAG_ACOUSTIC_VALID).all()
+        del rows
+        assert served.media_obs.video_stt_state(source)["next_sample"] == 0  # without a model only the transcript is missing
+
+        put(root, {"notes.md": "# Another generation"})
+        until(lambda: daemon.bundle.generation != served.generation, "the edit is served")
+        read_all(daemon)
+        assert starts() == [0, 2000, 4000] and state(daemon) == done
+    [name] = files()
+    (folder / name).write_bytes(b"cut short")  # found at the next start, and measured again
+    (folder / f"{name}.tmp.{'0123abcd' * 4}").write_bytes(b"left by a process that was ended")
+    (folder / "mine.npy").write_bytes(b"not ours")
+    with running(root) as daemon:
+        until(lambda: len(starts()) == 6 and state(daemon)["complete"], "it is measured again")
+        read_all(daemon)
+        assert starts()[3:] == [0, 2000, 4000] and state(daemon)["shards"] == done["shards"]
+        until(lambda: files() == {name, "mine.npy"}, "the leftovers are swept")
+        (root / "tour.mp4").unlink()
+        put(root, {"notes.md": "# And one more, together with it"})  # so that it goes with the publication of a whole generation
+        until(lambda: "tour.mp4" not in daemon.bundle.media_census.sources and files() == {"mine.npy"}, "the withdrawal is served")
+        assert not daemon.bundle.media_obs.video_temporal_progress
+
+
+@pytest.mark.parametrize("noticed", ["when it is compared with", "when it is joined"])
+def test_a_shard_that_changed_is_never_built_upon_and_speech_in_a_video_is_transcribed(cinema, monkeypatch, noticed):
+    root, asked = cinema
+    if noticed == "when it is joined":  # as if the changed rows were too old to be compared with
+        request = daemon_module.Daemon._slice_request
+        monkeypatch.setattr(daemon_module.Daemon, "_slice_request", lambda self, *a: {**request(self, *a), "context": []})
+    monkeypatch.setattr(_moonshine, "find_model", lambda: ("ready", None))
+    monkeypatch.setattr(daemon_module, "MEDIA_MODULE", "speaking_video")
+    spoiled, merge = [], daemon_module.Daemon._merge_slice
+
+    def spoil(self, seen, result, custody, source, task, found):
+        """The file of the first part is changed before it is accepted, and that of the second part right after."""
+        path = lambda s: temporal.shard_path(self.shard_folder, source[:3], custody["temporal_spec"], s["start_ms"], s["end_ms"])
+        change = lambda p: p.write_bytes(p.read_bytes()[:-1] + b"?")
+        if len(spoiled) == 0:
+            change(path(found["shard"]))
+        merge(self, seen, result, custody, source, task, found)
+        state = self.bundle.media_obs.video_temporal_state(source, custody["temporal_spec"])
+        spoiled.append((task.task_start_ms, found.get("status"), state["complete_until_ms"] if state else None))
+        if len(spoiled) == 3:
+            change(path(found["shard"]))
+
+    monkeypatch.setattr(daemon_module.Daemon, "_merge_slice", spoil)
+    with running(root) as daemon:
+        until(lambda: len(spoiled) == 7, "it is measured in spite of both")
+        served = read_all(daemon)
+        source, spec = served.media_census.sources["tour.mp4"], temporal.temporal_spec()
+        assert spoiled == [(0, "ok", None), (0, "ok", 2000), (2000, "ok", 4000), (4000, "ok" if "joined" in noticed else "shard_invalid", 0), (0, "ok", 2000), (2000, "ok", 4000), (4000, "ok", 5000)]
+        store = served.media_obs
+        assert store.video_temporal_state(source, spec)["complete"] and store.video_temporal_state(source, spec)["stt_complete"]
+        [said] = [r for r in store.observations.values() if r["modality"] == "video_transcript"]
+        assert said["text_excerpt"] == "welcome to the harbour" and said["locator"].startswith("video:t=0..") and said["metadata"]["audio_stream"] == 1
+        assert said["extractor_spec"] == media_worker.video_stt_spec(1, store.video_entry(source)["origin_us"]) and sum("start_sample" in t for t in asked) == 1
+        assert "media" not in ask(daemon, "atlas_map", query="harbour")  # no pointer is given that could not be opened
 
 
 def test_link_destinations_are_canonical():

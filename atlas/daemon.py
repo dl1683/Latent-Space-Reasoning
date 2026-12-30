@@ -67,6 +67,10 @@ MAX_JUDGE_REST_S = 600.0  # the longest rest before a file on which a guard fail
 MAX_SAMPLES = 5  # names of files that are too large, in the overview
 WARM_ROOM = 256 * 1024 * 1024  # memory that must be free before the search model is loaded ahead of the first question
 MEDIA_ROOM = 128 * 1024 * 1024
+VIDEO_ROOM = 200_000_000  # the most that reading a part of a video may need, in whatever way; the process itself stops there
+# Why a part of a video could not be measured, by an answer about exactly that part of exactly that file, that is a fault of what is
+# in it. Only then is it ever left out. Any other reason says nothing about the file, and it is still due.
+UNMEASURABLE = "failed", "memory_budget_exceeded", "visual_input_too_large"
 SCORE_ROOM = 128 * 1024 * 1024
 ENCODE_BATCH, ENCODE_ROOM = 16, 64 * 1024 * 1024  # texts handed to the encoder together; memory that must be free before each run
 RETRY_ENCODING_S = 60.0, 3600.0  # after an ONNX index could not be built: the first wait, and the longest
@@ -87,6 +91,11 @@ class Speech(NamedTuple):
     """Where a recording is to be transcribed from, and where the window before that begins, if it was read."""
     start_sample: int
     context_sample: int | None
+
+
+class Slice(NamedTuple):
+    """Where a video is to be measured from."""
+    task_start_ms: int
 
 
 class Bundle(NamedTuple):
@@ -461,6 +470,7 @@ def _own_copy(store: MediaObservationStore) -> MediaObservationStore:
     new.observations = dict(store.observations)
     new.page_progress = {sid: [*entry[:2], list(entry[2])] for sid, entry in store.page_progress.items()}
     new.transcript_progress = dict(store.transcript_progress)  # its entries are replaced, never changed
+    new.video_temporal_progress = dict(store.video_temporal_progress)  # so are these
     new.source_index = {sid: set(ids) for sid, ids in store.source_index.items()}
     new.page_sig_hints = {sid: dict(sigs) for sid, sigs in store.page_sig_hints.items()}
     new.pixel_verdicts = {sid: [*entry[:2], dict(entry[2])] for sid, entry in store.pixel_verdicts.items()}
@@ -612,7 +622,7 @@ class _Handler(socketserver.BaseRequestHandler):
 
 
 class Daemon:
-    FG_GRACE_S = 0.25
+    FG_GRACE_S = 0.0  # in-flight foreground requests preempt directly; nonzero trailing grace can starve polling callers
 
     def __init__(self, place: Place, options: Mapping[str, Any]):
         (self.root, self.index), self.options = place, options
@@ -678,8 +688,11 @@ class Daemon:
         self.score_fails = 0  # how often in a row the scoring process failed
         self.asked = 0  # how many sources were waiting to be read again when quiet work began
         self.job: tuple | None = None  # (its future, what it was given to vouch for, edge id -> (pair, its two ends))
-        self.media_job: tuple | None = None  # (its future, what it was given to vouch for, the source, its page, None or `Speech`)
+        self.media_job: tuple | None = None  # (its future, what it was given to vouch for, the source, its page, None, `Speech` or `Slice`)
         self.spoke = False  # did the last media job transcribe; then others go first, so that neither waits for all of the other
+        # Did the last one that read no speech measure a video, and the last one that did, listen to one. Then what is not of a video goes first.
+        self.sliced, self.spoke_video = False, False
+        self.shards_due = True  # may there be files of measurements that nothing refers to, or references to files that are gone
         self.media_turn = False  # does the next free slot go to media; decided by what ran last
         self.media_due = True  # may the published list of media files differ from what is known of them
         # source -> (how often in a row it could not be opened, or its model not used; when to try again; why). Not saved.
@@ -1696,8 +1709,10 @@ class Daemon:
             media, store = (MediaCensus.load(self.index, first), MediaObservationStore.load(self.index, first)) if old is None else (
                 old.media_census, old.media_obs)
         loaded |= {"media_census": media.load_status, "media_obs": store.load_status}
+        followed = store.video_temporal_progress
         with atlas.ram_guard.timing_stage("sidecar_reconcile"):
             media, store = self._moved_media(media, store, generation, census, stats, self.retry)
+        self.shards_due = self.shards_due or store.video_temporal_progress != followed  # files may have lost their last reference
         coverage = self._coverage(census, stats, store)
         details: list[dict[str, Any]] = []
         for was, now in itertools.pairwise(self.steps):
@@ -1857,7 +1872,7 @@ class Daemon:
             self._fade()
         self.asked = len(self.retry)
         for step in (self._merge_scores, self._merge_media, self._judge_again, self._backfill, self._refill_code, self._reconcile,
-                     self._list_media, self._start_worker):
+                     self._list_media, self._sweep_shards, self._start_worker):
             try:
                 step()
             except InterruptedError:
@@ -2252,7 +2267,8 @@ class Daemon:
         transcript also with the model that made it. A secret found in a picture stays for as long as the very same bytes do, also
         when the index begins a new history, and
         while a file that is there is not listed yet: until it is digested, nobody knows that it is another one."""
-        from .media_worker import stt_spec
+        from .media_worker import stt_spec, video_stt_spec
+        from .temporal import temporal_spec
 
         census, store = copy.copy(census), _own_copy(store)  # `update` replaces what it changes
         pending = frozenset(pending)  # present but not stat-able yet: an unbound secret must wait for its hash
@@ -2272,7 +2288,8 @@ class Daemon:
                         unread.append(sid)
             census.update(generation, seen, unread=unread)
             store.on_corpus_delta(generation, census, preserved=pending)
-            store.retire_transcripts(stt_spec())
+            store.retire_transcripts(stt_spec(), video_stt_spec)
+            store.retire_video_temporal(temporal_spec())
         except Exception:  # noqa: BLE001 - the index is served without them
             traceback.print_exc()
             census, store = MediaCensus(generation), MediaObservationStore(generation)
@@ -2321,13 +2338,50 @@ class Daemon:
                 self.bundle = bundle
                 traceback.print_exc()
             self.bundle = bundle
+            self.shards_due = self.shards_due or store.video_temporal_progress != now.media_obs.video_temporal_progress
             return True
+
+    @property
+    def shard_folder(self) -> Path:
+        from .temporal import FOLDER
+
+        return self.index / FOLDER
+
+    def _sweep_shards(self) -> None:
+        """Delete the files of measurements that nothing published refers to, such as those of a video that was edited or of a job
+        that was discarded, and measure a video again whose files are gone or were cut short. Only while no job may be writing
+        one, and only in a folder that is really the one in the index. What fails, as for a file that somebody still reads, is
+        still due."""
+        if not self.shards_due or self.media_job is not None or self._bg_unreaped or self.read_only:
+            return
+        from .temporal import TEMPORAL_ROW_V1, delete_shards, shard_files, shard_path, temporal_spec
+
+        folder, seen = self.shard_folder, self.bundle
+        try:
+            there = shard_files(folder)
+        except (OSError, ValueError):
+            return
+        used, broken = set(), set()
+        for sid, identity, spec, shard in seen.media_obs.video_shards():
+            name = shard_path(folder, identity, spec, shard["start_ms"], shard["end_ms"]).name
+            used.add(name)
+            if there.get(name, 0) <= shard["rows"] * TEMPORAL_ROW_V1.itemsize:
+                broken.add(sid)
+        try:
+            self.shards_due = not delete_shards(folder, there.keys() - used)
+        except (OSError, ValueError):  # the folder was replaced meanwhile
+            return
+        if broken:
+            store = _own_copy(seen.media_obs)
+            for sid in broken:
+                store.restart_video_temporal(sid, temporal_spec())
+            self.shards_due |= not self._publish_media(seen, seen.media_census, store)
 
     def _cancel_media(self) -> None:
         if self.media_job is not None:
             self._cancel_scoring()
 
-    def _media_task(self, seen: Bundle) -> tuple[MediaSource, int | Speech | None] | None:
+    def _media_task(self, seen: Bundle) -> tuple[MediaSource, int | Speech | Slice | None] | None:
         """What to read next. Transcribing takes turns with everything else, for either can go on for hours."""
         speech, other = self._speech_task(seen), self._look_task(seen)
         return (other or speech) if self.spoke else (speech or other)
@@ -2353,21 +2407,55 @@ class Daemon:
             "excluded" if atlas.chunk.standalone_file_excluded(source.source_id) else None)
 
     def _speech_task(self, seen: Bundle) -> tuple[MediaSource, Speech] | None:
-        """The next windows of a recording whose sound was located already, if there is a model to transcribe them."""
-        from .media_worker import stt_spec
+        """The next windows of a recording whose sound was located already, or of a video, if there is a model to transcribe them.
+        Recordings and videos take turns."""
+        from .media_worker import stt_spec, video_stt_spec
 
         census, store, spec = seen.media_census, seen.media_obs, stt_spec()
-        for sid in sorted(store.transcript_progress):
-            source = census.sources.get(sid)
-            if source is None or (state := store.transcript_state(source)) is None or state["stt_spec"] != spec:
+
+        def video_spec(source: MediaSource) -> str:
+            entry = store.video_entry(source)
+            return video_stt_spec(entry["audio_stream"], entry["origin_us"], spec)
+
+        def first(followed: Iterable[str], state_of: Callable[[MediaSource], dict[str, Any] | None],
+                  spec_of: Callable[[MediaSource], str]) -> tuple[MediaSource, Speech] | None:
+            for sid in sorted(followed):
+                source = census.sources.get(sid)
+                if source is None or (state := state_of(source)) is None or state["stt_spec"] != spec_of(source):
+                    continue
+                task = source, Speech(state["next_sample"], state["context_sample"])
+                if (state["next_sample"] < state["samples"] and self.media_tries[task] < MEDIA_TRIES and not self._waits(source)
+                        and not atlas.chunk.standalone_file_excluded(sid)):
+                    return task
+            return None
+
+        recording = first(store.transcript_progress, store.transcript_state, lambda source: spec)
+        video = first(store.video_temporal_progress, store.video_stt_state, video_spec)
+        task = (recording if self.spoke_video else video) if recording and video else recording or video
+        return task if task and _moonshine.find_model()[0] == "ready" else None
+
+    def _look_task(self, seen: Bundle) -> tuple[MediaSource, int | Slice | None] | None:
+        """The next page or file to look at, or part of a video to measure. They take turns, for a long video has many parts."""
+        page, part = self._page_task(seen), self._slice_task(seen)
+        return (page if self.sliced else part) if page and part else page or part
+
+    def _slice_task(self, seen: Bundle) -> tuple[MediaSource, Slice] | None:
+        """The next seconds of a video that is not measured to its end, once its keyframes were read or cannot be. Where it goes on
+        is in its own progress: that a file was looked at never means that all of it was."""
+        from .temporal import temporal_spec
+
+        census, store, spec = seen.media_census, seen.media_obs, temporal_spec()
+        for source in sorted((s for s in census.sources.values() if s.modality == "video"), key=lambda s: s.source_id):
+            state, looked = store.video_temporal_state(source, spec), store.page_progress.get(source.source_id)
+            if (state and state["complete"] or self._waits(source) or atlas.chunk.standalone_file_excluded(source.source_id)
+                    or not (looked and tuple(looked[:2]) == source[1:3]) and self.media_tries[source, 0] < MEDIA_TRIES):
                 continue
-            task = source, Speech(state["next_sample"], state["context_sample"])
-            if (state["next_sample"] < state["samples"] and self.media_tries[task] < MEDIA_TRIES and not self._waits(source)
-                    and not atlas.chunk.standalone_file_excluded(sid)):
-                return task if _moonshine.find_model()[0] == "ready" else None
+            task = source, Slice(state["complete_until_ms"] if state else 0)
+            if self.media_tries[task] < MEDIA_TRIES and not store.video_overflow(source):
+                return task
         return None
 
-    def _look_task(self, seen: Bundle) -> tuple[MediaSource, int | None] | None:
+    def _page_task(self, seen: Bundle) -> tuple[MediaSource, int | None] | None:
         """The next file, or page of a PDF, where None asks for the signatures of all its pages. Files before
         PDFs, and PDFs with pages that hold hardly any text before the others."""
         census, store, listed = seen.media_census, seen.media_obs, seen.pin.source_obs
@@ -2402,14 +2490,23 @@ class Daemon:
         return len(shown) + (pin.source_obs[sid].get("uncovered_pages") or 0)
 
     def _start_media(self) -> bool | None:
-        """Hand one file or one page to the process that reads media, without waiting for it. Only one, so that even a slow
+        """Hand one file, one page or one part of a recording or a video to the process that reads media, without waiting for it. Only one, so that even a slow
         computer finishes it in time. False if there is none or it could not be started, None if it was turned away."""
         from .media_worker import extractor_spec, stt_spec
+        from .temporal import own_folder, temporal_spec
 
         seen = self.bundle
         if self.media_job or self.read_only or (task := self._media_task(seen)) is None:
             return False
         source, page = task
+        if isinstance(page, Slice):
+            try:
+                own_folder(self.shard_folder)
+            except FileNotFoundError:
+                pass  # it is made when the first file is written
+            except (OSError, ValueError) as exc:
+                self._postpone(source, getattr(exc, "reason", "unreadable"))
+                return False
         custody = {"generation": list(seen.generation), "media_rev": seen.media_census.media_rev,
                    "policy_digest": seen.media_obs.policy_digest, "extractor_spec": extractor_spec(), "stt_spec": stt_spec()}
         about = {**dict(zip(("source_id", "occurrence_id", "raw_sha256"), source)), "path": str(self.root / source.source_id)}
@@ -2418,10 +2515,18 @@ class Daemon:
         elif isinstance(page, Speech):
             # After a failure only the next window, so that one that ends the process does not cost those before it.
             about |= {**page._asdict(), **({"windows": 1} if self.media_tries[task] else {})}
+            if source.modality == "video":
+                about["samples"] = seen.media_obs.video_stt_state(source)["samples"]
+        elif isinstance(page, Slice):
+            custody |= {"temporal_spec": temporal_spec(), "task_start_ms": page.task_start_ms}
+            about |= self._slice_request(source, seen.media_obs.video_temporal_state(source, custody["temporal_spec"]), page)
+        if source.modality == "video":
+            about |= {"corpus_root": str(self.root), "index_dir": str(self.index)}
         kind = {"pdf": "pdf_pages", "image": "images", "audio": "audio_wavs", "video": "videos"}[source.modality]
         try:
             pid = self._worker_sup.active_worker_pid()
-            atlas.ram_guard.admit_process_tree_rss(MEDIA_ROOM, "media worker", extra_pids=(pid,) if pid is not None else ())
+            room = VIDEO_ROOM if source.modality == "video" else MEDIA_ROOM
+            atlas.ram_guard.admit_process_tree_rss(room, "media worker", extra_pids=(pid,) if pid is not None else ())
         except RuntimeError as exc:
             print(f"atlas: reading media waits for memory: {exc}", file=sys.stderr)
             return False
@@ -2432,12 +2537,29 @@ class Daemon:
             print(f"atlas: reading media could not be started: {result.error}", file=sys.stderr)
             return False
         self.media_job, self.spoke = (future, custody, source, page), isinstance(page, Speech)
+        if self.spoke:
+            self.spoke_video = source.modality == "video"
+        else:
+            self.sliced = isinstance(page, Slice)
+        self.shards_due = self.shards_due or isinstance(page, Slice)  # it leaves a file, whether or not its answer is of use
         future.add_done_callback(self._wake_when_done)
         return True
+
+    def _slice_request(self, source: MediaSource, state: Mapping[str, Any] | None, task: Slice) -> dict[str, Any]:
+        """What the process that reads media needs to measure the next part of a video: also the rows before it, to compare with."""
+        from . import media_worker, temporal
+
+        context: list[dict[str, Any]] = []
+        for shard in reversed(state["shards"] if state else ()):
+            if shard["end_ms"] <= task.task_start_ms - temporal.BASE_MAX * 1000:
+                break
+            context.insert(0, shard)
+        return {**task._asdict(), "slice_ms": media_worker.VIDEO_SLICE_MS, "shard_dir": str(self.shard_folder), "context": context}
 
     def _merge_media(self) -> None:
         """Keep what the finished job read, if everything it was given is still what is being served."""
         from .media_worker import extractor_spec, stt_spec
+        from .temporal import temporal_spec
 
         if self.media_job is None or not self.media_job[0].done():
             return
@@ -2453,6 +2575,7 @@ class Daemon:
         census, store = seen.media_census, seen.media_obs
         if (custody["generation"], custody["media_rev"], custody["policy_digest"], custody["extractor_spec"], custody["stt_spec"]) != (
                 [*seen.generation], census.media_rev, store.policy_digest, extractor_spec(), stt_spec()) or (
+                custody.get("temporal_spec", temporal_spec()) != temporal_spec()) or (
                 not census.is_active(*source[:3])):
             print("atlas: the files changed meanwhile; what was read of one was discarded", file=sys.stderr)
             return
@@ -2463,13 +2586,20 @@ class Daemon:
             if found["status"] == "stale_source":
                 self.suspect(source.source_id)
             model = found.get("stt_status", "ready")
-            if (why := found["status"] if found["status"] in ("stale_source", "unreadable") else model) != "ready":
-                self._postpone(source, why)  # neither the file nor the model can be read now: no fault of what is in it
+            if (why := found["status"] if found["status"] in ("stale_source", "unreadable", "deferred") else model) != "ready":
+                self._postpone(source, why)  # the file or the model cannot be read now, or there was no time: no fault of what is in it
                 return
             self.media_waits.pop(source, None)
+        elif result.ok:  # it came, but is not about what was asked: nothing follows from it, but to ask again later
+            print("atlas: an answer about media was not to what was asked; it was discarded", file=sys.stderr)
+            self._postpone(source, "no_result")
+            return
         self.media_tries[source, page] += 1  # until it turns out to be done
         if isinstance(page, Speech):
             self._merge_speech(seen, result, custody, source, page, found if answered else {})
+            return
+        if isinstance(page, Slice):
+            self._merge_slice(seen, result, custody, source, page, found if answered else {})
             return
         if not answered:
             print(f"atlas: reading media gave no result: {result.status} {result.error}", file=sys.stderr)
@@ -2498,8 +2628,9 @@ class Daemon:
                       found: Mapping[str, Any]) -> None:
         """Keep the windows that were transcribed, and go on after them next time. One that `MEDIA_TRIES` jobs could not read
         is left out and noted as a gap. `found` is empty if there was no valid answer."""
-        census, store, spec = seen.media_census, _own_copy(seen.media_obs), custody["stt_spec"]
-        state = store.transcript_state(source)
+        census, store = seen.media_census, _own_copy(seen.media_obs)
+        state = (store.video_stt_state if source.modality == "video" else store.transcript_state)(source)
+        spec = state["stt_spec"] if state else ""
         if state is None or (state["next_sample"], state["context_sample"]) != task:
             return
         if found.get("status") == "ok" and found["stt_spec"] == spec and found["next_sample"] > task.start_sample:
@@ -2514,7 +2645,61 @@ class Daemon:
             end = min(state["samples"], task.start_sample + int(STT_WINDOW_S * state["rate"]))
             onward = {"next_sample": end, "context_sample": None,
                       "gaps": [[at * 1000 // state["rate"] for at in (task.start_sample, end)] + ["failed"]]}
-        store.advance_transcript(census, source, spec, **onward)
+        (store.advance_video_stt if source.modality == "video" else store.advance_transcript)(census, source, spec, **onward)
+        if self._publish_media(seen, census, store):
+            del self.media_tries[source, task]
+
+    def _merge_slice(self, seen: Bundle, result: WorkerResult, custody: Mapping[str, Any], source: MediaSource, task: Slice,
+                     found: Mapping[str, Any]) -> None:
+        """Keep the seconds of a video that were measured, once their file was checked, and go on after them next time. Those of
+        which `MEDIA_TRIES` jobs said that they are `UNMEASURABLE` are left out and noted as a gap, if it is known that there are any.
+        `found` is empty if there was no valid answer, and then nothing moves on."""
+        from . import media_worker, temporal
+
+        census, store, spec, folder = seen.media_census, _own_copy(seen.media_obs), custody["temporal_spec"], self.shard_folder
+        state = store.video_temporal_state(source, spec)
+        if (state["complete_until_ms"] if state else 0) != task.task_start_ms or state and state["complete"]:
+            return
+
+        def restart() -> None:
+            """What was measured before cannot be read any more: begin again, but not for ever."""
+            self.media_tries[source, "restart"] += 1
+            if self.media_tries[source, "restart"] <= MEDIA_TRIES:
+                store.restart_video_temporal(source.source_id, spec)
+                self._publish_media(seen, census, store)
+
+        status = found.get("status")
+        if status == "shard_invalid":
+            restart()
+            return
+        try:
+            if status == "ok" and (found["temporal_spec"], found["task_start_ms"]) == (spec, task.task_start_ms):
+                if found["shard"]:
+                    temporal.load_reference(folder, source[:3], spec, found["shard"])
+                onward = {k: found[k] for k in ("complete_until_ms", "complete", "duration_ms", "origin_us", "video_stream", "audio_stream",
+                                                "shard", "gaps", "stt_rate", "stt_samples")}
+            elif (status not in UNMEASURABLE or self.media_tries[source, task] < MEDIA_TRIES or state is None or state["origin_us"] is None
+                    or state["duration_ms"] <= task.task_start_ms):
+                print(f"atlas: measuring a video gave no result: {result.status} {result.error or status}", file=sys.stderr)
+                return
+            else:
+                end = min(state["duration_ms"], task.task_start_ms + media_worker.VIDEO_SLICE_MS)
+                onward = {**{k: state[k] for k in ("duration_ms", "origin_us", "video_stream", "audio_stream", "stt_rate", "stt_samples")},
+                          "complete_until_ms": end, "complete": end >= state["duration_ms"], "shard": None,
+                          "gaps": [[task.task_start_ms, end, "failed"]]}
+            store.advance_video_temporal(census, source, temporal_spec=spec, task_start_ms=task.task_start_ms, stt_spec=media_worker.video_stt_spec(
+                onward["audio_stream"], onward["origin_us"], custody["stt_spec"]), **onward)
+            state = store.video_temporal_state(source, spec)
+            try:
+                joined = temporal.join_shards(folder, source[:3], spec, state["shards"], finished=state["complete"])
+            except temporal.TemporalError as exc:
+                if exc.reason != "shard_redirected":  # else what was measured may still be there
+                    restart()
+                return
+            store.replace_video_shards(census, source, spec, joined)
+        except (ValueError, LookupError, TypeError, OSError) as exc:  # nothing of it is published; its file is swept
+            print(f"atlas: the measurements of a video were discarded: {getattr(exc, 'reason', type(exc).__name__)}", file=sys.stderr)
+            return
         if self._publish_media(seen, census, store):
             del self.media_tries[source, task]
 
