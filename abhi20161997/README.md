@@ -8,8 +8,8 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
+| `537c341` | OpenCode | 5 bug fixes, 10 questions | 8 / 7 of 15 | 6 of 15 | - | 6 / 9 | 4 / 5 | 75,372 / 122,700 |
 | `537c341` | Claude Code | 6 bug fixes, 48 questions | 45 / 53 of 54 | 41 of 54 | - | 8 / 6 | 5 / 2 | $0.26 / $0.20 |
-| `537c341` | OpenCode | 4 bug fixes, 9 questions | 7 / 6 of 13 | 5 of 13 | - | 6 / 9 | 3 / 4 | 45,643 / 122,700 |
 | `07dbad4` | Claude Code | 4 bug fixes, 14 questions | 16 / 17 / 17 of 18 | 14 of 18 | 14 of 18 | 7 / 6.5 / 7 | 4.5 / 2 / 2.5 | $0.30 / $0.22 / $0.23 |
 | `07dbad4` | OpenCode | 0 bug fixes, 2 questions | 1 / 1 / 1 of 2 | 0 of 2 | 1 of 2 | 2.5 / 8.5 / 11 | 1.5 / 6.5 / 4.5 | 37,376 / 118,794 / 146,590 |
 | `7ccf40e` | Claude Code | 0 bug fixes, 4 questions | 4 / 4 / 4 of 4 | 3 of 4 | 3 of 4 | 7.5 / 7.5 / 7.5 | 5 / 3 / 3 | $0.22 / $0.21 / $0.25 |
@@ -33,6 +33,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 30 Dec 09:49 | `537c341` | OpenCode, nemotron-3.5-lightning-free | T03, D109 | [log](537c341/20261230-0949-opencode.md) |
 | 30 Dec 09:35 | `537c341` | Claude Code, claude-opus-5-6 | T04, M27, D067, D190 | [log](537c341/20261230-0935-claude.md) |
 | 30 Dec 09:19 | `537c341` | OpenCode, nemotron-3.5-lightning-free | Q038, D165 | [log](537c341/20261230-0919-opencode.md) |
 | 30 Dec 09:05 | `537c341` | Claude Code, claude-opus-5-6 | Q382, E02, D088, D053 | [log](537c341/20261230-0905-claude.md) |
