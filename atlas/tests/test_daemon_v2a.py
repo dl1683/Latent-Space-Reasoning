@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import dataclasses
+import errno
 import gc
 import hashlib
 import io
@@ -1219,6 +1220,129 @@ def test_memory_is_admitted_by_the_size_of_the_host_and_an_optional_cap(monkeypa
     with pytest.raises((RuntimeError, ValueError), match=refusal) if refusal else contextlib.nullcontext():
         ram_guard.admit_host_ram_allocation(100 * 2**20, "a test")
 
+def test_process_tree_rss_includes_a_live_child_and_admission_fails_closed(tmp_path, monkeypatch):
+    if os.name == "nt":
+        assert ram_guard.process_rss_bytes(os.getpid() + 2**32) is None
+    child = subprocess.Popen([
+        sys.executable, "-B", "-c",
+        "import time; ballast = bytearray(32 << 20); print('ready', flush=True); time.sleep(60)",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        measured = until(lambda: (found := ram_guard.process_tree_rss_bytes(extra_pids=(child.pid, child.pid)))
+                         and found["process_count"] >= 2 and found["children_rss_bytes"] >= 16 << 20 and found,
+                         "the child is counted")
+        assert measured["self_rss_bytes"] > 0 and measured["process_count"] >= 2
+        assert measured["tree_rss_bytes"] == measured["self_rss_bytes"] + measured["children_rss_bytes"]
+        assert ram_guard.process_rss_bytes(child.pid) > 0
+        assert ram_guard.admit_process_tree_rss(
+            0, "a test", max_tree_bytes=measured["tree_rss_bytes"] + (128 << 20), extra_pids=(child.pid,)) is not None
+        with pytest.raises(RuntimeError, match="projected process-tree RSS"):
+            ram_guard.admit_process_tree_rss(1, "a test", max_tree_bytes=1, extra_pids=(child.pid,))
+        monkeypatch.setenv(ram_guard.MAX_TREE_RSS_ENV, "0.000001")
+        with pytest.raises(RuntimeError, match="projected process-tree RSS"):
+            ram_guard.admit_process_tree_rss(0, "a test", extra_pids=(child.pid,))
+        monkeypatch.setattr(ram_guard, "process_tree_rss_bytes", lambda *args, **kwargs: None)
+        with pytest.raises(RuntimeError, match="unreadable.*fail-closed"):
+            ram_guard.admit_process_tree_rss(0, "a test", max_tree_bytes=1)
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+
+def test_partial_process_tree_rss_is_fail_closed_and_pids_are_validated(monkeypatch):
+    root, child, extra, unrelated = 101, 202, 303, 404
+    rows = [(root, 0, 100), (unrelated, 1, None)]
+    monkeypatch.setattr(ram_guard, "_process_rows", lambda: (rows, True))
+    monkeypatch.setattr(ram_guard, "process_rss_bytes", lambda pid=None: {root: 100, child: None, extra: None}.get(pid))
+    assert ram_guard.process_tree_rss_bytes(root, strict=True)["tree_rss_bytes"] == 100  # unrelated VmRSS is not required
+    rows.append((child, root, 0))
+    assert ram_guard.process_tree_rss_bytes(root)["tree_rss_bytes"] == 100  # non-strict telemetry remains available
+    assert ram_guard.process_tree_rss_bytes(root, strict=True) is None  # the discovered descendant is unreadable
+    assert ram_guard.process_tree_rss_bytes(root, extra_pids=(extra,), strict=True) is None
+    monkeypatch.setattr(ram_guard, "_process_rows", lambda: (rows, False))
+    assert ram_guard.process_tree_rss_bytes(root, strict=True) is None
+    with pytest.raises(RuntimeError, match="unreadable.*fail-closed"):
+        ram_guard.admit_process_tree_rss(0, "a test", max_tree_bytes=101, extra_pids=(extra,))
+    invalid = [0, -1, True, 1.5, "1"] + ([2**32] if os.name == "nt" else [])
+    for pid in invalid:
+        with pytest.raises(ValueError, match="process id"):
+            ram_guard.process_tree_rss_bytes(root, extra_pids=(pid,))
+        with pytest.raises(ValueError, match="process id"):
+            ram_guard.process_tree_rss_bytes(pid)
+    monkeypatch.delenv(ram_guard.MAX_TREE_RSS_ENV, raising=False)
+    monkeypatch.setattr(ram_guard, "process_tree_rss_bytes", lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("no ceiling must not sample telemetry")))
+    assert ram_guard.admit_process_tree_rss(0, "a test") is None
+
+
+def test_tree_rss_admission_refuses_an_unreadable_proc_status(monkeypatch):
+    root, child = 101, 202
+    status = {root: "PPid:\t1\nVmRSS:\t100 kB\n", child: OSError(errno.EACCES, "denied")}
+
+    def opened(path, **_):
+        found = status[int(path.split("/")[2])]
+        if isinstance(found, OSError):
+            raise found
+        return io.StringIO(found)
+
+    monkeypatch.setattr(ram_guard, "_IS_DARWIN", False)
+    monkeypatch.setattr(ram_guard, "open", opened, raising=False)
+    monkeypatch.setattr(ram_guard, "os", SimpleNamespace(
+        name="posix", environ={}, getpid=lambda: root, scandir=lambda _: contextlib.nullcontext(
+            [SimpleNamespace(name=str(pid), path=f"/proc/{pid}") for pid in status])))
+    admit = lambda: ram_guard.admit_process_tree_rss(0, "a test", max_tree_bytes=150 * 1024)
+    with pytest.raises(RuntimeError, match="unreadable.*fail-closed"):
+        admit()
+    status[child] = OSError(errno.ENOENT, "exited")  # without the child, the same ceiling admits the work
+    assert admit()["tree_rss_bytes"] == 100 * 1024
+
+
+def test_own_rss_is_read_portably_and_may_be_unreadable(monkeypatch):
+    assert daemon_module._own_rss() > 0  # on this system
+    shown, asked = SimpleNamespace(returncode=0, stdout="  2048\n"), []
+    monkeypatch.setattr(ram_guard, "_IS_DARWIN", True)
+    monkeypatch.setattr(ram_guard, "os", SimpleNamespace(name="posix", getpid=lambda: 101))
+    monkeypatch.setattr(ram_guard, "subprocess", SimpleNamespace(
+        SubprocessError=subprocess.SubprocessError, run=lambda command, **_: asked.append(command) or shown))
+    rss = daemon_module._own_rss()
+    assert type(rss) is int and rss == 2048 * 1024 and asked == [["ps", "-o", "rss=", "-p", "101"]]
+    shown.returncode = 1
+    assert daemon_module._own_rss() is None
+
+
+def test_timing_rss_nulls_and_process_lifetime_peak(tmp_path, monkeypatch):
+    path = tmp_path / "timing.jsonl"
+    samples = iter([{"self_rss_bytes": 80, "children_rss_bytes": 20, "tree_rss_bytes": 100, "process_count": 2},
+                    None,
+                    {"self_rss_bytes": 70, "children_rss_bytes": 20, "tree_rss_bytes": 90, "process_count": 2}])
+    monkeypatch.setattr(ram_guard, "_PEAK_TREE_RSS_BYTES", None)
+    monkeypatch.setattr(ram_guard, "process_tree_rss_bytes", lambda: next(samples))
+    for stage in ("one", "missing", "later"):
+        ram_guard._write_timing(str(path), stage, 0.0, 0.0, {})
+    one, missing, later = [json.loads(line) for line in path.read_text().splitlines()]
+    assert (one["tree_rss_bytes"], one["peak_tree_rss_bytes"]) == (100, 100)
+    assert all(missing[name] is None for name in ("self_rss_bytes", "children_rss_bytes", "tree_rss_bytes"))
+    assert missing["peak_tree_rss_bytes"] == 100
+    assert (later["tree_rss_bytes"], later["peak_tree_rss_bytes"]) == (90, 100)
+
+def test_active_worker_pid_is_visible_only_until_reaped(tmp_path, monkeypatch):
+    put(tmp_path, {"slow_worker.py": """
+import json, os, sys, time
+json.load(sys.stdin)
+print(json.dumps({"ok": True, "pid": os.getpid()}), flush=True)
+time.sleep(30)
+"""})
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    supervisor = worker_sup.WorkerSupervisor()
+    assert supervisor.active_worker_pid() is None
+    job = supervisor.try_start("slow_worker", {})
+    try:
+        pid = until(supervisor.active_worker_pid, "the worker starts")
+        assert pid > 0 and ram_guard.process_rss_bytes(pid) > 0
+    finally:
+        assert supervisor.cancel_and_reap()
+    assert job.done() and supervisor.active_worker_pid() is None
 
 # --- encoder ---------------------------------------------------------------------------------
 
@@ -1265,6 +1389,66 @@ def test_readiness_is_known_at_once_and_a_missing_named_model_is_never_replaced(
         bundle = indexed(daemon)
         assert (bundle.encoder_mode, bundle.encoder_reason) == ("hash", "chosen explicitly")
         assert daemon.readiness_status()["ready"] and daemon.status()["encoder"]["mode"] == "hash"
+
+
+def test_disabled_timing_writes_no_files(tmp_path, monkeypatch):
+    log = tmp_path / "disabled.jsonl"
+    opened, real_open = [], os.open
+    monkeypatch.delenv(ram_guard.TIMING_ENV, raising=False)
+    monkeypatch.setattr(ram_guard.os, "open", lambda *args, **kwargs: opened.append(args) or real_open(*args, **kwargs))
+    with ram_guard.timing_stage("disabled"):
+        pass
+    ram_guard.timing_event("disabled")
+    assert not opened and not log.exists()
+
+
+def test_timing_log_is_opt_in_and_covers_startup_search_and_verified_open(shop, tmp_path, monkeypatch):
+    log = shop / "atlas-timing.jsonl"  # instrumentation inside the corpus must never become a source
+    monkeypatch.delenv(ram_guard.TIMING_ENV, raising=False)
+    with running(shop, "--encoder", "hash") as daemon:
+        indexed(daemon)
+    assert not log.exists()
+
+    monkeypatch.setenv(ram_guard.TIMING_ENV, str(log))
+    with running(shop, "--encoder", "hash") as daemon:
+        indexed(daemon)
+        session = mcp_living.LivingSession(daemon, "timing")
+
+        def call(tool, **arguments):
+            reply = session.reply("tools/call", {"name": tool, "arguments": arguments})
+            assert not reply.get("isError")
+            return json.loads(reply["content"][0]["text"])
+
+        for arguments in ({}, {"query": " \t\n "}, {"query": "refund", "view": "notes"},
+                          {"query": "refund", "view": "conflicts"}):
+            call("atlas_map", **arguments)
+        assert "first_search" not in log.read_text(encoding="utf-8")
+        found = call("atlas_map", query="refund")
+        pointer = found["hits"][0]["spans"][0]["ptr_id"]
+        assert call("atlas_open", ptr_id=pointer)["verified"]
+        call("atlas_map", query="refund")
+        call("atlas_open", ptr_id=pointer)
+        assert "atlas-timing.jsonl" not in daemon.stats
+
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    stages = {row["stage"] for row in rows}
+    assert {"manifest_read", "snapshot_columns", "snapshot_derived_validation", "source_grouping", "folder_walk",
+            "source_hash_scan", "bm25_build_or_restore", "path_index", "cartography", "sidecar_load",
+            "sidecar_reconcile", "sidecar_save", "publication", "ready", "first_search",
+            "first_verified_open"} <= stages
+    assert [row["stage"] for row in rows].count("first_search") == 1
+    assert [row["stage"] for row in rows].count("first_verified_open") == 1
+    for row in rows:
+        assert {"stage", "elapsed_ms", "cpu_ms", "since_start_ms", "pid", "self_rss_bytes",
+                "children_rss_bytes", "tree_rss_bytes"} <= row.keys()
+        assert row["pid"] > 0 and row["tree_rss_bytes"] >= 0 and row["elapsed_ms"] >= 0
+
+def test_timing_log_corpus_directory_does_not_hide_sources(shop, monkeypatch):
+    with running(shop, "--encoder", "hash") as daemon:
+        indexed(daemon)
+        monkeypatch.setenv(ram_guard.TIMING_ENV, str(shop))
+        stats, failed = daemon._look()
+    assert not failed and set(SHOP) <= stats.keys()
 
 
 # --- words first, then meaning -----------------------------------------------------------------
@@ -1602,6 +1786,431 @@ def test_cancellation_is_checked_immediately_before_readiness(shop, onnx, monkey
     assert events[at - 2:at + 1] == ["identities", "check", "ready"]
 
 
+def test_media_gets_a_fair_turn_without_restarting_encoding(shop, onnx, monkeypatch):
+    put(shop, {f"extra-{n}.md": f"# Passage {n}\n\nA distinct passage for cooperative scheduling.\n" for n in range(24)})
+    active, overlaps, lock = set(), [], threading.Lock()
+
+    @contextlib.contextmanager
+    def computing(kind):
+        with lock:
+            if active:
+                overlaps.append((kind, tuple(active)))
+            active.add(kind)
+        try:
+            yield
+        finally:
+            with lock:
+                active.remove(kind)
+
+    def encode_texts(self, texts, *, on_batch):
+        for done in range(len(texts)):
+            on_batch(done, len(texts))
+            onnx.began.set()
+            assert onnx.go.wait(PATIENCE_S)
+            with computing("encoding"):
+                time.sleep(0.005)
+        with computing("encoding"):
+            return self.encode_units(texts, max_subspans=1)[0]
+
+    monkeypatch.setattr(StandIn, "encode_texts", encode_texts)
+    starts, real_encode = [], Daemon._encode
+    monkeypatch.setattr(Daemon, "_encode", lambda self, job: starts.append(job) or real_encode(self, job))
+    pending, published, worker_started, release = object(), [], threading.Event(), threading.Event()
+
+    monkeypatch.setattr(Daemon, "_media_task", lambda self, seen: None if published else pending)
+
+    def start_media(self):
+        future = Future()
+        self.media_job = (future,)
+
+        def work():
+            with computing("worker"):
+                worker_started.set()
+                assert release.wait(PATIENCE_S)
+            future.set_result(WorkerResult(True, "ok", {}))
+
+        threading.Thread(target=work, daemon=True).start()
+        future.add_done_callback(self._wake_when_done)
+        return True
+
+    def merge_media(self):
+        if self.media_job is None or not self.media_job[0].done():
+            return
+        self.media_job = None
+        self._release_worker()
+        seen = self.bundle
+        published.append(self._publish_media(seen, seen.media_census, seen.media_obs))
+
+    monkeypatch.setattr(Daemon, "_start_media", start_media)
+    monkeypatch.setattr(Daemon, "_merge_media", merge_media)
+    with running(shop) as daemon:
+        assert onnx.began.wait(PATIENCE_S)
+        job = daemon.encoding
+        until(lambda: daemon._bg_worker_wanted, "a media turn is requested")
+        onnx.go.set()
+        assert worker_started.wait(PATIENCE_S)
+        assert daemon.encoding is job and daemon._encode_paused and not job.cancelled.is_set()
+        assert not overlaps
+        release.set()
+        assert until(lambda: published and published[0], "media is published")
+        by_meaning(daemon)
+    assert starts == [job] and not job.cancelled.is_set() and onnx.saved.count("onnx") == 1
+    assert not overlaps
+
+
+def test_foreground_pauses_encoding_and_stop_wakes_a_paused_job(shop, onnx, monkeypatch):
+    put(shop, {f"extra-{n}.md": f"# Passage {n}\n\nForeground scheduling passage.\n" for n in range(12)})
+    monkeypatch.setattr(Daemon, "FG_GRACE_S", 0.0)
+    release, resumed, calls = threading.Event(), threading.Event(), []
+
+    def encode_texts(self, texts, *, on_batch):
+        for done in range(len(texts)):
+            on_batch(done, len(texts))
+            calls.append(done)
+            onnx.began.set()
+            resumed.set()
+            assert release.wait(PATIENCE_S)
+        return self.encode_units(texts, max_subspans=1)[0]
+
+    monkeypatch.setattr(StandIn, "encode_texts", encode_texts)
+    with running(shop) as daemon:
+        indexed(daemon)
+        assert onnx.began.wait(PATIENCE_S)
+        job = daemon.encoding
+        with daemon.foreground_request():
+            release.set()
+            until(lambda: daemon._encode_paused, "encoding pauses for foreground work")
+            before = len(calls)
+            time.sleep(0.05)
+            assert len(calls) == before and not job.over.is_set()
+            release.clear()
+            resumed.clear()
+        until(resumed.is_set, "encoding resumes after foreground work")
+        assert not daemon._encode_paused and not job.over.is_set()
+        with daemon.foreground_request():
+            release.set()
+            until(lambda: daemon._encode_paused, "encoding pauses again")
+            began = time.monotonic()
+            daemon.stop()
+            until(job.over.is_set, "a paused job stops")
+            assert time.monotonic() - began < 4
+        release.set()
+
+class CountedWake(threading.Event):
+    def __init__(self):
+        super().__init__()
+        self.count = 0
+
+    def set(self):
+        self.count += 1
+        super().set()
+
+
+def scheduler_daemon(monkeypatch):
+    """The real scheduler methods around one controllable media launch and encoding checkpoint."""
+    d = Daemon.__new__(Daemon)
+    d._scheduler = threading.Condition()
+    d._fg_active, d._last_fg_done, d.FG_GRACE_S = 0, float("-inf"), 0.0
+    d._encode_paused = d._bg_worker_wanted = d._bg_worker_reserved = d._bg_worker_woke = d._bg_unreaped = False
+    d._encode_turn_seq, d._last_worker_encode_seq = 0, -1
+    d.wake, d.stopping = CountedWake(), threading.Event()
+    d.job = d.media_job = d.warming = None
+    d.read_only, d.nli_enabled, d.media_turn = False, False, False
+    d.pairs, d.policy, d.index, d.manifest_stat = (None, []), False, Path("unused"), None
+    generation = "generation"
+    d.bundle = SimpleNamespace(generation=generation)
+    d.encoding = SimpleNamespace(generation=generation, policy=False, manifest_stat=None, cancelled=threading.Event(),
+                                 over=threading.Event(), thread=None)
+    active = []
+    d._worker_sup = SimpleNamespace(is_slot_occupied=lambda: bool(active), active_worker_pid=lambda: active[0] if active else None)
+    d._media_task = lambda seen: object()
+    d._start_scoring = lambda: False
+    d._stat = lambda path: None
+    monkeypatch.setattr(ram_guard, "admit_host_ram_allocation", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ram_guard, "admit_process_tree_rss", lambda *args, **kwargs: None)
+    return d, active
+
+
+def encoding_checkpoint(d, *, wait=True):
+    errors = []
+
+    def run():
+        d.encoding.thread = threading.current_thread()
+        try:
+            d._go_on(d.encoding)
+        except InterruptedError as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    if wait:
+        thread.join(PATIENCE_S)
+        assert not thread.is_alive() and not errors
+    return thread
+
+
+def stop_checkpoint(d, thread):
+    d.encoding.cancelled.set()
+    with d._scheduler:
+        d._scheduler.notify_all()
+    thread.join(PATIENCE_S)
+    assert not thread.is_alive()
+
+
+def test_worker_reservation_is_atomic_when_foreground_ends(monkeypatch):
+    d, _ = scheduler_daemon(monkeypatch)
+    d._encode_paused = d._bg_worker_wanted = True
+    d._encode_turn_seq, d._last_worker_encode_seq = 1, 0
+    entered, allow = threading.Event(), threading.Event()
+
+    def launch():
+        assert d._bg_worker_reserved and d._encode_paused  # set before the condition lock was released
+        entered.set()
+        assert allow.wait(PATIENCE_S)
+        d.media_job = (Future(),)
+        return True
+
+    d._start_media = launch
+    writer = threading.Thread(target=d._start_worker, daemon=True)
+    writer.start()  # foreground is already idle, as at the end of its grace period
+    assert entered.wait(PATIENCE_S)
+    checkpoint = encoding_checkpoint(d, wait=False)
+    checkpoint.join(0.1)
+    assert checkpoint.is_alive() and d._encode_turn_seq == 1  # it cannot resume during worker preparation
+    allow.set()
+    writer.join(PATIENCE_S)
+    assert not writer.is_alive()
+    d.media_job = None
+    d._release_worker()
+    checkpoint.join(PATIENCE_S)
+    assert not checkpoint.is_alive() and d._encode_turn_seq == 2 and not d._encode_paused
+
+
+def test_continuous_workers_each_wait_for_an_acknowledged_encoding_turn(monkeypatch):
+    d, _ = scheduler_daemon(monkeypatch)
+    launches = []
+
+    def launch():
+        launches.append(d._encode_turn_seq)
+        d.media_job = (Future(),)
+        return True
+
+    d._start_media = launch
+    d._start_worker()  # request the first turn; encoding still owes a checkpoint
+    encoding_checkpoint(d)
+    paused = encoding_checkpoint(d, wait=False)
+    until(lambda: d._encode_paused and d._bg_worker_woke, "encoding acknowledges the first worker")
+    for expected in range(1, 6):
+        d._start_worker()
+        assert launches == list(range(1, expected + 1))
+        d.media_job = None
+        d._release_worker()
+        paused.join(PATIENCE_S)
+        assert not paused.is_alive() and d._encode_turn_seq == expected + 1
+        for _ in range(20):  # continuous work cannot relaunch until that turn has run
+            d._start_worker()
+        assert len(launches) == expected
+        if expected < 5:
+            paused = encoding_checkpoint(d, wait=False)
+            until(lambda: d._encode_paused and d._bg_worker_woke, "encoding acknowledges the next worker")
+    assert launches == [1, 2, 3, 4, 5]
+
+
+def test_failed_worker_admission_rolls_back_and_unreaped_keeps_exclusion(monkeypatch):
+    d, active = scheduler_daemon(monkeypatch)
+    for refusal in (None, False, RuntimeError("launch failed")):
+        d._encode_paused = d._bg_worker_wanted = d._bg_worker_woke = True
+        d._last_worker_encode_seq = d._encode_turn_seq - 1
+        if isinstance(refusal, Exception):
+            def fail():
+                raise refusal
+            d._start_media = fail
+            with pytest.raises(RuntimeError, match="launch failed"):
+                d._start_worker()
+        else:
+            d._start_media = lambda: refusal
+            d._start_worker()
+        assert not d._bg_worker_reserved and not d._bg_worker_wanted and not d._bg_worker_woke
+        before = d._encode_turn_seq
+        encoding_checkpoint(d)
+        assert d._encode_turn_seq == before + 1 and not d._encode_paused
+
+    d._encode_paused = d._bg_worker_wanted = d._bg_worker_reserved = True
+    d._last_worker_encode_seq = d._encode_turn_seq
+    active.append(4242)
+    future = Future()
+    future.set_result(WorkerResult(False, "unreaped"))
+    d.media_job = (future, {}, None, None)
+    d._merge_media()
+    assert d.media_job is None and d._bg_unreaped and d._bg_worker_reserved
+    paused = encoding_checkpoint(d, wait=False)
+    paused.join(0.1)
+    assert paused.is_alive()
+    active.clear()
+    d._start_worker()  # a later tick observes that the process is gone
+    paused.join(PATIENCE_S)
+    assert not paused.is_alive() and not d._bg_unreaped and not d._bg_worker_reserved
+
+
+def test_cancelled_unfinished_encoding_blocks_worker_launch_and_wake(monkeypatch):
+    d, _ = scheduler_daemon(monkeypatch)
+    launches = []
+
+    def launch():
+        launches.append(d._encode_turn_seq)
+        d.media_job = (Future(),)
+        return True
+
+    d._start_media = launch
+    d.encoding.cancelled.set()
+    d._start_worker()
+    assert not launches and not d._bg_worker_reserved
+    d.encoding.over.set()
+    d._start_worker()
+    assert launches == [0] and d._bg_worker_reserved
+    d.media_job = None
+    d._release_worker()
+    assert not d._bg_worker_reserved and not d._bg_worker_wanted
+
+
+def test_discovery_and_post_launch_exceptions_rollback_or_keep_unreaped(monkeypatch):
+    d, active = scheduler_daemon(monkeypatch)
+    d._encode_paused = d._bg_worker_wanted = True
+    d._media_task = lambda seen: (_ for _ in ()).throw(RuntimeError("discovery failed"))
+    with pytest.raises(RuntimeError, match="discovery failed"):
+        d._start_worker()
+    assert not d._bg_worker_reserved and not d._bg_worker_wanted and not d._bg_unreaped
+    before = d._encode_turn_seq
+    encoding_checkpoint(d)
+    assert d._encode_turn_seq == before + 1 and not d._encode_paused
+
+    d._media_task = lambda seen: object()
+    d._encode_paused = d._bg_worker_wanted = True
+    d._last_worker_encode_seq = d._encode_turn_seq - 1
+
+    def fail_after_launch():
+        active.append(4242)
+        raise MemoryError("post-launch bookkeeping")
+
+    d._start_media = fail_after_launch
+    with pytest.raises(MemoryError, match="post-launch bookkeeping"):
+        d._start_worker()
+    assert d._bg_unreaped and d._bg_worker_reserved
+    paused = encoding_checkpoint(d, wait=False)
+    paused.join(0.1)
+    assert paused.is_alive()
+    active.clear()
+    d._media_task = lambda seen: None
+    d._start_worker()
+    paused.join(PATIENCE_S)
+    assert not paused.is_alive() and not d._bg_unreaped and not d._bg_worker_reserved
+
+
+def test_slot_occupied_before_pid_preserves_rollback_exclusion(monkeypatch):
+    d, _ = scheduler_daemon(monkeypatch)
+    supervisor = worker_sup.WorkerSupervisor()
+    entered, finish = threading.Event(), threading.Event()
+
+    def before_pid(run, module, data, deadline):
+        entered.set()
+        assert finish.wait(PATIENCE_S)
+        return WorkerResult(False, "start_failed")
+
+    monkeypatch.setattr(supervisor, "_execute", before_pid)
+    d._worker_sup = supervisor
+    d._encode_paused = d._bg_worker_wanted = True
+    d._last_worker_encode_seq = d._encode_turn_seq - 1
+    submitted = []
+
+    def fail_after_submission():
+        submitted.append(supervisor.try_start("not_started", {}))
+        assert supervisor.is_slot_occupied() and supervisor.active_worker_pid() is None
+        raise MemoryError("post-submission bookkeeping")
+
+    d._start_media = fail_after_submission
+    with pytest.raises(MemoryError, match="post-submission bookkeeping"):
+        d._start_worker()
+    assert entered.wait(PATIENCE_S)
+    assert d._bg_unreaped and d._bg_worker_reserved
+    paused = encoding_checkpoint(d, wait=False)
+    paused.join(0.1)
+    assert paused.is_alive()
+    finish.set()
+    until(lambda: not supervisor.is_slot_occupied(), "the supervisor releases its slot")
+    assert submitted[0].done()
+    d._media_task = lambda seen: None
+    d._start_worker()
+    paused.join(PATIENCE_S)
+    assert not paused.is_alive() and not d._bg_unreaped and not d._bg_worker_reserved
+
+
+def test_unreaped_process_blocks_warm_advance_and_encode(monkeypatch):
+    d, active = scheduler_daemon(monkeypatch)
+    active.append(4242)
+    d._bg_unreaped = True
+    d.encoding = None
+    d.warm_due = True
+    d.encoder = SimpleNamespace(_sess=None)
+    d._warm_up()
+    assert d.warm_due and d.warming is None
+    d.target, d.encode_after = object(), 0.0
+    d._advance_encoding()
+    assert d.encoding is None
+
+    job = SimpleNamespace(target=object(), over=threading.Event())
+    d.encoding = job
+    checks, constructions = [], []
+
+    def checkpoint(received):
+        checks.append((received, d._bg_unreaped))
+        raise InterruptedError("contained")
+
+    monkeypatch.setattr(d, "_go_on", checkpoint)
+    monkeypatch.setattr(embed, "make_living_onnx_encoder",
+                        lambda *args, **kwargs: constructions.append(args) or HashingEncoder(dim=64))
+    d._encode(job)
+    assert checks == [(job, True)] and not constructions and job.over.is_set()
+
+
+def test_paused_encoding_wakes_the_writer_once_per_worker_reservation(monkeypatch):
+    d, _ = scheduler_daemon(monkeypatch)
+    d._bg_worker_wanted = d._bg_worker_reserved = True
+    d._encode_turn_seq = d._last_worker_encode_seq = 1
+    d.media_job = (Future(),)
+    paused = encoding_checkpoint(d, wait=False)
+    until(lambda: d.wake.count == 1, "the paused encoder acknowledges the reservation")
+    time.sleep(0.35)  # longer than the old 100 ms polling loop
+    assert d.wake.count == 1 and paused.is_alive() and d._encode_turn_seq == 1
+    d.media_job = None
+    d._release_worker()
+    paused.join(PATIENCE_S)
+    assert not paused.is_alive() and d.wake.count == 1 and d._encode_turn_seq == 2
+
+
+def test_scoring_worker_memory_refusal_defers_without_a_launch(shop, worker, monkeypatch):
+    called, launches = [], []
+    monkeypatch.setattr(ram_guard, "admit_process_tree_rss", lambda size, label, **kwargs: (
+        called.append(label), (_ for _ in ()).throw(RuntimeError("tree ceiling")))[1])
+    monkeypatch.setattr(daemon_module.WorkerSupervisor, "try_start",
+                        lambda *args, **kwargs: launches.append(args))
+    with running(shop) as d:
+        indexed(d)
+        until(lambda: "scoring worker" in called, "scoring admission is checked")
+        assert not launches and d.job is None and not d._bg_worker_reserved and not d._bg_worker_wanted
+
+
+def test_media_worker_memory_refusal_defers_without_a_launch(tmp_path, monkeypatch):
+    d = Daemon.__new__(Daemon)
+    source = daemon_module.MediaSource("image.png", 1, "a" * 64, 1, "image")
+    seen = SimpleNamespace(generation="g", media_census=SimpleNamespace(media_rev=1),
+                           media_obs=SimpleNamespace(policy_digest="p"))
+    d.bundle, d.root, d.media_job, d.read_only = seen, tmp_path, None, False
+    d._media_task, launches = lambda bundle: (source, None), []
+    d._worker_sup = SimpleNamespace(active_worker_pid=lambda: None, try_start=lambda *args: launches.append(args))
+    monkeypatch.setattr(ram_guard, "admit_process_tree_rss", lambda *args, **kwargs: (_ for _ in ()).throw(
+        RuntimeError("tree ceiling")))
+    assert d._start_media() is False and not launches and d.media_job is None
+
 def test_without_enough_memory_words_go_on_answering(shop, onnx, monkeypatch):
     admit = ram_guard.admit_host_ram_allocation
 
@@ -1713,8 +2322,11 @@ def test_stopping_does_not_wait_for_a_rest_and_nothing_measured_or_written_is_ne
         broken.set()
         until(lambda: (shop / ".atlas/daemon_diag.json").exists(), "it is noted")
         assert daemon.detail == "MemoryError" and daemon.writer_memory.until - time.monotonic() > 1
-        assert {k: v for k, v in diagnosis(shop).items() if k not in ("utc", "schema")} == {
+        kept = diagnosis(shop)
+        assert {k: v for k, v in kept.items() if k not in (
+            "utc", "schema", "tree_rss_bytes", "children_rss_bytes", "process_count")} == {
             "phase": "writer", "exception": "MemoryError", "message": "", "rss_bytes": None, "available_physical_bytes": None}
+        assert kept["tree_rss_bytes"] >= kept["children_rss_bytes"] >= 0 and kept["process_count"] >= 1
         began = time.monotonic()
     assert time.monotonic() - began < 4
     monkeypatch.setattr(daemon_module, "_write_private", lambda path, doc: 1 / 0)
@@ -2015,6 +2627,12 @@ def test_first_search_previews_deferred_ranked_text_before_quiet(shop, monkeypat
         baseline = mcp_living._search(first, args, first.pin._pos_safe_mask)
         sidecars = {str(p.relative_to(shop)): p.read_bytes() for p in (shop / ".atlas").rglob("*")
                     if p.is_file() and p.name != "daemon.lock"}
+        with monkeypatch.context() as unreadable:  # without its own RSS the daemon enriches nothing
+            unreadable.setattr(ram_guard, "process_rss_bytes", lambda pid=None: None)
+            assert daemon_module._own_rss() is None
+            plain = ask(daemon, "atlas_map", query="recoverable quixotic")
+            assert plain["hits"] and all("preview" not in s for h in plain["hits"] for s in h["spans"])
+            assert daemon._map_preview_thread is None
         answer = ask(daemon, "atlas_map", query="recoverable quixotic")
         wanted = {"z-one.pdf.txt", "z-two.html", "z-three.md"}
         chosen = [h for h in answer["hits"] if h["source_id"] in wanted]

@@ -32,6 +32,7 @@ import weakref
 import numpy as np
 
 from .transport import Transport, diffuse, select_candidates
+from . import ram_guard
 
 from .chunk import (
     TOKENIZER_VERSION_CURRENT,
@@ -5722,9 +5723,10 @@ class Atlas:
 
     def _bm25_for(self, state: _EnginePinState) -> _BinaryBM25:
         """Binary BM25 index cached strictly by immutable publication pin object identity."""
-        return self._get_or_build_pin_index(
-            self._bm25_lru, self._bm25_inflight, "_bm25_cache", state, _BinaryBM25
-        )
+        with ram_guard.timing_stage("bm25_build_or_restore", units=state.n_active):
+            return self._get_or_build_pin_index(
+                self._bm25_lru, self._bm25_inflight, "_bm25_cache", state, _BinaryBM25
+            )
 
     def _ranking_eligibility(
         self,

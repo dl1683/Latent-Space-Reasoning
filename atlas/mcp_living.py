@@ -2335,21 +2335,27 @@ class LivingSession:
         name = params.get("name")
         if not isinstance(name, str) or name not in HANDLERS:
             raise RpcError(-32602, "Unknown tool")
-        try:
-            args = _args(params.get("arguments") or {}, name)
-            if (bundle := self.daemon.current_bundle(FIRST_INDEX_WAIT_S)) is None:
-                error = _not_ready(self.daemon)
-            else:
-                answer = HANDLERS[name](self.daemon, bundle, args, self.session, rid)
-                if isinstance(answer, Pictured):  # its size was checked with this very id
-                    return _result_blocks(answer)
-                # An opened passage is as long as `max_chars` allows. Everything else has a limit, whatever its handler did.
-                if name == "atlas_open" or _excess(answer, CHANGES_BUDGET if name == "atlas_changes" else MAP_BUDGET, rid) <= 0:
-                    return _result(answer)
-                error = ToolError("reply_too_large").payload
-        except ToolError as exc:
-            error = exc.payload
-        except Exception as exc:  # the message could quote file content: only its type leaves the daemon
-            print(f"{name} failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-            error = ToolError("internal_error", reason=type(exc).__name__).payload
-        return _result(_cut_to_fit(error, rid), is_error=True)
+        with self.daemon.foreground_request():
+            try:
+                args = _args(params.get("arguments") or {}, name)
+                if (bundle := self.daemon.current_bundle(FIRST_INDEX_WAIT_S)) is None:
+                    error = _not_ready(self.daemon)
+                else:
+                    answer = HANDLERS[name](self.daemon, bundle, args, self.session, rid)
+                    if name == "atlas_map" and bool(str(args.get("query") or "").strip()) and args.get("view", "search") == "search":
+                        self.daemon._timing_once("first_search")
+                    about = answer.about if isinstance(answer, Pictured) else answer
+                    if name == "atlas_open" and about.get("verified") is True:
+                        self.daemon._timing_once("first_verified_open")
+                    if isinstance(answer, Pictured):  # its size was checked with this very id
+                        return _result_blocks(answer)
+                    # An opened passage is as long as `max_chars` allows. Everything else has a limit, whatever its handler did.
+                    if name == "atlas_open" or _excess(answer, CHANGES_BUDGET if name == "atlas_changes" else MAP_BUDGET, rid) <= 0:
+                        return _result(answer)
+                    error = ToolError("reply_too_large").payload
+            except ToolError as exc:
+                error = exc.payload
+            except Exception as exc:  # the message could quote file content: only its type leaves the daemon
+                print(f"{name} failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                error = ToolError("internal_error", reason=type(exc).__name__).payload
+            return _result(_cut_to_fit(error, rid), is_error=True)

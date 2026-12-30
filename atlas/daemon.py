@@ -66,6 +66,8 @@ _CODE_SUFFIXES = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".
 MAX_JUDGE_REST_S = 600.0  # the longest rest before a file on which a guard failed is read again
 MAX_SAMPLES = 5  # names of files that are too large, in the overview
 WARM_ROOM = 256 * 1024 * 1024  # memory that must be free before the search model is loaded ahead of the first question
+MEDIA_ROOM = 128 * 1024 * 1024
+SCORE_ROOM = 128 * 1024 * 1024
 ENCODE_BATCH, ENCODE_ROOM = 16, 64 * 1024 * 1024  # texts handed to the encoder together; memory that must be free before each run
 RETRY_ENCODING_S = 60.0, 3600.0  # after an ONNX index could not be built: the first wait, and the longest
 MEMORY_RETRY_S = 5.0, 15.0, 60.0, 300.0  # after a 1st, 2nd, 3rd and every later failure in a row for want of memory
@@ -526,19 +528,7 @@ def _print_failure(exc: BaseException) -> None:
 
 def _own_rss() -> int | None:
     """The physical memory this process uses now, where the system says so without a further package."""
-    if os.name == "nt":
-        import ctypes
-
-        class Counters(ctypes.Structure):
-            _fields_ = [("cb", ctypes.c_uint32), ("faults", ctypes.c_uint32)] + [(name, ctypes.c_size_t) for name in (
-                "peak", "rss", "a", "b", "c", "d", "pagefile", "peak_pagefile")]
-
-        kernel32, counters = ctypes.WinDLL("kernel32"), Counters(cb=ctypes.sizeof(Counters))
-        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-        kernel32.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
-        ok = kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
-        return int(counters.rss) if ok else None
-    return int(Path("/proc/self/statm").read_bytes().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    return atlas.ram_guard.process_rss_bytes()
 
 
 class _MemoryRest:
@@ -622,6 +612,8 @@ class _Handler(socketserver.BaseRequestHandler):
 
 
 class Daemon:
+    FG_GRACE_S = 0.25
+
     def __init__(self, place: Place, options: Mapping[str, Any]):
         (self.root, self.index), self.options = place, options
         self.poll_s, self.reconcile_every = options["poll_s"], options["reconcile_every"]
@@ -710,6 +702,45 @@ class Daemon:
         self.warm_due = False  # is the model of an index that was opened again still to be loaded before anyone asks
         self.warming: threading.Thread | None = None  # what loads it
         self.final_flush_done, self.final_flush_error = False, ""
+        self._scheduler = threading.Condition()
+        self._fg_active, self._last_fg_done = 0, float("-inf")
+        self._encode_paused, self._bg_worker_wanted = False, False
+        self._bg_worker_reserved, self._bg_worker_woke, self._bg_unreaped = False, False, False
+        self._encode_turn_seq, self._last_worker_encode_seq = 0, -1
+        self._timing_stages: set[str] = set()
+
+    @contextlib.contextmanager
+    def foreground_request(self):
+        """Track one foreground call and wake background work when the last call finishes."""
+        with self._scheduler:
+            self._fg_active += 1
+            self._scheduler.notify_all()
+        try:
+            yield
+        finally:
+            with self._scheduler:
+                self._fg_active -= 1
+                self._last_fg_done = time.monotonic()
+                if not self._fg_active:
+                    self._scheduler.notify_all()
+                    self.wake.set()
+
+    def _foreground_busy(self) -> bool:
+        return self._fg_active > 0 or time.monotonic() - self._last_fg_done < self.FG_GRACE_S
+
+    def _timing_once(self, stage: str, **extra: Any) -> None:
+        if not atlas.ram_guard.timing_enabled():
+            return
+        with self._scheduler:
+            if stage in self._timing_stages:
+                return
+            self._timing_stages.add(stage)
+        atlas.ram_guard.timing_event(stage, **extra)
+
+    def _tree_rss(self) -> dict[str, int] | None:
+        supervisor = getattr(self, "_worker_sup", None)
+        pid = supervisor.active_worker_pid() if supervisor is not None else None
+        return atlas.ram_guard.process_tree_rss_bytes(extra_pids=(pid,) if pid is not None else ())
 
     def current_bundle(self, wait_s: float) -> Bundle | None:
         """The generation to answer from. None while an index that was just opened, or that another process just
@@ -752,6 +783,8 @@ class Daemon:
     def stop(self) -> None:
         for event in (self.stopping, self.ready, self.wake):
             event.set()
+        with self._scheduler:
+            self._scheduler.notify_all()
         self._settle("stopping")
 
     # --- a check of the folder that somebody waits for ---
@@ -1240,7 +1273,9 @@ class Daemon:
     def _warm_up(self) -> None:
         """Once an index that was opened again is served: load its search model on a thread of its own, so that the first
         question need not wait for it. Whatever keeps it from that, the first question loads the model as before."""
-        if not self.warm_due or self.job or self.media_job or self.encoding:
+        if (not self.warm_due or self.job or self.media_job or self.encoding or self._bg_unreaped
+                or self._bg_worker_reserved or self._worker_sup.is_slot_occupied()
+                or self._worker_sup.active_worker_pid() is not None):
             return
         self.warm_due, encoder = False, self.encoder
         if getattr(encoder, "_sess", None) is not None:  # an edit was encoded already
@@ -1250,6 +1285,9 @@ class Daemon:
             try:
                 if not self.stopping.is_set():
                     atlas.ram_guard.admit_host_ram_allocation(WARM_ROOM, "loading the search model")
+                    pid = self._worker_sup.active_worker_pid()
+                    atlas.ram_guard.admit_process_tree_rss(WARM_ROOM, "loading the search model",
+                                                           extra_pids=(pid,) if pid is not None else ())
                     encoder.encode_queries(["ready"])
             except Exception as exc:  # noqa: BLE001 - nothing depends on it
                 print(f"atlas: the search model was not loaded ahead: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1474,7 +1512,8 @@ class Daemon:
 
     def _sync(self, stats: dict[str, tuple[int, int]], failed: list[str], only: set[str], tried: set[str]) -> None:
         census = {} if self.atlas is None else self.atlas.snapshot.source_census
-        scan = self._scan(stats, only, census)
+        with atlas.ram_guard.timing_stage("source_hash_scan", sources=len(only)):
+            scan = self._scan(stats, only, census)
         # A file that moved while it was read keeps its indexed version. It is retried at once, then at every check.
         # So does an indexed file that only looked binary or too large meanwhile; one left out by policy was never read.
         refused = [s for s in scan.excluded if s in census and (self.policy or atlas.chunk.container_kind(s) is None)]
@@ -1635,23 +1674,30 @@ class Daemon:
         (first, *_), generation, reader = self.steps[0], self.steps[-1][0], copy.copy(self.atlas)
         reader._publication = atlas.custody.Publication(head)  # it never sees the writer's next generation
         reader.snapshot = pin._generation  # nor keeps alive what the writer decodes in its own snapshot
-        atlas.engine._ensure_cartography(pin)
-        reader._bm25_for(pin)._ensure_path_index(pin)
+        with atlas.ram_guard.timing_stage("cartography", sources=len(pin.source_obs), units=pin.n_active):
+            atlas.engine._ensure_cartography(pin)
+        lexical = reader._bm25_for(pin)
+        with atlas.ram_guard.timing_stage("path_index", sources=len(pin.source_obs), units=pin.n_active):
+            lexical._ensure_path_index(pin)
         full = not self.read_only  # an encoder that is not loaded leaves only word search
         backend = AtlasBackend(reader, evidence_set=True, lexical_only=not full, hybrid_bm25=full, folder_diversity=full,
                                fusion_mode="bounded_rrf" if full else "tail_lift")
         bridges = None if not full else AtlasBackend(reader, hybrid_bm25=True, lazy_anchors=True)
         digest = hashlib.sha256(f"containers={self.policy}".encode()).hexdigest()  # a new policy clears old traces
         modalities = dict(collections.Counter(modality_of(s) for s, safe in zip(pin._src_names, pin._src_safe_mask) if safe))
-        tensions = TensionStore.load(self.index, first) if old is None else copy.deepcopy(old.tensions)
-        known = PreviewTable.load(self.index, first) if old is None else self.table
+        with atlas.ram_guard.timing_stage("sidecar_load"):
+            tensions = TensionStore.load(self.index, first) if old is None else copy.deepcopy(old.tensions)
+            known = PreviewTable.load(self.index, first) if old is None else self.table
         loaded = {"tensions": tensions.load_status, "previews": known.load_status}
-        tensions, table = self._tensions(tensions, generation, self.steps[0][1], census), self._table(known, generation, pin)
+        with atlas.ram_guard.timing_stage("sidecar_reconcile"):
+            tensions, table = self._tensions(tensions, generation, self.steps[0][1], census), self._table(known, generation, pin)
         shown = self._shown(table, pin)
-        media, store = (MediaCensus.load(self.index, first), MediaObservationStore.load(self.index, first)) if old is None else (
-            old.media_census, old.media_obs)
+        with atlas.ram_guard.timing_stage("sidecar_load"):
+            media, store = (MediaCensus.load(self.index, first), MediaObservationStore.load(self.index, first)) if old is None else (
+                old.media_census, old.media_obs)
         loaded |= {"media_census": media.load_status, "media_obs": store.load_status}
-        media, store = self._moved_media(media, store, generation, census, stats, self.retry)
+        with atlas.ram_guard.timing_stage("sidecar_reconcile"):
+            media, store = self._moved_media(media, store, generation, census, stats, self.retry)
         coverage = self._coverage(census, stats, store)
         details: list[dict[str, Any]] = []
         for was, now in itertools.pairwise(self.steps):
@@ -1667,8 +1713,9 @@ class Daemon:
             same = media_obs.media_alive(media, store)
             alive = lambda k: same(k) and stats.get(k[0], (0, None))[1] == media.sources[k[0]].byte_len
             if old is None:  # a file that is damaged or belongs to another generation loads empty
-                traces = TraceStore.load(self.index, first, policy_digest=digest)
-                journal = ChangeJournal.load(self.index, first)
+                with atlas.ram_guard.timing_stage("sidecar_load"):
+                    traces = TraceStore.load(self.index, first, policy_digest=digest)
+                    journal = ChangeJournal.load(self.index, first)
                 self.sidecars = {"traces": traces.load_status, "journal": journal.load_status, **loaded}
                 if journal.load_status != "ok" and not self.built:
                     journal.record_gap(first)
@@ -1682,9 +1729,10 @@ class Daemon:
                 journal.record_transition(step, before, after, report, **more)
             # Without any step too: what was read of media may be lost although the index is the same as when it was saved.
             traces.on_corpus_delta(generation, census, policy_digest=digest, active_unit_ids=self.steps[-1][2], media_alive=alive)
-            traces.save(self.index)
-            self._traces_dirty = False
-            journal.save(self.index)
+            with atlas.ram_guard.timing_stage("sidecar_save"):
+                traces.save(self.index)
+                self._traces_dirty = False
+                journal.save(self.index)
             net = journal.query_since()["summary"] or {"added": (), "modified": ()}
             changed = frozenset([*net["added"], *(m["source_id"] for m in net["modified"])])
             self.opens = {}
@@ -1703,7 +1751,8 @@ class Daemon:
     def _save_optional(self, store: _Sidecar) -> None:
         """Save what quiet time can rebuild. If that fails the old file stays, and does not fit any later generation."""
         try:
-            store.save(self.index)
+            with atlas.ram_guard.timing_stage("sidecar_save"):
+                store.save(self.index)
         except Exception:  # noqa: BLE001 - whatever it was, what is served must not fall behind what was saved before it
             traceback.print_exc()
 
@@ -1711,23 +1760,32 @@ class Daemon:
         """The size and time of every file to index, and the folders and files that could not be examined."""
         failed: list[str] = []
         stats: dict[str, tuple[int, int]] = {}
-        policy = atlas.chunk._ScanPolicy(self.root, ignore_dirs=atlas.chunk.DEFAULT_EXCLUDE_DIRS, exclude_paths=(self.index,))
+        timing = None
+        if given := os.environ.get(atlas.ram_guard.TIMING_ENV):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                candidate = Path(given).resolve()
+                if candidate != self.root.resolve() and not candidate.is_dir() and atlas.chunk._within(candidate, self.root):
+                    timing = candidate
+        excludes = (self.index, *((timing,) if timing is not None else ()))
+        policy = atlas.chunk._ScanPolicy(self.root, ignore_dirs=atlas.chunk.DEFAULT_EXCLUDE_DIRS, exclude_paths=excludes)
         note = lambda exc, path: failed.append(os.path.relpath(path, self.root).replace(os.sep, "/"))
         excluded, ignored, folders, self.skipped_rules = policy.excluded, 0, 0, policy.skipped_lines
 
         def counting(parts: tuple[str, ...], is_dir: bool, stack: Any) -> bool:
             nonlocal ignored, folders
-            out = excluded(parts, is_dir, stack)
-            if out and stack and not excluded(parts, is_dir, ()):  # nothing but a .gitignore leaves it out
+            instrumentation = timing is not None and not is_dir and self.root.joinpath(*parts).resolve() == timing
+            out = instrumentation or excluded(parts, is_dir, stack)
+            if out and not instrumentation and stack and not excluded(parts, is_dir, ()):  # only .gitignore leaves it out
                 ignored, folders = ignored + 1, folders + is_dir
             return out
 
         policy.excluded = counting  # an ignored folder counts once: what is in it is not looked at
-        for sid, _ in atlas.chunk._walk_policy_files(policy, self.root, note):
-            if (seen := self._stat(sid)) is None:
-                failed.append(sid)
-            else:
-                stats[sid] = seen
+        with atlas.ram_guard.timing_stage("folder_walk"):
+            for sid, _ in atlas.chunk._walk_policy_files(policy, self.root, note):
+                if (seen := self._stat(sid)) is None:
+                    failed.append(sid)
+                else:
+                    stats[sid] = seen
         unseen = atlas.__main__._error_protected(self.stats.keys() - stats.keys(), failed)
         stats.update({s: self.stats[s] for s in unseen})  # what could not be examined is not a deletion
         self.looked = time.monotonic()
@@ -1778,10 +1836,12 @@ class Daemon:
             self.manifest_stat = None
             self.wake.set()
             return True
-        self._publish(stats)
+        with atlas.ram_guard.timing_stage("publication"):
+            self._publish(stats)
         self.stats, self.detail, self.last_sync = stats, "", time.strftime(UTC, time.gmtime())
         self.state = "read_only" if self.read_only else "watching"
         self.ready.set()
+        self._timing_once("ready", sources=len(stats), units=len(self.bundle.pin.active_ids))
         self._warm_up()
         if not self.read_only:
             try:
@@ -1908,18 +1968,88 @@ class Daemon:
     def _endpoints(self, pin: Any, sources: Iterable[str]) -> dict[str, list[Any]]:
         return {s: [e["occurrence_id"], e["content_sha256"]] for s in sorted(sources) if (e := pin.source_obs.get(s))}
 
+    def _release_worker(self, result: WorkerResult | None = None, *, keep_turn: bool = True) -> bool:
+        """Release a finished worker's heavy slot, unless its process may still be alive."""
+        active = self._worker_sup.is_slot_occupied() or self._worker_sup.active_worker_pid() is not None
+        with self._scheduler:
+            if active:
+                self._bg_unreaped = self._bg_worker_reserved = True
+                self._scheduler.notify_all()
+                return False
+            live = self.encoding is not None and not self.encoding.over.is_set() and not self.encoding.cancelled.is_set()
+            self._bg_unreaped = self._bg_worker_reserved = False
+            self._bg_worker_wanted = keep_turn and live
+            self._bg_worker_woke = False
+            self._scheduler.notify_all()
+            return True
+
+    def _rollback_worker(self) -> None:
+        active = self._worker_sup.is_slot_occupied() or self._worker_sup.active_worker_pid() is not None
+        with self._scheduler:
+            if active:
+                self._bg_unreaped = self._bg_worker_reserved = True
+            else:
+                self._bg_worker_reserved = False
+            self._bg_worker_wanted = self._bg_worker_woke = False
+            self._scheduler.notify_all()
+
     def _start_worker(self) -> None:
-        """Give the free slot to one job. Scoring, if it was asked for, and media take turns; when one has nothing to do, the
-        other goes on. One that was turned away keeps its turn."""
-        if self.job or self.media_job or self.encoding or self.read_only or self._is_warming():
-            return
-        kinds = [(self._start_scoring, True), (self._start_media, False)]  # and whose turn it is afterwards
-        if not self.nli_enabled:
-            del kinds[0]
-        for start, media_next in reversed(kinds) if self.media_turn else kinds:
-            if (begun := start()) is not False:
-                self.media_turn = media_next if begun else self.media_turn
+        """Give the free slot to one job, with one acknowledged encoding checkpoint between worker turns."""
+        if (self._bg_unreaped or self.job is None and self.media_job is None
+                and (self._worker_sup.is_slot_occupied() or self._worker_sup.active_worker_pid() is not None)):
+            if not self._release_worker():
                 return
+        if self.job or self.media_job or self.read_only or self._is_warming():
+            return
+        seen = self.bundle
+        kinds = [(self._start_scoring, True), (self._start_media, False)]  # and whose turn it is afterwards
+        try:
+            pending = {
+                self._start_scoring: self.nli_enabled and not seen.tensions.needs_reconcile
+                                     and self.pairs != (seen.generation, []) and nli_worker.find_model() is not None,
+                self._start_media: self._media_task(seen) is not None,
+            }
+        except Exception:
+            self._rollback_worker()
+            raise
+        if not any(pending.values()):
+            self._release_worker(keep_turn=False)
+            return
+        with self._scheduler:
+            running = self.encoding is not None and not self.encoding.over.is_set()
+            live = running and not self.encoding.cancelled.is_set()
+            if self._foreground_busy() or self._bg_worker_reserved or self._bg_unreaped:
+                return
+            if live and self._encode_turn_seq <= self._last_worker_encode_seq:
+                self._bg_worker_wanted = True  # encoding owes one turn before another worker may be reserved
+                self._scheduler.notify_all()
+                return
+            if live and not self._bg_worker_wanted:
+                self._last_worker_encode_seq = self._encode_turn_seq
+                self._bg_worker_wanted, self._bg_worker_woke = True, False
+                self._scheduler.notify_all()
+                return
+            if running and not self._encode_paused:
+                return
+            self._bg_worker_reserved = self._bg_worker_wanted = True
+            if live:
+                self._last_worker_encode_seq = self._encode_turn_seq
+            self._scheduler.notify_all()
+        launched = False
+        try:
+            for start, media_next in reversed(kinds) if self.media_turn else kinds:
+                if not pending[start]:
+                    continue
+                begun = start()
+                if begun is None:
+                    return
+                if begun:
+                    self.media_turn = media_next
+                    launched = True
+                    return
+        finally:
+            if not launched:
+                self._rollback_worker()
 
     @staticmethod
     def _refused(future: Future) -> bool:
@@ -1943,7 +2073,7 @@ class Daemon:
         from .tensions import _Source
 
         seen = self.bundle
-        if self.job or self.encoding or self.read_only or seen.tensions.needs_reconcile or self.pairs == (seen.generation, []):
+        if self.job or self.read_only or seen.tensions.needs_reconcile or self.pairs == (seen.generation, []):
             return False
         fresh = self.pairs[0] != seen.generation
         if fresh:
@@ -1990,6 +2120,8 @@ class Daemon:
                    "endpoint_shas": self._endpoints(seen.pin, {e["source_id"] for _, ends in batch.values() for e, _ in ends})}
         pairs = [{"edge_id": i, "premise": a[1], "hypothesis": b[1]} for i, (_, (a, b)) in batch.items()]
         try:
+            pid = self._worker_sup.active_worker_pid()
+            atlas.ram_guard.admit_process_tree_rss(SCORE_ROOM, "scoring worker", extra_pids=(pid,) if pid is not None else ())
             future = self._worker_sup.try_start(NLI_MODULE, {"custody": custody, "pairs": pairs, "max_pairs": BATCH_PAIRS,
                                                              "clauses": True})  # whole passages, compared by their statements
             if self._refused(future):
@@ -2020,6 +2152,9 @@ class Daemon:
             return
         (future, custody, batch), self.job = self.job, None
         result, spec = future.result(), custody["model_spec"]
+        released = self._release_worker(result)
+        if not released or result.status == "unreaped":
+            return
         answer = result.payload or {}
         launch_failed = self._launch_failed(result)
         uncontained = result.status == "containment_error"
@@ -2272,7 +2407,7 @@ class Daemon:
         from .media_worker import extractor_spec, stt_spec
 
         seen = self.bundle
-        if self.media_job or self.encoding or self.read_only or (task := self._media_task(seen)) is None:
+        if self.media_job or self.read_only or (task := self._media_task(seen)) is None:
             return False
         source, page = task
         custody = {"generation": list(seen.generation), "media_rev": seen.media_census.media_rev,
@@ -2284,6 +2419,12 @@ class Daemon:
             # After a failure only the next window, so that one that ends the process does not cost those before it.
             about |= {**page._asdict(), **({"windows": 1} if self.media_tries[task] else {})}
         kind = {"pdf": "pdf_pages", "image": "images", "audio": "audio_wavs", "video": "videos"}[source.modality]
+        try:
+            pid = self._worker_sup.active_worker_pid()
+            atlas.ram_guard.admit_process_tree_rss(MEDIA_ROOM, "media worker", extra_pids=(pid,) if pid is not None else ())
+        except RuntimeError as exc:
+            print(f"atlas: reading media waits for memory: {exc}", file=sys.stderr)
+            return False
         future = self._worker_sup.try_start(MEDIA_MODULE, {"custody": custody, kind: [about]})
         if self._refused(future):
             return None
@@ -2302,6 +2443,9 @@ class Daemon:
             return
         (future, custody, source, page), self.media_job = self.media_job, None
         result = future.result()
+        released = self._release_worker(result)
+        if not released or result.status == "unreaped":
+            return
         answer = result.payload or {}
         if result.status in ("cancelled", "busy", "start_failed", "containment_error"):
             return  # it never ran to its end, which says nothing about the file: it is still due
@@ -2379,15 +2523,43 @@ class Daemon:
     def _cancel_encoding(self) -> None:
         if (job := self.encoding) is not None:
             job.cancelled.set()
+        with self._scheduler:
+            self._scheduler.notify_all()
 
     def _go_on(self, job: _Encoding) -> None:
         """Raise if `job` should end: before every file it reads, before every run of the model and before it is saved. The
         writer looks at the folder all the while and cancels it for an edit, a deletion or a file to read again."""
-        now = self.bundle
-        if (self.stopping.is_set() or job.cancelled.is_set() or now is None or now.generation != job.generation
-                or self.policy != job.policy or self._stat(self.index / "manifest.json") != job.manifest_stat):
-            raise InterruptedError("what it was made from has changed")
+        def changed() -> bool:
+            now = self.bundle
+            return (self.stopping.is_set() or job.cancelled.is_set() or now is None or now.generation != job.generation
+                    or self.policy != job.policy or self._stat(self.index / "manifest.json") != job.manifest_stat)
+
+        cooperative = job.thread is not None and threading.get_ident() == job.thread.ident
+        with self._scheduler:
+            while True:
+                if changed():
+                    self._scheduler.notify_all()
+                    raise InterruptedError("what it was made from has changed")
+                foreground = self._foreground_busy()
+                occupied = self._bg_worker_reserved or self._bg_unreaped or self.job is not None or self.media_job is not None
+                worker_turn = self._bg_worker_wanted and self._encode_turn_seq > self._last_worker_encode_seq
+                if not cooperative or not foreground and not occupied and not worker_turn:
+                    if cooperative:
+                        self._encode_paused = False
+                        self._encode_turn_seq += 1
+                        self._scheduler.notify_all()
+                    break
+                self._encode_paused = True
+                self._scheduler.notify_all()
+                if self._bg_worker_wanted and not self._bg_worker_woke:
+                    self._bg_worker_woke = True
+                    self.wake.set()
+                grace = self._last_fg_done + self.FG_GRACE_S - time.monotonic()
+                only_grace = foreground and self._fg_active == 0 and not occupied and not worker_turn
+                self._scheduler.wait(max(0.0, grace) if only_grace else None)
         atlas.ram_guard.admit_host_ram_allocation(ENCODE_ROOM, "encoding passages")
+        pid = self._worker_sup.active_worker_pid()
+        atlas.ram_guard.admit_process_tree_rss(ENCODE_ROOM, "encoding passages", extra_pids=(pid,) if pid is not None else ())
 
     def _encode(self, job: _Encoding) -> None:
         """The thread of `job`: build the index from the files of its generation, and nothing else. It publishes nothing."""
@@ -2407,6 +2579,7 @@ class Daemon:
             job.done += n
 
         try:
+            self._go_on(job)
             # The one that is to serve: only vectors made as an edit will make them, one text at a time, can be reused then.
             encoder = atlas.embed.make_living_onnx_encoder(job.target, on_batch=lambda _done, _total: self._go_on(job))
             job.encoder_id = encoder.model_id
@@ -2425,6 +2598,10 @@ class Daemon:
         except Exception as exc:  # noqa: BLE001 - the index being served is not affected
             job.error = exc
         finally:
+            with self._scheduler:
+                if self.encoding is job:
+                    self._encode_paused = False
+                self._scheduler.notify_all()
             job.over.set()
             self.wake.set()
 
@@ -2464,6 +2641,11 @@ class Daemon:
                 measured[name] = None
                 with contextlib.suppress(Exception):
                     measured[name] = measure()
+            tree = None
+            with contextlib.suppress(Exception):
+                tree = self._tree_rss()
+            for name in ("tree_rss_bytes", "children_rss_bytes", "process_count"):
+                measured[name] = tree.get(name) if tree else None
             _write_private(self.index / DIAG_FILE, {
                 "schema": "atlas.daemon_diag.v1", "utc": time.strftime(UTC, time.gmtime()), "phase": phase,
                 "exception": type(exc).__name__[:200], "message": _memory_message(exc), **measured})
@@ -2498,8 +2680,15 @@ class Daemon:
                     self.wake.set()
             finally:
                 job.result, self.encoding = None, None
+                with self._scheduler:
+                    self._encode_paused = False
+                    self._scheduler.notify_all()
         if self.target is None or time.monotonic() < self.encode_after:
             return
+        with self._scheduler:
+            if (self._foreground_busy() or self._bg_unreaped or self._bg_worker_reserved
+                    or self._worker_sup.is_slot_occupied() or self._worker_sup.active_worker_pid() is not None):
+                return
         snap, promise = self.atlas.snapshot, self.chosen.get("provisional_onnx_target", {})
         if promise.get("lineage_id") != snap.lineage_id:  # another program put an index of its own here: it stays as it is
             self._nothing_to_replace("recorded in the index")
@@ -2513,8 +2702,11 @@ class Daemon:
             job.thread = threading.Thread(target=self._encode, args=(job,), name="atlas-encode", daemon=True)
             self.encoding = job
             job.thread.start()
+            atlas.ram_guard.timing_event("background_encoding_start", units=job.total)
         except (RuntimeError, MemoryError) as exc:  # no thread is available, or no memory for one: nothing is left to wait for
             self.encoding = None
+            with self._scheduler:
+                self._scheduler.notify_all()
             if job is not None:
                 job.cancelled.set()  # should it have begun after all, it ends by itself and publishes nothing
             if isinstance(exc, MemoryError):
@@ -2576,7 +2768,8 @@ class Daemon:
             self.manifest_stat = None
             self.wake.set()
             return
-        self._publish(self.stats)
+        with atlas.ram_guard.timing_stage("publication"):
+            self._publish(self.stats)
 
     def _end_encoding(self) -> None:
         """Before the last things are saved: the threads are gone, and so is what they made."""
@@ -2585,11 +2778,14 @@ class Daemon:
         while self._is_warming():  # loading a model cannot be interrupted
             self._serve(0.05)
         if (job := self.encoding) is not None:
-            job.cancelled.set()
+            self._cancel_encoding()
             while not job.over.is_set():
                 self._serve(0.05)
             job.thread.join()
             job.result, self.encoding = None, None
+            with self._scheduler:
+                self._encode_paused = False
+                self._scheduler.notify_all()
 
     def _fade(self) -> None:
         """Old signals fade, negligible ones go, memory is returned. The stores' caps keep it fast."""

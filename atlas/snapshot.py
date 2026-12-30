@@ -67,6 +67,7 @@ from .extract import (
     parse_locator,
 )
 from .quant import Int8UnitRows, dequantize_unit_int8, quantize_unit_int8, validate_unit_int8_chunk
+from . import ram_guard
 
 FORMAT_V1 = "latent-atlas-v1"
 FORMAT_V2 = "latent-atlas-v2"
@@ -6128,8 +6129,9 @@ class AtlasSnapshot:
         load_dense: bool = True,
     ) -> "AtlasSnapshot":
         root = Path(directory)
-        raw_meta = (root / "manifest.json").read_bytes()
-        meta = json.loads(raw_meta.decode("utf-8"))
+        with ram_guard.timing_stage("manifest_read"):
+            raw_meta = (root / "manifest.json").read_bytes()
+            meta = json.loads(raw_meta.decode("utf-8"))
         # Fail closed on the format/tokenizer pair BEFORE any column (or arrays.npz) is opened.
         fmt, tv = validate_manifest_format_and_tokenizer(meta)
         if fmt in _MINTED_ARRAYS_FORMATS and (
@@ -6176,15 +6178,18 @@ class AtlasSnapshot:
         snap._retired_in_epoch = int(meta["retired_in_epoch"])
         # The dense-free flag is passed only when set, so the dense loader keeps its plain signature.
         dense_kw: dict[str, Any] = {} if load_dense else {"load_dense": False}
-        if fmt in (FORMAT_V2, *_MINTED_ARRAYS_FORMATS):
-            snap._load_v2(root, meta, mmap=mmap, **dense_kw)
-        else:
-            snap._load_v1(root, meta, **dense_kw)
+        with ram_guard.timing_stage("snapshot_columns", sources=len(meta.get("src_names", ())),
+                                    units=int(meta.get("n_units", 0))):
+            if fmt in (FORMAT_V2, *_MINTED_ARRAYS_FORMATS):
+                snap._load_v2(root, meta, mmap=mmap, **dense_kw)
+            else:
+                snap._load_v1(root, meta, **dense_kw)
         snap._graph_order_exact = (meta.get(_GRAPH_ORDER_KEY) == _GRAPH_ORDER_EXACT
                                    and meta.get(_GRAPH_ORDER_CFG_KEY) == list(snap._graph_config())
                                    and snap.edge_scorer is default_edge_scorer)
         snap._load_provenance(meta)
-        snap._load_derived(root / meta["arrays_dir"] if fmt in _DERIVED_FORMATS else None, meta, fmt)
+        with ram_guard.timing_stage("snapshot_derived_validation"):
+            snap._load_derived(root / meta["arrays_dir"] if fmt in _DERIVED_FORMATS else None, meta, fmt)
         snap.lineage_id = str(meta.get("lineage_id", ""))
         # save()/refresh()/external-reader sync CAS against the exact manifest bytes this load pinned.
         snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = _manifest_token_from_bytes(raw_meta)
@@ -6366,11 +6371,12 @@ class AtlasSnapshot:
             self.__dict__["_lxs_store"] = live_x_sum_v6 if load_dense and fmt == FORMAT_V6_ACTIVE_DENSE else None
 
         # Each source's active units ascending, sources in the order of their first unit.
-        uids = np.flatnonzero(self._active)
-        by_source = np.argsort(np.asarray(self._p_src)[uids], kind="stable")
-        starts = np.flatnonzero(np.diff(np.asarray(self._p_src)[uids[by_source]])) + 1
-        for group in sorted((g.tolist() for g in np.split(uids[by_source], starts) if g.size), key=lambda g: g[0]):
-            self.source_to_units[self._src_names[int(self._p_src[group[0]])]] = group
+        with ram_guard.timing_stage("source_grouping", sources=len(self._src_names), units=int(self._n_active)):
+            uids = np.flatnonzero(self._active)
+            by_source = np.argsort(np.asarray(self._p_src)[uids], kind="stable")
+            starts = np.flatnonzero(np.diff(np.asarray(self._p_src)[uids[by_source]])) + 1
+            for group in sorted((g.tolist() for g in np.split(uids[by_source], starts) if g.size), key=lambda g: g[0]):
+                self.source_to_units[self._src_names[int(self._p_src[group[0]])]] = group
 
         if _LINE_HASH_KEY_REDACTED in meta:  # current layout: always redacted (v2) digests
             lh_key, lh_files, lh_version = _LINE_HASH_KEY_REDACTED, _LINE_HASH_FILES_REDACTED, _LINE_HASH_VERSION_REDACTED

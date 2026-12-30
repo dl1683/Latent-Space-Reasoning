@@ -241,6 +241,19 @@ class WorkerSupervisor:
         self.max_bytes = min(max_bytes, MAX_BYTES)
         self._slot, self._run, self._closed = threading.Condition(), None, False  # `_run` is the job in the slot
 
+    def is_slot_occupied(self) -> bool:
+        with self._slot:
+            return self._run is not None
+
+    def active_worker_pid(self) -> int | None:
+        """The running child in the slot, if its process has not been reaped."""
+        with self._slot:
+            run = self._run
+            if run is None or run.gone or run.tree is None or run.tree.reaped:
+                return None
+            proc = run.tree.proc
+            return int(proc.pid) if proc.poll() is None else None
+
     def try_start(self, module: str, request: Mapping[str, Any], *,
                   timeout_s: float = MAX_TIMEOUT_S) -> Future[WorkerResult]:
         """Start a job without waiting. If another job has the slot, the future is already resolved as `busy`."""

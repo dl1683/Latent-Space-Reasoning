@@ -1,10 +1,17 @@
 """Host-RAM admission for large allocations. Unreadable telemetry refuses the allocation (fail-closed)."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import errno
+import json
 import math
 import os
+import subprocess
 import sys
+import threading
+import time
+from typing import Iterable
 
 _PROC_MEMINFO = "/proc/meminfo"
 _IS_DARWIN = sys.platform == "darwin"
@@ -15,6 +22,204 @@ HOST_RAM_RESERVE_BYTES = 2 * 2**30  # physical RAM an allocation must leave free
 MIN_RAM_RESERVE_BYTES = 3 * 2**28  # 0.75 GiB
 MAX_HOST_RAM_ENV = "ATLAS_MAX_HOST_RAM_GIB"  # the cap on the RAM in use on the whole host, instead of the default one
 RAM_RESERVE_ENVS = ("ATLAS_RAM_RESERVE_GIB", "LSR_CPU_RAM_FLOOR_GIB")  # free RAM to keep; the first one set wins
+MAX_TREE_RSS_ENV = "ATLAS_MAX_TREE_RSS_GIB"
+TIMING_ENV = "ATLAS_TIMING_LOG"
+_TIMING_STARTED = time.monotonic()
+_TIMING_LOCK = threading.Lock()
+_PEAK_TREE_RSS_BYTES: int | None = None
+
+
+class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_uint32), ("PageFaultCount", ctypes.c_uint32)] + [
+        (name, ctypes.c_size_t) for name in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                             "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                                             "PagefileUsage", "PeakPagefileUsage")]
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32), ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", ctypes.c_uint32), ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32), ("pcPriClassBase", ctypes.c_int32), ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_wchar * 260)]
+
+
+def process_rss_bytes(pid: int | None = None) -> int | None:
+    """Resident bytes of one process, or None when the operating system cannot provide them."""
+    pid = os.getpid() if pid is None else pid
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or (os.name == "nt" and pid > 0xFFFFFFFF):
+        return None
+    try:
+        if os.name == "nt":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = ctypes.c_void_p
+            kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], handle
+            kernel.CloseHandle.argtypes, kernel.CloseHandle.restype = [handle], ctypes.c_int
+            kernel.K32GetProcessMemoryInfo.argtypes = [handle, ctypes.c_void_p, ctypes.c_uint32]
+            kernel.K32GetProcessMemoryInfo.restype = ctypes.c_int
+            process = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not process:
+                return None
+            try:
+                counters = _PROCESS_MEMORY_COUNTERS(cb=ctypes.sizeof(_PROCESS_MEMORY_COUNTERS))
+                return int(counters.WorkingSetSize) if kernel.K32GetProcessMemoryInfo(
+                    process, ctypes.byref(counters), counters.cb) else None
+            finally:
+                kernel.CloseHandle(process)
+        if _IS_DARWIN:
+            shown = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
+            return int(shown.stdout.strip()) * 1024 if shown.returncode == 0 and shown.stdout.strip() else None
+        with open(f"/proc/{pid}/status", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _process_rows() -> tuple[list[tuple[int, int, int | None]], bool] | None:
+    """(pid, parent pid, resident bytes) rows, and whether process enumeration was complete."""
+    try:
+        if os.name == "nt":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = ctypes.c_void_p
+            kernel.CreateToolhelp32Snapshot.argtypes, kernel.CreateToolhelp32Snapshot.restype = [ctypes.c_uint32, ctypes.c_uint32], handle
+            kernel.Process32FirstW.argtypes, kernel.Process32FirstW.restype = [handle, ctypes.c_void_p], ctypes.c_int
+            kernel.Process32NextW.argtypes, kernel.Process32NextW.restype = [handle, ctypes.c_void_p], ctypes.c_int
+            kernel.CloseHandle.argtypes, kernel.CloseHandle.restype = [handle], ctypes.c_int
+            snapshot = kernel.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+            if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+                return None
+            try:
+                rows, entry = [], _PROCESSENTRY32W(dwSize=ctypes.sizeof(_PROCESSENTRY32W))
+                ctypes.set_last_error(0)
+                more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+                while more:
+                    rows.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID), 0))
+                    ctypes.set_last_error(0)
+                    more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+                if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                    return None
+                return rows, True
+            finally:
+                kernel.CloseHandle(snapshot)
+        if _IS_DARWIN:
+            shown = subprocess.run(["ps", "-eo", "pid=,ppid=,rss="], capture_output=True, text=True, timeout=3)
+            if shown.returncode:
+                return None
+            return [(int(pid), int(ppid), int(rss) * 1024) for pid, ppid, rss in
+                    (line.split() for line in shown.stdout.splitlines() if line.strip())], True
+        rows, complete = [], True
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    fields = {}
+                    with open(entry.path + "/status", encoding="ascii") as fh:
+                        for line in fh:
+                            key, _, rest = line.partition(":")
+                            if key in ("PPid", "VmRSS") and rest.split():
+                                fields[key] = rest.split()[0]
+                    ppid = int(fields["PPid"])
+                    try:
+                        rss = int(fields["VmRSS"]) * 1024 if "VmRSS" in fields else None
+                    except ValueError:
+                        rss = None
+                    rows.append((int(entry.name), ppid, rss))
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                        complete = False
+                except (KeyError, ValueError):
+                    complete = False
+        return rows, complete
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _pid(value: object, name: str) -> int:
+    """One OS process id, validated before a Windows call can truncate it."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or os.name == "nt" and value > 0xFFFFFFFF:
+        raise ValueError(f"{name} must be a valid process id")
+    return value
+
+
+def process_tree_rss_bytes(root_pid: int | None = None, *, extra_pids: Iterable[int] = (),
+                           strict: bool = False) -> dict[str, int] | None:
+    """Resident bytes of a process and its descendants; strict refuses an incomplete requested tree."""
+    root = _pid(os.getpid() if root_pid is None else root_pid, "root_pid")
+    extras = {_pid(pid, "extra_pids entry") for pid in extra_pids}
+    root_rss = process_rss_bytes(root)
+    if root_rss is None or (found := _process_rows()) is None:
+        return None
+    rows, complete = found
+    if strict and not complete:
+        return None
+    parents = {pid: ppid for pid, ppid, _ in rows}
+    resident = {pid: rss for pid, _, rss in rows if rss is not None and rss > 0}
+    descendants, frontier = {root}, [root]
+    while frontier:
+        parent = frontier.pop()
+        for pid, ppid in parents.items():
+            if ppid == parent and pid not in descendants:
+                descendants.add(pid)
+                frontier.append(pid)
+    children, count = 0, 1
+    for pid in (descendants | extras) - {root}:
+        rss = resident[pid] if pid in resident else process_rss_bytes(pid)
+        if rss is None:
+            if strict:
+                return None
+            continue
+        children += rss
+        count += 1
+    return {"self_rss_bytes": root_rss, "children_rss_bytes": children,
+            "tree_rss_bytes": root_rss + children, "process_count": count}
+
+
+def timing_enabled() -> bool:
+    return bool(os.environ.get(TIMING_ENV))
+
+
+def _write_timing(path: str, stage: str, elapsed_ms: float, cpu_ms: float, extra: dict) -> None:
+    global _PEAK_TREE_RSS_BYTES
+    try:
+        measured = process_tree_rss_bytes() or {name: None for name in (
+            "self_rss_bytes", "children_rss_bytes", "tree_rss_bytes")}
+        with _TIMING_LOCK:
+            if (tree := measured["tree_rss_bytes"]) is not None:
+                _PEAK_TREE_RSS_BYTES = tree if _PEAK_TREE_RSS_BYTES is None else max(_PEAK_TREE_RSS_BYTES, tree)
+            doc = {**extra, "stage": stage, "elapsed_ms": elapsed_ms, "cpu_ms": cpu_ms,
+                   "since_start_ms": (time.monotonic() - _TIMING_STARTED) * 1000, "pid": os.getpid(), **measured,
+                   "peak_tree_rss_bytes": _PEAK_TREE_RSS_BYTES}
+            data = (json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+            fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def timing_stage(stage: str, **extra):
+    """Measure one stage only when explicitly requested; logging failures never affect the measured work."""
+    path = os.environ.get(TIMING_ENV)
+    if not path:
+        yield
+        return
+    began, cpu = time.monotonic(), time.process_time()
+    try:
+        yield
+    finally:
+        _write_timing(path, stage, (time.monotonic() - began) * 1000,
+                      (time.process_time() - cpu) * 1000, extra)
+
+
+def timing_event(stage: str, **extra) -> None:
+    if path := os.environ.get(TIMING_ENV):
+        _write_timing(path, stage, 0.0, 0.0, extra)
 
 
 class _MEMORYSTATUSEX(ctypes.Structure):
@@ -72,6 +277,31 @@ def _gib(value: object, what: str) -> float:
     if not 0 < gib < math.inf:
         raise ValueError(f"{what} must be a finite positive GiB value")
     return gib
+
+
+def admit_process_tree_rss(extra_bytes: int, label: str, *, max_tree_bytes: int | None = None,
+                           extra_pids: Iterable[int] = ()) -> dict[str, int] | None:
+    """Admit growth against an optional process-tree ceiling; active ceilings fail closed without telemetry."""
+    if isinstance(extra_bytes, bool) or not isinstance(extra_bytes, int) or extra_bytes < 0:
+        raise ValueError("process-tree allocation size must be a non-negative integer byte count")
+    if max_tree_bytes is not None and (isinstance(max_tree_bytes, bool) or not isinstance(max_tree_bytes, int)
+                                      or max_tree_bytes < 0):
+        raise ValueError("process-tree RSS ceiling must be a non-negative integer byte count")
+    extras = tuple(extra_pids)
+    for pid in extras:
+        _pid(pid, "extra_pids entry")
+    given = os.environ.get(MAX_TREE_RSS_ENV)
+    ceiling = max_tree_bytes if max_tree_bytes is not None else (
+        int(_gib(given, f"process-tree RSS ceiling ({MAX_TREE_RSS_ENV})") * 2**30) if given else None)
+    if ceiling is None:
+        return None
+    measured = process_tree_rss_bytes(extra_pids=extras, strict=True)
+    if measured is None:
+        raise RuntimeError(f"process-tree RSS is unreadable before {label}; refusing (fail-closed)")
+    projected = measured["tree_rss_bytes"] + extra_bytes
+    if projected >= ceiling:
+        raise RuntimeError(f"projected process-tree RSS {projected} bytes >= {ceiling} bytes before {label}; refusing")
+    return measured
 
 
 def host_ram_reserve_bytes(total: int) -> int:
