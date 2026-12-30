@@ -9,25 +9,21 @@ Before you design a feature or open a pull request, read these in order:
 
 1. [GOAL.md](GOAL.md): the mission and how success is judged.
 2. [README.md](README.md): what works today and the measured results.
-3. [ARCHITECTURE.md](ARCHITECTURE.md): the shipped implementation and the custody contract.
-4. [DESIGN.md](DESIGN.md): active priorities, economic boundaries and decision gates.
-5. [LESSONS.md](LESSONS.md): established findings, retired dead ends and what would reopen them.
-6. [docs/MCP_SETUP.md](docs/MCP_SETUP.md): how to connect Atlas to an agent and measure it.
+3. [DESIGN.md](DESIGN.md): the shipped implementation, custody contract, active priorities and decision gates.
+4. [LESSONS.md](LESSONS.md): established findings, retired dead ends and what would reopen them.
+5. [docs/MCP_SETUP.md](docs/MCP_SETUP.md): how to connect Atlas to an agent and measure it.
 
 This way everyone works from the same empirical boundary, retired dead ends and active gates.
 If your idea resembles something `LESSONS.md` rejects, say in the pull request which reopening condition it meets.
 
 ## 2. Run real end-to-end MCP tests (mandatory dogfooding)
 
-Unit tests alone are not enough. Attach `atlas.mcp_orient` to a real coding agent (Claude Code, Codex CLI, Cursor,
-OpenCode or any other MCP client) on a real repository or document collection, and do work you actually care about.
+Unit tests alone are not enough. Connect `atlas mcp` to a real MCP-compatible coding agent on a real repository or document collection, and do work you actually care about.
 
-Follow [docs/MCP_SETUP.md](docs/MCP_SETUP.md): steps 1 to 5 set it up, step 6 is the matched comparison, and step 7 has
-the report template. Run the same tasks with and without Atlas, using the same agent, model and question wording.
+Follow the setup and fair-comparison sections in [docs/MCP_SETUP.md](docs/MCP_SETUP.md). Run the same tasks with and without Atlas, using the same agent, model and question wording.
 Write down what a correct answer must contain before you start.
 
-No budget for this? OpenCode offers free models, so you can run the whole comparison for $0. Running the same questions
-on a free model and a frontier model also helps answer an open question: does Atlas lift weaker models more?
+Running the same questions across different model capabilities also helps answer an open question: does Atlas lift weaker models more?
 
 The test is whether Atlas gives **higher intelligence per dollar**. There are two ways to win, so report on **both**:
 
@@ -61,7 +57,7 @@ related pull request. Issues are public: remove private file names, questions an
 
   ```bash
   python -m pip install pytest
-  python -m atlas.selftest
+  python -m atlas selftest
   python -m pytest atlas/tests -q
   ```
 

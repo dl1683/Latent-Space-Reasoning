@@ -359,13 +359,6 @@ def test_t14_the_length_is_checked_as_it_was_sent(daemon, monkeypatch):
     assert ask(daemon, longest) == ask(daemon, "") and seen == [longest, ""]
 
 
-def test_t14_what_every_session_is_told_is_unchanged():
-    tools = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False)
-    assert (len(tools), len(mcp_living.INSTRUCTIONS)) == (2703, 279)
-    assert hashlib.sha256((tools + mcp_living.INSTRUCTIONS).encode()).hexdigest() == (
-        "e717ef7bebb9c0f0ad50b6ba980f081dd697b21b719d54f1414cc93092512123")
-
-
 def test_t15_without_any_conflict_there_is_nothing_to_tell(daemon):
     b = daemon.current_bundle(0)
     store, traces = copy.deepcopy(b.tensions), copy.deepcopy(b.traces)

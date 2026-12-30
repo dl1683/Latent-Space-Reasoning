@@ -1644,7 +1644,7 @@ def usable_local_bge_onnx() -> tuple[Path | None, str]:
     reason = f"{BGE_ONNX_ENV} names a place on another computer, where nothing is opened" if named and _local(named) is None else (
         "no local bge_small_int8 model")
     for model in filter(_looks_like_bge_onnx, _local_bge_onnx_paths()) if _onnx_runtime_installed() else ():
-        if not (why := _why_unusable(model)):
+        if not _why_unusable(model):
             return model, ""
         reason = "the local bge_small_int8 model cannot be used"
     return None, reason

@@ -642,8 +642,7 @@ def test_the_tools_say_where_to_start_and_what_to_do_next(daemon):
                        ("atlas_trace", {"kind": "note", "pointers": [pointer]})):
         answer = call(daemon, tool, **more)[0]
         assert answer["error"] and answer["hint"]
-    for tool in listed:  # short enough to be read
-        assert len(re.findall(r"[.!?](?:\s|$)", tool["description"])) <= 2, tool["name"]
+
     assert tools["atlas_map"]["inputSchema"]["properties"]["modality"]["description"]
 
 
@@ -1100,10 +1099,3 @@ def test_bridges_come_only_when_asked_for_and_only_in_a_folder_of_modest_size(bo
     monkeypatch.setattr(mcp_living, "MAP_BUDGET", TIGHT)  # room is kept for a few of them
     tight, size = ask(include_bridges=True, k=14)
     assert size <= TIGHT and tight["truncated"] and tight["bridges"] and tight["hits"]
-
-
-def test_what_every_session_is_told_stays_short():
-    told = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False) + mcp_living.INSTRUCTIONS
-    assert len(told) <= 1450 * 4  # at least four characters to a token of English
-    for word in ("Grep/Glob directly", "distinct facets with ';'", "around :Lstart-Lend", "PDF/DOCX", 'view=\\"conflicts\\"', "render=true"):
-        assert word in told, word

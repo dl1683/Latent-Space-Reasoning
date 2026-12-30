@@ -355,7 +355,6 @@ def test_more_pages_are_refused_where_they_mean_nothing(shelf):
                   {"max_pages": 2, "ptr_id": text}, {"max_pages": 2, "ptr_id": "mptr:" + "0" * 32 + "#pdf:page=0"}, {"max_pages": 6, "ptr_id": text}):
         got, _ = call(shelf, "atlas_open", **{"ptr_id": page, **wrong})
         assert (got["error"], got["argument"]) == ("invalid_arguments", "max_pages"), wrong
-    assert [t["name"] for t in mcp_living.TOOLS] == ["atlas_map", "atlas_open", "atlas_changes", "atlas_trace"]
 
 
 # --- 2. a search model that is loaded ahead ------------------------------------------------------

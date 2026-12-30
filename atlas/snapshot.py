@@ -103,7 +103,6 @@ _FORMAT_TOKENIZERS: dict[str, tuple[int, ...]] = {
     FORMAT_V5_INT8_DERIVED: (TOKENIZER_VERSION_V3,),
     FORMAT_V6_ACTIVE_DENSE: (TOKENIZER_VERSION_V1, TOKENIZER_VERSION_V2, TOKENIZER_VERSION_V3),
 }
-_V4_DENSE_FILES = ("raw_x_q8", "raw_x_inv", "z_epoch_q8", "z_epoch_inv", "live_x_sum")
 _DECODE_CHUNK_ROWS = 4096
 
 
@@ -1996,23 +1995,17 @@ _FP_DRIFT_MSG = ("encoder fingerprint changed during encoding (ambient precision
                  "aborting snapshot transaction (fail-closed)")
 
 
-def _redacted_line_hashes(raw: bytes) -> tuple[bytes, ...]:
-    """`_line_hashes_lf` over v3-redacted bytes with each dropped interval collapsed to a fixed
-    length-independent sentinel (`\\n` is never dropped), so rotating a secret—including to a
-    different byte length—never changes a line digest (version 2).
 
-    The redactor fills dropped chars with NUL before diffing, so a raw NUL inside (or at the edge
-    of) a credential is invisible to its mask and splits one redaction into several intervals. Every
-    NUL run touching a dropped interval is therefore absorbed into it (NUL is never `\\n`, so line
-    coordinates never move) and touching intervals coalesce: a secret's digest never depends on
-    where, or whether, it contains NUL bytes."""
-    if not raw:
-        return ()
-    return _redacted_line_hashes_from_redacted(*redact_source_bytes_v3(raw))
 
 
 def _redacted_line_hashes_from_redacted(redacted: bytes, intervals: Sequence[tuple[int, int]]) -> tuple[bytes, ...]:
-    """`_redacted_line_hashes` over an already computed `redact_source_bytes_v3(raw)` result (same length)."""
+    """Hash an already computed `redact_source_bytes_v3(raw)` result (same length) by line.
+
+    Each dropped interval collapses to a fixed length-independent sentinel (`\\n` is never dropped),
+    so rotating a secret to a different byte length never changes a line digest (version 2). The
+    redactor fills dropped chars with NUL before diffing, so a raw NUL inside or at the edge of a
+    credential can split one redaction into several intervals. Every touching NUL run is absorbed
+    and touching intervals coalesce, keeping line coordinates and digests independent of NUL bytes."""
     if not redacted:
         return ()
     if not intervals:

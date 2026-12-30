@@ -675,7 +675,6 @@ def _read_add_targets(
     return added, added_empty
 
 
-_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
 def _effective_changes(

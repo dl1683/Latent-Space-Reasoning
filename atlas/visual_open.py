@@ -13,7 +13,7 @@ import io
 import math
 import re
 import threading
-from typing import Any, BinaryIO, Callable, Iterator, Mapping, NamedTuple
+from typing import Any, BinaryIO, Iterator, Mapping, NamedTuple
 
 from . import extract
 

@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 dependencies = ["numpy", "scipy", "onnxruntime", "tokenizers", "pymupdf", "pillow"]
 
 [project.optional-dependencies]
-# Packages for planned OCR, audio/video and contradiction features; no shipped command uses them yet.
+# Optional OCR, video-keyframe decoding, local conflict-scoring, and cached code-structure dependencies.
 vision = ["rapidocr"]
 audio = ["av", "faster-whisper"]
 nli = ["huggingface-hub"]

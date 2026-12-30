@@ -1,12 +1,12 @@
 """The shared MCP transport: one set of objects, standard library only, and safe at its edges."""
 from __future__ import annotations
 
-import contextlib, json, os, socket, socketserver, subprocess, sys, threading
+import contextlib, hashlib, json, os, socket, socketserver, subprocess, sys, threading
 from pathlib import Path
 
 import pytest
 
-from atlas import _mcp_wire, mcp_orient
+from atlas import _mcp_wire, mcp_living, mcp_orient
 
 HOME = Path(_mcp_wire.__file__).resolve().parent
 SYMBOLS = ("PROTOCOLS AUTH_TIMEOUT_S MAX_FRAME_BYTES MAX_CONNECTIONS RpcError _encode_frame _reply_text _read_line "
@@ -38,6 +38,27 @@ def server(monkeypatch):
         yield server
         server.shutdown()
 
+
+def test_four_tool_wire_and_digest_are_pinned():
+    tools_json = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False)
+    assert [t["name"] for t in mcp_living.TOOLS] == ["atlas_map", "atlas_open", "atlas_changes", "atlas_trace"]
+    assert (len(tools_json), len(mcp_living.INSTRUCTIONS)) == (2703, 279)
+    assert len(tools_json) + len(mcp_living.INSTRUCTIONS) == 2982 <= 3000
+    assert hashlib.sha256((tools_json + mcp_living.INSTRUCTIONS).encode("utf-8")).hexdigest() == (
+        "e717ef7bebb9c0f0ad50b6ba980f081dd697b21b719d54f1414cc93092512123")
+    assert {t["name"]: (t["inputSchema"]["required"], {
+        k: (v["type"], v.get("default")) for k, v in t["inputSchema"]["properties"].items()
+    }) for t in mcp_living.TOOLS} == {
+        "atlas_map": ([], {"query": ("string", ""), "modality": ("string", "all"), "k": ("integer", 8),
+                           "view": ("string", "search"), "include_bridges": ("boolean", False)}),
+        "atlas_open": (["ptr_id"], {"ptr_id": ("string", None), "max_chars": ("integer", 4000),
+                                    "scope": ("string", "auto"), "max_pages": ("integer", 1),
+                                    "render": ("boolean", False), "dpi": ("integer", 150),
+                                    "verify_semantic": ("boolean", False), "allow_uninspected_visual": ("boolean", False)}),
+        "atlas_changes": ([], {"since": ("string", ""), "paths": ("array", [])}),
+        "atlas_trace": (["kind", "pointers"], {"kind": ("string", None), "pointers": ("array", None),
+                                                "summary": ("string", "")}),
+    }
 
 def test_old_names_are_the_same_objects():
     assert all(getattr(mcp_orient, name) is getattr(_mcp_wire, name) for name in SYMBOLS)

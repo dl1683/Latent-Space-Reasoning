@@ -176,8 +176,8 @@ class CoreReadSession:
     Exactly one reader: `fetch_range(source_id, source_version, byte_start, byte_end)` must return
     those exact raw bytes (raw pointers only); `verified_reader(pointer)` receives the pinned pointer
     itself (raw OR derived) and must return its custody-verified span bytes (a derived reader
-    re-derives the span from the container: `extract.verify_derived_span` /
-    `_verify_admitted_pdf_span`). The session re-checks every returned span's length and digest. Only
+    re-derives the span from the container with `extract.verify_derived_span`). The session re-checks
+    every returned span's length and digest. Only
     pointers returned by the initial or subsequent session orientations may be opened. All turns
     share the same pin, receipts, and read budget. `atlas.head_state()` must return the published pin
     and its disk-commit fence atomically: a fenced head never starts a session, releases bytes or

@@ -111,13 +111,6 @@ def index_of(root):
 
 # --- finding ----------------------------------------------------------------------------------------
 
-def test_what_every_session_pays_for_is_unchanged():
-    tools = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False)
-    assert len(tools) + len(mcp_living.INSTRUCTIONS) == 2982 and [t["name"] for t in mcp_living.TOOLS] == [
-        "atlas_map", "atlas_open", "atlas_changes", "atlas_trace"]
-    assert sha(tools + mcp_living.INSTRUCTIONS) == "e717ef7bebb9c0f0ad50b6ba980f081dd697b21b719d54f1414cc93092512123"
-
-
 def test_a_search_names_the_sheet_and_the_rows(daemon):
     found, answer = hit(daemon, "crane moved pier 77", "ledger.xlsx")
     best = found["spans"][0]

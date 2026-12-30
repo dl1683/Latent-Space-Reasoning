@@ -61,13 +61,6 @@ def _host_ram_bytes() -> tuple[int, int]:
     return total, available
 
 
-def _host_ram_used_gib() -> float:
-    total, available = _host_ram_bytes()
-    return (total - available) / 2**30
-
-
-def _host_ram_available_gib() -> float:
-    return _host_ram_bytes()[1] / 2**30
 
 
 def _gib(value: object, what: str) -> float:

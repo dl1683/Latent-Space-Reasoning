@@ -340,7 +340,7 @@ _FOLLOW_MAPPING_ALLOWED_KEYS = frozenset({
 
 def _safe_error_source_label(source_id: str, tokenizer_version: int) -> str:
     """Never interpolate custody-unsafe source paths into exception messages."""
-    if is_secret_path_v3(source_id) or _is_public_secret_path(source_id, tokenizer_version):
+    if _is_public_secret_path(source_id, tokenizer_version):
         return "<redacted-unsafe-source>"
     return repr(source_id)
 
@@ -2231,15 +2231,6 @@ class _BinaryBM25:
         )[:3]
         return coverage, unshown, tuple(unjoined), uncovered
 
-    def uncovered_high_idf(
-        self, query: str, covered_positions: set[int], *, max_terms: int = 3
-    ) -> tuple[dict[str, Any], ...]:
-        """Backward-compatible view of the uncapped safe-source query coverage projection."""
-        state = self._state_ref()
-        if self.n == 0 or max_terms <= 0 or state is None:
-            return ()
-        *_, uncovered = self.query_term_coverage(query, sorted(covered_positions), state)
-        return uncovered[:max_terms]
 
 
 _PROSE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\x85]")

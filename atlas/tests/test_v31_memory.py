@@ -997,8 +997,7 @@ def test_a_found_source_is_worth_two_shared_words_and_ties_have_one_order():
 # --- size and shape -----------------------------------------------------------------------------------
 
 def test_c24_replies_and_the_prompt_stay_within_their_limits(shop):
-    prompt = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False) + mcp_living.INSTRUCTIONS
-    assert 1500 < len(prompt) <= 3000 and prompt.count('"name":"atlas_') == 4 and mcp_living.INSTRUCTIONS
+
     put(shop, {f"{'folder-with-a-long-name/' * 4}{n:02}.png": png() + bytes([n]) for n in range(19)})
     with serving(shop) as daemon:
         pointers = [s.pointer for sid, s in daemon.bundle.media_census.sources.items() if sid.startswith("folder")] + [

@@ -486,7 +486,7 @@ def _scrub_run_v2(run: str) -> str:
 # spans never fuse their neighbours), except dropped `/` path components, which are overwritten with
 # `/` (exactly the connectivity the v2 `"/".join` keeps). Every changed char is then blanked to a
 # space. The multi-line passes (PEM blocks, wrapped assignments, wrapped cards) fill with
-# `_fill_keep_nl`, and `\n` is never in the final mask, so line coordinates never move.
+# `_fill_keep_nl_str`, and `\n` is never in the final mask, so line coordinates never move.
 _FILL = "\x00"
 _NOT_NL_RE = re.compile(r"[^\n]+")
 # A maximal run of space/tab-separated digit groups (greedy with no lookaround: linear, maximal).
@@ -663,8 +663,6 @@ def _fill_keep_nl_str(s: str) -> str:
     return _NOT_NL_RE.sub(lambda m: _FILL * len(m.group(0)), s)
 
 
-def _fill_keep_nl(m: re.Match[str]) -> str:
-    return _fill_keep_nl_str(m.group(0))
 
 
 def _skip_pem_ws_v3(text: str, pos: int, end: int) -> int:
@@ -1206,7 +1204,7 @@ def _span_piece_tokens_v2(raw: str, in_ts: bool, out: list[str], version: int = 
             out.append(tok)
 
 
-def _find_split_point(data: bytes, start: int, target_end: int, min_end: int) -> int:
+def _find_split_point(data: bytes, target_end: int, min_end: int) -> int:
     """Find a stable content-defined boundary near target_end without domain parsers.
 
     Priority:
@@ -1291,7 +1289,7 @@ def chunk_bytes(
         else:
             min_end = min(start + min_bytes, n)
             target_end = min(start + max_bytes, n)
-            end = _find_split_point(data, start, target_end, min_end)
+            end = _find_split_point(data, target_end, min_end)
             if end <= start:
                 end = target_end
             whole = _utf8_back(data, end, max(start + 1, end - 3))  # a UTF-8 character has at most 3 such bytes
@@ -1358,7 +1356,7 @@ def utf8_chunk_spans(
         else:
             min_end = min(start + min_bytes, n)
             target_end = min(start + max_bytes, n)
-            end = _utf8_back(data, _find_split_point(data, start, target_end, min_end), start)
+            end = _utf8_back(data, _find_split_point(data, target_end, min_end), start)
             if end <= start:  # cannot happen for valid UTF-8 (a char is <= 4 bytes < min_bytes)
                 end = _utf8_forward(data, target_end)
         spans.append((start, end))
