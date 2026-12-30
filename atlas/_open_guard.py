@@ -15,7 +15,7 @@ import functools
 import hashlib
 import re
 import threading
-from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 from xml.etree import ElementTree
 
 from . import _xlsx, chunk, extract
@@ -477,6 +477,7 @@ _PLAIN_START_RE = re.compile(r"(?:[A-Z]?[a-z]+|[A-Z]+|[0-9]+)(?![A-Za-z0-9])")
 _SHAPE = str.maketrans(dict.fromkeys("0123456789", "9") | dict.fromkeys("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", "A"))
 _HEX_RE = re.compile(r"[0-9a-f]+|[0-9A-F]+")
 _VOWEL_RE = re.compile(r"[aeiouy]", re.IGNORECASE)
+_NUMBERED_COLUMN_RE, _WORD_IN_CAPITALS_RE = re.compile(r"[A-Z]+[0-9]"), re.compile(r"[A-Z]+")
 _PERIOD_RE = re.compile(r"(?:[1-4]Q|Q[1-4]|[12]H|H[12]|[0-9]{1,2}M|FY|CY)(?:FY|CY)?(?:(?:19|20)?[0-9]{2}[AEFBP]?)?", re.IGNORECASE)
 _CARD_SHAPES = {(4, 4, 4, 4), (4, 6, 5)}
 _TEXTS, _NUMBERS = ("text", "cached:text"), ("number", "cached:number")
@@ -692,12 +693,12 @@ def _has_cut_edge(value: str) -> bool:
 class _SplitKeys:
     """Keys without a prefix that are divided between neighbouring cells. Letters and digits that end a cell are read on with
     those that begin the next one, if anything of them looks cut out of a key, and the rules of both guards for a random token judge
-    what that makes. So numbers, words and So numbers, words and names of products are never joined with each other. What a table is made of is no
-    part of a key: a word, number or code among others of its kind in its column, one of a series (`1Q24`, `2Q24`), or a word of a sentence. never joined with each other. What a table is made of is no part of a key:
-    a word, number or code among others of its kind in its column, one of a series (`1Q24`, `2Q24`), or a word of a sentence."""
+    what that makes. So numbers, words and names of products are never joined with each other. What a table is made of is no part
+    of a key: a word, number or code among others of its kind in its column, one of a series (`1Q24`, `2Q24`), or a word of a sentence."""
 
-    def __init__(self, sheet: _SheetCells):
+    def __init__(self, sheet: _SheetCells, established: Collection[int] = ()):
         self.sheet, self.cells = sheet, sheet.cells
+        self.established = established  # where the cells begin in which another rule found something
         self.runs: dict[tuple[int, bool], str] = {}
         self.ordinary: dict[tuple[int, bool, bool], bool] = {}
         self.columns: dict[str, list[int]] = {}
@@ -795,6 +796,23 @@ class _SplitKeys:
             2 * sum(len(piece) for piece in pieces if _looks_cut(piece)) > len(text) and all(self.cells[j].kind in _TEXTS for j in held)
             and chunk.is_secret_like(text, version=3))
 
+    def is_column_code(self, pieces: Sequence[str], held: Sequence[int], down: bool) -> bool:
+        """Whether only a want of vowels makes a key of what is the code of a column and the word beside it or the value below it:
+        `COLLSRC1` and `APPRCPT`, or `COLLSRC1` over `FF`, `FF`. Whatever else speaks for a credential goes before this, also if
+        it takes the cell before these or the one after them to see it, or if another rule found something as near as a key may go on."""
+        text, is_text = "".join(pieces), lambda j, run: self.cells[j].kind in _TEXTS and self.is_whole(j, run)
+        if not (len(text) < 16 and len(set(pieces[1:])) == 1 and _WORD_IN_CAPITALS_RE.fullmatch(pieces[1])
+                and _NUMBERED_COLUMN_RE.fullmatch(pieces[0]) and _HEX_RE.fullmatch(pieces[0][:-1]) is None
+                and all(map(is_text, held, pieces))
+                and not any(self.cells[j].start in self.established for j in (self.sheet.down if down else self.sheet.along)(held[0]))):
+            return False
+        i, last = held[0], held[-1]
+        before = self.sheet.above.get(i) if down else i - 1 if i not in self.sheet.starts_set else None
+        after = self.sheet.below.get(last) if down else self.sheet.right(last)
+        first, end = (run if j is not None and is_text(j, run := self.run(j, True)) else "" for j in (before, after))
+        return not any(chunk._random_body_token_v3(read) or chunk.has_secret_prefix_v2(read.lower()) or chunk._shannon_bits(read.lower()) >= 3.85
+                       for read in (a + text + b for a in {"", first} for b in {"", end}))
+
     def beginning_at(self, first: int, chain: Iterable[int], down: bool) -> list[int]:
         """The cells of a key that begins at the end of `first` and goes on along `chain`."""
         if not (piece := self.run(first, True)) or self.is_ordinary(first, True, down):
@@ -818,8 +836,8 @@ class _SplitKeys:
         if not done or len(held) < 2:
             return []
         if not alone and not _looks_cut(pieces[0]) and self.is_key(pieces[1:], held[1:]):
-            held = held[1:]  # a word before a key that is whole without it
-        return held
+            pieces, held = pieces[1:], held[1:]  # a word before a key that is whole without it
+        return [] if self.is_column_code(pieces, held, down) else held
 
     def cells_of_keys(self) -> Iterable[int]:
         tried: set[tuple[int, bool]] = set()
@@ -1095,6 +1113,14 @@ def _judge_workbook(segments: Sequence[Any], source_id: str) -> Intervals:
             protected.append(places[-1])
         places += [(cell.start, cell.end) for cell in block.cells]
         sheets.setdefault(block.index, []).extend(block.cells)
+    ends = [end for _, end in places]
+    for a, b in found:  # what was found in the text of the blocks takes in all of each cell that it touches
+        for n in range(bisect.bisect_right(ends, a), len(places)):
+            if places[n][0] >= b:
+                break
+            protected.append(places[n])
+    established: set[int] = set()  # where what is protected begins
+    counted = 0  # how much of it was looked at for that
     texts = {cell.value for cells in sheets.values() for cell in cells if cell.kind in _TEXTS}
     secret = {value for value in _values_to_judge(texts) if _is_secret_value(value)}
     labelled = _LABEL_RE.search("\0".join(texts)) is not None  # else no cell names a credential
@@ -1115,14 +1141,10 @@ def _judge_workbook(segments: Sequence[Any], source_id: str) -> Intervals:
                     protected += [(cells[j].start, cells[j].end) for j in _split_values(sheet, i)]
                 if cell.value in names_on:
                     protected += [(cells[j].start, cells[j].end) for j in _split_names(sheet, i)]
-        protected += [(cells[j].start, cells[j].end) for j in (
-            *(_named_secrets(sheet) if labelled else ()), *_split_cards(sheet), *_SplitKeys(sheet).cells_of_keys())]
-    ends = [end for _, end in places]
-    for a, b in found:  # what was found in the text of the blocks takes in all of each cell that it touches
-        for n in range(bisect.bisect_right(ends, a), len(places)):
-            if places[n][0] >= b:
-                break
-            protected.append(places[n])
+        protected += [(cells[j].start, cells[j].end) for j in (*(_named_secrets(sheet) if labelled else ()), *_split_cards(sheet))]
+        established.update(start for start, _ in protected[counted:])
+        counted = len(protected)
+        protected += [(cells[j].start, cells[j].end) for j in _SplitKeys(sheet, established).cells_of_keys()]
     return _coalesce(protected)
 
 

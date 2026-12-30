@@ -657,6 +657,8 @@ ENTROPY, LIVE = "Ab3dEf6hIj9kLmN0", "sk_" + "live_"
 SPLITS = {  # the cells that a credential is divided between, of which none may be shown
     "key": ["Ab3dEf6h", "Ij9kLmN0"], "key in three": ["Ab3dE", "f6hIj9", "kLmN0"], "key, short end": ["Ab3dEf6hIj9kLm", "N0"], "key with a space": ["Ab3dEf6h ", " Ij9kLmN0"],
     "hex": ["deadbee", "fcafe12"], "prefix": [LIVE, ENTROPY], "cut prefix": ["sk_li", "ve_" + ENTROPY], "prefix in three": [LIVE + "Ab3d", "Ef6hIj9k", "LmN0"],
+    "capitals": ["BCDFGHJ1", "KLMNPQR"], "hex in capitals": ["DEADBEE1", "FCAFEB"], "base64": ["Ab3dEf6h", "Ij9kLmN0", "pQr5tA=="],
+    "prefix cut twice": ["sk_li", "ve_Ab3d", "Ef6hIj9kLmN0"], "key after codes": ["COLLSRC1", "APPRCPT", ENTROPY], "named codes": ["api_key:", "COLLSRC1", "APPRCPT"],
     "cloud key": ["AKIAIOSF", "ODNN7EXAMPLE"], "bearer": ["Bearer", "abcdefghijklmnopqrstu1"],
     "private key": [BEGIN, BODY, END], "cut first line": ["-----BEGIN RSA", "PRIVATE KEY-----", BODY, END], "cut in a word": ["-----BEGIN RSA PRI", "VATE KEY-----", BODY, END],
     "card": ["Card", "4111-1111", "1111-1111"], "cut card": ["Card", "4111-11", "11-1111-1111"], "card in three": ["Card", "411111", "111111", "1111"], "card of numbers": ["Card", 41111111, 11111111],
@@ -723,6 +725,33 @@ def test_what_tables_are_made_of_is_no_divided_key():
     }
     for name, table in controls.items():
         assert judge(book({name: table})) == (), name
+
+
+# The codes of columns, with few vowels and a digit, beside a word like them or over a value of two letters. The first is of a public budget.
+BUDGET = [["ACCTLT", "BEACAT", "LINENO", "LINESN", "COLLSRC1", "APPRCPT", "AMT1", "AMT2"],
+          *([name, "DISC", "403041", "01", "FF", "A", amount, 0] for name, amount in (("General Expenses", -5), ("Salaries", -1), ("Operations", -9)))]
+COLUMN_CODES = {
+    "budget": BUDGET, "two codes": [["COLLSRC1", "APPRCPT"]], "code over values": [["COLLSRC1"], ["FF"], ["FF"], ["FF"]],
+    "two other codes": [["MTRCSRC2", "PRDCLSS"]], "other code over values": [["MTRCSRC2"], ["ZZ"], ["ZZ"], ["ZZ"]],
+}
+
+
+@pytest.mark.parametrize("name", COLUMN_CODES)
+def test_codes_of_columns_are_no_divided_key(name):
+    assert judge(book({"S": COLUMN_CODES[name]})) == ()
+
+
+@pytest.mark.parametrize("table, hidden", [
+    ([["PTCNYIZ4", "SQWN", "OGVE"]], ["PTCNYIZ4", "SQWN"]),  # with the word after them they are a key
+    ([["YUWR", "GXLSJ4", "GSKDAZHV"]], ["GXLSJ4", "GSKDAZHV"]),  # and with the word before them
+    ([["password", "user"], ["BCDFGH1", "ann"], ["KLMNP", "bob"]], ["BCDFGH1", "KLMNP"]),  # a named one goes on below
+    ([["VFWHJ6", "ZXYG", "QAQ", "QUEZ40ZTWQQCW8MT97YGS2WDYTX"]], ["VFWHJ6", "ZXYG", "QUEZ40ZTWQQCW8MT97YGS2WDYTX"]),  # the rest of it is found by itself
+    ([["XBCDFGHJK1", "LM"]], ["XBCDFGHJK1", "LM"]),  # the first is one by itself
+    ([["COLLSRC1", "APPRCPT"], [ENTROPY, "safe"]], [ENTROPY]),
+])
+def test_what_else_speaks_for_a_key_goes_before_the_code_of_a_column(table, hidden):
+    text = shown(book({"S": table}))
+    assert not [part for part in hidden if f'"{part}"' in text], text
 
 
 DEVICES = ("PS5", "iPhone15", "MacBook", "iPad", "ThinkPad", "Pixel9", "AirPods", "SurfacePro", "GalaxyS24", "RTX5090")

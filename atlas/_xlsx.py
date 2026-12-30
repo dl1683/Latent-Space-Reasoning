@@ -39,7 +39,7 @@ MAX_TAG_CHARS, MAX_XML_NAMES = MIB, 4096  # from one "<" to the next; different 
 MAX_TABS, MAX_NAME_CHARS = 256, 255  # sheets of any kind, also those without cells; characters of a sheet's name
 LAST_ROW, LAST_COLUMN = 1_048_576, 16_384  # XFD1048576
 JOINER_BYTES = 2  # between two blocks of the joined document, see `chunk.DERIVED_SEGMENT_JOINER`
-GUARD_REVISION = "xlsx-guard-2"  # raise it with every change of what `_open_guard` protects in a workbook: files are read again
+GUARD_REVISION = "xlsx-guard-3"  # raise it with every change of what `_open_guard` protects in a workbook: files are read again
 
 S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _TYPES = "{http://schemas.openxmlformats.org/package/2006/content-types}"

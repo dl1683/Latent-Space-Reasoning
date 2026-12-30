@@ -20,7 +20,7 @@ from atlas.daemon import Daemon, _Extracts, _similar_pairs
 from atlas.mcp_living import LONGEST_ID, MAP_BUDGET, MAX_OUTLINED
 from atlas.tests.test_docx_packing import call, certified, serve, serving
 from atlas.tests.test_v2d import pdf, put, running, until
-from atlas.tests.test_xlsx import BEGIN, BODY, CARD, END, KEY, PLACES, ROOT, SPLITS, book, cell, divided, ohlcv, parts_of, product_tables, zipped
+from atlas.tests.test_xlsx import BEGIN, BODY, CARD, COLUMN_CODES, END, KEY, PLACES, ROOT, SPLITS, book, cell, divided, ohlcv, parts_of, product_tables, zipped
 from atlas.traces import make_ptr_id
 
 PASSWORD, SHEET_SECRET = "tr0ub4dor-And-3-more", "Zebra-Crossing-77x"
@@ -289,8 +289,8 @@ def test_a_divided_secret_is_nowhere(tmp_path):
             assert refused, sid
 
 
-def test_every_passage_of_a_list_of_products_is_readable(tmp_path):
-    tables = product_tables()
+@pytest.mark.parametrize("tables", (product_tables(), COLUMN_CODES), ids=("products", "codes of columns"))
+def test_every_passage_of_an_ordinary_table_is_readable(tmp_path, tables):
     put(tmp_path, {f"{name}.xlsx": book({"S": table}) for name, table in tables.items()})
     with serving(tmp_path) as daemon:
         for name, table in tables.items():
@@ -300,7 +300,7 @@ def test_every_passage_of_a_list_of_products_is_readable(tmp_path):
             for u in units:
                 for more in ({}, {"scope": "unit"}):
                     answer = opened(daemon, make_ptr_id(daemon.bundle.cursor, u), **more)
-                    assert "error" not in answer, (name, answer)
+                    assert "error" not in answer and answer["verified"] and "[REDACTED]" not in json.dumps(answer), (name, answer)
                     told += json.dumps(answer, ensure_ascii=False)
             assert not [v for line in table for v in line if isinstance(v, str) and v not in told], name
 
