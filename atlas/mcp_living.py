@@ -1348,15 +1348,15 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
     return [item for _, item in told], kind == "video" and bool(query.concepts), " ".join(notes)
 
 
-def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False,
+def _media(daemon: Any, bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False,
            moments: tuple[Sequence[dict[str, Any]], bool, str] = ((), False, "")) -> dict[str, Any] | None:
     """What was recognized in images, sound, video and PDF pages that matches the query, then such files whose name does: with
     two of its words when a search of everything found text with any of them. The files themselves without a query. None when
     there is nothing to tell. Parts of videos from `_moments` take turns with what was recognized, or come after it."""
     from .chunk import tokenize_generic
-    from .media_worker import stt_spec
+    from .media_worker import extractor_spec, stt_spec
 
-    census, store, kind = bundle.media_census, bundle.media_obs, args["modality"]
+    census, store, kind, read_by = bundle.media_census, bundle.media_obs, args["modality"], functools.cache(extractor_spec)
     if census is None or store is None or kind in ("text", "code", "config"):
         return None
     most, query = MAX_MEDIA_FOUND if kind == "all" else args["k"], args["query"].strip()
@@ -1390,6 +1390,8 @@ def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False
                 at = r["ptr_id"].partition("#")[2] or "video"
                 more = {**({"subwindow_ptr_ids": r["subwindow_ptr_ids"]} if "subwindow_ptr_ids" in r else {}),
                         **({"open_hint": "render=true"} if video_span(at) else {})}
+            elif r["modality"] == "video_keyframe" and daemon.shown_keyframe(bundle, census.sources[r["source_id"]], at, read_by()):
+                more = {"open_hint": "render=true"}
             tell(census.sources[r["source_id"]], at, _media_text(r), r["modality"], **more)
         show(waiting)
         terms, need = list(dict.fromkeys(tokenize_generic(query))), 2 if kind == "all" and matched_text_hits else 1
@@ -1414,7 +1416,7 @@ def _make_room(payload: dict[str, Any], rid: Any) -> None:
             return
 
 
-def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any, matched_text_hits: bool,
+def _add_media(payload: dict[str, Any], daemon: Any, bundle: Any, args: Mapping[str, Any], rid: Any, matched_text_hits: bool,
                moments: Callable[[], tuple[Sequence[dict[str, Any]], bool, str]] = lambda: ((), False, "")) -> bool:
     """Tell of media with the room that is left. The rest of the reply is final by then: nothing but the counts of
     near-duplicates makes way for media, only, if need be, for `media_omitted`, which counts what was found and does not fit."""
@@ -1424,7 +1426,7 @@ def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], ri
         except Exception as exc:  # noqa: BLE001 - what was recognized is told either way
             print(f"atlas: parts of videos could not be ranked: {type(exc).__name__}: {exc}", file=sys.stderr)
             parts = (), False, ""
-        told = _media(bundle, args, matched_text_hits=matched_text_hits, moments=parts)
+        told = _media(daemon, bundle, args, matched_text_hits=matched_text_hits, moments=parts)
     except Exception as exc:  # noqa: BLE001 - what is found in text is answered either way
         print(f"atlas: media could not be told: {type(exc).__name__}", file=sys.stderr)
         return True
@@ -1494,6 +1496,18 @@ def _hint_at_sheets(payload: dict[str, Any], rid: Any) -> None:
         payload["hint"] = plain + " XLSX: atlas_open gives whole rows; go on with its sheet_nav."
         if _excess(payload, MAP_BUDGET, rid) > 0:
             payload["hint"] = plain
+
+
+def _recheck_hints(daemon: Any, bundle: Any, payload: dict[str, Any]) -> None:
+    """Lead to no picture of a video in which a secret was seen since the answer was made, even if that is known in memory alone. The caller
+    holds the fence, and `bundle` has the media that the answer was made from. What it leaves out is never shorter than what it adds."""
+    for item in payload.get("media", {}).get("found", ()):
+        if item["modality"] == "video" and item.get("open_hint") == "render=true":
+            locator = item["ptr_id"].partition("#")[2]
+            span = video_span(locator) or (ms := video_moment(locator)) is not None and (ms, ms + 1)
+            if not span or daemon.is_secret(bundle.media_census.sources[item["source_id"]], span):
+                del item["open_hint"]
+                item["pixels"] = "withheld"
 
 
 def _enrich_code(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any,
@@ -1623,18 +1637,20 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
     parsed, deadline = ({}, {}), time.monotonic() + REFINE_WAIT_S
     for _ in range(MEDIA_LOOKS if view == "search" else 0):
         answer = copy.deepcopy(payload)
-        media_failed = _add_media(answer, bundle, args, rid, text_matched, functools.partial(_moments, daemon, bundle, args, deadline))
+        media_failed = _add_media(answer, daemon, bundle, args, rid, text_matched, functools.partial(_moments, daemon, bundle, args, deadline))
         if asked and view == "search" and args["modality"] == "pdf" and not answer.get("hits") and not media_failed \
                 and not answer.get("media", {}).get("found") and not answer.get("media_omitted") and _pdf_text_match(bundle, args["query"]):
             recovery = "No PDF pages matched. Matching extracted `.pdf.txt` files exist. Repeat this query with modality=\"text\"."
             answer["hint"] = (answer["hint"] + " " + recovery) if "media_not_indexed" in answer.get("hint", "") else recovery
         answer = _enrich_code(answer, bundle, args, rid, parsed)
         _hint_at_sheets(answer, rid)
-        now = _require_current(daemon, bundle, records=not asked, stats=stats, cited=[
-            m["source_id"] for m in answer.get("media", {}).get("found", ())])
-        if args["modality"] in ("text", "code", "config") or (
-                now.media_obs is bundle.media_obs and _media_rev(now) == _media_rev(bundle)):
-            return answer  # an eligible empty answer is retried too: media may have appeared meanwhile
+        with daemon.fence:  # no secret is noted between the last look and the answer
+            now = _require_current(daemon, bundle, records=not asked, stats=stats, cited=[
+                m["source_id"] for m in answer.get("media", {}).get("found", ())])
+            if args["modality"] in ("text", "code", "config") or (
+                    now.media_obs is bundle.media_obs and _media_rev(now) == _media_rev(bundle)):
+                _recheck_hints(daemon, now, answer)
+                return answer  # an eligible empty answer is retried too: media may have appeared meanwhile
         bundle = now._replace(traces=bundle.traces)  # of the same generation: only its media, not `stats`, are looked up again
     _require_current(daemon, bundle, records=not asked or view == "notes")
     if view == "search":
@@ -1833,8 +1849,8 @@ def _no_pages(why: str) -> ToolError:
 
 def _render_retry(kind: str) -> str:
     if kind == "video":
-        return ("Video rendering is unavailable for a whole file or a single moment. Open the same ptr_id without render for what was read of it, or "
-                "a part that atlas_map(modality=\"video\") names (video:t=<start>..<end>) with render=true.")
+        return ("Video rendering is unavailable for a whole file, or for a moment that is no completely checked keyframe. Open the same ptr_id "
+                "without render for what was read of it, or a part that atlas_map(modality=\"video\") names (video:t=<start>..<end>) with render=true.")
     return f"{kind.capitalize()} rendering is unavailable. Open the same ptr_id without render for available transcript and sound activity."
 
 
@@ -1850,7 +1866,10 @@ def _refusal(exc: Exception, sid: str, *, passage: Any = None, kind: str = "") -
         elif kind == "pdf":
             hint = ("Pixels have not been checked for credentials. Open the same ptr_id without render for available observations, or "
                     "call atlas_map for a text pointer. " + consent)
-        elif kind in ("image", "video"):
+        elif kind == "video":
+            hint = ("Some video tiles could not be fully checked for credentials. Open the same pointer without render for available "
+                    "observations, or try a shorter measured interval. " + consent)
+        elif kind == "image":
             hint = ("Pixels have not been checked for credentials. Retry after inspection completes, or open the same ptr_id without "
                     "render for available recognized observations. " + consent)
     return ToolError(reason, source_id=sid, **({"detail": detail} if detail else {}), **({"hint": hint} if hint else {}))
@@ -1903,7 +1922,12 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     shards = store.span_shards(source, span, read_by[2]) if span else None
     if kind == "video" and ".." in locator and not shards:  # it may have been measured by something else, or never
         raise ToolError("invalid_pointer", source_id=sid, reason="there is no current measurement of all of this part of the video")
-    if args["render"] and kind not in ("image", "pdf") and not span:
+    moment = video_moment(locator) if kind == "video" and args["render"] else None
+    looked_at = span if moment is None else (moment, moment + 1)  # the part of a video that may be shown
+    keyframe = None if moment is None else daemon.shown_keyframe(bundle, source, locator)
+    if args["render"] and kind not in ("image", "pdf") and not span and not keyframe:
+        if looked_at and (store.pixel_inspection(census, sid, f"video:t={looked_at[0]}..{looked_at[1]}") == "secret" or daemon.is_secret(source, looked_at)):
+            raise ToolError("secret_refused", source_id=sid)
         raise ToolError("visual_unsupported_type", source_id=sid, hint=_render_retry(kind))
     if args["verify_semantic"] and kind != "pdf":
         raise ToolError("semantic_unsupported_type", source_id=sid)
@@ -1989,6 +2013,9 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
                 with visual_open.visual_slot():
                     picture, sheet, tiles = daemon.show_video(bundle, source, *span, inspection=allowed["inspection"],
                                                               allow_uninspected_visual=args["allow_uninspected_visual"])
+            elif args["render"] and keyframe:
+                with visual_open.visual_slot():
+                    picture, sheet = daemon.show_keyframe(bundle, source, keyframe)
             elif size > visual_open.MAX_INPUT_BYTES:
                 raise visual_open.VisualOpenError("visual_input_too_large", "file is over 64 MiB")
             else:
@@ -2052,12 +2079,14 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
         meanwhile. All pictures of a part of a video are in `span`, so that asking about it asks about each of their times."""
         now = _require_current(daemon, bundle, media=True, stats=stats, cited=(sid,))
         policy = lambda b: b.media_obs and b.media_obs.policy_digest
-        if picture is not None and (verdict(now) == "secret" or span and daemon.is_secret(source, span, tiles)):
+        if picture is not None and (verdict(now) == "secret" or looked_at and daemon.is_secret(source, looked_at, tiles)):
             raise ToolError("secret_refused", source_id=sid)
         if (policy(now), current_specs()) != (policy(bundle), read_by) or source and not now.media_census.is_active(*source[:3]) or (
                 now.media_obs is not store and any(r not in told(now.media_obs) for r in told(store))):  # replaced; more is no harm
             raise ToolError("media_changed", source_id=sid)
         if span and now.media_obs.span_shards(source, span, read_by[2]) != shards:
+            raise ToolError("media_changed", source_id=sid)
+        if picture is not None and moment is not None and daemon.shown_keyframe(now, source, locator) != keyframe:
             raise ToolError("media_changed", source_id=sid)
         if passage and "page_nav" in about:
             _recheck_pictures(now, [(passage, about["page_nav"])])

@@ -409,6 +409,7 @@ def test_both_recognizer_packages_are_loaded_bounded_and_answer_alike(monkeypatc
                 own = sys.modules[name.replace("-", "_")]
                 own.SessionOptions = getattr(own, "SessionOptions", runtime.SessionOptions)  # the real ones take it by name, and once
                 made.append((self, own.SessionOptions()))
+                self.reads = own.SessionOptions()  # after the session that finds the lines, that which reads them
                 if broken:
                     raise ValueError("a damaged model file")
 
@@ -429,7 +430,8 @@ def test_both_recognizer_packages_are_loaded_bounded_and_answer_alike(monkeypatc
         assert options.intra_op_num_threads == options.inter_op_num_threads == 1
         own, more = sys.modules[name.replace("-", "_")], lambda sheet: media_worker.Recognizer(float("inf"), sheet=sheet)
         for sheet in (True, False):  # what one is given is not left behind for the next
-            assert more(sheet).ready() and made[-1][1].enable_cpu_mem_arena is made[-1][1].enable_mem_pattern is sheet
+            assert more(sheet).ready() and made[-1][1].enable_cpu_mem_arena is made[-1][1].enable_mem_pattern is False
+            assert made[-1][0].reads.enable_mem_pattern is sheet and made[-1][0].reads.enable_cpu_mem_arena is False
             assert made[-1][1].intra_op_num_threads == made[-1][1].inter_op_num_threads == 1 and runtime.SessionOptions is own.SessionOptions is Options
         broken.append(True)
         failed = more(True)
@@ -496,7 +498,7 @@ def test_a_module_that_cannot_be_imported_leaves_no_settings_behind(monkeypatch,
     failed = media_worker.Recognizer(float("inf"), sheet=True)
     assert not failed.ready() and failed.missing == "unavailable"
     assert runtime.SessionOptions is sibling.SessionOptions is Options
-    assert made[-1].enable_cpu_mem_arena is made[-1].enable_mem_pattern is True  # it did get as far as the engine
+    assert made[-1].enable_cpu_mem_arena is made[-1].enable_mem_pattern is False  # it did get as far as the engine
     broken.clear()
     default = media_worker.Recognizer(float("inf"))
     default._load()
@@ -976,7 +978,7 @@ def test_text_is_looked_for_in_exactly_the_tiles_that_are_shown(tmp_path, monkey
 def test_only_the_small_tiles_of_a_sheet_are_read_the_fast_way(tmp_path, monkeypatch):
     path = movie(tmp_path / "clip.mp4", shades(20, 80, size=(720, 1280)), rate=1)
     given = reads(monkeypatch, lambda shade: "Agenda")
-    engine, used = media_worker.Recognizer._load(), []
+    engine, used = media_worker.Recognizer(float("inf"))._load(), []
     monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: used.append(self.sheet) or engine)
     read(monkeypatch, path)
     assert used == [False] and max(given) > (180, 320, 3)
@@ -1047,6 +1049,296 @@ def test_a_secret_is_found_over_tiles_of_which_some_were_read_before(tmp_path, m
                                     media_worker.Recognizer(float("inf")))
         assert len(given) == 1 and "secret" in [verdict for *_, verdict in result["tiles"]] and "sheet" not in result
         assert SECRET not in json.dumps(result)
+
+
+def unsure(monkeypatch, says):
+    """Have text recognition find `says(shade of the tile)`, a list of `(box, text, score)`, but nothing where all is black. Counts its readings."""
+    given = []
+
+    def engine(pixels):
+        given.append(1)
+        lit = lambda box: not all(np.isfinite(np.ravel(box))) or pixels[int(box[0][1]) + 1:int(box[-1][1]), int(box[0][0]) + 1:int(box[1][0])].any()
+        return [line for line in says(int(pixels[5, 310, 0])) if lit(line[0])], None
+    monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: engine)
+    return given
+
+
+def at(left, top, right, bottom):
+    return [[left, top], [right, top], [right, bottom], [left, bottom]]
+
+
+def sheet_of(path, **more):
+    """`(refusal or None, the answer)` for a sheet of all of a video of one picture a second."""
+    result = {"observations": []}
+    try:
+        media_worker.read_video(task(path, sheet=[0, 3000], **more), result, media_worker.Recognizer(float("inf")))
+    except (media_worker.Refused, visual_open.VisualOpenError) as exc:
+        return exc.reason, result
+    return None, result
+
+
+def served_tiles(result):
+    served = Image.open(io.BytesIO(base64.b64decode(result["sheet"]["png_b64"]))).convert("RGB")
+    return [np.asarray(served.crop((x, y, x + 320, y + 180))) for x, y in ((0, 0), (320, 0), (0, 180))]
+
+
+def test_what_could_not_be_read_in_a_tile_is_blacked_out_and_the_tile_read_again_as_it_is_served(tmp_path, monkeypatch):
+    path, sure = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1), (at(20, 20, 90, 40), "Agenda", 0.9)
+    given = unsure(monkeypatch, lambda shade: [sure, *([(at(100, 60, 140, 80), "A9enba", 0.3), (at(200, 60.5, 219.2, 80), "", 0.8)] if 80 < shade < 160 else [])])
+    refusal, result = sheet_of(path)
+    assert refusal is None and result["sheet"]["pixels"] == "inspected" and result["sheet"]["redacted_tiles"] == (1000,) and len(given) == 4
+    assert "A9enba" not in json.dumps(result) and [verdict for *_, verdict in result["tiles"]] == ["clean"] * 3
+    tiles = served_tiles(result)
+    for tile, (_, digest, _) in zip(tiles, result["tiles"]):
+        assert digest == hashlib.sha256(b"320x180:" + tile.tobytes()).hexdigest() and digest in result["tile_texts"]
+    assert len(result["tile_texts"]) == 3  # the tile as it was before is not remembered as a clean one
+    dark = np.zeros((180, 320), bool)
+    dark[58:83, 98:143] = dark[58:83, 198:223] = True  # two pixels more on each side
+    assert not tiles[1][dark].any() and (tiles[1][:140][~dark[:140]] > 80).all() and (tiles[0][:140] > 20).all()
+
+    deeper = lambda count: lambda shade: [(at(100 + 50 * n, 60, 140 + 50 * n, 80), "", 0.1) for n in range(count) if n < rounds[0]]
+    for count, refused in ((2, None), (3, "visual_uninspected_pixels")):  # each time one more is found
+        rounds = [0]
+        engine = deeper(count)
+        unsure(monkeypatch, lambda shade: rounds.__setitem__(0, rounds[0] + 1) or engine(shade) if 80 < shade < 160 else [])
+        refusal, result = sheet_of(path)
+        assert refusal == refused and (refused is None or "sheet" not in result and len(result["tile_texts"]) == 2)
+    rounds = [0]
+    refusal, result = sheet_of(path, allow_uninspected_visual=True)
+    assert refusal is None and result["sheet"]["pixels"] == "uninspected" and not served_tiles(result)[1][58:83, [*range(98, 143), *range(148, 193)]].any()  # what is black stays black
+
+
+LABEL, VALUE, FAINT = "password:", SECRET + "7", 0.2
+
+
+@pytest.mark.parametrize("first,then,known", [
+    ([(at(20, 20, 90, 40), f"{LABEL} {VALUE}", FAINT)], [], False),  # beneath the mask that would be made
+    ([(at(20, 20, 90, 40), f"{LABEL} {VALUE}", 0.9), (at(20, 60, 90, 80), "", FAINT)], [], False),
+    ([(at(20, 20, 90, 40), LABEL, 0.9)], [(at(20, 20, 90, 40), VALUE, FAINT)], False),
+    ([(at(20, 20, 90, 40), LABEL, FAINT)], [(at(20, 20, 90, 40), VALUE, 0.9)], False),
+    ([(at(20, 20, 90, 40), LABEL, 0.9)], [(at(20, 20, 90, 40), VALUE, FAINT)], True),  # the first was read earlier
+    ([(at(20, 20, 90, 40), LABEL, 0.9)], [(at(20, 20, 90, 40), "~", FAINT), (at(20, 60, 90, 80), VALUE, 0.9)], False),  # with something unsure between
+    ([(at(20, 20, 90, 40), f"{LABEL} {VALUE}", FAINT), ([[float("nan")] * 2] * 4, "", FAINT)], [], False)])  # beside a place that cannot be told
+def test_a_credential_refuses_the_sheet_however_unsure_it_was_read(tmp_path, monkeypatch, first, then, known):
+    path = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1)
+    more = {}
+    if known:
+        unsure(monkeypatch, lambda shade: first if shade < 80 else [])
+        more = {"known_tiles": sheet_of(path)[1]["tile_texts"]}
+        more["known_tiles"] = {digest: text for digest, text in more["known_tiles"].items() if text}
+        assert len(more["known_tiles"]) == 1
+    unsure(monkeypatch, lambda shade: [])
+    plain = {when: digest for when, digest, _ in sheet_of(path)[1]["tiles"]}
+    given = unsure(monkeypatch, lambda shade: first if shade < 80 else then if shade < 160 else [])
+    for consent in (False, True):
+        given.clear()
+        refusal, result = sheet_of(path, allow_uninspected_visual=consent, **more)
+        secrets = {when: digest for when, digest, verdict in result["tiles"] if verdict == "secret"}
+        assert refusal == "secret_refused" and "sheet" not in result and secrets and len(given) == 3 - known
+        assert SECRET not in json.dumps(result) and all(plain[when] == digest for when, digest in secrets.items())
+
+
+def test_a_credential_that_only_a_later_reading_finds_is_told_of_the_tile_as_it_was_before(tmp_path, monkeypatch):
+    path, noise = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1), (at(20, 20, 90, 40), "~", FAINT)
+    unsure(monkeypatch, lambda shade: [])
+    plain = [digest for _, digest, _ in sheet_of(path)[1]["tiles"]]
+    for consent in (False, True):
+        looks = []
+        unsure(monkeypatch, lambda shade: ([(at(20, 60, 90, 80), VALUE, FAINT)] if looks.count(1) > 1 else [noise]) if 80 < shade < 160 and not looks.append(1)
+               else [(at(20, 20, 90, 40), LABEL, 0.9)] if shade < 80 else [])
+        refusal, result = sheet_of(path, allow_uninspected_visual=consent)  # the label is in a tile that did not change
+        assert refusal == "secret_refused" and "sheet" not in result and [t for t in result["tiles"] if t[2] == "secret"][-1][:2] == [1000, plain[1]]
+
+
+@pytest.mark.parametrize("box", [[[float("nan")] * 2] * 4, at(-5, 20, 90, 40), at(20, 20, 330, 40), at(90, 20, 90, 40), at(20, 20, 90, 40)[:3], "failed"])
+def test_a_place_that_cannot_be_told_is_never_taken_for_blacked_out(tmp_path, monkeypatch, box):
+    path = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1)
+
+    def engine(pixels):
+        if box == "failed":
+            raise RuntimeError("out of order")
+        return [(box, "A9enba", FAINT)], None
+    monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: engine)
+    refusal, result = sheet_of(path)
+    assert refusal == "visual_uninspected_pixels" and not result["tile_texts"] and "sheet" not in result
+    refusal, result = sheet_of(path, allow_uninspected_visual=True)
+    assert refusal is None and result["sheet"]["pixels"] == "uninspected" and "redacted_tiles" not in result["sheet"]
+
+
+BROKEN = [None, "box", [[1, 2, 3]] * 4, [["x", "y"]] * 4, [], at(20, 20, 90, 40)[:3], [[float("nan")] * 2] * 4, [[20, 20], [90, 20], [90, float("inf")], [20, 40]]]
+
+
+@pytest.mark.parametrize("box", BROKEN)
+def test_a_malformed_box_hides_no_credential_and_vouches_for_nothing(tmp_path, monkeypatch, box):
+    path, good = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1), at(20, 20, 90, 40)
+    says = lambda lines: monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: lambda pixels: (lines(int(pixels[5, 310, 0])), None))
+    says(lambda shade: [])
+    plain = {when: digest for when, digest, _ in sheet_of(path)[1]["tiles"]}
+    odd = (box, "Agenda", 0.9)
+    for first, then in (([odd, (good, f"{LABEL} {VALUE}", 0.9)], []), ([(good, f"{LABEL} {VALUE}", FAINT), odd], []), ([(box, f"{LABEL} {VALUE}", 0.9)], []),
+                        ([(good, LABEL, 0.9)], [(box, VALUE, 0.9)]), ([(good, f"{LABEL} {VALUE}", None), odd], [])):
+        says(lambda shade: first if shade < 80 else then if shade < 160 else [])
+        for consent in (False, True):
+            refusal, result = sheet_of(path, allow_uninspected_visual=consent)
+            secrets = {when: digest for when, digest, verdict in result["tiles"] if verdict == "secret"}
+            assert refusal == "secret_refused" and "sheet" not in result and secrets and all(plain[when] == digest for when, digest in secrets.items())
+            assert SECRET not in json.dumps(result)
+
+    says(lambda shade: [odd, (good, "Budget", 0.9)] if shade < 80 else [])  # no secret, but nobody can say what else is there
+    refusal, result = sheet_of(path)
+    assert refusal == "visual_uninspected_pixels" and "sheet" not in result and len(result["tile_texts"]) == 2
+    refusal, result = sheet_of(path, allow_uninspected_visual=True)
+    assert refusal is None and result["sheet"]["pixels"] == "uninspected" and [verdict for *_, verdict in result["tiles"]] == [None, "clean", "clean"]
+    assert "Agenda" not in json.dumps(result) and "Budget" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("box", BROKEN)
+def test_a_credential_beside_a_malformed_box_is_noted_of_a_picture_that_is_indexed(monkeypatch, box):
+    good = at(20, 20, 90, 40)
+
+    def indexed(*pictures):
+        """What is kept of pictures of a source, in each of which these lines are found."""
+        waiting = [*pictures]
+        monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: lambda pixels: (waiting.pop(0), None))
+        ocr, made = media_worker.Recognizer(float("inf")), [media_worker._observation("image_ocr", f"image:{n}") for n in range(len(pictures))]
+        assert ocr.ready()
+        for n, observation in enumerate(made):
+            ocr.add(observation, Image.new("RGB", (50, 40), (n, n, n)))
+        ocr.run()
+        media_worker._finish_text(made)
+        assert SECRET not in json.dumps(made)
+        return [(o["metadata"]["ocr_status"], o["metadata"]["pixels_inspected"], bool(o["metadata"].get("secret_hits")), o["text_excerpt"].strip()) for o in made]
+    assert indexed([(box, "Agenda", 0.9), (good, f"{LABEL} {VALUE}", 0.9)]) == [("failed", False, True, "")]
+    assert indexed([(box, "Agenda", 0.9)], [(good, "Budget", 0.9)]) == [("failed", False, False, ""), ("ok", True, False, "Budget")]
+    label, value = indexed([(good, LABEL, 0.9)], [(box, VALUE, 0.9)])  # it runs from one into the other
+    assert value == ("failed", False, True, "") and label[0] == "ok"
+    first, between, last = indexed([(good, LABEL, 0.9)], [(box, "Agenda", 0.9)], [(good, VALUE, 0.9)])  # and is found as if that between were not there
+    assert last[2] and not between[3] and VALUE not in last[3]
+
+
+@pytest.mark.parametrize("shape", ["tuple", "object"])
+@pytest.mark.parametrize("box, score", [([], 0.95), (at(20, 20, 90, 40)[:3], 0.95), ([[float("nan")] * 2] * 4, 0.95),
+                                        (at(20, 20, 90, 40), float("nan")), (at(20, 20, 90, 40), float("inf"))])
+def test_a_line_without_a_place_or_a_score_is_never_vouched_for_however_sure_it_is(tmp_path, monkeypatch, box, score, shape):
+    path = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1)
+
+    def says(text):
+        answer = ([(box, text, score)], None) if shape == "tuple" else types.SimpleNamespace(boxes=[box], txts=(text,), scores=(score,))
+        monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: lambda pixels: answer)
+        with pytest.raises(ValueError):
+            media_worker.ocr_records(answer)
+
+    def indexed():
+        ocr, observation = media_worker.Recognizer(float("inf")), media_worker._observation("image_ocr", "image")
+        assert ocr.ready()
+        ocr.add(observation, Image.new("RGB", (50, 40), "white"))
+        ocr.run()
+        media_worker._finish_text([observation])
+        about = observation["metadata"]
+        return about["ocr_status"], about["pixels_inspected"], about["full_page_inspected"], bool(about.get("secret_hits")), observation["text_excerpt"]
+
+    says("Agenda")
+    assert indexed() == ("failed", False, False, False, "")
+    refusal, result = sheet_of(path)
+    assert refusal == "visual_uninspected_pixels" and "sheet" not in result and result["tile_texts"] == {}
+    refusal, result = sheet_of(path, allow_uninspected_visual=True)
+    assert refusal is None and result["sheet"]["pixels"] == "uninspected" and result["tile_texts"] == {} and "Agenda" not in json.dumps(result)
+
+    says(f"{LABEL} {VALUE}")
+    assert indexed() == ("failed", False, False, True, "")
+    for consent in (False, True):
+        refusal, result = sheet_of(path, allow_uninspected_visual=consent)
+        assert refusal == "secret_refused" and "sheet" not in result and result["tile_texts"] == {} and SECRET not in json.dumps(result)
+        assert {verdict for *_, verdict in result["tiles"]} == {"secret"}
+
+
+def test_every_text_of_an_answer_that_is_not_understood_is_made_out():
+    class Lost:
+        def __getitem__(self, _):
+            raise RuntimeError("lost")
+
+    row, new = ([[0, 0]] * 4, "a", 0.9), types.SimpleNamespace
+    assert media_worker.ocr_texts(([row, None, Lost(), (None, "b", None), ("box", "c"), ["d", 0.5], 7], None)) == ["a", "b", "c", "d"]
+    assert media_worker.ocr_texts(new(boxes=[row[0]], txts=("a", "b"), scores=(1, 1))) == ["a", "b"]
+    for nothing in (None, "text", (), ([],), (None, None), (7, None), new(boxes=None)):
+        assert media_worker.ocr_texts(nothing) == []
+
+
+@pytest.mark.parametrize("end", ["\r", "\x0b", "\x00"])
+def test_a_text_that_can_only_be_shown_with_escapes_never_stands_for_its_tile(tmp_path, monkeypatch, end):
+    path = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1)
+    lines = lambda shade, value: [(at(20, 20, 90, 40), "Agenda" if shade < 80 else LABEL + end if shade < 160 else value, 0.9)] if shade < 160 or value else []
+    unsure(monkeypatch, lambda shade: lines(shade, ""))
+    refusal, first = sheet_of(path)
+    assert refusal is None and sorted(first["tile_texts"].values()) == ["", "Agenda"] and first["tiles"][1][1] not in first["tile_texts"]
+    fresh = {}
+    for known in ({}, first["tile_texts"]):  # with what is remembered of the others as without it
+        remembered = {digest: text for digest, text in known.items() if text}
+        given = unsure(monkeypatch, lambda shade: lines(shade, VALUE))
+        for consent in (False, True):
+            given.clear()
+            refusal, result = sheet_of(path, known_tiles=remembered, allow_uninspected_visual=consent)
+            assert len(given) == 3 - len(remembered) and SECRET not in json.dumps(result)
+            assert (refusal, result["tiles"], "sheet" in result) == fresh.setdefault(consent, (refusal, result["tiles"], "sheet" in result))
+            if end != "\x00":  # which no search takes for the end of a line
+                assert refusal == "secret_refused" and "sheet" not in result
+
+
+@pytest.mark.parametrize("late", ["a credential", "nothing", "something unsure"])
+def test_a_sheet_of_which_the_last_reading_ends_too_late_is_not_vouched_for_but_its_secrets_count(tmp_path, monkeypatch, late):
+    path, box = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1), at(20, 20, 90, 40)
+    last = {"a credential": (box, f"{LABEL} {VALUE}", 0.9), "nothing": (box, "Agenda", 0.9), "something unsure": (box, "A9enba", FAINT)}[late]
+    skew, real = [0.0], time.monotonic
+    monkeypatch.setattr(media_worker, "time", types.SimpleNamespace(monotonic=lambda: real() + skew[0]))
+
+    def says(shade):
+        if shade > 160:
+            skew[0] += media_worker.SHEET_S + 1
+            return [last]
+        return [(box, "Budget", 0.9)]
+    for consent in (False, True):
+        skew[0] = 0.0
+        unsure(monkeypatch, says)
+        refusal, result = sheet_of(path, allow_uninspected_visual=consent)
+        assert skew[0] > media_worker.SHEET_S
+        verdicts = [verdict for *_, verdict in result["tiles"]]
+        if late == "a credential":
+            assert refusal == "secret_refused" and verdicts[-1] == "secret" and "sheet" not in result and SECRET not in json.dumps(result)
+        elif not consent:
+            assert refusal == "visual_uninspected_pixels" and verdicts == [None] * 3 and "sheet" not in result
+        else:
+            assert refusal is None and result["sheet"]["pixels"] == "uninspected" and verdicts == [None] * 3
+        assert "Budget" in result["tile_texts"].values()  # so that another try need not read it again
+    if late == "nothing":
+        given = unsure(monkeypatch, lambda shade: pytest.fail("all of it was read before"))
+        refusal, again = sheet_of(path, known_tiles=result["tile_texts"])
+        assert refusal is None and again["sheet"]["pixels"] == "inspected" and not given
+
+
+def test_an_indexed_keyframe_is_made_again_to_the_last_byte_or_not_at_all(tmp_path, monkeypatch):
+    path = movie(tmp_path / "clip.mp4", [TEXTURE[:90, :160].repeat(8, axis=0).repeat(8, axis=1)] * 3, rate=1)
+    reads(monkeypatch, lambda shade: "Agenda")
+    [seen_] = read(monkeypatch, path)["observations"]
+    digest = seen_["render_png_sha256"]
+    assert seen_["locator"] == "video:t=0.000"
+    told = read(monkeypatch, path, keyframe=[0, digest])["keyframe"]
+    png_ = base64.b64decode(told["png_b64"])
+    assert hashlib.sha256(png_).hexdigest() == digest == told["png_sha256"] and Image.open(io.BytesIO(png_)).size == (1024, 576) == (told["width"], told["height"])
+    [again] = run(videos=[task(path, keyframe=[0, digest])])
+    assert again["status"] == "ok" and again["keyframe"] == told and not again["observations"]
+    [other] = run(videos=[task(path, keyframe=[0, "0" * 64])])
+    assert other["status"] == "visual_keyframe_mismatch" and "keyframe" not in other
+    with media_worker.open_video(task(path)) as video:
+        video.work = media_worker.Work(float("inf"))
+        later = [hashlib.sha256(media_worker._png(media_worker._small(frame))).hexdigest() for _, frame in media_worker._shown_in(video, 1000, 1001)]
+    for wrong in ([1, digest], [1000, *later], [1000, digest], [9000, digest]):  # no picture begins then, it is no keyframe, or there is none
+        with pytest.raises(media_worker.Refused, match="visual_keyframe_mismatch"):
+            read(monkeypatch, path, keyframe=wrong)
+    monkeypatch.setattr(media_worker, "MAX_PNG_BYTES", len(png_) - 1)
+    with pytest.raises(media_worker.Refused, match="visual_payload_too_large"):
+        read(monkeypatch, path, keyframe=[0, digest])
+    for request in ({"keyframe": [0, digest], "sheet": [0, 1000]}, {"keyframe": [-1, digest]}, {"keyframe": [0, "x"]}, {"keyframe": [0.0, digest]}, {"keyframe": 0}):
+        assert not media_worker.answer(json.dumps({"custody": CUSTODY, "videos": [task(path, **request)]}).encode())["ok"], request
 
 
 def test_a_picture_has_one_time_wherever_it_is_told(tmp_path, monkeypatch):

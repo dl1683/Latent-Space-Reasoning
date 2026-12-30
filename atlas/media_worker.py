@@ -18,8 +18,9 @@ A video names also the `corpus_root` it is in and the `index_dir` it must not be
 that one. It is asked for in three ways, one per request, so that what each needs in memory is never held together. As it is: some
 of its keyframes, and the text in them. With `task_start_ms`: the numbers of `temporal.py` for the next `slice_ms`, written to
 `shard_dir`, or without one sent back as `shard_b64`; `complete_until_ms` says where to go on. With `start_sample`: what is said
-in it, as for an audio file. Two more ways are for somebody who waits for them. With `sheet` as `[start_ms, end_ms]`: one PNG of up to nine
-pictures of that part, if each may be shown, and in `tiles` what was found in each, also if they may not. With `refine` as a list of such
+in it, as for an audio file. Three more ways are for somebody who waits for them. With `sheet` as `[start_ms, end_ms]`: one PNG of up to nine
+pictures of that part, if each may be shown, and in `tiles` what was found in each, also if they may not. With `keyframe` as `[ms, digest]`: the
+picture that was read when the video was indexed, if it is made again to the last byte. With `refine` as a list of such
 parts, and perhaps a `region` of the picture: how the pictures in them move, looked at much more closely than a slice is, until
 `refine_until_ms` by the clock at the latest. All its times count from the first moment of any of its streams, in every answer.
 RapidOCR (as `rapidocr` or `rapidocr-onnxruntime`) and PyAV are optional: without them the status is `unavailable`.
@@ -59,8 +60,8 @@ from .media_obs import (MAX_EXCERPT_CHARS, MAX_ITEMS, MIN_LINE_SCORE, OCR_PACKAG
                         canonicalize_pdf_link, ocr_backend)
 from .traces import _hex, video_at
 from .visual_open import (MAX_DPI, MAX_EDGE, MAX_INPUT_BYTES, MAX_INPUT_PIXELS, MAX_PIXELS, MAX_TILES, MAX_VIDEO_RENDER_MS,
-                          TILE_SIZES, VisualOpenError, fit_page_scale, image_header_size, load_bounded_image, pdf_semantic_objects,
-                          redact_visual_text, render_video_contact_sheet, secret_spans)
+                          MAX_PNG_BYTES, TILE_SIZES, Unread, VisualOpenError, fit_page_scale, image_header_size, load_bounded_image,
+                          pdf_semantic_objects, redact_visual_text, render_video_contact_sheet, secret_spans)
 
 MAX_BYTES, MAX_CUSTODY_BYTES, MAX_UNITS, THREADS = 4 * 1024 * 1024, 64 * 1024, 32, 1
 # The caller ends this process at 60 s and then gets nothing, so work stops earlier. A raster is started only if it would
@@ -161,9 +162,8 @@ def _visible(text: str) -> str:
     return "".join(c if c.isprintable() or c in "\n\t" else c.encode("unicode_escape").decode() for c in text)
 
 
-def redact_together(texts: list[str]) -> list[tuple[str, int]]:
-    """`(safe text, secrets blanked)` for each text. All are scanned as one document, so a secret that runs from one
-    into the next is still found."""
+def _blank_together(texts: list[str]) -> list[tuple[str, int]]:
+    """As `redact_together`, but what is left is exactly as it was, to be searched again: an escape could hide a secret."""
     parts = [text.encode("utf-8", "replace") for text in texts]
     whole = b"\n".join(parts)
     spans = secret_spans(whole)
@@ -172,15 +172,22 @@ def redact_together(texts: list[str]) -> list[tuple[str, int]]:
     for part in parts:
         end = start + len(part)
         hits = sum(a < end and start < b for a, b in spans) or int(safe[start:end] != part)
-        out.append((_visible(safe[start:end].decode("utf-8")), hits))
+        out.append((safe[start:end].decode("utf-8"), hits))
         start = end + 1
     return out
+
+
+def redact_together(texts: list[str]) -> list[tuple[str, int]]:
+    """`(safe text, secrets blanked)` for each text. All are scanned as one document, so a secret that runs from one
+    into the next is still found."""
+    return [(_visible(text), hits) for text, hits in _blank_together(texts)]
 
 
 # --- Text recognition --------------------------------------------------------------------------------------------------
 def ocr_records(output: Any) -> list[tuple[list[list[float]], str, float]]:
     """`(box, text, score)` for each line, from what either package returns: `(lines or None, times)` or an object with
-    `boxes`, `txts` and `scores`. Any other shape raises, because an answer not understood is not an empty page."""
+    `boxes`, `txts` and `scores`. Any other shape raises, because an answer not understood is not an empty page, and so does a box
+    of less than four points or a number that is not finite, however sure the line is: nobody can say where it was read."""
     if isinstance(output, tuple):
         lines, _ = output
         rows = [] if lines is None else lines
@@ -188,17 +195,48 @@ def ocr_records(output: Any) -> list[tuple[list[list[float]], str, float]]:
         rows = []
     else:
         rows = zip(output.boxes, output.txts, output.scores, strict=True)
-    return [([[float(x), float(y)] for x, y in box], str(text), float(score)) for box, text, score in rows]
+    lines = [([[float(x), float(y)] for x, y in box], str(text), float(score)) for box, text, score in rows]
+    if any(len(box) < 4 or not all(map(math.isfinite, (score, *itertools.chain(*box)))) for box, _, score in lines):
+        raise ValueError("a line without a place or a score")
+    return lines
+
+
+def ocr_texts(output: Any) -> list[str]:
+    """Every text that can be made out in an answer that `ocr_records` does not understand, such as one with a malformed box: it is
+    told to nobody, but a secret in it counts."""
+    rows, texts = output[0] if isinstance(output, tuple) and output else getattr(output, "txts", None), []
+    try:
+        for row in () if rows is None else rows:
+            with contextlib.suppress(Exception):  # one bad line must not hide the others
+                texts.append(row if isinstance(row, str) else next(part for part in (*row[1:2], *row) if isinstance(part, str)))
+    except Exception:  # noqa: BLE001 - what came before it still counts
+        pass
+    return texts
+
+
+def _unread(lines: list[tuple[list[list[float]], str, float]], size: tuple[int, int]) -> Unread | None:
+    """Where in a picture of this size nothing sure was read. None if one of these places cannot be told."""
+    places = []
+    for box, text, score in lines:
+        if text.strip() and score >= MIN_LINE_SCORE:
+            continue
+        (left, right), (top, bottom) = ((min(at), max(at)) for at in zip(*box))
+        if not (0 <= left < right <= size[0] and 0 <= top < bottom <= size[1]):
+            return None
+        places.append((math.floor(left), math.floor(top), math.ceil(right), math.ceil(bottom)))
+    return Unread(tuple(places)) if places else None
 
 
 class Recognizer:
     """Collects rasters while the cheap work runs, then reads them until the deadline. Identical rasters, such as a
-    logo repeated on every page, are read once. One for a `sheet` is faster and holds more memory: it is only for its few small tiles."""
+    logo repeated on every page, are read once. One for a `sheet` is faster and keeps in `unsure`, which must not leave this process, all that
+    may be written in a raster that was not read completely, and where: it is only for its few small tiles."""
 
     def __init__(self, deadline: float, *, sheet: bool = False):
         self.deadline, self.sheet, self.engine, self.missing = deadline, sheet, None, None
         self.waiting: list[tuple[dict[str, Any], bytes]] = []
         self.held, self.slowest, self.texts = 0, RASTER_S, {}
+        self.unsure: dict[str, tuple[str, Unread | None]] = {}
 
     def ready(self) -> bool:
         if self.engine is None and self.missing is None:
@@ -215,11 +253,12 @@ class Recognizer:
         if (backend := ocr_backend()) is None:
             raise ImportError("no text recognition is installed")
         import onnxruntime as ort
-        plain, name = ort.SessionOptions, backend[0].replace("-", "_")
+        plain, name, sessions = ort.SessionOptions, backend[0].replace("-", "_"), itertools.count()
 
         def lean() -> Any:  # RapidOCR builds its own sessions, and not every version lets a caller set threads
             options = plain()
-            options.enable_cpu_mem_arena = options.enable_mem_pattern = self.sheet
+            options.enable_cpu_mem_arena = False
+            options.enable_mem_pattern = self.sheet and next(sessions) > 0  # not the first, which finds the lines: it needs most memory and gains no time
             options.intra_op_num_threads = options.inter_op_num_threads = 1
             options.add_session_config_entry("session.intra_op.allow_spinning", "0")
             return options
@@ -242,6 +281,9 @@ class Recognizer:
                 return package.RapidOCR(params={"Global.text_score": 0.0})
             engine = package.RapidOCR()
             engine.text_score = 0.0
+            steps = getattr(getattr(engine, "text_detector", None), "preprocess_op", None)
+            if self.sheet and isinstance(steps, list):  # else two more copies of what it is given are held while it finds the lines
+                steps.append(lambda made: iter([np.ascontiguousarray(made[0]), *made[1:]]))
             return engine
         finally:
             put(lean, plain)
@@ -249,9 +291,7 @@ class Recognizer:
     def add(self, observation: dict[str, Any], image: Any) -> None:
         """Queue the bounded RGB image of a whole page, picture or frame. `render_png_sha256` identifies exactly
         the pixels that were inspected."""
-        png = io.BytesIO()
-        image.save(png, "PNG", optimize=False, compress_level=6)
-        data = png.getvalue()
+        data = _png(image)
         observation["render_png_sha256"] = _sha(data)
         observation["metadata"]["ocr_status"] = "deferred"
         if self.held + len(data) <= MAX_HELD_PNG_BYTES:
@@ -269,28 +309,50 @@ class Recognizer:
                 if start + self.slowest >= self.deadline:
                     continue
                 check()
+                output = None
                 try:
                     pixels = np.asarray(Image.open(io.BytesIO(data), formats=["PNG"]).convert("RGB"))
-                    lines = ocr_records(self.engine(pixels[:, :, ::-1].copy()))  # the models expect BGR
+                    output = self.engine(pixels[:, :, ::-1].copy())  # the models expect BGR
+                    lines = ocr_records(output)
                     read = [text for _, text, score in lines if text.strip() and score >= MIN_LINE_SCORE]
+                    if self.sheet and len(read) < len(lines):
+                        self.unsure[key] = unicodedata.normalize("NFKC", "\n".join(text for _, text, _ in lines)), _unread(lines, pixels.shape[1::-1])
                     # Full-width punctuation is a common misreading, and would hide `password:` from the redactor.
                     self.texts[key] = ("ok" if len(read) == len(lines) else "partial",
                                        unicodedata.normalize("NFKC", "\n".join(read)))
                 except Exception:  # noqa: BLE001 - one unreadable raster must not cost the others
-                    self.texts[key] = "failed", ""
+                    self.texts[key] = "failed", unicodedata.normalize("NFKC", "\n".join(ocr_texts(output)))
                 self.slowest = max(self.slowest, time.monotonic() - start)
                 check()
             observation["metadata"]["ocr_status"], observation["text_excerpt"] = self.texts[key]
 
 
+def _png(image: Any) -> bytes:
+    """A picture in the one way in which it is digested, so that the same pixels always have the same digest."""
+    png = io.BytesIO()
+    image.save(png, "PNG", optimize=False, compress_level=6)
+    return png.getvalue()
+
+
 def _finish_text(observations: list[dict[str, Any]]) -> None:
     """Blank secrets across everything recognized in one source, then cut each text to its excerpt. Only here is a picture
-    called inspected, and only if all of it was read."""
+    called inspected, and only if all of it was read. What was made out in one that failed is searched too, but not kept."""
     for about in (o["metadata"] for o in observations if "ocr_status" in o["metadata"]):
         about["pixels_inspected"] = about["full_page_inspected"] = about["ocr_status"] == "ok"
     read = [o for o in observations if o["metadata"].get("ocr_status") in ("ok", "partial")]
-    for observation, (text, hits) in zip(read, redact_together([o["text_excerpt"] for o in read])):
-        limit = KEYFRAME_EXCERPT if observation["modality"] == "video_keyframe" else MAX_EXCERPT_CHARS
+    found = _blank_together([o["text_excerpt"] for o in read])
+    failed = [o for o in observations if o["metadata"].get("ocr_status") == "failed" and o["text_excerpt"]]
+    if failed:  # once without what they hold and once with it: neither may hide what the other finds
+        both = [o for o in observations if any(o is one for one in (*read, *failed))]  # in the order of the source
+        wider = {id(o): told for o, told in zip(both, _blank_together([o["text_excerpt"] for o in both]))}
+        either = lambda a, b: bytes(x if x == y else 32 for x, y in zip(a.encode(), b.encode())).decode()  # of the same length: what one blanked is a space
+        found = [(either(text, wider[id(o)][0]), max(hits, wider[id(o)][1])) for o, (text, hits) in zip(read, found)]
+        for observation in failed:
+            observation["text_excerpt"] = ""
+            if hits := wider[id(observation)][1]:
+                observation["metadata"]["secret_hits"] = hits
+    for observation, (text, hits) in zip(read, found):
+        text, limit = _visible(text), KEYFRAME_EXCERPT if observation["modality"] == "video_keyframe" else MAX_EXCERPT_CHARS
         observation["text_excerpt"] = text[:limit]
         observation["metadata"].update(secret_hits=hits, excerpt_truncated=len(text) > limit)
 
@@ -687,7 +749,7 @@ class Video:
     def close(self) -> None:
         if self.container is not None:
             self.container.close()
-            self.container = None
+            self.container = self.picture = self.sound = None  # a stream that is still held keeps the pictures of its decoder
 
     @property
     def origin_us(self) -> int:
@@ -794,6 +856,8 @@ def read_video(task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) ->
             read_slice(video, task, result, ocr.deadline)
         elif task.get("sheet") is not None:
             read_sheet(video, task, result, ocr)
+        elif task.get("keyframe") is not None:
+            read_keyframe(video, task, result, ocr.deadline)
         elif task.get("refine") is not None:
             left = REFINE_S if (until := task.get("refine_until_ms")) is None else min(REFINE_S, until / 1000 - time.time())
             read_closely(video, task, result, min(ocr.deadline, time.monotonic() + left))
@@ -807,10 +871,16 @@ def _whole_ms(seconds: Fraction) -> int:
     return math.floor(seconds * 1000)
 
 
+def _small(frame: Any) -> Any:
+    """The RGB image of a picture of a video. It is made small while it is converted: it never exists as a whole RGB picture."""
+    from PIL import Image
+    ratio = min(1.0, KEYFRAME_EDGE / max(frame.width, frame.height))
+    width, height = (max(1, round(edge * ratio)) for edge in (frame.width, frame.height))
+    return Image.fromarray(frame.reformat(width=width, height=height, format="rgb24", interpolation="AREA").to_ndarray())
+
+
 def read_keyframes(video: Video, result: dict[str, Any], ocr: Recognizer) -> None:
     """Up to `MAX_KEYFRAMES` keyframes spread over the video."""
-    from PIL import Image
-
     first, ready = len(ocr.waiting), ocr.ready()
     video.envelope.check()
     stream, container = video.picture, video.container
@@ -833,11 +903,8 @@ def read_keyframes(video: Video, result: dict[str, Any], ocr: Recognizer) -> Non
             observation = _observation("video_keyframe", video_at(_whole_ms(seconds)), metadata={
                 "time_s": round(float(seconds), 6), "width": frame.width, "height": frame.height, "keyframes": len(marks)})
             result["observations"].append(observation)
-            if ready:  # made small while it is converted: it never exists as a whole RGB picture
-                ratio = min(1.0, KEYFRAME_EDGE / max(frame.width, frame.height))
-                width, height = (max(1, round(edge * ratio)) for edge in (frame.width, frame.height))
-                ocr.add(observation, Image.fromarray(frame.reformat(
-                    width=width, height=height, format="rgb24", interpolation="AREA").to_ndarray()))
+            if ready:
+                ocr.add(observation, _small(frame))
                 video.envelope.check()
             else:
                 observation["metadata"]["ocr_status"] = ocr.missing
@@ -864,19 +931,31 @@ def _shown_in(video: Video, start: int, end: int) -> Iterator[tuple[int, Any]]:
             yield at, frame
 
 
+def read_keyframe(video: Video, task: dict[str, Any], result: dict[str, Any], deadline: float) -> None:
+    """The very picture that was read when the video was indexed, known by its time and its digest, or none."""
+    at, digest = task["keyframe"]
+    video.work = Work(min(deadline, time.monotonic() + SHEET_S))
+    _, frame = next(_shown_in(video, at, at + 1), (at, None))
+    if frame is None or not frame.key_frame:
+        raise Refused("visual_keyframe_mismatch")
+    image = _small(frame)
+    if _sha(png := _png(image)) != digest:
+        raise Refused("visual_keyframe_mismatch")
+    if len(png) > MAX_PNG_BYTES:  # with fewer colours it would not be what was read
+        raise Refused("visual_payload_too_large")
+    result["keyframe"] = {"png_b64": base64.b64encode(png).decode("ascii"), "png_sha256": digest, "frame_ms": at, "width": image.width, "height": image.height}
+
+
 def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) -> None:
     """The first and the last picture of a part, the one in its middle, and between them, one from each ninth of it, those that differ
     most from the one before. Where one of the three differs from the one before far more than is usual in this part, the first that does is
     shown instead. Text is looked for in every tile exactly as it would be served, so that what was found is of nothing
-    else, and all tiles are searched for secrets together, those that were read earlier by the text that was found in them then."""
-    from PIL import Image
-
+    else, and all tiles are searched for secrets together, those that were read earlier by the text that was found in them then. Text of which
+    recognition is not sure counts too when secrets are looked for, and is told to nobody."""
     (start, end), known = task["sheet"], dict(task.get("known_tiles") or {})
     sheet_ocr = Recognizer(min(ocr.deadline, time.monotonic() + SHEET_S), sheet=True)
     sheet_ocr.slowest = TILE_S
     video.work = Work(sheet_ocr.deadline)
-    ready = sheet_ocr.ready()
-    video.envelope.check()
     chosen: dict[int, tuple[float, int, Any]] = {}  # which ninth -> (how much it differs, when, the picture)
     anchors: dict[int, tuple[float, int, Any]] = {}  # the same of the first, the middle and the last picture
     changes: list[float] = []
@@ -884,11 +963,6 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
     opening = turn = turned = None  # the first picture, and the one chosen from the first ninth: which one it is, and what it looks like
     final: tuple[int, Any] | None = None
     before, middle = None, MAX_TILES // 2
-
-    def picture(frame: Any) -> Any:
-        ratio = min(1.0, KEYFRAME_EDGE / max(frame.width, frame.height))
-        width, height = (max(1, round(edge * ratio)) for edge in (frame.width, frame.height))
-        return Image.fromarray(frame.reformat(width=width, height=height, format="rgb24", interpolation="AREA").to_ndarray())
 
     for at, frame in _shown_in(video, start, end):
         part = (at - start) * MAX_TILES // (end - start)
@@ -903,7 +977,7 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
                 sample, step = sample[::2], 2 * step
             sample.append(tiny.astype(np.uint8))
         if (fresh := part not in chosen) or differs > chosen[part][0] + 1.0:
-            chosen[part] = differs, at, picture(frame)
+            chosen[part] = differs, at, _small(frame)
             if part == 0:
                 turn, turned = len(changes), tiny
             if fresh and part in (0, middle):
@@ -912,7 +986,7 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
             final = at, frame
         video.envelope.check(now=False)
     if final is not None:
-        anchors[MAX_TILES - 1] = 0.0, final[0], picture(final[1])
+        anchors[MAX_TILES - 1] = 0.0, final[0], _small(final[1])
     usual = float(np.median(changes)) if changes else 0.0
     limit = usual + max(1.0, 6 * 1.4826 * float(np.median(np.abs(np.array(changes) - usual)))) if changes else math.inf
 
@@ -928,15 +1002,20 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
         if chosen[part][0] <= limit or part == 0 and only_ends_a_flash():
             chosen[part] = anchor
     frames = [(at, image) for _, (_, at, image) in sorted(chosen.items())]
-    final = frame = before = opening = turned = sample = None
-    video.close()  # what the decoder holds is not needed to read them
+    times = [at for at, _ in frames]
+    chosen, anchors, sample = {}, {}, []
+    final = frame = before = opening = turned = anchor = tiny = None
+    video.close()  # what the decoder holds is not needed to read them, and there is no room for both
     result["tiles"], result["tile_texts"] = [], {}
+    drawn: list[str] = []  # the digests of the tiles before anything in them was blacked out
 
-    def inspect(tiles: list[str], shown: list[Any]) -> list[str | None]:
+    def inspect(tiles: list[str], shown: list[Any]) -> list[str | Unread | None]:
         if len(shown) > MAX_TILES or any(tile.width > TILE_SIZES[0][0] or tile.height > TILE_SIZES[0][1] for tile in shown):
             raise Refused("visual_input_too_large", "these are no tiles of a sheet")
-        looked = []
-        for (at, _), digest, tile in zip(frames, tiles, shown):
+        looked, ready = [], sheet_ocr.ready()
+        video.envelope.check()
+        drawn[:] = drawn or tiles
+        for at, digest, tile in zip(times, tiles, shown):
             looked.append(seen := _observation("video_tile", video_at(at)))
             if digest in known:
                 seen["text_excerpt"], seen["metadata"]["ocr_status"] = known[digest], "ok"
@@ -945,17 +1024,26 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
             else:
                 seen["metadata"]["ocr_status"] = sheet_ocr.missing
         sheet_ocr.run(check=video.envelope.check)
+        unsure = [sheet_ocr.unsure.get(o["render_png_sha256"]) for o in looked]
+        hidden = redact_together([u[0] if u else o["text_excerpt"] for o, u in zip(looked, unsure)])  # what is sure alone is looked at next
+        exact = [o["text_excerpt"] for o in looked]
         _finish_text(looked)
-        verdicts = ["secret" if o["metadata"].get("secret_hits") else "clean" if o["metadata"]["pixels_inspected"] else None for o in looked]
-        result["tiles"] = [[at, digest, verdict] for (at, _), digest, verdict in zip(frames, tiles, verdicts)]
-        result["tile_texts"] = {digest: o["text_excerpt"] for digest, verdict, o in zip(tiles, verdicts, looked) if verdict == "clean"
-                                and len(o["text_excerpt"]) <= MAX_TILE_TEXT and not o["metadata"]["excerpt_truncated"]}
+        verdicts = ["secret" if hits or o["metadata"].get("secret_hits") else "clean" if o["metadata"]["pixels_inspected"] else u and u[1]
+                    for o, u, (_, hits) in zip(looked, unsure, hidden)]
+        # Only text that is exactly what was read may stand for the tile later: an escape in it could hide a secret that runs into the next.
+        result["tile_texts"] = {digest: text for digest, verdict, o, text in zip(tiles, verdicts, looked, exact) if verdict == "clean"
+                                and len(text) <= MAX_TILE_TEXT and o["text_excerpt"] == text}
+        if time.monotonic() >= sheet_ocr.deadline:  # too late to vouch for any; what was read is remembered, and a secret stays one
+            verdicts = [None if verdict == "clean" else verdict for verdict in verdicts]
+        result["tiles"] = [[at, first if verdict == "secret" else digest, None if isinstance(verdict, Unread) else verdict]
+                           for at, first, digest, verdict in zip(times, drawn, tiles, verdicts)]
         return verdicts
 
     sheet = render_video_contact_sheet(task["source_id"], frames, start, end, inspect,
                                        allow_uninspected_visual=task.get("allow_uninspected_visual") is True)
     shown = sheet.picture
     result["sheet"] = {"png_b64": base64.b64encode(shown.png).decode("ascii"), "layout": sheet.layout, "frame_ms": sheet.frame_ms,
+                       **({"redacted_tiles": sheet.redacted} if sheet.redacted else {}),
                        **{k: getattr(shown, k) for k in ("png_sha256", "width", "height", "quantized", "pixels")}}
 
 
@@ -1594,9 +1682,12 @@ def _check_video_task(task: dict[str, Any]) -> None:
                                    and _moonshine._safe_local_path(folder) is not None):
         raise ValueError(f"shard_dir must be an absolute path on this computer that ends in {temporal.FOLDER}")
     part = lambda p, most: isinstance(p, list) and len(p) == 2 and all(type(at) is int for at in p) and 0 <= p[0] < p[1] <= min(MAX_VIDEO_MS, p[0] + most)
-    sheet, refine, known = task.get("sheet"), task.get("refine"), task.get("known_tiles") or {}
-    if sum(task.get(name) is not None for name in ("task_start_ms", "start_sample", "sheet", "refine")) > 1:
-        raise ValueError("task_start_ms, start_sample, sheet and refine are for separate requests")
+    sheet, refine, known, keyframe = task.get("sheet"), task.get("refine"), task.get("known_tiles") or {}, task.get("keyframe")
+    if sum(task.get(name) is not None for name in ("task_start_ms", "start_sample", "sheet", "keyframe", "refine")) > 1:
+        raise ValueError("task_start_ms, start_sample, sheet, keyframe and refine are for separate requests")
+    if keyframe is not None and not (isinstance(keyframe, list) and len(keyframe) == 2 and type(keyframe[0]) is int
+                                     and 0 <= keyframe[0] <= MAX_VIDEO_MS and _hex(keyframe[1])):
+        raise ValueError("keyframe must be [ms, digest of its picture]")
     if sheet is not None and not part(sheet, MAX_VIDEO_RENDER_MS) or not (isinstance(known, dict) and len(known) <= MAX_KNOWN_TILES and all(
             _hex(k) and isinstance(v, str) and len(v) <= MAX_TILE_TEXT for k, v in known.items())):
         raise ValueError(f"sheet must be [start_ms, end_ms] of at most {MAX_VIDEO_RENDER_MS} ms, and known_tiles the text of clean tiles by digest")
@@ -1702,7 +1793,7 @@ def answer(raw: bytes) -> dict[str, Any]:
                 reason = getattr(exc, "reason", "failed")
                 # Only the type: a library's message may quote the file.
                 result.update(status="unavailable" if missing else reason, error=type(exc).__name__, observations=[])
-                for name in ("refined", "sheet"):
+                for name in ("refined", "sheet", "keyframe"):
                     result.pop(name, None)
                 if reason in ("stale_source", "unreadable"):  # what was seen was not in this file; else a secret is told of all the same
                     for name in ("tiles", "tile_texts"):

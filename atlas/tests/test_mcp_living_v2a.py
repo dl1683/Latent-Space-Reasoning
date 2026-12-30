@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from atlas import _moonshine, _open_guard, _scope_open, daemon as daemon_module, embed, mcp_living, nli_worker, ram_guard, temporal, visual_open
+from atlas import _moonshine, _open_guard, _scope_open, daemon as daemon_module, embed, mcp_living, media_worker, nli_worker, ram_guard, temporal, visual_open
 from atlas.daemon import Daemon
 from atlas.mcp_living import CHANGES_BUDGET, MAP_BUDGET, LivingSession, parse_place
 from atlas.mcp_orient import _reply_text
@@ -1376,6 +1376,149 @@ def test_a_secret_tile_is_refused_for_good_even_if_it_cannot_be_written_down(sho
     assert refused["error"] == "secret_refused" and not pictures and not asked  # it is not even read again
 
 
+@pytest.fixture
+def still(shown, forgetful, monkeypatch):
+    """`(the clean keyframe of badge.mp4, opens it, says whether a search leads to its picture)`."""
+    films, source = forgetful, forgetful.bundle.media_census.sources["badge.mp4"]
+    monkeypatch.setattr(Daemon, "_keep_secrets", lambda self: None)  # what these tests say of it is known in memory alone
+    records = [r for r in films.bundle.media_obs.observations.values() if r["source_id"] == "badge.mp4" and r["modality"] == "video_keyframe"]
+    [record] = [r for r in records if r["locator"] == "video:t=0.000"]
+    pointer = f"{source.pointer}#{record['locator']}"
+
+    def show(ptr_id=pointer, **more):
+        line = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "atlas_open", "arguments": {"ptr_id": ptr_id, "render": True, **more}}}
+        content = json.loads(_reply_text(LivingSession(films, "one"), json.dumps(line).encode()))["result"]["content"]
+        return json.loads(content[0]["text"]), [base64.b64decode(c["data"]) for c in content[1:]]
+
+    def led(modality):
+        answer, _ = call(films, "atlas_map", query="weekly planning agenda budget", modality=modality)
+        return {m["ptr_id"]: m.get("open_hint") for m in answer.get("media", {}).get("found", ()) if m.get("kind") == "video_keyframe"}
+    return record, show, led
+
+
+@pytest.mark.skipif(ocr_backend() is None, reason="no text recognition is installed")
+def test_a_clean_keyframe_opens_as_the_very_picture_that_was_read_and_only_such_a_one_is_led_to(still, films):
+    record, show, led = still
+    pointer = f"{films.bundle.media_census.sources['badge.mp4'].pointer}#{record['locator']}"
+    about, [png] = show()
+    assert hashlib.sha256(png).hexdigest() == record["render_png_sha256"] == about["render"]["png_sha256"] and about["trust_tier"] == "derived_untrusted"
+    assert {k: about["render"][k] for k in ("layout", "frame_ms", "pixels", "quantized")} == {"layout": [1, 1], "frame_ms": [0], "pixels": "inspected", "quantized": False}
+    for modality in ("all", "video"):
+        assert led(modality)[pointer] == "render=true"
+    whole, pictures = show(pointer.partition("#")[0], allow_uninspected_visual=True)
+    assert whole["error"] == "visual_unsupported_type" and not pictures
+
+    served, good, key = films.bundle, record["metadata"], record["obs_id"]
+
+    def changed(verdict="clean", place="video:t=0.000", **more):
+        store = copy.deepcopy(served.media_obs)
+        store.observations[key] = {**store.observations[key], **more}
+        store.pixel_verdicts["badge.mp4"][2][place] = verdict
+        return store
+    withdrawn = copy.deepcopy(served.media_obs)
+    withdrawn.source_index["badge.mp4"].discard(key)
+    assert films.shown_keyframe(served._replace(media_obs=changed()), served.media_census.sources["badge.mp4"], record["locator"])
+    cases = [(changed(metadata={**good, **about}), "visual_unsupported_type") for about in (
+        {"ocr_status": "partial"}, {"ocr_status": "deferred"}, {"pixels_inspected": False}, {"full_page_inspected": 1}, {"secret_hits": 1}, {"secret_hits": None})]
+    cases += [(changed(extractor_spec="media.v0"), "visual_unsupported_type"), (changed(render_png_sha256=None), "visual_unsupported_type"),
+              (changed("secret"), "secret_refused"), (changed("secret", "video:t=0.001"), "secret_refused"), (withdrawn, "visual_unsupported_type")]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Daemon, "_read_video", lambda *args, **more: pytest.fail("nothing is read for it"))
+        try:
+            for store, error in cases:
+                films.bundle = served._replace(media_obs=store)
+                for consent in (False, True):
+                    refused, pictures = show(allow_uninspected_visual=consent)
+                    assert refused["error"] == error and not pictures, refused
+                assert not any(led(modality).get(pointer) for modality in ("all", "video"))
+            films.bundle = served
+            films.remember_secrets(served.media_census.sources["badge.mp4"], [1])  # at its edge, and known in memory alone
+            assert show()[0]["error"] == "secret_refused" and not led("video").get(pointer)
+        finally:
+            films.bundle = served
+
+
+@pytest.mark.skipif(ocr_backend() is None, reason="no text recognition is installed")
+def test_a_keyframe_is_let_go_only_if_all_is_as_it_was_when_it_was_asked_for(still, films, monkeypatch):
+    record, show, _ = still
+    source, digest = films.bundle.media_census.sources["badge.mp4"], record["render_png_sha256"]
+    credited, credit = [], Daemon.credit_open
+    monkeypatch.setattr(Daemon, "credit_open", lambda self, *args: credited.append(args) or credit(self, *args))
+    monkeypatch.setattr(Daemon, "suspect", lambda self, sid: None)
+    _, [png] = show()
+    assert len(credited) == 1
+    right = {"png_b64": base64.b64encode(png).decode(), "png_sha256": digest, "frame_ms": 0, "width": 1, "height": 1}
+    other = base64.b64encode(png + b"0").decode()
+    with monkeypatch.context() as patch:
+        for about, error in (({"keyframe": {**right, "png_b64": other}}, "visual_keyframe_mismatch"), ({"keyframe": {**right, "frame_ms": 1}}, "visual_keyframe_mismatch"),
+                             ({"status": "stale_source"}, "stale_source"), ({"status": "visual_keyframe_mismatch"}, "visual_keyframe_mismatch"),
+                             ({"status": "deferred"}, "visual_busy"), ({}, "visual_input_malformed")):
+            patch.setattr(Daemon, "_read_video", lambda self, *args, **more: at_once(told(films, source, **about)))
+            refused, pictures = show(allow_uninspected_visual=True)
+            assert refused["error"] == error and not pictures
+        patch.setattr(Daemon, "_read_video", lambda self, *args, **more: at_once(told(films, source._replace(raw_sha256="0" * 64), keyframe=right)))
+        assert "error" in show()[0]
+    served, real = films.bundle, Daemon.show_keyframe
+
+    def withdrawn():
+        store = copy.deepcopy(served.media_obs)
+        store.observations[record["obs_id"]]["metadata"]["ocr_status"] = "partial"
+        films.bundle = served._replace(media_obs=store)
+    for meanwhile, error in ((lambda: films.remember_secrets(source, [1]), "secret_refused"), (withdrawn, "media_changed")):
+        monkeypatch.setattr(Daemon, "show_keyframe", lambda *args: (real(*args), meanwhile())[0])
+        try:
+            refused, pictures = show()
+            assert refused["error"] == error and not pictures
+        finally:
+            films.bundle = served
+            films.secret_moments.clear()
+    assert len(credited) == 1
+
+
+@pytest.mark.skipif(ocr_backend() is None, reason="no text recognition is installed")
+@pytest.mark.parametrize("modality", ["all", "video"])
+def test_a_search_leads_to_no_picture_in_which_a_secret_was_seen_before_the_answer_was_let_go(still, films, monkeypatch, modality):
+    record, _, led = still
+    source, real, held = films.bundle.media_census.sources["badge.mp4"], mcp_living._media, []
+    pointer = f"{source.pointer}#{record['locator']}"
+    assert led(modality)[pointer] == "render=true"
+
+    def meanwhile(*args, **more):
+        told = real(*args, **more)
+        [item] = [m for m in told["found"] if m["ptr_id"] == pointer]
+        assert item["open_hint"] == "render=true"
+        films.remember_secrets(source, [1])  # at its edge, and known in memory alone
+        return told
+    is_secret = Daemon.is_secret
+    monkeypatch.setattr(Daemon, "is_secret", lambda self, *args: held.append(self.fence._is_owned()) or is_secret(self, *args))
+    monkeypatch.setattr(mcp_living, "_media", meanwhile)
+    answer, _ = call(films, "atlas_map", query="weekly planning agenda budget", modality=modality)
+    [item] = [m for m in answer["media"]["found"] if m["ptr_id"] == pointer]
+    assert "open_hint" not in item and item["pixels"] == "withheld" and held[-1] is True  # the last look is under the fence
+    for other in answer["media"]["found"]:
+        if other["source_id"] == "badge.mp4" and (span := video_span(other["ptr_id"].partition("#")[2])) and span[0] <= 1 < span[1]:
+            assert "open_hint" not in other and other["pixels"] == "withheld"
+
+
+def test_a_credential_beside_a_malformed_box_is_remembered_for_good(shown, forgetful, monkeypatch):
+    films, source, published = forgetful, forgetful.bundle.media_census.sources["tour.mp4"], []
+    monkeypatch.setattr(Daemon, "_keep_secrets", lambda self: published.append(1))  # it is known in memory alone
+    monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: lambda pixels: ([("no box", "Agenda", 0.9), ([[1, 1]] * 4, f"password: {SECRET}7", 0.9)], None))
+
+    def here(self, seen, source, **about):
+        request = {"custody": self._show_custody(seen), "videos": [{**dict(zip(("source_id", "occurrence_id", "raw_sha256"), source)),
+                   "path": str(self.root / source.source_id), "corpus_root": str(self.root), "index_dir": str(self.index), **about}]}
+        return at_once(WorkerResult(True, "ok", json.loads(json.dumps(media_worker.answer(json.dumps(request).encode())))))
+    for consent in (False, True):
+        films.secret_tiles.clear(), films.secret_moments.clear()
+        monkeypatch.setattr(Daemon, "_read_video", here)
+        refused, pictures = shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=consent)
+        assert refused["error"] == "secret_refused" and not pictures and SECRET not in json.dumps(refused) and published
+        assert films.secret_moments[source[:3]] and films.secret_tiles and films.is_secret(source, (5000, 10_000))
+        monkeypatch.setattr(Daemon, "_read_video", lambda *args, **more: pytest.fail("it is not even read again"))
+        assert shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)[0]["error"] == "secret_refused"
+
+
 def test_only_a_closer_look_at_exactly_what_was_asked_that_saw_enough_is_kept(films, monkeypatch):
     until(lambda: not films._show_sup.is_slot_occupied() and films.media_job is None and films.job is None and not films._bg_worker_reserved, "it is idle")
     source, asked, region = films.bundle.media_census.sources["tour.mp4"], [], (0, 12, 0, 8)
@@ -1555,7 +1698,9 @@ def test_video_frames_that_were_not_read_need_consent_and_a_change_meanwhile_sho
 
     monkeypatch.setattr(Daemon, "_read_video", unread)
     refused, pictures = shown("tour.mp4", 5000, 10_000, render=True)
-    assert refused["error"] == "visual_uninspected_pixels" and "allow_uninspected_visual" in refused["hint"] and not pictures
+    assert refused["error"] == "visual_uninspected_pixels" and not pictures and refused["hint"] == (
+        "Some video tiles could not be fully checked for credentials. Open the same pointer without render for available observations, or try a "
+        "shorter measured interval. Only request unchecked pixels with allow_uninspected_visual=true if explicitly authorized.")
     about, pictures = shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)
     assert about["render"]["pixels"] == "uninspected" and pictures
     served, show = films.bundle, Daemon.show_video

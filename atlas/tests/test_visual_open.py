@@ -386,6 +386,24 @@ def test_what_is_inspected_is_every_tile_as_it_is_served_and_smaller_tiles_come_
     assert [vo.video_clock(ms) for ms in (0, 42_041, 3_599_999, 1001)] == ["0:00.000", "0:42.041", "59:59.999", "0:01.001"]
 
 
+def test_a_sheet_that_was_blacked_out_is_inspected_again_exactly_as_it_is_served_also_with_fewer_colours(monkeypatch):
+    for most in (vo.MAX_PNG_BYTES, 60_000):
+        monkeypatch.setattr(vo, "MAX_PNG_BYTES", most)
+        seen = []
+
+        def inspect(tiles, shown):
+            seen.append(tiles)
+            return [vo.Unread(((10, 44, 29, 53),)) if n == 1 and len(seen) == 1 else "clean" for n in range(len(tiles))]
+        sheet = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, inspect)
+        served, (width, height) = Image.open(io.BytesIO(sheet.picture.png)).convert("RGB"), (sheet.picture.width // 3, sheet.picture.height // 3)
+        assert sheet.picture.quantized is (most == 60_000) and sheet.redacted == (500,) and sheet.picture.pixels == "inspected" and len(seen) == 2
+        tiles = [served.crop((n % 3 * width, n // 3 * height, n % 3 * width + width, n // 3 * height + height)) for n in range(9)]
+        assert seen[1] == list(sheet.tile_sha256) == [sha(b"%dx%d:" % (width, height) + tile.tobytes()) for tile in tiles] and seen[0][1] != seen[1][1]
+        assert all(a == b < 40 for a, b in tiles[1].crop((8, 42, 32, 56)).getextrema())  # one dark colour, exactly black if all colours are kept
+    refused("invalid_inspection", vo.render_video_contact_sheet, "a.mp4", frames(1), 0, 5000, lambda tiles, shown: [vo.Unread(((900, 10, 950, 19),))],
+            allow_uninspected_visual=True)
+
+
 def test_one_tile_with_a_secret_refuses_the_sheet_and_one_that_was_not_read_needs_consent():
     render = lambda verdicts, count=3, start=0, end=5000, **kw: vo.render_video_contact_sheet(
         "a.mp4", frames(count), start, end, lambda tiles, shown: verdicts, **kw)

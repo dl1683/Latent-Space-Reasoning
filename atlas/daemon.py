@@ -1406,9 +1406,66 @@ class Daemon:
             return (any((*source[:3], digest) in self.secret_tiles for digest in digests)
                     or any(media_obs.secret_touches(ms, span) for ms in self.secret_moments.get(source[:3], ())))
 
+    def shown_keyframe(self, seen: Bundle, source: MediaSource | None, locator: str, spec: str | None = None) -> dict[str, Any] | None:
+        """What was read in the picture of one moment of a current video, if that very picture may be shown: all of it was read, as it is read
+        now, and no secret was ever seen in it or at its edge. None otherwise. Whoever leads to it and whoever shows it asks this, and an
+        answer holds only as long as the caller holds the fence. `spec` is that of `extractor_spec`, if it is known."""
+        from .media_worker import extractor_spec
+
+        census, store, ms = seen.media_census, seen.media_obs, video_moment(locator)
+        if ms is None or source is None or source.modality != "video" or census is None or store is None or not census.is_active(*source[:3]):
+            return None
+        spec, whole = spec or extractor_spec(), {"ocr_status": "ok", "pixels_inspected": True, "full_page_inspected": True, "secret_hits": 0}
+        found = [r for r in map(store.observations.__getitem__, store.source_index.get(source.source_id, ()))
+                 if (r["modality"], r["locator"], r["extractor_spec"]) == ("video_keyframe", locator, spec)
+                 and all(r[name] == getattr(source, name) for name in ("source_id", "occurrence_id", "raw_sha256"))]
+        if (len(found) != 1 or any(type(found[0]["metadata"].get(k)) is not type(v) or found[0]["metadata"][k] != v for k, v in whole.items())
+                or not re.fullmatch("[0-9a-f]{64}", found[0]["render_png_sha256"] or "")
+                or store.pixel_inspection(census, source.source_id, locator) != "clean"
+                or store.pixel_inspection(census, source.source_id, f"video:t={ms}..{ms + 1}") == "secret" or self.is_secret(source, (ms, ms + 1))):
+            return None
+        return found[0]
+
+    def _read_now(self, seen: Bundle, source: MediaSource, **about: Any) -> tuple[dict[str, Any], str]:
+        """What a process of its own found in a part of a video for somebody who waits, and what became of it."""
+        from . import visual_open
+
+        try:
+            result = self._read_video(seen, source, **about).result(SHOW_WAIT_S + 15)
+        except (OSError, TimeoutError):
+            raise visual_open.VisualOpenError("visual_busy", "retry shortly") from None
+        found = self._found_in(result, source, seen)
+        return found, found.get("status", result.status)
+
+    @staticmethod
+    def _not_shown(status: str) -> Exception:
+        from . import visual_open
+
+        print(f"atlas: a part of a video could not be shown: {status}", file=sys.stderr)
+        return visual_open.VisualOpenError({
+            **dict.fromkeys(("deferred", "unreadable", "timeout", "cancelled", "closed"), "visual_busy"), "unavailable": "visual_unavailable",
+            "memory_budget_exceeded": "visual_input_too_large", "input_too_large": "visual_input_too_large"}.get(
+                status, status if status.startswith(("visual_", "stale_")) else "visual_input_malformed"))
+
+    def show_keyframe(self, seen: Bundle, source: MediaSource, record: Mapping[str, Any]) -> tuple[Any, dict[str, Any]]:
+        """`(VisualRender, {"layout", "frame_ms"})` of the picture that `shown_keyframe` gave `record` of, made again to the last byte, for a
+        caller that holds a `visual_slot` and asks it again before it lets go of the picture."""
+        import base64
+        from . import visual_open
+
+        visual_open._check_source(source.source_id)
+        ms, digest = video_moment(record["locator"]), record["render_png_sha256"]
+        found, status = self._read_now(seen, source, keyframe=[ms, digest])
+        if status != "ok" or not (told := found.get("keyframe")):
+            raise self._not_shown(status)
+        png = base64.b64decode(told["png_b64"], validate=True)
+        if hashlib.sha256(png).hexdigest() != digest or len(png) > visual_open.MAX_PNG_BYTES or told["frame_ms"] != ms:
+            raise visual_open.VisualOpenError("visual_keyframe_mismatch")
+        return visual_open.VisualRender(png, digest, told["width"], told["height"], None, False, "inspected"), {"layout": [1, 1], "frame_ms": [ms]}
+
     def show_video(self, seen: Bundle, source: MediaSource, start_ms: int, end_ms: int, *, inspection: str | None,
                    allow_uninspected_visual: bool) -> tuple[Any, dict[str, Any], tuple[str, ...]]:
-        """`(VisualRender, {"layout", "frame_ms"}, digests of its tiles)` of a part of a video, for a caller that holds a `visual_slot` and asks
+        """`(VisualRender, {"layout", "frame_ms", perhaps "redacted_tiles"}, digests of its tiles)` of a part of a video, for a caller that holds a `visual_slot` and asks
         `is_secret` again before it lets go of them. What was found in each tile is remembered: a secret at once and for good."""
         import base64
         from . import visual_open
@@ -1419,12 +1476,7 @@ class Daemon:
             raise refuse("secret_refused", "text recognized in this part of the video looks like a credential")
         with self._show_lock:
             known = {digest: text for (at, digest), text in self.clean_tiles.items() if at == source}
-        try:
-            result = self._read_video(seen, source, sheet=[start_ms, end_ms], known_tiles=known,
-                                      allow_uninspected_visual=allow_uninspected_visual).result(SHOW_WAIT_S + 15)
-        except (OSError, TimeoutError):
-            raise refuse("visual_busy", "retry shortly") from None
-        found = self._found_in(result, source, seen)
+        found, status = self._read_now(seen, source, sheet=[start_ms, end_ms], known_tiles=known, allow_uninspected_visual=allow_uninspected_visual)
         tiles = found.get("tiles", ())
         if secrets := {at: digest for at, digest, verdict in tiles if verdict == "secret"}:
             self.remember_secrets(source, secrets, secrets.values())
@@ -1436,23 +1488,21 @@ class Daemon:
                 self.clean_tiles.move_to_end((source, digest))
             while len(self.clean_tiles) > MAX_CLEAN_TILES:
                 self.clean_tiles.popitem(last=False)
-        status, sheet = found.get("status", result.status), found.get("sheet")
+        sheet = found.get("sheet")
         if secrets or status == "secret_refused":
             raise refuse("secret_refused", "text recognized in a picture of this part looks like a credential")
         if status != "ok" or not sheet:
-            print(f"atlas: a part of a video could not be shown: {status}", file=sys.stderr)
-            raise refuse({**dict.fromkeys(("deferred", "unreadable", "timeout", "cancelled", "closed"), "visual_busy"), "unavailable": "visual_unavailable",
-                          "memory_budget_exceeded": "visual_input_too_large", "input_too_large": "visual_input_too_large"}.get(
-                status, status if status.startswith(("visual_", "stale_")) else "visual_input_malformed"))
+            raise self._not_shown(status)
         png = base64.b64decode(sheet["png_b64"], validate=True)
         times = [at for at, *_ in tiles]  # nothing is shown of which it was not said when it is from and what was found in it
         if (hashlib.sha256(png).hexdigest() != sheet["png_sha256"] or len(png) > visual_open.MAX_PNG_BYTES or not times
-                or times != sheet["frame_ms"] or not all(start_ms <= at < end_ms for at in times)):
+                or times != sheet["frame_ms"] or not all(start_ms <= at < end_ms for at in times)
+                or not set(sheet.get("redacted_tiles", ())) <= set(times)):
             raise refuse("visual_input_malformed")
         if (sheet["pixels"] != "inspected" or any(verdict != "clean" for *_, verdict in tiles)) and allow_uninspected_visual is not True:
             raise refuse("visual_uninspected_pixels")
         return visual_open.VisualRender(png, sheet["png_sha256"], sheet["width"], sheet["height"], None, sheet["quantized"], sheet["pixels"]), {
-            "layout": sheet["layout"], "frame_ms": sheet["frame_ms"]}, tuple(digest for _, digest, _ in tiles)
+            k: sheet[k] for k in ("layout", "frame_ms", "redacted_tiles") if k in sheet}, tuple(digest for _, digest, _ in tiles)
 
     def _keep_secrets(self) -> None:
         """Write down the secrets that were seen in the current videos and are not yet known there. The writer does this when one is found, and
