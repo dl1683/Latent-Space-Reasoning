@@ -8,7 +8,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
-| `ccaa693` | Claude Code | 1 bug fixes, 3 questions | 3 / 3 of 4 | 3 of 4 | - | 6.5 / 4.5 | 5 / 2.5 | $0.26 / $0.27 |
+| `ccaa693` | Claude Code | 1 bug fixes, 7 questions | 6 / 6 of 8 | 5 of 8 | - | 7 / 5.5 | 4.5 / 2 | $0.26 / $0.18 |
 | `de8c690` | Claude Code | 0 bug fixes, 4 questions | 4 / 4 of 4 | 3 of 4 | - | 8 / 6 | 6 / 3 | $0.18 / $0.22 |
 | `bc61c31` | Claude Code | 1 bug fixes, 3 questions | 3 / 4 of 4 | 3 of 4 | - | 9.5 / 8 | 7 / 2.5 | $0.28 / $0.27 |
 | `ad9c5e1` | Claude Code | 2 bug fixes, 14 questions | 15 / 16 of 16 | 13 of 16 | - | 7 / 7 | 5 / 3 | $0.24 / $0.19 |
@@ -41,6 +41,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 30 Dec 22:27 | `ccaa693` | Claude Code, claude-opus-5-6 | Q383, E02, D055, D114 | [log](ccaa693/20261230-2227-claude.md) |
 | 30 Dec 21:45 | `ccaa693` | Claude Code, claude-opus-5-6 | T03, M22, D005, D108 | [log](ccaa693/20261230-2145-claude.md) |
 | 30 Dec 21:12 | `de8c690` | Claude Code, claude-opus-5-6 | Q046, E05, D152, D119 | [log](de8c690/20261230-2112-claude.md) |
 | 30 Dec 20:33 | `bc61c31` | Claude Code, claude-opus-5-6 | T35, M20, D073, D128 | [log](bc61c31/20261230-2033-claude.md) |
