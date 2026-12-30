@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping
 import warnings
@@ -1514,6 +1515,8 @@ _WIN_EXTENDED_UNC, _WIN_EXTENDED = "\\\\?\\UNC\\", "\\\\?\\"
 _FILE_READ_ATTRIBUTES, _FILE_SHARE_ALL, _OPEN_EXISTING = 0x80, 0x7, 3
 _FILE_FLAG_BACKUP_SEMANTICS, _FILE_FLAG_OPEN_REPARSE_POINT = 0x02000000, 0x00200000
 _FILE_ATTRIBUTE_DIRECTORY, _FILE_ATTRIBUTE_REPARSE_POINT = 0x10, 0x400
+_FILE_LIST_DIRECTORY, _FILE_SHARE_READ_WRITE, _IO_REPARSE_TAG_SYMLINK = 0x1, 0x3, 0xA000000C
+_FILE_FULL_DIRECTORY_INFO, _ERROR_FILE_NOT_FOUND, _ERROR_NO_MORE_FILES = 14, 2, 18
 
 
 @functools.lru_cache(maxsize=1)
@@ -1531,6 +1534,8 @@ def _kernel32() -> Any:
     k32.GetFileInformationByHandle.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    k32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
     return k32
 
 
@@ -1590,14 +1595,19 @@ def _canonical_handle_path(fd: int) -> Path:
     raise OSError("handle-bound canonical path verification unavailable")
 
 
-def _canonical_dir_path(path: str | Path) -> Path:
-    """Kernel-reported canonical path of a directory opened without following a final
-    symlink/junction; a reparse point or symlink at `path` is rejected (OSError)."""
+@contextlib.contextmanager
+def _open_folder(path: str | Path, *, pin: bool = False) -> Iterator[tuple[int, Callable[[], Path]]]:
+    """An open handle of a folder (a descriptor, or on Windows an OS handle) and what tells the kernel's canonical path
+    of THAT handle at any moment. A final symlink, junction or other reparse point is rejected (OSError).
+
+    What is listed through the handle is in that very folder, wherever its path leads by then. `pin`: on Windows nobody
+    can rename or delete the folder, or one that it is in, while it is open."""
     if os.name == "nt":
         import ctypes
 
         k32 = _kernel32()
-        handle = k32.CreateFileW(str(path), _FILE_READ_ATTRIBUTES, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
+        handle = k32.CreateFileW(str(path), _FILE_READ_ATTRIBUTES | _FILE_LIST_DIRECTORY,
+                                 _FILE_SHARE_READ_WRITE if pin else _FILE_SHARE_ALL, None, _OPEN_EXISTING,
                                  _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None)
         if handle is None or handle == ctypes.c_void_p(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -1609,15 +1619,32 @@ def _canonical_dir_path(path: str | Path) -> Path:
                 raise OSError(f"{path} is a reparse point (symlink/junction)")
             if not info[0] & _FILE_ATTRIBUTE_DIRECTORY:
                 raise NotADirectoryError(f"{path} is not a directory")
-            return _win_final_path(handle)
+            yield handle, lambda: _win_final_path(handle)
         finally:
             k32.CloseHandle(handle)
+        return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(path, flags)
     try:
-        return _canonical_handle_path(fd)
+        yield fd, lambda: _canonical_handle_path(fd)
     finally:
         os.close(fd)
+
+
+def _canonical_dir_path(path: str | Path) -> Path:
+    """Kernel-reported canonical path of a directory opened without following a final
+    symlink/junction; a reparse point or symlink at `path` is rejected (OSError)."""
+    with _open_folder(path) as (_, where):
+        return where()
+
+
+def plain_child_dir(folder: Path) -> Path:
+    """The real path of `folder`, which must be a plain folder right inside a plain folder: OSError if either is a link
+    or a junction, or leads anywhere else; FileNotFoundError if there is none."""
+    parent, real = _canonical_dir_path(folder.parent), _canonical_dir_path(folder)
+    if str(real) != str(parent / folder.name):
+        raise OSError(f"{folder} leads elsewhere")
+    return real
 
 
 class CustodyViolationError(OSError):
@@ -1790,7 +1817,12 @@ def _verify_scanned_handle(actual: Path, path: Path, root: Path, excludes: tuple
     canonically the EXACT enumerated `path` (case-preserving), so an in-root retarget to another
     file is refused too. Raises `CustodyViolationError`."""
     act = _canonical_compare_str(actual)
-    if act == _canonical_compare_str(root) or not _within(actual, root) or any(_within(actual, e) for e in excludes):
+
+    def under(folder: Path) -> bool:  # `_within` for two normalized absolute paths, without parsing them again
+        base = _canonical_compare_str(folder)
+        return act == base or act.startswith(base.rstrip(os.sep) + os.sep)
+
+    if act == _canonical_compare_str(root) or not under(root) or any(map(under, excludes)):
         raise CustodyViolationError("opened handle resolves outside the corpus root or into an excluded path")
     if act != _canonical_compare_str(path):
         raise CustodyViolationError(f"opened handle resolves to {actual}, not the enumerated path {path}")
@@ -1858,7 +1890,8 @@ def _read_scanned_file(
     match returns `_UNCHANGED`; binary / oversized returns `_BINARY` / `_OVERSIZED`; 0 bytes returns b"". On a
     mismatch the SAME descriptor is rewound, its handle re-verified, and the bytes re-read
     (bounded) must reproduce the streamed length and digest; a concurrent mutation gets one
-    retry, then raises OSError (a transient read error, never a deletion).
+    retry, then raises OSError (a transient read error, never a deletion). The handle is always verified both
+    before the first byte is read and after the last.
 
     `container` (an admitted PDF / DOCX): the cap is the pinned extractor `MAX_CONTAINER_BYTES`
     (never `max_file_bytes`) and the bytes are never text-classified, on the streamed and the full
@@ -2243,50 +2276,120 @@ def _resolves_outside(cand: Path, root: Path, on_error: Callable[[OSError, Path]
         return True
 
 
+def _list_folder(handle: int, folder: str) -> tuple[list[str], list[str]]:
+    """The names of the folders in the folder that `_open_folder` opened as `handle`, links to folders included, and of
+    everything else in it. `folder` is its path, only to follow such links and for messages.
+
+    `os.scandir` of the descriptor, except on Windows: there it takes only a path, which may lead elsewhere by now, and
+    has the 8.3 short name of every entry looked up, which can take a millisecond each."""
+    folders: list[str] = []
+    others: list[str] = []
+    if os.name != "nt":
+        with os.scandir(handle) as entries:
+            for entry in entries:
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                (folders if is_dir else others).append(entry.name)
+        return folders, others
+
+    import ctypes
+
+    k32, buffer = _kernel32(), ctypes.create_string_buffer(_STREAM_CHUNK)
+    while k32.GetFileInformationByHandleEx(handle, _FILE_FULL_DIRECTORY_INFO, buffer, len(buffer)):
+        data, at = buffer.raw, 0
+        while True:  # one FILE_FULL_DIR_INFO: of a reparse point, `tag` says which kind it is
+            (following,), (attributes, size, tag) = struct.unpack_from("<I", data, at), struct.unpack_from("<III", data, at + 56)
+            name = data[at + 68:at + 68 + size].decode("utf-16-le", "surrogatepass")
+            if name not in (".", ".."):
+                is_dir = bool(attributes & _FILE_ATTRIBUTE_DIRECTORY)
+                if attributes & _FILE_ATTRIBUTE_REPARSE_POINT and tag == _IO_REPARSE_TAG_SYMLINK:
+                    is_dir = os.path.isdir(os.path.join(folder, name))
+                (folders if is_dir else others).append(name)
+            if not following:
+                break
+            at += following
+    if (code := ctypes.get_last_error()) not in (_ERROR_NO_MORE_FILES, _ERROR_FILE_NOT_FOUND):  # or an empty drive
+        raise OSError(0, ctypes.FormatError(code).strip(), folder, code)
+    return folders, others
+
+
+def _verify_walked_folder(actual: Path, folder: Path) -> None:
+    if _canonical_compare_str(actual) != _canonical_compare_str(folder):
+        raise CustodyViolationError(f"{folder} was replaced or leads elsewhere")
+
+
 def _walk_policy_files(
     policy: _ScanPolicy, root: Path, on_error: Callable[[OSError, Path], None], prefix: tuple[str, ...] = (),
 ) -> Iterator[tuple[str, Path]]:
-    """`(source_id, path)` of every regular file under the resolved `root` that `policy` admits by name.
+    """The `(source_id, path)` of `_walk_policy_stats`."""
+    return ((sid, fp) for sid, fp, _ in _walk_policy_stats(policy, root, on_error, prefix))
+
+
+def _walk_policy_stats(
+    policy: _ScanPolicy, root: Path, on_error: Callable[[OSError, Path], None], prefix: tuple[str, ...] = (),
+) -> Iterator[tuple[str, Path, tuple[int, int]]]:
+    """`(source_id, path, (mtime_ns, size))` of every regular file under the resolved `root` that `policy` admits by name.
 
     The one traversal behind every corpus walk; nothing is opened except `.gitignore` files. Links,
     junctions and excluded directories are never entered. `prefix` is `root` relative to the policy root.
     `on_error` gets each unreadable entry: raise from it to abort, or return to skip the entry. Yields in
-    walk order; callers sort by source id."""
+    walk order; callers sort by source id.
+
+    Every folder is resolved before it is queued, and listed through a handle whose canonical path is exactly the
+    expected one, both before it is listed and after its entries were examined: nothing is yielded of a folder that was
+    replaced or redirected at any point since (`on_error` gets it). So a plain file in it cannot lead outside `root`:
+    only an entry that is a link, a junction or another reparse point is resolved itself. Size and time come from one
+    `lstat` of the file, never from its folder entry, which Windows leaves stale for hard links and for files held open."""
     root_stack = policy.descend(prefix, is_dir=True)
     if root_stack is None:
         return
-    # Rules inherited by each directory still to be visited, keyed by its `os.walk` spelling.
-    pending: dict[str, _IgnoreStack] = {str(root): root_stack}
-    walk = os.walk(root, onerror=lambda exc: on_error(exc, Path(getattr(exc, "filename", None) or root)),
-                   followlinks=False)
-    for dirpath, dirnames, filenames in walk:
-        cur = Path(dirpath)
-        here = (*prefix, *cur.relative_to(root).parts)
-        # Before anything here is entered or admitted: a policy failure aborts the whole walk.
-        stack = policy.with_rules(cur, len(here), pending.pop(dirpath), (*dirnames, *filenames))
-        kept = []
-        for d in sorted(dirnames):
-            cand = cur / d
-            if policy.excluded((*here, d), True, stack) or _resolves_outside(cand, root, on_error):
-                continue
-            if any(_within(cand, ex) for ex in policy.exclude_paths):
-                continue
-            kept.append(d)
-            pending[os.path.join(dirpath, d)] = stack
-        dirnames[:] = kept
-        for fn in sorted(filenames):
-            fp = cur / fn
-            if policy.excluded((*here, fn), False, stack) or _resolves_outside(fp, root, on_error):
-                continue
-            try:
-                if not stat.S_ISREG(fp.stat().st_mode):
-                    continue
-            except FileNotFoundError:  # gone since it was listed
-                continue
-            except OSError as exc:  # it is there but cannot be examined: an error, never a deletion
-                on_error(exc, fp)
-                continue
-            yield fp.relative_to(root).as_posix(), fp
+    # Folders still to be visited, the next one last: its path, its components below `root`, the rules it inherits.
+    pending: list[tuple[str, tuple[str, ...], _IgnoreStack]] = [(str(root), (), root_stack)]
+    while pending:
+        dirpath, below, stack = pending.pop()
+        cur, here = Path(dirpath), (*prefix, *below)
+        kept, found = [], []
+        try:
+            with _open_folder(cur) as (handle, where):
+                _verify_walked_folder(where(), cur)
+                dirnames, filenames = _list_folder(handle, dirpath)
+                # Before anything here is entered or admitted: a policy failure aborts the whole walk.
+                stack = policy.with_rules(cur, len(here), stack, (*dirnames, *filenames))
+                for d in sorted(dirnames):
+                    cand = cur / d
+                    if policy.excluded((*here, d), True, stack) or _resolves_outside(cand, root, on_error):
+                        continue
+                    if any(_within(cand, ex) for ex in policy.exclude_paths):
+                        continue
+                    kept.append((os.path.join(dirpath, d), (*below, d), stack))
+                for fn in sorted(filenames):
+                    fp = cur / fn
+                    if policy.excluded((*here, fn), False, stack):
+                        continue
+                    try:
+                        st = fp.lstat()
+                        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+                            if _resolves_outside(fp, root, on_error):
+                                continue
+                            st = fp.stat()
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                    except FileNotFoundError:  # gone since it was listed
+                        continue
+                    except OSError as exc:  # it is there but cannot be examined: an error, never a deletion
+                        on_error(exc, fp)
+                        continue
+                    found.append(("/".join((*below, fn)), fp, (st.st_mtime_ns, st.st_size)))
+                _verify_walked_folder(where(), cur)
+        except IgnorePolicyError:
+            raise
+        except OSError as exc:
+            on_error(exc, cur)
+            continue
+        pending += reversed(kept)
+        yield from found
 
 
 def iter_admitted_files(

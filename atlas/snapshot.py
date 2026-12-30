@@ -20,6 +20,7 @@ from collections.abc import Mapping as _MappingABC, Set as _SetABC
 import contextlib
 from dataclasses import asdict, dataclass, replace as _dc_replace
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -1906,6 +1907,14 @@ def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 100) -> None:
             if i == attempts - 1:
                 raise
             time.sleep(0.02)
+
+
+def _hex64_rows(digests: np.ndarray) -> list[bool]:
+    """For each row of a bytes column, whether it is exactly 64 lower-case hexadecimal digits."""
+    if digests.dtype != np.dtype("S64"):
+        return [_HEX64_RE.fullmatch(bytes(d).decode("ascii", "replace")) is not None for d in digests.tolist()]
+    chars = digests.reshape(-1, 1).view(np.uint8)
+    return (((chars >= 48) & (chars <= 57)) | ((chars >= 97) & (chars <= 102))).all(axis=1).tolist()
 
 
 def write_sidecar_atomic(path: Path, data: bytes) -> None:
@@ -5352,27 +5361,35 @@ class AtlasSnapshot:
             raise ValueError("derived_units sidecar cardinality / schema mismatch (fail-closed)")
         prev = -1
         derived: dict[int, tuple[str, str, str]] = {}
-        for row in doc["rows"]:
+        # The pointer columns of all rows at once, up to the first row that is refused below before they are looked at.
+        wanted = list(itertools.takewhile(lambda u: type(u) is int and 0 <= u < n, (
+            row[0] if isinstance(row, list) and row else None for row in doc["rows"])))
+        at = np.asarray(wanted, dtype=np.int64)
+        srcs, vers, starts, ends, first, last, live = (np.asarray(c[at]).tolist() for c in (
+            self._p_src, self._p_ver, self._p_b0, self._p_b1, self._p_lstart, self._p_lend, self._active))
+        shas, kinds, digests = _hex64_rows(np.asarray(self._p_sha[at])), {}, set()
+        for i, row in enumerate(doc["rows"]):
             if not (isinstance(row, list) and len(row) == 4 and type(row[0]) is int):
                 raise ValueError("derived_units sidecar row is malformed (fail-closed)")
             uid, loc, fsha, sp = row
             if not prev < uid < n:
                 raise ValueError("derived_units sidecar unit ids are not strictly increasing in range (fail-closed)")
             prev = uid
-            if not (isinstance(fsha, str) and _HEX64_RE.fullmatch(fsha) and isinstance(sp, str) and _HEX64_RE.fullmatch(sp)):
-                raise ValueError(f"derived unit {uid} has a malformed file / spec digest (fail-closed)")
+            for digest in (fsha, sp):  # the same few for all units of a file
+                if not (isinstance(digest, str) and (digest in digests or _HEX64_RE.fullmatch(digest))):
+                    raise ValueError(f"derived unit {uid} has a malformed file / spec digest (fail-closed)")
+                digests.add(digest)
             try:
                 container, _idx = parse_locator(loc)
             except ValueError as exc:
                 raise ValueError(f"derived unit {uid}: {exc} (fail-closed)") from None
-            sid = self._src_names[int(self._p_src[uid])]
-            sha = self._p_sha[uid]
-            b0, b1 = int(self._p_b0[uid]), int(self._p_b1[uid])
-            if (container != container_kind(sid) or self._ver_names[int(self._p_ver[uid])] != fsha[:16]
-                    or not 0 <= b0 < b1 or int(self._p_lstart[uid]) or int(self._p_lend[uid])
-                    or not _HEX64_RE.fullmatch(bytes(sha).decode("ascii", "replace"))):
+            sid = self._src_names[srcs[i]]
+            if sid not in kinds:
+                kinds[sid] = container_kind(sid)
+            if (container != kinds[sid] or self._ver_names[vers[i]] != fsha[:16]
+                    or not 0 <= starts[i] < ends[i] or first[i] or last[i] or not shas[i]):
                 raise ValueError(f"derived unit {uid} is inconsistent with its pointer columns (fail-closed)")
-            if bool(self._active[uid]):
+            if live[i]:
                 e = self.source_census.get(sid)
                 if (e is None or e.get("kind") != "derived" or e.get("content_sha256") != fsha
                         or e.get("extractor_spec_sha256") != sp):
@@ -5382,11 +5399,7 @@ class AtlasSnapshot:
         for sid, e in self.source_census.items():  # a container source never serves a raw unit
             if e.get("kind") == "derived" and any(u not in derived for u in self.source_to_units.get(sid, ())):
                 raise ValueError(f"container source {sid!r} has active units without derived metadata (fail-closed)")
-        for uid in derived:  # a derived row's active source must be a container census entry
-            sid = self._src_names[int(self._p_src[uid])]
-            if bool(self._active[uid]) and self.source_census.get(sid, {}).get("kind") != "derived":
-                raise ValueError(f"derived unit {uid} belongs to a non-container source (fail-closed)")
-        self._derived = derived
+        self._derived = derived  # that an active row's source is a container census entry was checked with the row
 
     def _params(self) -> dict[str, Any]:
         return {
@@ -5436,9 +5449,14 @@ class AtlasSnapshot:
         self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
         compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
         expected_disk_key: str | None = None, expected_dir_identity: tuple[int, int] | None = None,
-        rebind_serving_dir: bool = False,
+        rebind_serving_dir: bool = False, lexical_cache: bool = True,
     ) -> Path:
         """Persist the snapshot as versioned column .npy files; the manifest swap is the commit.
+
+        `lexical_cache`: once committed, also leave the word index of this generation beside it for the next
+        process that serves it (`engine.save_lexical_cache`). It is only ever a copy of what can be built again,
+        so nothing about it can fail a save. A caller that will serve the index itself builds it later anyway,
+        when this snapshot's memory is free again, and passes False.
 
         `rebind_serving_dir=True` (only `Atlas.maintain(persist_dir=...)`, whose committed candidate
         becomes the live serving state): the committed manifest becomes this snapshot's serving
@@ -5471,11 +5489,17 @@ class AtlasSnapshot:
         A destination whose recorded generation this snapshot does not descend from (`Atlas.refresh()` adopted
         another directory's) raises SnapshotConflict, whatever base is passed.
         """
-        return self._save_impl(
-            directory, before_replace=before_replace, compact_retired_dense=compact_retired_dense,
-            expected_manifest_token=expected_manifest_token, expected_disk_key=expected_disk_key,
-            expected_dir_identity=expected_dir_identity, rebind_serving_dir=rebind_serving_dir,
-        )
+        with self._lock:  # what is cached is what was committed
+            final = self._save_impl(
+                directory, before_replace=before_replace, compact_retired_dense=compact_retired_dense,
+                expected_manifest_token=expected_manifest_token, expected_disk_key=expected_disk_key,
+                expected_dir_identity=expected_dir_identity, rebind_serving_dir=rebind_serving_dir,
+            )
+            if lexical_cache:
+                from .engine import cache_committed_lexicon
+
+                cache_committed_lexicon(self, final.parent)
+        return final
 
     def _refuse_diverged_destination(self, disk_key: str) -> None:
         """Refuse to publish over a generation this snapshot does not descend from: its CAS base may still match

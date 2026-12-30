@@ -157,6 +157,7 @@ class _Sidecar:
     def __init__(self, generation: Generation):
         generation.cursor  # raises for an uncommitted generation
         self.generation, self.load_status = generation, "new"
+        self._loaded_sha256 = ""  # of the whole file, if this was loaded from one that is intact
 
     def _doc(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in self._SAVED}
@@ -181,6 +182,10 @@ class _Sidecar:
             self._shed()
         write_sidecar_atomic(Path(index_dir) / self.FILENAME, data)
 
+    def is_saved(self) -> bool:
+        """Whether saving would only write the very bytes that this was loaded from."""
+        return bool(self._loaded_sha256) and hashlib.sha256(self._encode()).hexdigest() == self._loaded_sha256
+
     @classmethod
     def load(cls, index_dir: str | Path, generation: Generation, **options: Any) -> Any:
         """The saved store if the file is intact and bound to exactly `generation`, else an empty one."""
@@ -194,7 +199,7 @@ class _Sidecar:
             _require(doc["policy_digest"] == store.policy_digest, "policy_mismatch")
             store._restore(doc)
             _require(store._encode() == raw, "damaged")  # covers the digest and every byte of the payload
-            store.load_status = "ok"
+            store.load_status, store._loaded_sha256 = "ok", hashlib.sha256(raw).hexdigest()
         except (OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError) as exc:
             store = cls(generation, **options)  # nothing half-restored survives
             store.load_status = ("missing" if isinstance(exc, FileNotFoundError)

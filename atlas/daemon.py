@@ -626,7 +626,9 @@ class _Handler(socketserver.BaseRequestHandler):
 
 
 class Daemon:
+    ENCODE_START_DELAY_S = 2.0  # after the first bundle is served: the first search and open do not share the processor
     FG_GRACE_S = 0.0  # in-flight foreground requests preempt directly; nonzero trailing grace can starve polling callers
+    FG_HOLD_S = 10.0  # the longest that one round of quiet work stands aside for calls, however they follow each other
 
     def __init__(self, place: Place, options: Mapping[str, Any]):
         (self.root, self.index), self.options = place, options
@@ -681,6 +683,7 @@ class Daemon:
         self.code_bytes: collections.OrderedDict[str, tuple[str, bytes]] = collections.OrderedDict()
         self.code_wanted: list[str] = []  # cold-start candidates, at most sixteen, refilled only by the writer
         self.backfilled: Generation | None = None
+        self.lexicon_kept: Generation | None = None  # the one whose word index was last looked at for the cache of it
         self.unjudged: set[str] = set()  # those of `unread` on which a guard failed: they are read again, after ever longer rests
         self.judge_after, self.judge_rest = 0.0, 0.0
         self.rest_until = 0.0
@@ -735,6 +738,8 @@ class Daemon:
         self.final_flush_done, self.final_flush_error = False, ""
         self._scheduler = threading.Condition()
         self._fg_active, self._last_fg_done = 0, float("-inf")
+        self._stood_aside_s = 0.0  # how long this round of quiet work has: only the writer counts it, no call begins it anew
+        self._fg_held_back = False  # was background work not begun because of a foreground call
         self._encode_paused, self._bg_worker_wanted = False, False
         self._bg_worker_reserved, self._bg_worker_woke, self._bg_unreaped = False, False, False
         self._encode_turn_seq, self._last_worker_encode_seq = 0, -1
@@ -742,7 +747,7 @@ class Daemon:
 
     @contextlib.contextmanager
     def foreground_request(self):
-        """Track one foreground call and wake background work when the last call finishes."""
+        """Track one foreground call. When the last one finishes, what was not begun because of them is looked at again."""
         with self._scheduler:
             self._fg_active += 1
             self._scheduler.notify_all()
@@ -754,7 +759,14 @@ class Daemon:
                 self._last_fg_done = time.monotonic()
                 if not self._fg_active:
                     self._scheduler.notify_all()
-                    self.wake.set()
+                    if self._fg_held_back:
+                        self._fg_held_back = False
+                        self.wake.set()
+
+    def _holds_back(self) -> bool:
+        """`_foreground_busy`, for work that is then not begun. Called under `_scheduler`: the end of the call is not missed."""
+        self._fg_held_back = busy = self._foreground_busy()
+        return busy
 
     def _foreground_busy(self) -> bool:
         return self._fg_active > 0 or time.monotonic() - self._last_fg_done < self.FG_GRACE_S
@@ -1469,6 +1481,7 @@ class Daemon:
         chosen.update({k: v for k in ("containers", "encoder", "onnx_model") if (v := self.options[k]) is not None})
         if chosen.get("onnx_model"):
             chosen.setdefault("encoder", "onnx")
+        opened = self._stat(manifest)  # before it is read: one that another process saves meanwhile is seen as newer
         meta = json.loads(manifest.read_bytes()) if manifest.exists() else None
         # An index that was only built to answer sooner says which one it is: any other hash index stays what it is.
         intent = chosen.pop("provisional_onnx_target", None)
@@ -1509,6 +1522,8 @@ class Daemon:
         encoder = _NoEncoder() if self.read_only else atlas.embed.make_living_onnx_encoder(spec) if spec.onnx_model else (
             cli._infer_encoder_from_manifest(self.index, None, device="cpu", meta=meta))
         self.atlas = atlas.Atlas.load(self.index, encoder, mmap=True, load_dense=not self.read_only)
+        self.manifest_stat = opened
+        self._note()
         self.encoder, self.warm_due = encoder, spec.encoder_mode == "onnx" and self.bundle is None
 
     def _warm_up(self) -> None:
@@ -1598,6 +1613,11 @@ class Daemon:
         with contextlib.suppress(OSError):
             st = os.stat(self.root / path)
             return st.st_mtime_ns, st.st_size
+
+    def _manifest_sha256(self) -> str | None:
+        """Of the saved index as it is on disk now, None if there is none."""
+        with contextlib.suppress(FileNotFoundError):
+            return hashlib.sha256((self.index / "manifest.json").read_bytes()).hexdigest()
 
     def _scan(self, stats: Mapping[str, tuple[int, int]], only: set[str], census: Mapping[str, Any]) -> Any:
         """Read `only` these sources; changed containers are listed for one-at-a-time reading, not held."""
@@ -1767,7 +1787,8 @@ class Daemon:
                 payloads, self.encoder, empty_sources=[s for s in scan.empty if s not in unread],
                 include_containers=self.policy, max_degree=0, max_subspans=1), self.encoder)
             self._await_model()
-            built.save(self.index, expected_manifest_token=atlas.engine._ABSENT_MANIFEST_TOKEN, before_replace=self._promise(built))
+            built.save(self.index, expected_manifest_token=atlas.engine._ABSENT_MANIFEST_TOKEN, before_replace=self._promise(built),
+                       lexical_cache=False)  # `_keep_lexicon` does, once all that was built is let go
             self.atlas, self.built = built, True
             self._committed()
         else:
@@ -1912,6 +1933,7 @@ class Daemon:
                     self.bundle = self.bundle._replace(coverage=coverage)
             return
         self._note()
+        attached = old is None and len(self.steps) == 1  # an index that was there, and nothing has changed since
         (first, *_), generation, reader = self.steps[0], self.steps[-1][0], copy.copy(self.atlas)
         reader._publication = atlas.custody.Publication(head)  # it never sees the writer's next generation
         reader.snapshot = pin._generation  # nor keeps alive what the writer decodes in its own snapshot
@@ -1952,7 +1974,9 @@ class Daemon:
                 details.append({})
         with self.fence:
             for sidecar in (tensions, table, media, store):
-                self._save_optional(sidecar)
+                if not attached or not (known.load_status == "ok" and table.sources == known.sources if sidecar is table
+                                        else sidecar.is_saved()):
+                    self._save_optional(sidecar)
             # Only now: saving may have shed what a record cites. A file of another size is another file, also before it is digested.
             same = media_obs.media_alive(media, store)
             alive = lambda k: same(k) and stats.get(k[0], (0, None))[1] == media.sources[k[0]].byte_len
@@ -1974,9 +1998,10 @@ class Daemon:
             # Without any step too: what was read of media may be lost although the index is the same as when it was saved.
             traces.on_corpus_delta(generation, census, policy_digest=digest, active_unit_ids=self.steps[-1][2], media_alive=alive)
             with atlas.ram_guard.timing_stage("sidecar_save"):
-                traces.save(self.index)
+                for sidecar in (traces, journal):
+                    if not attached or not sidecar.is_saved():
+                        sidecar.save(self.index)
                 self._traces_dirty = False
-                journal.save(self.index)
             net = journal.query_since()["summary"] or {"added": (), "modified": ()}
             changed = frozenset([*net["added"], *(m["source_id"] for m in net["modified"])])
             self.opens = {}
@@ -1990,7 +2015,8 @@ class Daemon:
         self.media_tries = collections.Counter({task: n for task, n in self.media_tries.items() if media.is_active(*task[0][:3])})
         self.media_waits = {s: wait for s, wait in self.media_waits.items() if media.is_active(*s[:3])}
         del self.steps[:-1], old
-        gc.collect()
+        if not attached:  # what was served before, and all that made this, is let go at once
+            gc.collect()
 
     def _save_optional(self, store: _Sidecar) -> None:
         """Save what quiet time can rebuild. If that fails the old file stays, and does not fit any later generation."""
@@ -2017,7 +2043,8 @@ class Daemon:
 
         def counting(parts: tuple[str, ...], is_dir: bool, stack: Any) -> bool:
             nonlocal ignored, folders
-            instrumentation = timing is not None and not is_dir and self.root.joinpath(*parts).resolve() == timing
+            instrumentation = (timing is not None and not is_dir and parts[-1].lower() == timing.name.lower()
+                               and self.root.joinpath(*parts).resolve() == timing)
             out = instrumentation or excluded(parts, is_dir, stack)
             if out and not instrumentation and stack and not excluded(parts, is_dir, ()):  # only .gitignore leaves it out
                 ignored, folders = ignored + 1, folders + is_dir
@@ -2025,11 +2052,8 @@ class Daemon:
 
         policy.excluded = counting  # an ignored folder counts once: what is in it is not looked at
         with atlas.ram_guard.timing_stage("folder_walk"):
-            for sid, _ in atlas.chunk._walk_policy_files(policy, self.root, note):
-                if (seen := self._stat(sid)) is None:
-                    failed.append(sid)
-                else:
-                    stats[sid] = seen
+            for sid, _, seen in atlas.chunk._walk_policy_stats(policy, self.root, note):
+                stats[sid] = seen
         unseen = atlas.__main__._error_protected(self.stats.keys() - stats.keys(), failed)
         stats.update({s: self.stats[s] for s in unseen})  # what could not be examined is not a deletion
         self.looked = time.monotonic()
@@ -2037,9 +2061,20 @@ class Daemon:
         self.ignore_notices = _rule_notices(policy.skipped_lines)
         return stats, failed
 
+    def _stand_aside(self) -> None:
+        """Leave the processor to the calls being answered, for `FG_HOLD_S` in all until `_quiet` begins its next round. What
+        they ask of the writer is done meanwhile, and whoever waits for a check of the folder, or for the end, waits no
+        longer for this."""
+        began, before = time.monotonic(), self._stood_aside_s
+        while (self._fg_active and (left := self.FG_HOLD_S - self._stood_aside_s) > 0
+               and not (self.stopping.is_set() or self.pending or len(self.retry) > self.asked)):
+            self._serve(min(left, 0.01))
+            self._stood_aside_s = before + time.monotonic() - began
+
     def _give_way(self) -> None:
         """End quiet work that has no result yet when the daemon is stopping, somebody waits for a check of the folder or,
         looking as often as usual, a file changed. What other threads asked for meanwhile is done first."""
+        self._stand_aside()
         self._serve_all()
         if self.stopping.is_set() or self.pending or len(self.retry) > self.asked:  # or a tool just saw a file differ from the index
             raise InterruptedError("something is waiting")
@@ -2054,8 +2089,11 @@ class Daemon:
             return False
         if self.encoder is None:
             self._open_index()
+            full = True  # nothing is known of an index that was just opened
         stats, failed = self._look()
-        if self.atlas is not None and self.manifest_stat != (now := self._stat(self.index / "manifest.json")):
+        # Size and time do not tell every manifest from another, so its bytes are compared too, as often as those of all files.
+        if self.atlas is not None and (self.manifest_stat != (now := self._stat(self.index / "manifest.json")) or full and
+                                       self._manifest_sha256() not in (None, Generation.of(self.atlas.snapshot).manifest_sha256)):
             if self.atlas.refresh(self.index, allow_epoch_jump=True, allow_lineage_reset=True):
                 self.ready.clear()  # another process saved the index: nobody is answered until it matches the folder
                 self._cancel_scoring()
@@ -2080,11 +2118,14 @@ class Daemon:
             self.manifest_stat = None
             self.wake.set()
             return True
+        first = self.bundle is None
         with atlas.ram_guard.timing_stage("publication"):
             self._publish(stats)
         self.stats, self.detail, self.last_sync = stats, "", time.strftime(UTC, time.gmtime())
         self.state = "read_only" if self.read_only else "watching"
         self.ready.set()
+        if first:
+            self.encode_after = max(self.encode_after, time.monotonic() + self.ENCODE_START_DELAY_S)
         self._timing_once("ready", sources=len(stats), units=len(self.bundle.pin.active_ids))
         self._warm_up()
         if not self.read_only:
@@ -2097,12 +2138,14 @@ class Daemon:
     def _quiet(self) -> None:
         """Upkeep after a check that found no change. Each step does nothing unless it is due, and works on copies: it
         takes the lock only to compare the generation and publish. Failing or being interrupted costs only its result."""
+        self.asked, self._stood_aside_s = len(self.retry), 0.0
+        self._stand_aside()
         if self.last_quiet is None or time.monotonic() - self.last_quiet > QUIET_EVERY_S:
             self._fade()
-        self.asked = len(self.retry)
-        for step in (self._merge_scores, self._merge_media, self._judge_again, self._backfill, self._refill_code, self._reconcile,
-                     self._list_media, self._keep_secrets, self._sweep_shards, self._start_worker):
+        for step in (self._keep_lexicon, self._merge_scores, self._merge_media, self._judge_again, self._backfill,
+                     self._refill_code, self._reconcile, self._list_media, self._keep_secrets, self._sweep_shards, self._start_worker):
             try:
+                self._stand_aside()
                 step()
             except InterruptedError:
                 return  # stopping, or a file changed: what was not finished is still due
@@ -2120,6 +2163,13 @@ class Daemon:
             self._save_optional(store)
             self.bundle = now._replace(**fields)
             return True
+
+    def _keep_lexicon(self) -> None:
+        """Leave the word index that this generation had to build beside it, so that the next start need not."""
+        seen = self.bundle
+        if self.lexicon_kept != seen.generation:
+            self.lexicon_kept = seen.generation  # tried once: without it the next start only takes longer
+            atlas.engine.save_lexical_cache(seen.pin, seen.backend.atlas._bm25_for(seen.pin))
 
     def _judge_again(self) -> None:
         """Have the workbooks read again that are not indexed because the guard failed on them: that may pass while nothing in
@@ -2263,7 +2313,7 @@ class Daemon:
         with self._scheduler:
             running = self.encoding is not None and not self.encoding.over.is_set()
             live = running and not self.encoding.cancelled.is_set()
-            if self._foreground_busy() or self._bg_worker_reserved or self._bg_unreaped or self._showing():
+            if self._holds_back() or self._bg_worker_reserved or self._bg_unreaped or self._showing():
                 return
             if live and self._encode_turn_seq <= self._last_worker_encode_seq:
                 self._bg_worker_wanted = True  # encoding owes one turn before another worker may be reserved
@@ -3116,7 +3166,7 @@ class Daemon:
         if self.target is None or time.monotonic() < self.encode_after:
             return
         with self._scheduler:
-            if (self._foreground_busy() or self._bg_unreaped or self._bg_worker_reserved or self._showing()
+            if (self._holds_back() or self._bg_unreaped or self._bg_worker_reserved or self._showing()
                     or self._worker_sup.is_slot_occupied() or self._worker_sup.active_worker_pid() is not None):
                 return
         snap, promise = self.atlas.snapshot, self.chosen.get("provisional_onnx_target", {})
@@ -3174,7 +3224,7 @@ class Daemon:
         self._cancel_scoring()
         old, saved = self.bundle, False
         try:
-            built.save(self.index, expected_manifest_token=job.token, before_replace=recheck)
+            built.save(self.index, expected_manifest_token=job.token, before_replace=recheck, lexical_cache=False)
             saved = True
         except atlas.snapshot.SnapshotConflict as exc:  # another process has saved: the next check looks at what is there
             self.manifest_stat = None

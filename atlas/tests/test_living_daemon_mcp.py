@@ -616,8 +616,14 @@ def test_a_file_that_looks_binary_only_while_it_is_written_is_never_withdrawn(sh
 
 def test_a_file_that_cannot_be_examined_stays_indexed_until_it_is_known_to_be_gone(shop, monkeypatch):
     with daemon_here(shop) as daemon:
-        before, stat = indexed(daemon).cursor, daemon._stat
-        monkeypatch.setattr(daemon, "_stat", lambda path: None if str(path) == "docs/policy.txt" else stat(path))
+        before, lstat = indexed(daemon).cursor, type(shop).lstat
+
+        def examined(path):
+            if path.name == "policy.txt" and path.exists():
+                raise PermissionError(13, "in use", str(path))
+            return lstat(path)
+
+        monkeypatch.setattr(type(shop), "lstat", examined)
         until(lambda: daemon.bundle.coverage.get("unreadable_files") == 1, "it is reported")
         put(shop, {"docs/new.txt": "Gift cards.\n"})
         until(lambda: "docs/new.txt" in daemon.bundle.pin.source_obs, "other files are still followed")

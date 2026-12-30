@@ -20,13 +20,17 @@ import heapq
 import itertools
 import json
 import math
+import mmap
+import os
 import re
 from pathlib import Path
+import stat
 import sys
 from threading import Event, Lock
 import time
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import AbstractSet, Any, Callable, Iterable, Iterator, Sequence
+import uuid
 import weakref
 
 import numpy as np
@@ -41,11 +45,18 @@ from .chunk import (
     TOKENIZER_VERSION_V3,
     _ASSIGN_KEY_V3,
     _STOPWORDS_V2,
+    _canonical_dir_path,
+    _canonical_handle_path,
+    _is_link_or_junction,
+    _open_folder,
+    _verify_scanned_handle,
     has_secret_prefix_v2,
     is_secret_like,
     is_secret_path_v3,
     redact_text_v3,
     iter_scan_sources,
+    open_verified,
+    plain_child_dir,
     scan_directory_sources,
     scrub_secret_spans,
     tokenize_generic,
@@ -1673,8 +1684,8 @@ _BM25_BUILD_BYTES_PER_ROW = 384
 _BM25_BUILD_BYTES_PER_VOCAB = 128
 # Smaller builds skip admission: no telemetry call, and lexical fallback survives on a host near its ceiling.
 _BM25_ADMIT_MIN_BYTES = 64 * 2**20
-# Lazy path index, per distinct path term (four dict entries, boxed counts and one array view) and per source
-# (its cached token tuple and dict entry), besides the token strings and the exact int64 postings.
+# Lazy path index, per distinct path term (its dict entries, list of sources, boxed count and one array view) and per
+# source (its boxed offset and number), besides the token strings and the exact int64 postings.
 _PATH_INDEX_BYTES_PER_TERM = 640
 _PATH_INDEX_BYTES_PER_SOURCE = 256
 _PATH_INDEX_BYTES_PER_ROW = 56  # path length column plus the boxed source position iterated while filling
@@ -1698,38 +1709,308 @@ def _cartography_peak_bytes(state: _EnginePinState) -> int:
     return state.n_active * _CARTOGRAPHY_BYTES_PER_ROW + n_sources * _CARTOGRAPHY_BYTES_PER_SOURCE + derived
 
 
+def _canonical_positions(state: Any, act: np.ndarray, sha_size: np.ndarray, sha_order: np.ndarray,
+                         sha_off: np.ndarray) -> np.ndarray:
+    """For each active position, the one copy that stands for its exact-sha256 group."""
+    # Singleton groups already map to themselves. Resolve only real duplicate groups once per pin.
+    canonical = np.arange(act.size, dtype=np.int64)
+    use_interned_sources = state.p_src is not None and bool(state.src_names)
+
+    def source_at(pos: int) -> str:
+        uid = int(act[int(pos)])
+        if use_interned_sources:
+            return str(state.src_names[int(state.p_src[uid])])
+        return state.pointers[uid].source_id
+
+    for g in np.flatnonzero(sha_size > 1).tolist():
+        members = sha_order[int(sha_off[g]): int(sha_off[g + 1])]
+        canonical[members] = max(
+            (int(p) for p in members),
+            key=lambda p: (not _is_public_secret_path(source_at(p), int(state.tokenizer_version)), source_at(p), -int(act[p])),
+        )
+    return canonical
+
+
+def _lexical_columns(state: Any) -> dict[str, np.ndarray]:
+    """The binary BM25 postings and exact-sha256 groups of a pin, over ACTIVE positions."""
+    v = max(int(state.vocab_len), 1)
+    act = np.asarray(state.active_ids, dtype=np.int64)  # ACTIVE ids only: tombstones never enter
+    total = 0
+    if state.tok_off is not None and state.tok_tid is not None and act.size:
+        starts = np.asarray(state.tok_off[act], dtype=np.int64)
+        lens = np.asarray(state.tok_off[act + 1], dtype=np.int64) - starts
+        total = int(lens.sum())
+    # Admit before the first vocabulary- or token-sized allocation; token-free rows still pay for grouping.
+    build_bytes = (total * _BM25_BUILD_BYTES_PER_TOKEN + int(act.size) * _BM25_BUILD_BYTES_PER_ROW
+                   + v * _BM25_BUILD_BYTES_PER_VOCAB)
+    if build_bytes >= _BM25_ADMIT_MIN_BYTES:
+        from atlas.ram_guard import admit_host_ram_allocation
+        admit_host_ram_allocation(build_bytes, "lexical postings build")
+    owner = tid = np.zeros(0, dtype=np.int64)
+    if total > 0:
+        pos = np.repeat(np.arange(act.size, dtype=np.int64), lens)
+        gather = np.arange(total, dtype=np.int64) + np.repeat(starts - (np.cumsum(lens) - lens), lens)
+        key = np.unique(pos * v + np.asarray(state.tok_tid[gather], dtype=np.int64))
+        owner, tid = key // v, key % v
+    dl = np.bincount(owner, minlength=act.size).astype(np.float64)
+    df = np.bincount(tid, minlength=v)
+    post_pos = owner[np.argsort(tid, kind="stable")]
+    # Exact-sha256 groups over ACTIVE positions: group id per position + full group sizes. RANKING /
+    # CONTENT-GROUPING ONLY: p_sha holds the raw span digest or a derived unit's derived_span_sha256
+    # (identical text on two PDF pages groups together); never receipt equivalence or custody.
+    if state.p_sha is not None and act.size:
+        _, sha_group, sha_size = np.unique(
+            np.asarray(state.p_sha)[act], return_inverse=True, return_counts=True)
+    else:
+        sha_group, sha_size = np.arange(act.size), np.ones(act.size, dtype=np.int64)
+    sha_order = np.argsort(sha_group, kind="stable")
+    sha_off = np.concatenate(([0], np.cumsum(sha_size)))
+    sha_canonical_pos = _canonical_positions(state, act, sha_size, sha_order, sha_off)
+    sha_canonical_pos.setflags(write=False)
+    return {"dl": dl, "df": df, "post_pos": post_pos, "off": np.concatenate(([0], np.cumsum(df))),
+            "sha_group": sha_group, "sha_size": sha_size, "_sha_order": sha_order, "_sha_off": sha_off,
+            "sha_canonical_pos": sha_canonical_pos}
+
+
+# --- The lexical cache: `_lexical_columns` of one committed generation, kept in the index folder. It is derived and
+# disposable. It names the exact manifest it was made from (never the other way round), and whatever is wrong with it,
+# the columns are built from the index again.
+_LEXICAL_CACHE, _LEXICAL_MAGIC, _LEXICAL_RECIPE = "lexical_cache.v1", b"ATLASLX1", 1
+_LEXICAL_CACHE_FILE = re.compile(r"[0-9a-f]{64}\.bin|\.[0-9a-f]{96}\.tmp")
+_LEXICAL_DTYPES = {"dl": "<f8", **dict.fromkeys(
+    ("df", "post_pos", "off", "sha_group", "sha_size", "_sha_order", "_sha_off", "sha_canonical_pos"), "<i8")}
+_LEXICAL_BLOCK = 250_000  # token occurrences checked at a time
+_LEXICAL_CHECK_BYTES_PER_TOKEN = 64  # of such a block: its rows, places, keys and what they are compared with
+_LEXICAL_CHECK_BYTES_PER_POSTING = 16  # all postings as one key each, the mark of each, and comparing the keys
+_LEXICAL_STALE_S = 3600.0  # after which an unfinished file is nobody's
+
+
+def _lexical_identity(state: Any, manifest_sha256: str) -> dict[str, Any]:
+    """All that the columns are made from, as recorded in the cache and compared when it is read."""
+    act = np.asarray(state.active_ids, dtype=np.int64)
+    n_src = int(np.asarray(state.p_src)[act].max()) + 1
+    withheld = bytes(_is_public_secret_path(str(sid), int(state.tokenizer_version)) for sid in state.src_names[:n_src])
+    digest = lambda data: hashlib.sha256(data).hexdigest()
+    return {"schema": "atlas.lexical_cache.v1", "recipe_version": _LEXICAL_RECIPE,
+            "generation_manifest_sha256": manifest_sha256, "tokenizer_version": int(state.tokenizer_version),
+            "n_active": int(act.size), "vocab_size": max(int(state.vocab_len), 1),
+            "active_ids_digest": digest(np.ascontiguousarray(act)),
+            "p_sha_digest": digest(np.ascontiguousarray(np.asarray(state.p_sha)[act])),
+            "withheld_digest": digest(withheld)}  # the path rule decides which copy stands for a group
+
+
+def _lexical_layout(n: int, v: int, postings: int, groups: int) -> tuple[dict[str, list[Any]], int]:
+    """`{column: [dtype, count, offset in the data]}`, each on a 64-byte boundary, and the size of the data."""
+    counts = {"dl": n, "df": v, "post_pos": postings, "off": v + 1, "sha_group": n, "sha_size": groups, "_sha_order": n,
+              "_sha_off": groups + 1, "sha_canonical_pos": n}
+    layout, end = {}, 0
+    for name, dtype in _LEXICAL_DTYPES.items():
+        layout[name] = [dtype, counts[name], end]
+        end += (8 * counts[name] + 63) // 64 * 64
+    return layout, end
+
+
+def _check_lexical_columns(c: Mapping[str, np.ndarray], state: Any) -> None:
+    """ValueError unless the columns are exactly those that `_lexical_columns` would make. The postings are not sorted
+    again: they are compared as a set with the tokens of the index itself, and the groups with its digests. The digests
+    that a cache states of itself prove nothing, so nothing here relies on them. No difference is taken before the order
+    is known: it could overflow."""
+    def need(ok: Any) -> None:
+        if not ok:
+            raise ValueError("inconsistent lexical cache")
+
+    def offsets(off: np.ndarray, count: int, end: int) -> np.ndarray:
+        need(off.ndim == 1 and off.size == count + 1 and off[0] == 0 and off[-1] == end and np.all(off[:-1] <= off[1:]))
+        return off[1:] - off[:-1]
+
+    def within(column: np.ndarray, bound: int) -> None:
+        need(np.all((column >= 0) & (column < bound)))
+
+    act, n, v = np.asarray(state.active_ids, dtype=np.int64), len(state.active_ids), max(int(state.vocab_len), 1)
+    post, df = c["post_pos"], c["df"]
+    need(np.array_equal(df, offsets(c["off"], v, post.size)))
+    within(post, n)
+    need(np.array_equal(c["dl"], np.bincount(post, minlength=n).astype(np.float64)))
+    keys = np.repeat(np.arange(v, dtype=np.int64), df)
+    keys *= max(n, 1)
+    keys += post
+    need(np.all(keys[:-1] < keys[1:]))
+    seen = np.zeros(keys.size, dtype=bool)
+    if state.tok_off is not None and state.tok_tid is not None:
+        starts = np.asarray(state.tok_off[act], dtype=np.int64)
+        ends = np.concatenate(([0], np.cumsum(np.asarray(state.tok_off[act + 1], dtype=np.int64) - starts)))
+        for a in range(0, int(ends[-1]), _LEXICAL_BLOCK):
+            b = min(a + _LEXICAL_BLOCK, int(ends[-1]))
+            first, last = int(np.searchsorted(ends, a, side="right")) - 1, int(np.searchsorted(ends, b))
+            lens = np.minimum(ends[first + 1:last + 1], b) - np.maximum(ends[first:last], a)
+            raw = np.asarray(state.tok_tid[np.arange(a, b) + np.repeat(starts[first:last] - ends[first:last], lens)], dtype=np.int64)
+            within(raw, v)
+            raw *= max(n, 1)
+            raw += np.repeat(np.arange(first, last), lens)
+            raw.sort()  # only so that neighbours are looked for next to each other, which is ten times faster
+            at = np.searchsorted(keys, raw)
+            need(np.all(at < keys.size) and np.array_equal(keys[at], raw))
+            seen[at] = True
+    need(np.all(seen))
+    del keys, seen
+
+    group, size, order, off = c["sha_group"], c["sha_size"], c["_sha_order"], c["_sha_off"]
+    need(np.array_equal(size, offsets(off, size.size, n)) and np.all(size > 0))
+    within(group, size.size)
+    within(order, n)
+    need(np.all(np.bincount(order, minlength=n) == 1))
+    need(np.array_equal(group[order], np.repeat(np.arange(size.size), size)))
+    need(np.all((order[:-1] < order[1:]) | (group[order[:-1]] < group[order[1:]])))
+    shas = np.asarray(state.p_sha)[act]
+    own = shas[order[off[:-1]]]
+    need(np.all(own[:-1] < own[1:]) and np.array_equal(shas, own[group]))  # ascending: no two groups share a digest
+    need(np.array_equal(c["sha_canonical_pos"], _canonical_positions(state, act, size, order, off)))
+
+
+def _lexical_home(state: _EnginePinState) -> Path | None:
+    """The index folder whose manifest this pin serves exactly, if it can have a lexical cache."""
+    home = getattr(state._generation, "_serving_digest_dir", None)
+    if not home or not state.loaded_manifest_sha256 or not state.n_active or state.p_sha is None or state.p_src is None:
+        return None
+    return Path(home)
+
+
+def _read_lexical_cache(state: _EnginePinState) -> dict[str, np.ndarray] | None:
+    """The columns of exactly this generation, read-only and mapped from their file, or None: then they are built."""
+    try:
+        if (home := _lexical_home(state)) is None:
+            return None
+        folder = plain_child_dir(home / _LEXICAL_CACHE)
+        with open_verified(folder / f"{state.loaded_manifest_sha256}.bin", folder) as (fh, _):
+            data = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            return _mapped_lexical_columns(data, state)
+        except BaseException:
+            with contextlib.suppress(BufferError):  # so that a refused file can be replaced at once, also on Windows
+                data.close()
+            raise
+    except Exception:  # noqa: BLE001 - whatever it is, the index itself has all that is needed
+        return None
+
+
+def _mapped_lexical_columns(data: mmap.mmap, state: _EnginePinState) -> dict[str, np.ndarray]:
+    start = 16 + int.from_bytes(data[8:16], "little")
+    if data[:8] != _LEXICAL_MAGIC or not 16 < start <= min(len(data), 65_536) or start % 64:
+        raise ValueError("not a lexical cache")
+    header = json.loads(data[16:start])
+    postings, groups, digests = header["postings"], header["groups"], header["sha256"]
+    if type(postings) is not int or type(groups) is not int or min(postings, groups) < 0:
+        raise ValueError("malformed lexical cache")
+    n, v = state.n_active, max(int(state.vocab_len), 1)
+    layout, size = _lexical_layout(n, v, postings, groups)
+    if len(data) != start + size:
+        raise ValueError("the lexical cache of something else")
+    # Before anything as large as the index is allocated: the mapped file itself, what checking it takes, and the
+    # vocabulary lookup that is built next to it.
+    _admit_lazy_build(len(data) + postings * _LEXICAL_CHECK_BYTES_PER_POSTING + n * _BM25_BUILD_BYTES_PER_ROW
+                      + v * _BM25_BUILD_BYTES_PER_VOCAB + _LEXICAL_BLOCK * _LEXICAL_CHECK_BYTES_PER_TOKEN, "lexical cache")
+    if header != {**_lexical_identity(state, state.loaded_manifest_sha256), "postings": postings, "groups": groups,
+                  "columns": layout, "sha256": digests}:
+        raise ValueError("the lexical cache of something else")
+    columns = {name: np.frombuffer(data, dtype, count, start + at) for name, (dtype, count, at) in layout.items()}
+    if any(hashlib.sha256(column).hexdigest() != digests[name] for name, column in columns.items()):
+        raise ValueError("damaged lexical cache")
+    _check_lexical_columns(columns, state)
+    return columns
+
+
+def _write_lexical_cache(home: Path, state: Any, manifest_sha256: str, columns: Mapping[str, np.ndarray]) -> None:
+    """Leave the columns of the generation that `home` holds in one file, whole or not at all, and drop those of others."""
+    if hashlib.sha256((home / "manifest.json").read_bytes()).hexdigest() != manifest_sha256:
+        return  # another generation is there by now
+    layout, _ = _lexical_layout(len(state.active_ids), max(int(state.vocab_len), 1), columns["post_pos"].size,
+                                columns["sha_size"].size)
+    if any((columns[name].dtype, columns[name].shape) != (np.dtype(dtype), (count,)) for name, (dtype, count, _) in layout.items()):
+        return  # not a machine whose own integers are these
+    header = json.dumps({**_lexical_identity(state, manifest_sha256), "postings": columns["post_pos"].size,
+                         "groups": columns["sha_size"].size, "columns": layout,
+                         "sha256": {name: hashlib.sha256(columns[name]).hexdigest() for name in layout}}).encode("ascii")
+    header += b" " * (-(16 + len(header)) % 64)
+    home = _canonical_dir_path(home)
+    folder = home / _LEXICAL_CACHE
+    if not os.path.lexists(folder):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(folder)
+
+    # All of it happens in the one folder that is opened here: on Windows it cannot be replaced while it is open, and
+    # elsewhere every file in it is named relative to it. That it is still the one in the index is looked at before each step.
+    with _open_folder(folder, pin=True) as (handle, where):
+        def still_there() -> None:  # a plain folder is there, and it is the opened one, not another in its place
+            if (not str(plain_child_dir(folder)) == str(where()) == str(folder)
+                    or os.name != "nt" and not os.path.samestat(os.fstat(handle), os.lstat(folder))):
+                raise OSError(f"{folder} leads elsewhere")
+
+        at = {} if os.name == "nt" else {"dir_fd": handle}
+        both = {} if os.name == "nt" else {"src_dir_fd": handle, "dst_dir_fd": handle}
+        name = (lambda file: str(folder / file)) if os.name == "nt" else (lambda file: file)
+        final, tmp = f"{manifest_sha256}.bin", f".{manifest_sha256}{uuid.uuid4().hex}.tmp"
+        if _is_link_or_junction(folder / final):
+            raise OSError(f"{final} is a link")
+        still_there()
+        try:
+            with open(name(tmp), "xb", opener=lambda file, flags: os.open(file, flags, 0o600, **at)) as fh:
+                _verify_scanned_handle(_canonical_handle_path(fh.fileno()), folder / tmp, folder, ())
+                fh.write(_LEXICAL_MAGIC + len(header).to_bytes(8, "little") + header)
+                for column, (_, count, _) in layout.items():
+                    fh.write(np.ascontiguousarray(columns[column]).data)
+                    fh.write(bytes(-8 * count % 64))
+                fh.flush()
+                os.fsync(fh.fileno())
+            still_there()
+            os.replace(name(tmp), name(final), **both)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name(tmp), **at)
+        still_there()
+        for file in os.listdir(folder if os.name == "nt" else handle):
+            if file == final or not _LEXICAL_CACHE_FILE.fullmatch(file):
+                continue
+            with contextlib.suppress(OSError):  # somebody still reads it: the next one written drops it
+                st = os.stat(name(file), follow_symlinks=False, **at)
+                if stat.S_ISREG(st.st_mode) and (file.endswith(".bin") or time.time() - st.st_mtime > _LEXICAL_STALE_S):
+                    os.unlink(name(file), **at)
+
+
+def save_lexical_cache(state: _EnginePinState, bm25: "_BinaryBM25") -> None:
+    """Keep what `bm25` had to build for this generation. Raises when it cannot: nothing depends on it."""
+    if not bm25.restored and (home := _lexical_home(state)) is not None:
+        _write_lexical_cache(home, state, state.loaded_manifest_sha256, {name: getattr(bm25, name) for name in _LEXICAL_DTYPES})
+
+
+def cache_committed_lexicon(snapshot: AtlasSnapshot, directory: Path) -> None:
+    """The same for a generation just committed to `directory`, under the snapshot's lock. Never raises an error."""
+    try:
+        n = int(snapshot._n)
+        active = np.flatnonzero(snapshot._active[:n])
+        if not active.size:
+            return
+        state = SimpleNamespace(
+            active_ids=active, tok_off=snapshot._tok_off[:n + 1], tok_tid=snapshot._tok_tid, vocab_len=snapshot._name_table_lens()[0],
+            p_sha=snapshot._p_sha[:n], p_src=snapshot._p_src[:n], src_names=snapshot._src_names,
+            tokenizer_version=snapshot.tokenizer_version)
+        ram_guard.admit_process_tree_rss(int(state.tok_off[n]) * _BM25_BUILD_BYTES_PER_TOKEN, "the lexical cache")
+        token = snapshot._disk_bases[_disk_key(directory)]
+        _write_lexical_cache(Path(directory).resolve(), state, token.removeprefix("sha256:"), _lexical_columns(state))
+    except Exception:  # noqa: BLE001 - the generation is committed, and whoever serves it builds this again
+        pass
+
+
 class _BinaryBM25:
     """Compact binary (tf=1) BM25 over one pin's persisted unit token ids (zero raw reads)."""
 
-    def __init__(self, state: _EnginePinState) -> None:
+    def __init__(self, state: _EnginePinState, columns: Mapping[str, np.ndarray] | None = None) -> None:
         self.n = state.n_active
         self.tokenizer_version = int(state.tokenizer_version)  # every lexical consumer of this pin uses it
-        v = max(int(state.vocab_len), 1)
-        act = np.asarray(state.active_ids, dtype=np.int64)  # ACTIVE ids only: tombstones never enter
-        total = 0
-        if state.tok_off is not None and state.tok_tid is not None and act.size:
-            starts = np.asarray(state.tok_off[act], dtype=np.int64)
-            lens = np.asarray(state.tok_off[act + 1], dtype=np.int64) - starts
-            total = int(lens.sum())
-        # Admit before the first vocabulary- or token-sized allocation; token-free rows still pay for grouping.
-        build_bytes = (total * _BM25_BUILD_BYTES_PER_TOKEN + int(act.size) * _BM25_BUILD_BYTES_PER_ROW
-                       + v * _BM25_BUILD_BYTES_PER_VOCAB)
-        if build_bytes >= _BM25_ADMIT_MIN_BYTES:
-            from atlas.ram_guard import admit_host_ram_allocation
-            admit_host_ram_allocation(build_bytes, "lexical postings build")
-        self.lookup = {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
-        owner = tid = np.zeros(0, dtype=np.int64)
-        if total > 0:
-            pos = np.repeat(np.arange(act.size, dtype=np.int64), lens)
-            gather = np.arange(total, dtype=np.int64) + np.repeat(starts - (np.cumsum(lens) - lens), lens)
-            key = np.unique(pos * v + np.asarray(state.tok_tid[gather], dtype=np.int64))
-            owner, tid = key // v, key % v
-        self.dl = np.bincount(owner, minlength=self.n).astype(np.float64)
+        self.restored = columns is not None
+        for name, column in (columns if columns is not None else _lexical_columns(state)).items():
+            setattr(self, name, column)
         self.avgdl = float(self.dl.mean()) if self.n else 1.0
-        self.df = np.bincount(tid, minlength=v)
-        order = np.argsort(tid, kind="stable")
-        self.post_pos = owner[order]
-        self.off = np.concatenate(([0], np.cumsum(self.df)))
+        self.lookup = {t: i for i, t in enumerate(state.vocab[: state.vocab_len])}
         self.active_ids = state.active_ids
         self.vocab = state.vocab
         # Lazy field-aware path index (0.0 ms overhead for default RRF; built once per pin for BM25F/uncovered).
@@ -1742,34 +2023,6 @@ class _BinaryBM25:
         self.n_distinct_sources: int = max(int(state.n_active_sources), 1)
         self.path_dl: np.ndarray = np.zeros(0, dtype=np.float64)
         self.path_avgdl: float = 1.0
-        # Exact-sha256 groups over ACTIVE positions: group id per position + full group sizes. RANKING /
-        # CONTENT-GROUPING ONLY: p_sha holds the raw span digest or a derived unit's derived_span_sha256
-        # (identical text on two PDF pages groups together); never receipt equivalence or custody.
-        if state.p_sha is not None and act.size:
-            _, self.sha_group, self.sha_size = np.unique(
-                np.asarray(state.p_sha)[act], return_inverse=True, return_counts=True)
-        else:
-            self.sha_group, self.sha_size = np.arange(act.size), np.ones(act.size, dtype=np.int64)
-        self._sha_order = np.argsort(self.sha_group, kind="stable")
-        self._sha_off = np.concatenate(([0], np.cumsum(self.sha_size)))
-        # Singleton groups already map to themselves. Resolve only real duplicate groups once per pin.
-        self.sha_canonical_pos = np.arange(act.size, dtype=np.int64)
-        use_interned_sources = state.p_src is not None and bool(state.src_names)
-        for g in np.flatnonzero(self.sha_size > 1).tolist():
-            members = self.sha_members(g)
-
-            def source_at(pos: int) -> str:
-                uid = int(act[int(pos)])
-                if use_interned_sources:
-                    return str(state.src_names[int(state.p_src[uid])])
-                return state.pointers[uid].source_id
-
-            rep = max(
-                (int(p) for p in members),
-                key=lambda p: (not _is_public_secret_path(source_at(p), self.tokenizer_version), source_at(p), -int(act[p])),
-            )
-            self.sha_canonical_pos[members] = rep
-        self.sha_canonical_pos.setflags(write=False)
 
     def _ensure_path_index(self, state: _EnginePinState | None = None) -> None:
         if self._path_ready:
@@ -1782,56 +2035,45 @@ class _BinaryBM25:
                 self._path_ready = True
                 return
             _ensure_cartography(st)  # admits its own cold build
-            # Pass 1 counts per source, never per posting: it sizes the exact arrays below and keeps no
-            # token tuple. Its only growing workspace is the distinct-term table: before a source's terms would
-            # outgrow the admitted horizon, twice their projection is admitted and becomes the next horizon.
-            names, offsets = st._src_names, st._src_pos_off
-            counts: dict[str, int] = {}
-            n_postings = cache_bytes = term_bytes = start = 0
-            horizon = _BM25_ADMIT_MIN_BYTES - 1  # smaller tables need no admission
-            for i, sid in enumerate(names):
-                stop = int(offsets[i + 1])
-                units, start = stop - start, stop
-                ptoks = dict.fromkeys(tokenize_path(sid, version=self.tokenizer_version))
-                term_bytes += sum(_PATH_INDEX_BYTES_PER_TERM + sys.getsizeof(pt) for pt in ptoks if pt not in counts)
-                if term_bytes > horizon:
-                    horizon = 2 * term_bytes
-                    _admit_lazy_build(horizon, "lexical path term count")
-                n_postings += units * len(ptoks)
-                cache_bytes += _PATH_INDEX_BYTES_PER_SOURCE + sum(8 + sys.getsizeof(t) for t in ptoks)
-                for pt in ptoks:
-                    counts[pt] = counts.get(pt, 0) + units
-            _admit_lazy_build(term_bytes + cache_bytes + 8 * n_postings + _PATH_INDEX_BYTES_PER_ROW * self.n,
-                              "lexical path index build")
-            # Pass 2 fills one exact int64 buffer in active-position order (each term owns one slice).
-            flat = np.empty(n_postings, dtype=np.int64)
+            # What the numbers of rows and sources alone take is admitted before anything is allocated. Terms are taken
+            # once per source, never per posting, so the exact arrays below are sized first. The table of terms and their
+            # sources is the only growing workspace: before it would outgrow the admitted horizon, twice its projection
+            # is admitted and becomes the next horizon.
+            fixed_bytes = _PATH_INDEX_BYTES_PER_ROW * self.n + _PATH_INDEX_BYTES_PER_SOURCE * len(st._src_names)
+            _admit_lazy_build(fixed_bytes, "lexical path index")
+            names, offsets, by_source = st._src_names, st._src_pos_off.tolist(), st._src_pos_idx
+            holders: dict[str, list[int]] = {}
             path_dl = np.zeros(self.n, dtype=np.float64)
-            cursor: dict[str, int] = {}
-            end = 0
-            for term, count in counts.items():
-                cursor[term] = end
-                end += count
-            path_postings = {t: flat[a:a + counts[t]] for t, a in cursor.items()}
-            tok_cache: dict[str, tuple[str, ...]] = {}
-            src_df = dict.fromkeys(counts, 0)
-            write = memoryview(flat)
-            for pos_i, src_i in enumerate(st._pos_src_idx.tolist()):
-                sid = names[src_i]
-                ptoks = tok_cache.get(sid)
-                if ptoks is None:
-                    ptoks = tuple(dict.fromkeys(tokenize_path(sid, version=self.tokenizer_version)))
-                    tok_cache[sid] = ptoks
-                    for pt in ptoks:
-                        src_df[pt] += 1
-                path_dl[pos_i] = float(len(ptoks))
+            n_postings = table_bytes = 0
+            horizon = max(_BM25_ADMIT_MIN_BYTES - 1 - fixed_bytes, 0)  # smaller builds need no admission
+            for i, sid in enumerate(names):
+                ptoks = dict.fromkeys(tokenize_path(sid, version=self.tokenizer_version))
+                table_bytes += 16 * len(ptoks)
+                table_bytes += sum(_PATH_INDEX_BYTES_PER_TERM + sys.getsizeof(pt) for pt in ptoks if pt not in holders)
+                if table_bytes > horizon:
+                    horizon = 2 * table_bytes
+                    _admit_lazy_build(fixed_bytes + horizon, "lexical path term count")
+                n_postings += (offsets[i + 1] - offsets[i]) * len(ptoks)
+                path_dl[by_source[offsets[i]:offsets[i + 1]]] = float(len(ptoks))
                 for pt in ptoks:
-                    at = cursor[pt]
-                    write[at] = pos_i
-                    cursor[pt] = at + 1
-            write.release()
+                    holders.setdefault(pt, []).append(i)
+            _admit_lazy_build(fixed_bytes + table_bytes + 8 * n_postings, "lexical path index build")
+            # One exact int64 buffer: each term owns one slice, the ascending positions of its sources.
+            flat = np.empty(n_postings, dtype=np.int64)
+            path_postings: dict[str, np.ndarray] = {}
+            end = 0
+            for term, sources in holders.items():
+                begin = end
+                for i in sources:
+                    units = by_source[offsets[i]:offsets[i + 1]]
+                    end += units.size
+                    flat[end - units.size:end] = units
+                path_postings[term] = flat[begin:end]
+                if len(sources) > 1:
+                    path_postings[term].sort()
             self.path_postings = path_postings
-            self.path_src_df = src_df
-            self.n_distinct_sources = max(len(tok_cache), 1)
+            self.path_src_df = {term: len(sources) for term, sources in holders.items()}
+            self.n_distinct_sources = max(len(names), 1)
             self.path_dl = path_dl
             self.path_avgdl = float(path_dl.mean()) if self.n else 1.0
             self._path_ready = True
@@ -3340,10 +3582,9 @@ def _ensure_cartography(state: _EnginePinState) -> None:
                 dtype=np.int64, count=state.n_active,
             )
             source_names = tuple(lookup)
-        active_old = np.unique(old_pos)
+        active_old, pos_src = np.unique(old_pos, return_inverse=True)
         names = tuple(str(source_names[int(i)]) for i in active_old)
-        remap = {int(old): new for new, old in enumerate(active_old.tolist())}
-        pos_src = np.fromiter((remap[int(i)] for i in old_pos), dtype=np.int32, count=state.n_active)
+        pos_src = pos_src.astype(np.int32, copy=False)
         tv = int(state.tokenizer_version)
         src_safe = np.asarray([not _is_public_secret_path(sid, tv) for sid in names], dtype=bool)
         pos_safe = src_safe[pos_src] if pos_src.size else np.zeros(0, dtype=bool)
@@ -3358,18 +3599,21 @@ def _ensure_cartography(state: _EnginePinState) -> None:
         src_max_line = np.zeros(len(names), dtype=np.int32)
         pos_line_start = np.zeros(state.n_active, dtype=np.int32)
         pos_line_end = np.zeros(state.n_active, dtype=np.int32)
-        for pos, uid_value in enumerate(state.active_ids):
-            ptr = state.pointers[int(uid_value)]
-            if isinstance(ptr, DerivedPointer):  # derived units have no raw line coordinates
-                continue
-            ls = int(ptr.line_start) if ptr.line_start is not None else 0
-            le = int(ptr.line_end) if ptr.line_end is not None else 0
-            if ls > 0 and le > 0 and le >= ls:
-                pos_line_start[pos] = ls
-                pos_line_end[pos] = le
-            if ptr.line_end is not None:
-                src_idx = int(pos_src[pos])
-                src_max_line[src_idx] = max(int(src_max_line[src_idx]), int(ptr.line_end))
+        if isinstance(state.pointers, _FrozenPointers):  # the columns its pointers are made from
+            frozen, act = state.pointers._frozen, np.asarray(state.active_ids)
+            first, last = np.asarray(frozen._p_lstart[act]), np.asarray(frozen._p_lend[act])
+            raw = np.ones(act.size, dtype=bool)
+            if frozen._derived:
+                raw = ~np.isin(act, np.fromiter(frozen._derived, dtype=np.int64, count=len(frozen._derived)))
+        else:
+            ptrs = [state.pointers[int(uid)] for uid in state.active_ids]
+            raw = np.asarray([not isinstance(p, DerivedPointer) for p in ptrs], dtype=bool)
+            first, last = (np.asarray([getattr(p, name, None) or 0 for p in ptrs], dtype=np.int64)
+                           for name in ("line_start", "line_end"))
+        # Derived units have no raw line coordinates.
+        spans = raw & (first > 0) & (last >= first)
+        pos_line_start[spans], pos_line_end[spans] = first[spans], last[spans]
+        np.maximum.at(src_max_line, pos_src[raw], last[raw].astype(np.int32, copy=False))
         folder_counts: Counter[str] = Counter()
         for sid, safe in zip(names, src_safe):
             if safe:
@@ -4571,7 +4815,7 @@ class Atlas:
 
     def save(
         self, atlas_dir: str | Path, *, before_replace: Callable[[str], None] | None = None,
-        expected_manifest_token: str | None = None, expected_disk_key: str | None = None,
+        expected_manifest_token: str | None = None, expected_disk_key: str | None = None, lexical_cache: bool = True,
     ) -> Path:
         """Persist the live snapshot; `before_replace(new_token)` runs under the writer
         lock after the CAS passes and before the manifest swap.
@@ -4587,7 +4831,7 @@ class Atlas:
                 expected_disk_key=expected_disk_key,
                 # An owning save to a pinned destination binds the serving digest to that exact pin
                 # instead of re-resolving the path after the swap; an export never rebinds.
-                rebind_serving_dir=owns_digest and expected_disk_key is not None,
+                rebind_serving_dir=owns_digest and expected_disk_key is not None, lexical_cache=lexical_cache,
             )
             # The serving pin now mirrors the manifest bytes just committed: stamp their digest on the
             # head (same epoch/data_version only; the pinned content is unchanged, so no successor pin,
@@ -5725,7 +5969,8 @@ class Atlas:
         """Binary BM25 index cached strictly by immutable publication pin object identity."""
         with ram_guard.timing_stage("bm25_build_or_restore", units=state.n_active):
             return self._get_or_build_pin_index(
-                self._bm25_lru, self._bm25_inflight, "_bm25_cache", state, _BinaryBM25
+                self._bm25_lru, self._bm25_inflight, "_bm25_cache", state,
+                lambda pin: _BinaryBM25(pin, _read_lexical_cache(pin)),
             )
 
     def _ranking_eligibility(

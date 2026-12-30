@@ -19,9 +19,10 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 import fitz
+import numpy as np
 import pytest
 
-from atlas import _open_guard, chunk, daemon as daemon_module, embed, extract, mcp_living, nli_worker, ram_guard, snapshot, traces, worker_sup
+from atlas import _open_guard, chunk, daemon as daemon_module, embed, engine, extract, mcp_living, nli_worker, ram_guard, snapshot, traces, worker_sup
 from atlas.daemon import PREVIEW_CHARS, SCOPE_CHARS, Daemon
 from atlas.embed import HashingEncoder
 from atlas.engine import Atlas
@@ -646,7 +647,6 @@ def test_edits_without_end_do_not_keep_an_older_pair_waiting(shop, worker, monke
 
 def seen_as(vectors):
     """What `_similar_pairs` reads of an index with one passage in each file, and the seeds that it looks at."""
-    import numpy as np
 
     rows, seeds = np.asarray(vectors) / np.linalg.norm(vectors, axis=1, keepdims=True), []
     return SimpleNamespace(
@@ -656,7 +656,6 @@ def seen_as(vectors):
 
 
 def test_an_older_pair_keeps_its_place_when_new_files_would_fill_both_limits():
-    import numpy as np
 
     older, new, axis, pick = 40, 300, np.eye(64), np.random.default_rng(7)
     first = [axis[n // 2] if n % 2 == 0 else 0.6 * axis[n // 2] + 0.8 * axis[20 + n // 2] for n in range(older)]  # weak pairs: 0.6
@@ -684,7 +683,6 @@ def test_an_older_pair_keeps_its_place_when_new_files_would_fill_both_limits():
 
 
 def test_a_new_passage_waits_behind_the_older_ones_that_already_do():
-    import numpy as np
 
     rows = [row for n in range(6) for row in (np.eye(32)[n], np.eye(32)[n] + 0.5 * np.eye(32)[16 + n])]
     scored, below, served = set(), None, []
@@ -1451,6 +1449,501 @@ def test_timing_log_corpus_directory_does_not_hide_sources(shop, monkeypatch):
     assert not failed and set(SHOP) <= stats.keys()
 
 
+# --- starting again on an index that is there ----------------------------------------------------
+
+LEXICON = ("dl", "df", "post_pos", "off", "sha_group", "sha_size", "_sha_order", "_sha_off", "sha_canonical_pos")
+
+
+def lexical_index(root, index):
+    put(root, {**SHOP, "copy/policy.md": SHOP["policy.md"], "credentials/policy.md": SHOP["policy.md"], "zz.md": SHOP["policy.md"],
+               **{f"part{n}.md": f"# Part {n}\n\nRefund rule {n} covers berth {n % 7} and vendor {n % 3}.\n" for n in range(40)}})
+    Atlas.from_directory(root, encoder=HashingEncoder(dim=64)).save(index)
+    return next((index / "lexical_cache.v1").iterdir())
+
+
+def opened_lexicon(index):
+    """The word index as it is served, and the same one built afresh."""
+    reader = Atlas.load(index, HashingEncoder(dim=64), mmap=True)
+    pin = reader.head().payload
+    return reader._bm25_for(pin), engine._BinaryBM25(pin), pin
+
+
+def link_folder(link, target):
+    if sys.platform == "win32":  # a junction needs no special rights
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_the_lexical_cache_is_the_very_index_that_would_be_built(tmp_path):
+    index = tmp_path / "index"
+    file = lexical_index(tmp_path / "docs", index)
+    assert file.name == hashlib.sha256((index / "manifest.json").read_bytes()).hexdigest() + ".bin"
+    served, built, pin = opened_lexicon(index)
+    assert served.restored and not built.restored and (built.sha_size > 1).any()
+    for name in LEXICON:
+        ours, theirs = getattr(served, name), getattr(built, name)
+        assert ours.dtype == theirs.dtype and np.array_equal(ours, theirs) and not ours.flags.writeable and not ours.flags.owndata
+    assert served.avgdl == built.avgdl and served.lookup == built.lookup
+    for query in ("refund within thirty days", "vendor 2 berth", "part7", "nothing of the kind"):
+        (ids, scores_), (their_ids, their_scores) = served.top_with_scores(query, 9), built.top_with_scores(query, 9)
+        assert ids == their_ids and np.array_equal(scores_, their_scores)
+        assert np.array_equal(served.scores_bm25f(query), built.scores_bm25f(query))
+    before = pin.loaded_manifest_sha256
+    del served, built, pin, ours, theirs
+    gc.collect()  # nobody reads the file of the generation that ends now
+    put(tmp_path / "docs", {"new.md": "# Late fees\n"})
+    Atlas.from_directory(tmp_path / "docs", encoder=HashingEncoder(dim=64)).save(index)
+    [left] = (index / "lexical_cache.v1").iterdir()
+    assert left.stem != before and opened_lexicon(index)[0].restored
+
+
+def test_a_lexical_cache_that_is_not_exactly_right_is_never_used(tmp_path, monkeypatch):
+    index, folder = tmp_path / "index", tmp_path / "index/lexical_cache.v1"
+    file = lexical_index(tmp_path / "docs", index)
+    good, manifest = file.read_bytes(), (index / "manifest.json").read_bytes()
+    start = 16 + int.from_bytes(good[8:16], "little")
+
+    def forged(change):
+        """A file whose digests are right, of columns or claims that are not."""
+        header = json.loads(good[16:start])
+        columns = {n: np.frombuffer(good, t, c, start + at).copy() for n, (t, c, at) in header["columns"].items()}
+        change(header, columns)
+        header["sha256"] = {n: hashlib.sha256(c).hexdigest() for n, c in columns.items()}
+        text = json.dumps(header).encode()
+        text += b" " * (-(16 + len(text)) % 64)
+        return good[:8] + len(text).to_bytes(8, "little") + text + b"".join(
+            c.tobytes() + bytes(-c.nbytes % 64) for c in columns.values())
+
+    def claims(name, value):
+        return lambda header, _columns: header.update({name: value})
+
+    def moved(name, at, by):
+        def change(_header, columns):
+            columns[name][at] += by
+        return change
+
+    def exchanged(_header, columns):
+        """Two words of one passage each change places: every count stays what it was."""
+        post, off, once = columns["post_pos"], columns["off"], np.flatnonzero(columns["df"] == 1)
+        a = off[once[0]]
+        b = next(off[t] for t in once if post[off[t]] != post[a])
+        post[[a, b]] = post[[b, a]]
+
+    def merged(header, columns):
+        """Two different texts become copies of each other, in columns that agree with one another."""
+        size, group = columns["sha_size"], columns["sha_group"]
+        g = next(g for g in range(size.size - 1) if size[g] == size[g + 1] == 1)
+        group[group > g] -= 1
+        columns["sha_size"] = np.bincount(group)
+        columns["_sha_order"], columns["_sha_off"] = np.argsort(group, kind="stable"), np.concatenate(([0], np.cumsum(columns["sha_size"])))
+        columns["sha_canonical_pos"][group == g] = np.flatnonzero(group == g)[0]
+        header.update(groups=(n := columns["sha_size"].size), columns=engine._lexical_layout(
+            header["n_active"], header["vocab_size"], header["postings"], n)[0])
+
+    def overflowing(_header, columns):
+        """Offsets that rise and fall by so much that every difference between neighbours comes out as positive."""
+        off = columns["off"]
+        off[1], off[2] = 2**62, -2**62 - 5
+        columns["df"][:] = off[1:] - off[:-1]
+        assert (columns["df"] >= 0).all()
+
+    def another_copy(_header, columns):
+        """A group is stood for by one of its own copies, but not by the right one."""
+        group = columns["sha_group"]
+        members = np.flatnonzero(group == np.argmax(columns["sha_size"]))
+        columns["sha_canonical_pos"][members] = next(m for m in members if m != columns["sha_canonical_pos"][m])
+
+    assert forged(lambda header, columns: None) == good
+    bad = [b"", good[:40], good[:-64], good + bytes(64), b"X" + good[1:], good[:8] + b"\xff" * 8 + good[16:],
+           good[:20] + b"\0" + good[21:], good[:start + 8] + b"\x01" + good[start + 9:],
+           *(forged(claims(name, value)) for name, value in (
+               ("schema", "another"), ("recipe_version", 0), ("tokenizer_version", 1), ("vocab_size", 3), ("n_active", 3),
+               ("postings", -1), *((name, "0" * 64) for name in (
+                   "generation_manifest_sha256", "active_ids_digest", "p_sha_digest", "withheld_digest")))),
+           *(forged(moved(*wrong)) for wrong in (
+               ("dl", 0, 1), ("off", 1, 1), ("post_pos", 0, 1), ("post_pos", 0, -1), ("post_pos", -1, 1000), ("sha_group", 0, 1),
+               ("sha_size", 0, 1), ("_sha_order", 0, 1), ("_sha_off", 1, 1), ("sha_canonical_pos", 0, 1))),
+           *map(forged, (exchanged, merged, overflowing, another_copy))]
+    file.unlink()
+    assert not opened_lexicon(index)[0].restored  # there is none
+    for n, data in enumerate(bad):
+        file.write_bytes(data)
+        served, built, _pin = opened_lexicon(index)
+        assert not served.restored and all(np.array_equal(getattr(served, c), getattr(built, c)) for c in LEXICON), n
+    file.write_bytes(good)
+    assert opened_lexicon(index)[0].restored
+    gc.collect()
+
+    (index / "manifest.json").write_bytes(manifest + b" ")  # another generation, whatever else it says
+    os.replace(file, renamed := folder / f"{hashlib.sha256(manifest + b' ').hexdigest()}.bin")
+    assert not opened_lexicon(index)[0].restored
+    (index / "manifest.json").write_bytes(manifest)
+    os.replace(renamed, file)
+    elsewhere = tmp_path / "elsewhere"
+    os.rename(folder, elsewhere)
+    link_folder(folder, elsewhere)
+    kept = {p.name: p.read_bytes() for p in elsewhere.iterdir()}
+    reader = Atlas.load(index, HashingEncoder(dim=64), mmap=True)
+    pin = reader.head().payload
+    assert not reader._bm25_for(pin).restored  # not through a link, and nothing is written through one either
+    with pytest.raises(OSError):
+        engine.save_lexical_cache(pin, reader._bm25_for(pin))
+    reader.save(index)
+    assert {p.name: p.read_bytes() for p in elsewhere.iterdir()} == kept
+    monkeypatch.setattr(engine, "_write_lexical_cache", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+    assert reader.save(index).exists() and not opened_lexicon(index)[0].restored  # an index is saved without it
+
+
+def test_the_scandir_walk_admits_what_resolving_every_file_did(tmp_path, monkeypatch):
+    root, outside = (tmp_path / "docs").resolve(), tmp_path / "outside"
+    put(outside, {"secret.md": "Not of this folder.\n"})
+    put(root, {"a.md": "A\n", "b/c.md": "C\n", "b/deep/d.md": "D\n", "b/deep/kept.log": "x\n", "b/x.log/y.md": "Y\n", "skipped/e.md": "E\n",
+               ".gitignore": "*.log\nignored/\n", "b/.gitignore": "!kept.log\n", "ignored/f.md": "F\n", "own/index.md": "I\n",
+               ".env": "K=1\n", "node_modules/g.js": "G\n", "empty.txt": ""})
+    link_folder(root / "b/linked", outside)
+    link_folder(root / "inside", root / "b/deep")
+    os.link(outside / "secret.md", root / "hard.md")
+    with contextlib.suppress(OSError):  # needs a right that not everybody has on Windows
+        (root / "soft.md").symlink_to(outside / "secret.md")
+        (root / "near.md").symlink_to(root / "a.md")
+    policy = lambda: chunk._ScanPolicy(root, ignore_dirs=chunk.DEFAULT_EXCLUDE_DIRS, exclude_globs=("skipped/",),
+                                       exclude_paths=(root / "own",))
+    failed = []
+    with open(outside / "secret.md", "a") as other, open(root / "a.md", "a") as held:
+        other.write("More.\n")  # by its other name, which the entry in this folder does not show
+        held.write("still open")
+        other.flush(), held.flush()
+        found = list(chunk._walk_policy_stats(policy(), root, lambda exc, path: failed.append(path)))
+        assert all(path == root / sid and seen == ((st := os.stat(path)).st_mtime_ns, st.st_size) for sid, path, seen in found)
+    assert not failed and [sid for sid, _, _ in found] == [
+        ".gitignore", "a.md", "empty.txt", "hard.md", "b/.gitignore", "b/c.md", "b/deep/d.md", "b/deep/kept.log"]
+
+    listed = chunk._list_folder
+
+    def locked(handle, folder):
+        if folder.endswith("deep"):
+            raise PermissionError(13, "in use", folder)
+        return listed(handle, folder)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(chunk, "_list_folder", locked)
+        assert "b/c.md" in dict(chunk._walk_policy_files(policy(), root, lambda exc, path: failed.append(path)))
+        assert failed == [root / "b/deep"]
+    if sys.platform == "win32":  # a file that is a reparse point but no link, such as one kept in a cloud, is resolved itself
+        asked, resolves, lstat = [], chunk._resolves_outside, type(root).lstat
+
+        def kept_in_a_cloud(path):
+            st = lstat(path)
+            return SimpleNamespace(st_mode=st.st_mode, st_file_attributes=st.st_file_attributes | chunk._FILE_ATTRIBUTE_REPARSE_POINT)
+
+        monkeypatch.setattr(type(root), "lstat", kept_in_a_cloud)
+        monkeypatch.setattr(chunk, "_resolves_outside", lambda path, *a: asked.append(path.name) or path.name == "a.md" or resolves(path, *a))
+        left = dict(chunk._walk_policy_files(policy(), root, lambda exc, path: failed.append(path)))
+        assert "a.md" not in left and "b/c.md" in left and {"a.md", "c.md", "hard.md"} <= set(asked)
+
+
+def replace_folder(folder, by):
+    """`folder` is moved away, and a link to `by` takes its place."""
+    os.rename(folder, folder.with_name(folder.name + "-moved"))
+    link_folder(folder, by)
+
+
+@pytest.mark.parametrize("when, replaced", [("before", "b"), ("before", "b/deep"), ("parent", "b"), ("listed", "b/deep")])
+def test_the_scandir_walk_yields_nothing_of_a_folder_replaced_after_it_was_queued(tmp_path, monkeypatch, when, replaced):
+    root, outside = (tmp_path / "docs").resolve(), tmp_path / "outside"
+    put(root, {"a.md": "A\n", "b/deep/d.md": "D\n", "z/z.md": "Z\n"})
+    put(outside, {"deep/d.md": "Not of this folder.\n", "d.md": "Nor this.\n"})
+    opens, lists, failed, done = chunk._open_folder, chunk._list_folder, [], []
+    last = root / ("b/deep" if when == "parent" else replaced)  # a plain folder may be reached through a link above it
+
+    def replace(path):
+        if Path(path) == last and not done:
+            done.append(replace_folder(root / replaced, outside))
+
+    def opening(path, **more):
+        if when != "listed":
+            replace(path)
+        return opens(path, **more)
+
+    def listing(handle, folder):
+        names = lists(handle, folder)
+        if when == "listed":
+            replace(folder)
+        return names
+
+    monkeypatch.setattr(chunk, "_open_folder", opening)
+    monkeypatch.setattr(chunk, "_list_folder", listing)
+    policy = chunk._ScanPolicy(root, ignore_dirs=chunk.DEFAULT_EXCLUDE_DIRS)
+    found = [sid for sid, _, _ in chunk._walk_policy_stats(policy, root, lambda exc, path: failed.append(path))]
+    assert done and found == ["a.md", "z/z.md"] and failed == [last]
+
+
+@pytest.mark.parametrize("step", [1, 2, 3])
+def test_a_lexical_cache_folder_that_is_redirected_meanwhile_is_left_alone(tmp_path, monkeypatch, step):
+    index, folder, decoy = tmp_path / "index", tmp_path / "index/lexical_cache.v1", tmp_path / "decoy"
+    file = lexical_index(tmp_path / "docs", index)
+    pin = Atlas.load(index, HashingEncoder(dim=64), mmap=True).head().payload
+    columns, stale = engine._lexical_columns(pin), folder / ("0" * 64 + ".bin")
+    file.unlink()
+    put(decoy, {stale.name: "of somebody else"})
+    stale.write_bytes(b"old")
+    checks, check, sync = [], chunk.plain_child_dir, os.fsync
+
+    def checking(path):  # before the file is made, before it takes its name, before old ones go
+        checks.append(path)
+        if len(checks) == step:
+            raise OSError("leads elsewhere")
+        return check(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "plain_child_dir", checking)
+        with pytest.raises(OSError, match="leads elsewhere"):
+            engine._write_lexical_cache(index, pin, pin.loaded_manifest_sha256, columns)
+    assert stale.exists() and {p.name for p in folder.iterdir()} == {stale.name, *([file.name] if step == 3 else [])}
+
+    def replaced_while_it_is_written(fd):
+        sync(fd)
+        with contextlib.suppress(PermissionError):  # Windows does not let anybody
+            replace_folder(folder, decoy)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", replaced_while_it_is_written)
+        with contextlib.suppress(OSError):
+            engine._write_lexical_cache(index, pin, pin.loaded_manifest_sha256, columns)
+    assert [p.name for p in decoy.iterdir()] == [stale.name] and (decoy / stale.name).read_bytes() == b"of somebody else"
+
+
+@pytest.mark.parametrize("step", [1, 2, 3])
+def test_a_plain_folder_in_place_of_the_opened_lexical_cache_folder_is_not_taken_for_it(tmp_path, monkeypatch, step):
+    index, folder, moved = tmp_path / "index", tmp_path / "index/lexical_cache.v1", tmp_path / "moved"
+    file = lexical_index(tmp_path / "docs", index)
+    pin = Atlas.load(index, HashingEncoder(dim=64), mmap=True).head().payload
+    columns, stale = engine._lexical_columns(pin), folder / ("0" * 64 + ".bin")
+    file.unlink()
+    stale.write_bytes(b"old")
+    checks, check, opens = [], chunk.plain_child_dir, chunk._open_folder
+
+    def checking(path):  # before the file is made, before it takes its name, before old ones go
+        checks.append(path)
+        if len(checks) == step:
+            os.rename(folder, moved)
+            put(folder, {stale.name: "of somebody else"})
+        return check(path)  # which finds nothing wrong: it is a plain folder in the index
+
+    monkeypatch.setattr(engine, "plain_child_dir", checking)
+    monkeypatch.setattr(engine, "_open_folder", lambda path, pin: opens(path))  # or Windows would not let it be moved
+    with pytest.raises(OSError, match="leads elsewhere"):
+        engine._write_lexical_cache(index, pin, pin.loaded_manifest_sha256, columns)
+    assert len(checks) == step
+    assert [(p.name, p.read_bytes()) for p in folder.iterdir()] == [(stale.name, b"of somebody else")]
+    left = {p.name for p in moved.iterdir() if os.name != "nt" or p.suffix != ".tmp"}  # Windows names it by its old path
+    assert left == {stale.name, *([file.name] if step == 3 else [])}
+
+
+def test_restoring_a_lexical_cache_or_the_path_index_asks_for_memory_first(tmp_path, monkeypatch):
+    index = tmp_path / "index"
+    lexical_index(tmp_path / "docs", index)
+    pin = Atlas.load(index, HashingEncoder(dim=64), mmap=True).head().payload
+    words = 1_000_000  # that few passages use hardly any of
+    vast = SimpleNamespace(**{name: getattr(pin, name) for name in (
+        "active_ids", "n_active", "tok_off", "tok_tid", "p_sha", "p_src", "src_names", "tokenizer_version", "loaded_manifest_sha256",
+        "_generation")}, vocab_len=words)
+    engine._write_lexical_cache(index, vast, pin.loaded_manifest_sha256, engine._lexical_columns(vast))
+    size = next((index / "lexical_cache.v1").glob("*.bin")).stat().st_size
+    asked, refused, check = [], [], engine._check_lexical_columns
+
+    def admit(nbytes, label, **_):
+        asked.append((label, nbytes))
+        if label in refused:
+            raise RuntimeError("no room")
+
+    monkeypatch.setattr(ram_guard, "admit_host_ram_allocation", admit)
+    monkeypatch.setattr(engine, "_check_lexical_columns", lambda *a: asked.append(("checked", 0)) or check(*a))
+    assert engine._read_lexical_cache(vast) is not None
+    [(label, nbytes), checked] = asked
+    assert label == "lexical cache" and checked[0] == "checked"
+    assert size < 2 * engine._BM25_ADMIT_MIN_BYTES < nbytes and nbytes >= size + words * engine._BM25_BUILD_BYTES_PER_VOCAB
+    refused.append("lexical cache")
+    asked.clear()
+    assert engine._read_lexical_cache(vast) is None and [label for label, _ in asked] == ["lexical cache"]
+
+    monkeypatch.setattr(engine, "_BM25_ADMIT_MIN_BYTES", 1)
+    words_of, bm25 = engine.tokenize_path, engine._BinaryBM25(pin)
+    refused.append("lexical path index")
+    monkeypatch.setattr(engine, "tokenize_path", lambda *a, **k: pytest.fail("it was begun without room for it"))
+    with pytest.raises(RuntimeError, match="no room"):
+        bm25._ensure_path_index(pin)
+    refused.clear()
+    asked.clear()
+    monkeypatch.setattr(engine, "tokenize_path", words_of)
+    bm25._ensure_path_index(pin)
+    assert asked[0][0] == "lexical path index" and asked[-1][0] == "lexical path index build" and asked[-1][1] > asked[0][1] > 0
+
+
+def test_no_byte_is_read_at_startup_through_a_handle_that_leads_elsewhere(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    put(root, {"a.md": "Alpha\n"})
+    read, canonical = [], chunk._canonical_handle_path
+
+    class Counted(io.FileIO):
+        def readinto(self, buffer):
+            read.append(n := super().readinto(buffer))
+            return n
+
+        def readall(self):
+            read.append(len(data := super().readall()))
+            return data
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, _mode: io.BufferedReader(Counted(fd)))
+    ways = [((), {}), (("0" * 64,), {}), ((hashlib.sha256(b"Alpha\n").hexdigest(),), {}), (("0" * 64,), {"container": True})]
+    for given, more in ways:
+        looks = []
+
+        def leads(at):  # the look with this number finds the file moved
+            def look(fd):
+                looks.append(fd)
+                return root.parent / "a.md" if len(looks) == at else canonical(fd)
+            return look
+
+        monkeypatch.setattr(chunk, "_canonical_handle_path", leads(1))
+        with pytest.raises(chunk.CustodyViolationError):
+            chunk._read_scanned_file(root / "a.md", root, (), 1000, *given, **more)
+        assert not read
+        looks.clear()
+        monkeypatch.setattr(chunk, "_canonical_handle_path", leads(2))
+        with pytest.raises(chunk.CustodyViolationError):  # nor is anything believed that was read before it moved
+            chunk._read_scanned_file(root / "a.md", root, (), 1000, *given, **more)
+        assert sum(read) == 6
+        read.clear()
+
+
+def test_a_manifest_of_the_same_size_and_time_is_not_taken_for_the_one_that_was_loaded(shop, monkeypatch):
+    manifest = shop / ".atlas/manifest.json"
+
+    def replaced():
+        """Another manifest that says the same: only its bytes tell."""
+        raw, was = manifest.read_bytes(), manifest.stat()
+        other = re.sub(rb'^\{("[a-z_]+":[^,\[{]+),("[a-z_]+":[^,\[{]+),', rb"{\2,\1,", raw)
+        assert other != raw and json.loads(other) == json.loads(raw)
+        manifest.write_bytes(other)
+        os.utime(manifest, ns=(was.st_atime_ns, was.st_mtime_ns))
+        assert (manifest.stat().st_mtime_ns, manifest.stat().st_size) == (was.st_mtime_ns, was.st_size)
+        return hashlib.sha256(other).hexdigest()
+
+    with running(shop, "--encoder", "hash") as daemon:
+        indexed(daemon)
+        until(lambda: daemon.last_quiet, "quiet work was done")
+    opening, published, wanted, publish = Daemon._open_index, [], [], Daemon._publish
+
+    def opened(self):
+        opening(self)
+        if self.atlas is not None and not wanted:
+            wanted.append(replaced())
+
+    monkeypatch.setattr(Daemon, "_open_index", opened)
+    monkeypatch.setattr(Daemon, "_publish", lambda self, stats: publish(self, stats) or published.append(self.bundle.generation.manifest_sha256))
+    with running(shop, "--encoder", "hash", "--reconcile-every", "2") as daemon:
+        indexed(daemon)
+        assert wanted and published[0] == wanted[0]  # the one that was loaded was never served
+        later = replaced()
+        daemon.wake.set()
+        until(lambda: daemon.bundle.generation.manifest_sha256 == later, "a full check finds the next one")
+
+
+def test_foreground_bursts_never_make_a_round_of_quiet_work_stand_aside_beyond_the_limit(monkeypatch):
+    d, _ = scheduler_daemon(monkeypatch)
+    now, burst, steps, began = [1000.0], [], [], 1000.0
+    monkeypatch.setattr(daemon_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    d._fg_held_back, d._stood_aside_s, d.last_quiet, d.pending, d.retry, d.asked = False, 0.0, now[0], [], set(), 0
+
+    def serve(wait_s=0.0):
+        """Time passes. Whenever nearly the whole limit is over, the last call ends and the next one begins at once."""
+        now[0] += wait_s
+        if now[0] - burst[-1][1] > 0.99 * d.FG_HOLD_S:
+            burst.pop()[0].__exit__(None, None, None)
+            call()
+        return False
+
+    def call():
+        burst.append((request := d.foreground_request(), now[0]))
+        request.__enter__()
+
+    names = ("_keep_lexicon", "_merge_scores", "_merge_media", "_judge_again", "_backfill", "_refill_code", "_reconcile", "_list_media",
+             "_keep_secrets", "_sweep_shards", "_start_worker")
+    for name in names:
+        setattr(d, name, lambda name=name: steps.append((name, now[0])) or [d._stand_aside() for _ in range(20)])  # as for every file
+    d._serve = serve
+    call()
+    for turn in (1, 2):
+        began = now[0]
+        d._quiet()
+        assert [name for name, _ in steps] == [*names] * turn
+        assert 0.99 * d.FG_HOLD_S < now[0] - began <= d.FG_HOLD_S + 1e-6
+    burst.pop()[0].__exit__(None, None, None)
+    began = now[0]
+    d._quiet()
+    assert now[0] == began  # nobody is there to stand aside for
+
+
+def test_startup_on_an_unchanged_index_repeats_nothing_and_still_reads_every_byte(shop, monkeypatch):
+    with running(shop, "--encoder", "hash") as daemon:
+        indexed(daemon)
+        until(lambda: daemon.last_quiet and not daemon.unread and not daemon.bundle.tensions.needs_reconcile, "quiet work is done")
+        until(lambda: [*(shop / ".atlas/lexical_cache.v1").glob("*.bin")], "the word index is kept")
+    refreshed, saved, read = [], [], []
+    refresh, save, reading = Atlas.refresh, traces._Sidecar.save, chunk._read_scanned_file
+    monkeypatch.setattr(Atlas, "refresh", lambda self, *a, **k: refreshed.append(1) or refresh(self, *a, **k))
+    monkeypatch.setattr(traces._Sidecar, "save", lambda self, at: saved.append(type(self).__name__) or save(self, at))
+    monkeypatch.setattr(chunk, "_read_scanned_file", lambda path, *a, **k: read.append(path.name) or reading(path, *a, **k))
+    monkeypatch.setattr(Daemon, "_quiet", lambda self: None)
+    with running(shop, "--encoder", "hash", "--reconcile-every", "100000") as daemon:
+        first = indexed(daemon)
+        assert not refreshed and not saved and sorted(read) == sorted(SHOP)
+        assert first.backend.atlas._bm25_for(first.pin).restored and set(daemon.sidecars.values()) == {"ok"}
+        put(shop, {"new.md": "# Delivery\n"})
+        until(lambda: "new.md" in daemon.bundle.scopes, "an edit is served")
+        assert {"TraceStore", "ChangeJournal", "PreviewTable"} <= set(saved)
+    policy = shop / "policy.md"
+    was = policy.stat()
+    policy.write_bytes(policy.read_bytes().replace(b"thirty", b"eighty"))
+    os.utime(policy, ns=(was.st_atime_ns, was.st_mtime_ns))
+    assert (policy.stat().st_mtime_ns, policy.stat().st_size) == (was.st_mtime_ns, was.st_size)
+    with running(shop, "--encoder", "hash") as daemon:  # same size and time: only its bytes tell
+        assert indexed(daemon).pin.source_obs["policy.md"]["content_sha256"] == hashlib.sha256(policy.read_bytes()).hexdigest()
+
+
+def test_startup_leaves_the_processor_to_the_first_foreground_search(shop, onnx, monkeypatch):
+    monkeypatch.setattr(Daemon, "ENCODE_START_DELAY_S", 1000.0)
+    with running(shop) as daemon:
+        indexed(daemon)
+        assert ask(daemon, "atlas_map", query="refund")["hits"]
+        ticks = daemon.last_tick
+        until(lambda: daemon.last_tick > ticks + 0.5, "the folder is looked at some more")
+        assert daemon.target is not None and daemon.encoding is None and not onnx.began.is_set()
+        daemon.encode_after = 0.0
+        assert onnx.began.wait(PATIENCE_S)
+        onnx.go.set()
+        by_meaning(daemon)
+
+
+def test_quiet_work_stands_aside_for_a_foreground_call_but_not_for_good(shop, monkeypatch):
+    monkeypatch.setattr(Daemon, "FG_HOLD_S", 1000.0)
+    with running(shop) as daemon:
+        with daemon.foreground_request():  # the first search comes the moment the index is served
+            indexed(daemon)
+            assert daemon._ask(lambda: "done").result(PATIENCE_S) == "done"  # a call may itself wait for the writer
+            time.sleep(0.5)
+            assert daemon.last_quiet is None
+        until(lambda: daemon.last_quiet, "it was answered, and quiet work goes on")
+        with daemon.foreground_request():  # a call that waits for a check of the folder is not what holds that check up
+            assert daemon.refresh_now(PATIENCE_S)
+            monkeypatch.setattr(Daemon, "FG_HOLD_S", 0.0)  # calls that never leave a gap hold it up only so long
+            daemon.last_quiet = None
+            daemon.wake.set()
+            until(lambda: daemon.last_quiet, "quiet work goes on beside them")
+
+
 # --- words first, then meaning -----------------------------------------------------------------
 
 class StandIn(HashingEncoder):
@@ -1486,6 +1979,7 @@ def onnx(shop, tmp_path, monkeypatch):
         return done
 
     monkeypatch.setattr(Atlas, "save", saving)
+    monkeypatch.setattr(Daemon, "ENCODE_START_DELAY_S", 0.0)
     yield here
     here.go.set()
 
@@ -1640,7 +2134,7 @@ def test_an_index_of_other_files_than_those_that_are_there_is_never_published(sh
 @pytest.mark.parametrize("what", ["reading", "examining"])
 @pytest.mark.parametrize("name", ["policy.md", "never-indexed.md"])
 def test_nothing_is_published_while_a_file_cannot_be_read(shop, onnx, monkeypatch, what, name):
-    locked, read, look = threading.Event(), chunk._read_scanned_file, Daemon._stat
+    locked, read, look, lstat = threading.Event(), chunk._read_scanned_file, Daemon._stat, type(shop).lstat
 
     def reading(path, *args, **more):
         if locked.is_set() and what == "reading" and path.name == name:
@@ -1653,8 +2147,14 @@ def test_nothing_is_published_while_a_file_cannot_be_read(shop, onnx, monkeypatc
                 put(shop, {name: "# Another\n"})
             locked.set()
 
+    def examining(path):
+        if locked.is_set() and what == "examining" and path.name == name:
+            raise PermissionError(13, "in use", str(path))
+        return lstat(path)
+
     onnx.unlocked = False
     monkeypatch.setattr(chunk, "_read_scanned_file", reading)
+    monkeypatch.setattr(type(shop), "lstat", examining)
     monkeypatch.setattr(Daemon, "_stat", lambda self, path: None if (
         locked.is_set() and what == "examining" and str(path) == name) else look(self, path))
     published = in_the_last_moment(monkeypatch, lock)
@@ -1929,6 +2429,19 @@ def scheduler_daemon(monkeypatch):
     monkeypatch.setattr(ram_guard, "admit_host_ram_allocation", lambda *args, **kwargs: None)
     monkeypatch.setattr(ram_guard, "admit_process_tree_rss", lambda *args, **kwargs: None)
     return d, active
+
+
+def test_a_foreground_call_wakes_the_writer_only_for_work_it_held_back(monkeypatch):
+    d, _ = scheduler_daemon(monkeypatch)
+    d._fg_held_back = False
+    with d.foreground_request():
+        pass
+    assert d.wake.count == 0  # or every answer would be followed by a check of the whole folder, beside the next call
+    with d.foreground_request():
+        with d.foreground_request():
+            assert d._holds_back()
+        assert d.wake.count == 0
+    assert d.wake.count == 1 and not d._holds_back()
 
 
 def encoding_checkpoint(d, *, wait=True):
@@ -2657,7 +3170,7 @@ def test_first_search_previews_deferred_ranked_text_before_quiet(shop, monkeypat
         pointer = mcp_living._resolve(first, chosen[0]["spans"][0]["ptr_id"])
         second_ptr = mcp_living._resolve(first, chosen[1]["spans"][0]["ptr_id"])
         third_ptr = mcp_living._resolve(first, chosen[2]["spans"][0]["ptr_id"])
-        real_read = chunk._read_scanned_file
+        real_read, asking = chunk._read_scanned_file, threading.current_thread()
 
         class MissingRoot:
             def __truediv__(self, sid):
@@ -2679,6 +3192,8 @@ def test_first_search_previews_deferred_ranked_text_before_quiet(shop, monkeypat
             s2_size = (shop / second_ptr.source_id).stat().st_size
             seen_reads = []
             def fail_first(path, *a, **k):
+                if threading.current_thread() is not asking:  # the daemon, told to read that file again
+                    return real_read(path, *a, **k)
                 seen_reads.append(path.name)
                 if path.name == pointer.source_id:
                     return b"x" * s1_size
@@ -2692,6 +3207,8 @@ def test_first_search_previews_deferred_ranked_text_before_quiet(shop, monkeypat
             with monkeypatch.context() as indeterminate:
                 seen_reads = []
                 def fail_after_read(path, *a, **k):
+                    if threading.current_thread() is not asking:
+                        return real_read(path, *a, **k)
                     seen_reads.append(path.name)
                     if path.name == pointer.source_id:
                         raise exc

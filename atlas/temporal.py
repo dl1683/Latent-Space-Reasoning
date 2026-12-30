@@ -428,14 +428,11 @@ def own_folder(folder: str | Path, *, create: bool = False) -> Path:
         with contextlib.suppress(FileExistsError):
             os.mkdir(folder)
     try:
-        index, real = chunk._canonical_dir_path(folder.parent), chunk._canonical_dir_path(folder)
+        return chunk.plain_child_dir(folder)
     except FileNotFoundError:
         raise
     except OSError as exc:  # a link, a junction, no folder, or one that cannot be told from these
         raise TemporalError("shard_redirected") from exc
-    if str(real) != str(index / FOLDER):
-        raise TemporalError("shard_redirected")
-    return real
 
 
 def shard_files(folder: str | Path) -> dict[str, int]:
