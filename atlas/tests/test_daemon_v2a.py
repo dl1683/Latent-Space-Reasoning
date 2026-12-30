@@ -1998,5 +1998,391 @@ def test_a_large_first_index_answers_before_its_previews_are_made(shop, monkeypa
         assert now.generation == first.generation and now.scopes["policy.md"] == "Refund policy"
 
 
+def test_first_search_previews_deferred_ranked_text_before_quiet(shop, monkeypatch):
+    put(shop, {"a-large.txt": "unrelated\n" * 20_000,
+               "split.txt": "ordinary preamble before credential\napi_key:\ntr0ub4dor&3x\nordinary ending stays visible\n",
+               "z-one.pdf.txt": "recoverable quixotic evidence in a PDF text extraction\n",
+               "z-two.html": "<p>recoverable quixotic evidence in markup</p>\n",
+               "z-three.md": "recoverable quixotic evidence in a third source\n"})
+    monkeypatch.setattr(daemon_module, "FIRST_PREVIEW_BYTES", 0)
+    quiet, go = Daemon._quiet, threading.Event()
+    monkeypatch.setattr(Daemon, "_quiet", lambda self: go.is_set() and quiet(self))
+    with running(shop, "--encoder", "hash") as daemon:
+        first = indexed(daemon)
+        assert not first.previews and not first.clean_units
+        assert {"a-large.txt", "split.txt", "z-one.pdf.txt", "z-two.html", "z-three.md"} <= first.deferred_previews
+        args = mcp_living._args({"query": "recoverable quixotic"}, "atlas_map")
+        baseline = mcp_living._search(first, args, first.pin._pos_safe_mask)
+        sidecars = {str(p.relative_to(shop)): p.read_bytes() for p in (shop / ".atlas").rglob("*")
+                    if p.is_file() and p.name != "daemon.lock"}
+        answer = ask(daemon, "atlas_map", query="recoverable quixotic")
+        wanted = {"z-one.pdf.txt", "z-two.html", "z-three.md"}
+        chosen = [h for h in answer["hits"] if h["source_id"] in wanted]
+        assert {h["source_id"] for h in chosen} == wanted
+        assert [(h["source_id"], [s["ptr_id"] for s in h["spans"]]) for h in answer["hits"]] == [
+            (h["source_id"], [s["ptr_id"] for s in h["spans"]]) for h in baseline["hits"]]
+        for hit in chosen:
+            pointer = mcp_living._resolve(first, hit["spans"][0]["ptr_id"])
+            raw = chunk._read_scanned_file(shop / pointer.source_id, shop, (daemon.index,), mcp_living.MAX_TEXT_BYTES)
+            unit = chunk.RawUnit(pointer.source_id, pointer.source_version, pointer.byte_start, pointer.byte_end,
+                                 pointer.sha256, raw[pointer.byte_start:pointer.byte_end].decode("utf-8"),
+                                 pointer.line_start, pointer.line_end)
+            expected = _open_guard.guard_previews(_open_guard.guard_document(raw, source_id=pointer.source_id), (unit,),
+                source_id=pointer.source_id, title_rule=None, preview_chars=daemon_module.PREVIEW_CHARS,
+                scope_chars=daemon_module.SCOPE_CHARS).shown[0]
+            assert hit["spans"][0]["preview"] == expected and "recoverable quixotic evidence" in expected
+        assert mcp_living._excess(answer, mcp_living.MAP_BUDGET, mcp_living.LONGEST_ID) <= 0
+        assert daemon.bundle is first and not first.previews and not first.clean_units
+        assert sidecars == {str(p.relative_to(shop)): p.read_bytes() for p in (shop / ".atlas").rglob("*")
+                            if p.is_file() and p.name != "daemon.lock"}
+
+        pointer = mcp_living._resolve(first, chosen[0]["spans"][0]["ptr_id"])
+        second_ptr = mcp_living._resolve(first, chosen[1]["spans"][0]["ptr_id"])
+        third_ptr = mcp_living._resolve(first, chosen[2]["spans"][0]["ptr_id"])
+        real_read = chunk._read_scanned_file
+
+        class MissingRoot:
+            def __truediv__(self, sid):
+                return SimpleNamespace(stat=lambda: (_ for _ in ()).throw(FileNotFoundError()))
+
+        suspected, missing_daemon = [], copy.copy(daemon)
+        missing_daemon.root, missing_daemon.suspect = MissingRoot(), suspected.append
+        assert mcp_living._guarded_raw_previews(missing_daemon, first, [pointer], 100_000) == {}
+        assert suspected == [pointer.source_id]
+
+        with monkeypatch.context() as failed:
+            failed.setattr(chunk, "_read_scanned_file", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError()))
+            assert mcp_living._guarded_raw_previews(daemon, first, [pointer], 100_000) == {}
+        with monkeypatch.context() as changed:
+            changed.setattr(chunk, "_read_scanned_file", lambda *a, **k: b"changed")
+            assert mcp_living._guarded_raw_previews(daemon, first, [pointer], 100_000) == {}
+        with monkeypatch.context() as budget:
+            s1_size = (shop / pointer.source_id).stat().st_size
+            s2_size = (shop / second_ptr.source_id).stat().st_size
+            seen_reads = []
+            def fail_first(path, *a, **k):
+                seen_reads.append(path.name)
+                if path.name == pointer.source_id:
+                    return b"x" * s1_size
+                return real_read(path, *a, **k)
+            budget.setattr(chunk, "_read_scanned_file", fail_first)
+            cap = max(s1_size, s2_size)
+            assert s1_size + s2_size > cap
+            assert mcp_living._guarded_raw_previews(daemon, first, [pointer, second_ptr], cap) == {}
+            assert seen_reads == [pointer.source_id]
+        for exc in (OSError("post-read revalidation"), ValueError("post-read revalidation")):
+            with monkeypatch.context() as indeterminate:
+                seen_reads = []
+                def fail_after_read(path, *a, **k):
+                    seen_reads.append(path.name)
+                    if path.name == pointer.source_id:
+                        raise exc
+                    return real_read(path, *a, **k)
+                indeterminate.setattr(chunk, "_read_scanned_file", fail_after_read)
+                assert mcp_living._guarded_raw_previews(daemon, first, [pointer, second_ptr], cap) == {}
+                assert seen_reads == [pointer.source_id]
+        monkeypatch.setattr(chunk, "_read_scanned_file", real_read)
+
+        split_args = mcp_living._args({"query": "ordinary preamble"}, "atlas_map")
+        split_hit = mcp_living._search(first, split_args, first.pin._pos_safe_mask)["hits"][0]
+        split_ptr = mcp_living._resolve(first, split_hit["spans"][0]["ptr_id"])
+        masked = mcp_living._guarded_raw_previews(daemon, first, [split_ptr], 100_000)
+        assert masked and "tr0ub4dor" not in masked[split_ptr.unit_id] and "[REDACTED]" in masked[split_ptr.unit_id]
+        assert split_ptr.unit_id not in first.clean_units
+
+        selected = [pointer, second_ptr, third_ptr]
+        partial = {"hits": [{"source_id": p.source_id, "spans": [{"ptr_id": make_ptr_id(first.cursor, p.unit_id)}]}
+                            for p in selected]}
+        delayed_reads = []
+        with monkeypatch.context() as delayed:
+            def delay_second(path, *a, **k):
+                if threading.current_thread().name == "atlas-map-previews":
+                    delayed_reads.append(path.name)
+                    if path.name == second_ptr.source_id:
+                        time.sleep(0.25)
+                return real_read(path, *a, **k)
+            delayed.setattr(chunk, "_read_scanned_file", delay_second)
+            delayed.setattr(daemon_module, "MAP_PREVIEW_WAIT_S", 0.1)
+            mcp_living._fill_deferred_previews(daemon, first, partial, mcp_living.LONGEST_ID)
+            assert "recoverable quixotic evidence" in partial["hits"][0]["spans"][0]["preview"]
+            assert all("preview" not in hit["spans"][0] for hit in partial["hits"][1:])
+            worker = daemon._map_preview_thread
+            assert worker is not None and worker.is_alive()
+            until(lambda: not worker.is_alive(), "the delayed source finishes")
+            assert delayed_reads == [pointer.source_id, second_ptr.source_id]
+
+        calls = 0
+        gate, entered, finishing, finish = (threading.Event() for _ in range(4))
+        def slow(*a, **k):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            try:
+                gate.wait(5)
+                return {}
+            finally:
+                finishing.set()
+                finish.wait(5)
+        monkeypatch.setattr(mcp_living, "_guarded_raw_previews", slow)
+        monkeypatch.setattr(daemon_module, "MAP_PREVIEW_WAIT_S", 0)
+        timed = ask(daemon, "atlas_map", query="recoverable quixotic")
+        worker = daemon._map_preview_thread
+        assert entered.is_set() and worker is not None and worker.is_alive() and calls == 1
+        assert all("preview" not in s for h in timed["hits"] for s in h["spans"])
+        assert all("preview" not in s for h in ask(daemon, "atlas_map", query="recoverable quixotic")["hits"] for s in h["spans"])
+        assert calls == 1
+        gate.set()
+        until(finishing.is_set, "the worker enters its finally block")
+        assert worker.is_alive()
+        assert all("preview" not in s for h in ask(daemon, "atlas_map", query="recoverable quixotic")["hits"] for s in h["spans"])
+        assert calls == 1
+        finish.set()
+        until(lambda: not worker.is_alive(), "the timed-out worker actually terminates")
+        ask(daemon, "atlas_map", query="recoverable quixotic")
+        until(lambda: calls == 2, "a replacement starts after termination")
+        replacement = daemon._map_preview_thread
+        assert replacement is not worker
+        until(lambda: not replacement.is_alive(), "the replacement worker terminates")
+
+
+@pytest.mark.parametrize("case", ["pdf", "ledger", "budget", "credentials", "cards"])
+def test_guarded_numeric_and_code_passages_recover_without_credit(shop, monkeypatch, case):
+    def call(daemon, tool, **arguments):
+        result = mcp_living.LivingSession(daemon, "one").reply("tools/call", {"name": tool, "arguments": arguments})
+        return json.loads(result["content"][0]["text"])
+
+    def first_ptr(bundle, sid):
+        uid = min(bundle.pin._generation.source_to_units[sid])
+        return make_ptr_id(bundle.cursor, uid)
+
+    from atlas.tests.test_xlsx import book as workbook
+    book = lambda rows: workbook({"Sheet": rows})
+    protected = {"pdf": ("4111/11.11.111/1111-13", "4111 1111/1111 1111"),
+                 "ledger": ("4111", "1111"),
+                 "budget": ("COLLSRC1", "APPRCPT", "FF")}
+    if case == "pdf":
+        sid = "mixed.pdf"
+        raw = pdf("4111/11.11.111/1111-13\n4111 1111/1111 1111\nGeneral Expenses 1,200.00\nFee 2,999.96",
+                  "harmless later page")
+        useful = ("General Expenses", "2,999.96")
+    elif case in {"ledger", "budget"}:
+        sid = f"{case}.xlsx"
+        if case == "ledger":
+            rows = [["Date", "Description", "Currency", "Debit", "Amount"], ["2026-01-03", "Ledger narration 108", "USD", 4111, ""],
+                    ["2026-01-04", "General expenses", "USD", "", "108.50"], ["2026-01-05", "Ledger narration 110", "USD", 1111, ""],
+                    ["2026-01-06", "Public balance", "USD", "", "250.00"], ["2026-01-07", "Ledger narration 112", "USD", 1111, ""],
+                    ["2026-01-08", "Ledger narration 114", "USD", 1111, ""]]
+            useful = ("Ledger narration 108", "108.50", "Public balance")
+        else:
+            rows = [["Rank", "Branch", "Year", "Code", "Application", "Collection", "Receipt", "Status"],
+                    [0, "Public branch", 2026, "PUBLIC", "COLLSRC1", "APPRCPT", "ordinary receipt", "open"],
+                    *[[i, "Public branch", 2026, "PUBLIC", "FF", "ordinary application", "ordinary receipt", "open"] for i in range(1, 4)]]
+            useful = ("Public branch", "ordinary application")
+        raw = book(rows)
+    elif case == "credentials":
+        values = [("password", "hunter2hunter2"), ("token", "sk-proj-Ab3dEf6hIj9kLmN0pQr5tUv8xYz1"),
+                  ("key", "-----BEGIN PRIVATE KEY-----\nAb3dEf6hIj9kLmN0pQr5tUv8xYz1"), ("mixed", "Ab3dEf6hIj9kLmN0pQr5tUv8xYz1")]
+        files = {f"secret{i}.xlsx": book([["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight"],
+                                          [1, 2, 3, 4, left, right, 7, 8]]) for i, (left, right) in enumerate(values)}
+        put(shop, files)
+        with running(shop, "--encoder", "hash") as daemon:
+            bundle = indexed(daemon)
+            for name in files:
+                answer = call(daemon, "atlas_open", ptr_id=first_ptr(bundle, name))
+                assert answer["error"] == "secret_refused" and "text_excerpt" not in answer and "text" not in answer
+        return
+    else:
+        divided = [[f"ordinary {n}", "public", "row"] for n in range(48)] + [
+            ["Card"], ["4111-1111"], ["1111-1111"], ["Public", "ordinary", "row"]]
+        assert len(divided) > 50
+        blocks_raw = book(divided)
+        block_parts = extract.extract_xlsx(blocks_raw).segments
+        assert len(block_parts) == 2 and block_parts[0].locator != block_parts[1].locator
+        assert b'"Card"' in block_parts[0].utf8_bytes and b"4111-1111" in block_parts[0].utf8_bytes
+        assert b"1111-1111" in block_parts[1].utf8_bytes and b"4111-1111" not in block_parts[1].utf8_bytes
+        files = {"rows.pdf": pdf("Card 4111 1111\n1111 1111 1111\nharmless words"),
+                 "blocks.xlsx": blocks_raw,
+                 "numeric row.xlsx": book([["Card", 41111111, 11111111], ["Public", "ordinary", "row"]]),
+                 "code row.xlsx": book([["Card", "411111", "111111", "1111"], ["Public", "ordinary", "row"]])}
+        put(shop, files)
+        with running(shop, "--encoder", "hash") as daemon:
+            bundle = indexed(daemon)
+            for name in files:
+                if name == "blocks.xlsx":
+                    all_units = sorted(bundle.pin._generation.source_to_units[name])
+                    by_loc = {}
+                    for u in all_units:
+                        by_loc.setdefault(mcp_living._resolve(bundle, make_ptr_id(bundle.cursor, u)).locator, []).append(u)
+                    assert set(by_loc) == {bp.locator for bp in block_parts}
+                    units = [max(by_loc[block_parts[0].locator]), min(by_loc[block_parts[1].locator])]
+                else:
+                    units = [min(bundle.pin._generation.source_to_units[name])]
+                for uid in units:
+                    answer = call(daemon, "atlas_open", ptr_id=make_ptr_id(bundle.cursor, uid))
+                    assert answer.get("error") == "secret_refused" and "text_excerpt" not in answer and "text" not in answer, answer
+        return
+
+    put(shop, {sid: raw})
+    with running(shop, "--encoder", "hash") as daemon:
+        bundle = indexed(daemon)
+        ptr = first_ptr(bundle, sid)
+        segments = extract.extract_xlsx(raw) if sid.endswith("xlsx") else extract.extract_pdf(raw)
+        before = _open_guard.guard_document(raw, source_id=sid, segments=segments.segments).secrets
+        assert len(before) == {"pdf": 2, "ledger": 4, "budget": 5}[case]
+        assert before == _open_guard._coalesce(before) and all(start < end for start, end in before)
+        coaccess = []
+        monkeypatch.setattr(daemon, "buffer_coaccess", lambda *a: coaccess.append(a))
+        answer = call(daemon, "atlas_open", ptr_id=ptr)
+        assert answer.get("status") == "redacted_preview" and answer["verified"] is False and answer["partial"] is True, answer
+        assert set(answer) == {"status", "verified", "partial", "ptr_id", "source_id", "gen_cursor", "locator",
+                               "redacted_preview", "hint"}
+        assert "[REDACTED]" in answer["redacted_preview"] and all(word in answer["redacted_preview"] for word in useful)
+        assert not coaccess and daemon.opened("one") == frozenset()
+        after = _open_guard.guard_document(raw, source_id=sid, segments=segments.segments).secrets
+        assert before == after
+        for fragment in protected[case]:
+            assert fragment not in answer["redacted_preview"]
+        assert call(daemon, "atlas_open", ptr_id=ptr, scope="unit")["error"] == "secret_refused"
+        confirmed = call(daemon, "atlas_trace", kind="confirmed", pointers=[ptr])
+        assert confirmed["error"] == "secret_refused" and daemon.opened("one") == frozenset() and not coaccess
+        if case in {"pdf", "ledger", "budget"}:
+            for cap in ((6,) if case == "pdf" else (6, 10, 11)):
+                clipped = call(daemon, "atlas_open", ptr_id=ptr, max_chars=cap)
+                assert clipped["error"] == "secret_refused" and "redacted_preview" not in clipped, (case, cap, clipped)
+
+        if case == "budget":
+            assert call(daemon, "atlas_open", ptr_id=ptr, max_chars=1)["error"] == "secret_refused"
+            daemon.extracts.clear()
+            with monkeypatch.context() as failed:
+                failed.setattr(_open_guard, "workbook_findings", lambda *a, **k: (_ for _ in ()).throw(OSError("forced scan failure")))
+                assert call(daemon, "atlas_open", ptr_id=ptr)["error"] == "secret_refused"
+            original = daemon.current_bundle
+            daemon.current_bundle = lambda timeout=0: bundle
+            try:
+                put(shop, {sid: book([["Rank", "Branch", "Year", "Code", "Application", "Collection", "Receipt", "Status"],
+                                      [1, "Edited branch", 2026, "PUBLIC", "ordinary application", "COLLSRC1", "APPRCPT", "FF"]])})
+                edited = call(daemon, "atlas_open", ptr_id=ptr)
+                assert edited["error"] == "stale_source" and "text_excerpt" not in edited
+            finally:
+                daemon.current_bundle = original
+
+
+@pytest.mark.parametrize("case", ["docx", "audio_video", "uninspected_pdf", "secret_opt_in", "pointers",
+                                  "pdf_text", "pdf_text_negative", "pdf_media_failure", "pdf_media"])
+def test_modality_recovery_returns_a_valid_next_action(shop, monkeypatch, case):
+    from atlas import media_worker, visual_open
+
+    def call(daemon, tool, **arguments):
+        result = mcp_living.LivingSession(daemon, "one").reply("tools/call", {"name": tool, "arguments": arguments})
+        return json.loads(result["content"][0]["text"])
+
+    def text_ptr(bundle, sid):
+        return make_ptr_id(bundle.cursor, min(bundle.pin._generation.source_to_units[sid]))
+
+    retry = "Call atlas_map again. Copy the complete ptr_id from hits[].spans[] or media.found[]. Do not construct it from a file path, locator, line range or shortened ID."
+    if case == "docx":
+        put(shop, {"contract.docx": docx("Quarterly agreement.", "The verified payment clause is sixty days.")})
+    elif case == "audio_video":
+        put(shop, {"clip.mp4": b"invented video bytes", "talk.wav": b"invented audio bytes"})
+    elif case == "uninspected_pdf":
+        put(shop, {"page.pdf": pdf("Verified page text with harmless evidence")})
+    elif case == "secret_opt_in":
+        put(shop, {"page.pdf": pdf("password = hunter2hunter2\nordinary page text")})
+    elif case in {"pdf_text", "pdf_media_failure"}:
+        put(shop, {"Report.PDF.TXT": "quixotic extracted lantern evidence\n"})
+    elif case == "pdf_text_negative":
+        put(shop, {"ordinary.pdf.txt": "unrelated extracted words\n", ".env.pdf.txt": "hiddenquixotic credential text\n"})
+    elif case == "pdf_media":
+        put(shop, {"actual.pdf": pdf("")})
+
+    with running(shop, "--encoder", "hash") as daemon:
+        bundle = indexed(daemon)
+        if case in {"audio_video", "pdf_media"}:
+            wanted = {"clip.mp4", "talk.wav"} if case == "audio_video" else {"actual.pdf"}
+            bundle = until(lambda: (b := daemon.bundle) and b.media_census and wanted <= b.media_census.sources.keys() and b,
+                           "the media census is published")
+        if case == "docx":
+            ptr = make_ptr_id(bundle.cursor, max(bundle.pin._generation.source_to_units["contract.docx"]))
+            answer = call(daemon, "atlas_open", ptr_id=ptr, verify_semantic=True)
+            assert answer["verified"] is True and answer["semantic_verified"] is False
+            assert "verified payment clause" in answer["text"]
+            assert answer["hint"] == "PDF annotation verification does not apply to DOCX. The returned document text was verified."
+            assert call(daemon, "atlas_trace", kind="confirmed", pointers=[ptr])["status"] == "recorded"
+        elif case == "audio_video":
+            for sid, locator, phrase in (("clip.mp4", "video", "Video rendering is unavailable"),
+                                         ("talk.wav", "audio", "Audio rendering is unavailable")):
+                ptr = mcp_living._media_ptr(bundle.media_census.sources[sid], locator)
+                refused = call(daemon, "atlas_open", ptr_id=ptr, render=True)
+                assert refused["error"] == "visual_unsupported_type" and phrase in refused["hint"]
+                assert "same ptr_id without render" in refused["hint"]
+                opened = call(daemon, "atlas_open", ptr_id=ptr)
+                assert "error" not in opened and "observations" in opened and "render=true" not in opened["hint"]
+        elif case == "uninspected_pdf":
+            ptr = text_ptr(bundle, "page.pdf")
+            def uninspected(*a, **k):
+                raise visual_open.VisualOpenError("visual_uninspected_pixels")
+            monkeypatch.setattr(Daemon, "render_page", uninspected)
+            refused = call(daemon, "atlas_open", ptr_id=ptr, render=True)
+            assert refused["error"] == "visual_uninspected_pixels" and "same ptr_id without render" in refused["hint"]
+            assert "allow_uninspected_visual=true" in refused["hint"]
+            opened = call(daemon, "atlas_open", ptr_id=ptr)
+            assert opened["verified"] is True and "Verified page text" in opened["text"]
+        elif case == "secret_opt_in":
+            refused = call(daemon, "atlas_open", ptr_id=text_ptr(bundle, "page.pdf"), render=True,
+                           allow_uninspected_visual=True)
+            assert refused["error"] == "secret_refused" and "allow_uninspected_visual=true" not in refused.get("hint", "")
+        elif case == "pointers":
+            inactive = make_ptr_id(bundle.cursor, 1_000_000)
+            stale = "p_000000000000_0"
+            for ptr in ("not-a-pointer", inactive, "mptr:bad"):
+                answer = call(daemon, "atlas_open", ptr_id=ptr)
+                assert answer["error"] == "invalid_pointer" and answer["hint"] == retry
+            for ptr, error in ((stale, "stale_generation"), ("mptr:" + "0" * 32, "stale_media_pointer")):
+                answer = call(daemon, "atlas_open", ptr_id=ptr)
+                assert answer["error"] == error and "atlas_map" in answer["hint"]
+            ptr = text_ptr(bundle, "policy.md")
+            original = daemon.current_bundle
+            daemon.current_bundle = lambda timeout=0: bundle
+            try:
+                put(shop, {"policy.md": "changed source bytes"})
+                answer = call(daemon, "atlas_open", ptr_id=ptr)
+                assert answer["error"] == "stale_source" and answer["source_id"] == "policy.md"
+            finally:
+                daemon.current_bundle = original
+        elif case in {"pdf_text", "pdf_text_negative", "pdf_media_failure"}:
+            if case == "pdf_text":
+                answer = call(daemon, "atlas_map", query="quixotic extracted lantern", modality="pdf")
+                assert not answer["hits"] and not answer["media"]["found"]
+                assert answer["hint"] == 'No PDF pages matched. Matching extracted `.pdf.txt` files exist. Repeat this query with modality="text".'
+                assert "Report.PDF.TXT" not in json.dumps(answer)
+            elif case == "pdf_media_failure":
+                query = "quixotic extracted lantern"
+                assert mcp_living._pdf_text_match(bundle, query)
+                def failed_media(*a, **k):
+                    raise OSError("media lookup failed")
+                monkeypatch.setattr(mcp_living, "_media", failed_media)
+                answer = call(daemon, "atlas_map", query=query, modality="pdf")
+                assert not answer["hits"] and "media" not in answer
+                assert "Matching extracted" not in answer.get("hint", "")
+            else:
+                for query in ("absent phrase", "hiddenquixotic"):
+                    answer = call(daemon, "atlas_map", query=query, modality="pdf")
+                    assert not answer["hits"] and not answer["media"]["found"]
+                    assert "Matching extracted" not in answer.get("hint", "") and ".env.pdf.txt" not in json.dumps(answer)
+        else:
+            def add_observation():
+                current = daemon.bundle
+                store = daemon_module._own_copy(current.media_obs)
+                store.add(current.media_census, current.media_census.sources["actual.pdf"], modality="pdf_annot_link",
+                          locator="pdf:page=0", extractor_spec=media_worker.extractor_spec(),
+                          semantic_objects=[{"kind": "annot", "content": "semantic needle annotation"}])
+                return daemon._publish_media(current, current.media_census, store)
+            daemon._ask(add_observation).result(10)
+            answer = call(daemon, "atlas_map", query="semantic needle", modality="pdf")
+            assert not answer["hits"] and answer["media"]["found"]
+            assert answer["media"]["found"][0]["source_id"] == "actual.pdf"
+            assert "Matching extracted" not in answer.get("hint", "")
+
+
 if __name__ == "__main__":
     measure_scoring_rounds(Path(sys.argv[1]), sys.argv[2])

@@ -536,8 +536,8 @@ def test_both_kinds_of_wrong_pointer_say_how_to_get_a_right_one(shop):
         for ptr_id in ("policy.md:L1-L3", make_ptr_id(b.cursor, 10**6)):
             got = call(daemon, "atlas_open", ptr_id=ptr_id)[0]
             assert (got["error"], got["hint"]) == ("invalid_pointer", (
-                "Copy the complete p_... ptr_id verbatim from atlas_map. Do not construct it from a path or line range. For local "
-                "code/text, Read source_id around the returned lines."))
+                "Call atlas_map again. Copy the complete ptr_id from hits[].spans[] or media.found[]. Do not construct it from "
+                "a file path, locator, line range or shortened ID."))
         assert call(daemon, "atlas_open", ptr_id="p_000000000000_0")[0]["error"] == "stale_generation"
 
 

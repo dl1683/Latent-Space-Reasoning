@@ -45,6 +45,8 @@ if TYPE_CHECKING:  # it loads NumPy: the functions that need it import it
 DRAIN_S, QUIET_EVERY_S, MIN_SIGNAL, UTC = 10.0, 3600.0, 1e-3, "%Y-%m-%dT%H:%M:%SZ"
 MAX_INLINE_BYTES = 512 * 1024  # of changed files searched for relationships before they are published; about a second
 FIRST_PREVIEW_BYTES = 256 * 1024  # of text files whose previews a first index waits for
+MAP_PREVIEW_FILES, MAP_PREVIEW_BYTES = 3, 2_000_000  # ranked sources and their total bytes, for one search
+MAP_PREVIEW_WAIT_S, MAP_PREVIEW_RAM = 2.0, 128 * 1024 * 1024
 TRACE_WAIT_S, OPENED_WAIT_S = 30.0, 0.25  # for the writer to record a trace, and to note that a source was opened
 MAX_DEFERRED = 2  # checks in a row that may put off reading every file because somebody waits for them
 REST = 10  # after re-reading every file, leave that alone for this many times as long as it took
@@ -109,6 +111,7 @@ class Bundle(NamedTuple):
     clean_units: frozenset[int] = frozenset()  # unit ids of `pin` in which, from end to end, no guard found anything
     nli_enabled: bool = False  # were scores of similar passages asked for; without it, saved ones are not told
     code_bytes: Mapping[str, tuple[str, bytes]] = {}  # certified, digest-bound raw code; disposable and never persisted
+    deferred_previews: frozenset[str] = frozenset()  # raw sources a search may guard on demand, without saving them
 
     def line_count(self, source_id: str, file_sha256: str) -> int | None:
         return self.line_counts.get((source_id, file_sha256))
@@ -626,6 +629,8 @@ class Daemon:
         self.nli_enabled = os.environ.get(NLI_ENV) == "1" if asked is None else bool(asked)  # decided once, and not saved
         self.token, self.instance_id = os.urandom(32).hex(), str(uuid.uuid4())
         self.fence, self.gate, self.clients = threading.RLock(), _Admission(), set()
+        self.map_preview_slot = threading.Lock()  # a short mutex around checking and starting the one preview worker
+        self._map_preview_thread: threading.Thread | None = None
         self.ready, self.stopping = threading.Event(), threading.Event()
         # What other threads want recorded, in order: (what to do, the future of its result). None only ends a wait.
         self.requests: queue.SimpleQueue = queue.SimpleQueue()
@@ -937,8 +942,76 @@ class Daemon:
         text = joined.decode("utf-8")
         return g._byte_intervals(text, tuple(m.span() for m in re.finditer("\x00(?:[\x00\n]*\x00)?", atlas.chunk._scrub_pem_v3(text))))
 
+    @staticmethod
+    def _redacted_context(found: _Extract, p: Any, start: int, end: int, limit: int) -> str | None:
+        """A guarded excerpt of an affected PDF page or workbook block, never a verified opening of it."""
+        from . import _open_guard as g, _xlsx
+
+        kind = p.locator.partition(":")[0]
+        if kind not in ("pdf", "xlsx") or p.locator in found.withheld or "*" in found.withheld:
+            return None
+        try:
+            joined, text = found.joined, found.joined.decode("utf-8")
+            base = found.secrets if kind == "xlsx" else g._coalesce([
+                *found.secrets, *atlas.chunk.redact_source_bytes_v3(joined)[1]])
+            protected = g._coalesce([*base, *g._folded_findings(joined, base), *g._folded_cards(joined)])
+            touching = tuple((a, b) for a, b in protected if a < end and b > start)
+            if not touching:
+                return None
+            if kind == "pdf":
+                pans = g._coalesce(g._byte_intervals(text, g._pan_intervals(text)))
+                if any(not any(x <= a and b <= y for x, y in pans) for a, b in touching):
+                    return None
+            else:
+                block = _xlsx.read_block(joined[start:end], begins=start)
+                cells = {(c.start, c.end): c for c in block.cells}
+                if any(a < block.header_end for a, _ in touching) or any((a, b) not in cells for a, b in touching):
+                    return None  # a sheet name, a finding across cells, or an uncertain boundary is not recoverable
+                affected = [cells[a, b] for a, b in touching]
+                rows = {c.row for c in affected}
+                unaffected = lambda c: c.value and all(not (a < c.end and b > c.start) for a, b in touching)
+                if any(sum(bool(unaffected(c)) for c in block.cells if c.row == row) < 3 for row in rows):
+                    return None
+                allowed = lambda c: c.kind.removeprefix("cached:") == "number" or (
+                    c.kind.removeprefix("cached:") == "text" and re.fullmatch(r"[A-Z0-9]{1,32}", c.value) is not None)
+                if any(not allowed(c) for c in affected):
+                    return None
+            raw = joined[start:end]
+            unit = atlas.chunk.RawUnit(p.source_id, p.source_version, 0, len(raw), hashlib.sha256(raw).hexdigest(),
+                                       raw.decode("utf-8"), kind="derived", locator=p.locator, file_sha256=p.file_sha256,
+                                       extractor_spec_sha256=p.extractor_spec_sha256)
+            # Eligibility and delivery must use the same expanded findings, including folded cell values.
+            document = g.GuardedDocument(joined, {p.locator: start}, protected, found.withheld)
+            judged = g.guard_previews(document, [unit], source_id=p.source_id, title_rule=None,
+                                      preview_chars=min(limit, 4096), scope_chars=0)
+            if judged.failed or len(judged.shown) != 1:
+                return None
+            excerpt = judged.shown[0]
+            content = excerpt.replace("[REDACTED]", "").strip()
+            clipped = content.removesuffix("…")
+            if len(clipped) > 1 and "[REDACTED]".startswith(clipped):
+                return None
+            if kind == "xlsx":
+                header = raw.partition(b"\n")[0].decode("utf-8", "replace")
+                if not excerpt.startswith(header):
+                    return None
+                after_header = excerpt[len(header):].replace("[REDACTED]", "")
+                has_cell_value = any(
+                    not (len(val.removesuffix("…")) > 1 and "[REDACTED]".startswith(val.removesuffix("…")))
+                    and any(c.isalnum() for c in val)
+                    for val in re.findall(
+                        r'\["[A-Z]+","(?:cached:)?(?:text|number|bool|error|blank|formula)",(?:"([^"]*)"|(-?\d+(?:\.\d+)?))',
+                        after_header,
+                    )
+                    for val in val if val
+                )
+                if not has_cell_value:
+                    return None
+            return excerpt if any(c.isalnum() for c in content) else None
+        except Exception:  # noqa: BLE001 - an incomplete or ambiguous judgment keeps the strict refusal
+            return None
     def derived_part(self, raw: bytes, p: Any, generation: Generation, following: Iterable[list] = (),
-                     max_chars: int = 16000, paragraphs: Sequence[Sequence[Any]] | None = None) -> tuple:
+                     max_chars: int = 16000, paragraphs: Sequence[Sequence[Any]] | None = None, *, recover: bool = False) -> tuple:
         """Runs on `self.pdf`, for a workbook on its other threads. The whole page, paragraph or block of rows that a pointer of `generation` is in, where it begins in the text of
         its document, and the secrets of that text; a part that is withheld is one from end to end. Then how many pages there
         are, or of a workbook its sheets, and the eligible text and place of the parts of `following`, one list for each part, within `max_chars` altogether.
@@ -1009,6 +1082,7 @@ class Daemon:
             refused = failed = True
         if served() and not failed:  # else what was read may already be out of date, or was not judged to its end
             self.extracts.put(key, found)
+        recovery = self._redacted_context(found, p, start, end, min(max_chars, 4096)) if recover and refused and not failed else None
         if refused:
             following, paragraphs = (), None
         for pointers in following:
@@ -1027,7 +1101,7 @@ class Daemon:
         after = None if paragraphs is None else self._paragraphs_after(
             found, p, made_of, paragraphs, lambda *of: protected(*of, max(room, 0)))
         whole = p.locator in found.withheld or refused and container == "docx"
-        return text, start, ((start, end),) if whole else found.secrets, found.sheets or found.pages, more, found.withheld, after
+        return text, start, ((start, end),) if whole else found.secrets, found.sheets or found.pages, more, found.withheld, after, recovery
 
     @staticmethod
     def _to_judge(q: Any, start: int, end: int, ahead: int = 0) -> tuple[int, int, int]:
@@ -1489,6 +1563,9 @@ class Daemon:
 
         units, sources = pin._generation.source_to_units, table.sources
         return {"line_counts": self.line_counts, "code_bytes": self._code_cache(pin),
+                "deferred_previews": frozenset(s for s in self.unread if s not in self.unjudged
+                                               and atlas.chunk.container_kind(s) is None and not is_secret_path(s)
+                                               and not atlas.snapshot.is_withheld_path(s)),
                 "clean_units": frozenset(int(u) for sid, entry in sources.items() if not is_secret_path(sid)
                                          and not atlas.snapshot.is_withheld_path(sid)
                                          for u, passed in zip(units[sid], entry[7]) if passed == "1"),

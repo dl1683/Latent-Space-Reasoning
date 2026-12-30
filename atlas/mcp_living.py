@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse, base64, contextlib, copy, functools, hashlib, itertools, json, math, os, re, socket, subprocess, sys, threading, time, unicodedata
 from collections import Counter
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
@@ -263,8 +264,8 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "verification_failed": "do not cite this pointer; call atlas_map again",
     "internal_error": "retry once; if it fails again, read the files directly",
     "stale_generation": "call atlas_map again",
-    "invalid_pointer": "Copy the complete p_... ptr_id verbatim from atlas_map. Do not construct it from a path or line range. For local "
-                       "code/text, Read source_id around the returned lines.",
+    "invalid_pointer": "Call atlas_map again. Copy the complete ptr_id from hits[].spans[] or media.found[]. Do not construct it from a "
+                       "file path, locator, line range or shortened ID.",
     "refresh_incomplete": "the folder could not be checked to the end just now, so nobody knows what changed: this is not an empty list. "
                           "Keep the same `since` and retry shortly, or compare the files yourself, such as with git diff",
     "stale_cursor": "the index changed while this was being read, so nothing was returned; call atlas_map again",
@@ -480,6 +481,149 @@ def _preview(bundle: Any, p: Any) -> dict[str, str]:
     text = bundle.previews.get(int(p.unit_id))  # made while indexing: a map never reads a file
     return {"preview": _safe(text, p.source_id)} if text else {}
 
+
+def _guarded_raw_previews(daemon: Any, bundle: Any, pointers: Sequence[Any], byte_limit: int, *,
+                          deadline: float | None = None, out: dict[int, str] | None = None,
+                          out_lock: threading.Lock | None = None) -> dict[int, str]:
+    """Guard selected raw passages against their exact current files. Nothing here is saved or certified."""
+    from . import _open_guard, daemon as daemon_module
+
+    out = {} if out is None else out
+    out_lock = threading.Lock() if out_lock is None else out_lock
+    grouped = {}
+    for p in pointers:
+        sid = p.source_id
+        if sid in grouped:
+            grouped[sid].append(p)
+        elif sid in bundle.deferred_previews and len(grouped) < daemon_module.MAP_PREVIEW_FILES:
+            grouped[sid] = [p]
+    for sid, units in grouped.items():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if byte_limit <= 0 or _is_secret_path(sid) or atlas.snapshot.is_withheld_path(sid):
+            continue
+        try:
+            try:
+                if (daemon.root / sid).stat().st_size > byte_limit:
+                    continue
+            except FileNotFoundError:
+                daemon.suspect(sid)
+                continue
+            expected = (bundle.pin.source_obs.get(sid) or {}).get("content_sha256")
+
+            def read() -> tuple[Any, Any]:
+                nonlocal byte_limit
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None, None
+                try:
+                    raw = atlas.chunk._read_scanned_file(daemon.root / sid, daemon.root, (daemon.index,), byte_limit, container=False)
+                except BaseException:
+                    byte_limit = 0  # any indeterminate post-read failure may already have consumed bytes
+                    raise
+                if isinstance(raw, bytes):
+                    byte_limit = max(0, byte_limit - len(raw))
+                return raw if isinstance(raw, bytes) else None, (
+                    hashlib.sha256(raw).hexdigest() if isinstance(raw, bytes) else None)
+
+            raw = _as_indexed(daemon, sid, expected, read, daemon.suspect)
+            if raw is None:
+                continue
+            raw.decode("utf-8")
+            for p in units:
+                if atlas.snapshot.is_derived_pointer(p) or hashlib.sha256(raw[p.byte_start:p.byte_end]).hexdigest() != p.sha256:
+                    raise ValueError("span_sha256_mismatch")
+            raw_units = [atlas.chunk.RawUnit(sid, p.source_version, p.byte_start, p.byte_end, p.sha256,
+                                             raw[p.byte_start:p.byte_end].decode("utf-8"), p.line_start, p.line_end) for p in units]
+            document = _open_guard.guard_document(raw, source_id=sid)
+            judged = _open_guard.guard_previews(document, raw_units, source_id=sid, title_rule=None,
+                                                preview_chars=daemon_module.PREVIEW_CHARS, scope_chars=daemon_module.SCOPE_CHARS)
+            if judged.failed:
+                continue
+            completed = {}
+            for p, excerpt in zip(units, judged.shown, strict=True):
+                excerpt = _safe(excerpt, sid)
+                if any(c.isalnum() for c in excerpt.replace("[REDACTED]", "")):
+                    completed[int(p.unit_id)] = excerpt
+            with out_lock:
+                out.update(completed)
+        except (OSError, UnicodeError, ValueError, ToolError):
+            continue
+        except Exception:  # noqa: BLE001 - an optional excerpt never displaces the safe pointer-and-cue answer
+            continue
+    return out
+
+
+def _fill_deferred_previews(daemon: Any, bundle: Any, body: dict[str, Any], rid: Any) -> None:
+    """Fill at most three ranked sources' missing raw previews in one bounded, unqueued worker."""
+    if not body.get("hits") or not getattr(bundle, "deferred_previews", ()):
+        return
+    from . import daemon as daemon_module, ram_guard
+
+    deadline, pointers, sources = time.monotonic() + daemon_module.MAP_PREVIEW_WAIT_S, [], set()
+    for hit in body["hits"]:
+        sid = hit["source_id"]
+        if sid in sources or sid not in bundle.deferred_previews or _is_secret_path(sid) or atlas.snapshot.is_withheld_path(sid):
+            continue
+        try:
+            selected = [_resolve(bundle, span["ptr_id"]) for span in hit["spans"]
+                        if int(span["ptr_id"].rpartition("_")[2]) not in bundle.previews]
+        except (ToolError, ValueError):
+            continue
+        selected = [p for p in selected if p.source_id == sid and not atlas.snapshot.is_derived_pointer(p)]
+        if selected:
+            sources.add(sid)
+            pointers.extend(selected)
+        if len(sources) == daemon_module.MAP_PREVIEW_FILES:
+            break
+    if not pointers:
+        return
+    try:
+        ram_guard.admit_host_ram_allocation(daemon_module.MAP_PREVIEW_RAM, "on-demand map previews")
+        rss = daemon_module._own_rss()
+        if rss is None or rss + daemon_module.MAP_PREVIEW_RAM >= 2 * 2**30:
+            return
+    except (OSError, RuntimeError, ValueError):
+        return
+    if not daemon.map_preview_slot.acquire(blocking=False):
+        return
+    job, made, made_lock = Future(), {}, threading.Lock()
+
+    def work() -> None:
+        try:
+            _guarded_raw_previews(daemon, bundle, pointers, daemon_module.MAP_PREVIEW_BYTES,
+                                  deadline=deadline, out=made, out_lock=made_lock)
+        except BaseException as exc:  # the request treats every optional-worker failure as no enrichment
+            job.set_exception(exc)
+        else:
+            job.set_result(None)
+
+    try:
+        if daemon._map_preview_thread is not None and daemon._map_preview_thread.is_alive():
+            return
+        worker = threading.Thread(target=work, name="atlas-map-previews", daemon=True)
+        daemon._map_preview_thread = worker
+        worker.start()
+    except Exception:
+        daemon._map_preview_thread = None
+        return
+    finally:
+        daemon.map_preview_slot.release()
+    try:
+        job.result(max(0.0, deadline - time.monotonic()))
+    except Exception:  # noqa: BLE001 - a timeout still returns every source completed before it
+        pass
+    with made_lock:
+        completed = dict(made)
+    for hit in body["hits"]:
+        for span in hit["spans"]:
+            uid = int(span["ptr_id"].rpartition("_")[2])
+            if uid in completed:
+                span["preview"] = _safe(completed[uid], hit["source_id"])
+                cues = [cue for cue in span.get("cue", "").split("; ") if cue and not cue.startswith("about: ")]
+                if cues:
+                    span["cue"] = "; ".join(cues)
+                else:
+                    span.pop("cue", None)
 
 class _Block(NamedTuple):
     """A block of rows of a workbook, as the index has it."""
@@ -1157,16 +1301,16 @@ def _make_room(payload: dict[str, Any], rid: Any) -> None:
             return
 
 
-def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any, matched_text_hits: bool) -> None:
+def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any, matched_text_hits: bool) -> bool:
     """Tell of media with the room that is left. The rest of the reply is final by then: nothing but the counts of
     near-duplicates makes way for media, only, if need be, for `media_omitted`, which counts what was found and does not fit."""
     try:
         told = _media(bundle, args, matched_text_hits=matched_text_hits)
     except Exception as exc:  # noqa: BLE001 - what is found in text is answered either way
         print(f"atlas: media could not be told: {type(exc).__name__}", file=sys.stderr)
-        return
+        return True
     if told is None:
-        return
+        return False
     found = told["found"]
     counts = _uncount(payload)
     while _excess({**payload, "media": told}, MAP_BUDGET, rid) > 0 and next(counts, True) is None:
@@ -1182,7 +1326,7 @@ def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], ri
             break
     else:
         if not found:
-            return
+            return False
         payload |= {"media_omitted": len(found) - len(told["found"]), "truncated": True}
         if told["found"]:
             payload["media"] = told
@@ -1191,14 +1335,22 @@ def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], ri
             payload["hint"] += " Media matched too but did not fit: ask again with " + (
                 f"{kinds}." if args["modality"] == "all" else "a smaller k.")
             _make_room(payload, rid)
-            return
+            return False
     if told["found"] and not (payload.get("hits") or payload.get("landmarks")):
-        heard = {item["modality"] == "audio" for item in told["found"]}
-        hint, payload["hint"] = payload["hint"], "No text matched, but `media` did. It is recognized, not verified: " + (
-            "look at it with atlas_open(ptr_id=..., render=true)." if heard == {False} else
-            "open it with atlas_open(ptr_id=...)" + (", and a picture or page with render=true." if False in heard else "."))
+        kinds = {item["modality"] for item in told["found"]}
+        hint = payload["hint"]
+        if kinds <= {"image", "pdf"}:
+            recovery = "look at it with atlas_open(ptr_id=..., render=true)."
+        elif kinds == {"video"}:
+            recovery = "open it with atlas_open(ptr_id=...) for indexed keyframe observations; video rendering is unavailable."
+        elif kinds == {"audio"}:
+            recovery = "open it with atlas_open(ptr_id=...) for available transcript and sound activity."
+        else:
+            recovery = "open these with atlas_open(ptr_id=...); use render=true only for images and PDF pages."
+        payload["hint"] = "No text matched, but `media` did. It is recognized, not verified: " + recovery
         if _excess(payload, MAP_BUDGET, rid) > 0:
             payload["hint"] = hint
+    return False
 
 
 def _code_pointer(bundle: Any, sid: str, start: int, end: int) -> Any | None:
@@ -1284,6 +1436,16 @@ def _enrich_code(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], 
             "ptr_id": make_ptr_id(bundle.cursor, target.unit_id), "symbol": lead.name, "witness": f"L{first}-L{last}"})
     return payload if _fits_without_sheets(payload, rid) else before
 
+def _pdf_text_match(bundle: Any, query: str) -> bool:
+    """Whether a positive lexical match lives in an extracted PDF text file, without naming that file."""
+    import numpy as np
+
+    pin = bundle.pin
+    admitted = np.array([s.lower().endswith(".pdf.txt") and not _is_secret_path(s) and not atlas.snapshot.is_withheld_path(s)
+                         for s in pin._src_names] or [False])
+    mask = pin._pos_safe_mask & admitted[pin._pos_src_idx]
+    return bool(bundle.backend.atlas._bm25_for(pin).top_with_scores(query, 1, safe_mask=mask)[0])
+
 def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
     import numpy as np
 
@@ -1317,6 +1479,8 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         mask = mask & np.array([modality_of(s) == args["modality"] for s in pin._src_names] or [False])[pin._pos_src_idx]
     if view == "search":
         body = (_search if asked else _landscape)(bundle, args, mask)
+        if asked:
+            _fill_deferred_previews(daemon, bundle, body, rid)
         unread = bundle.coverage.get("media_not_indexed", {}).get(args["modality"], 0) - bundle.modalities.get(args["modality"], 0)
         if unread > 0 and not (body.get("hits") or body.get("landmarks")):
             body["hint"] = (f"media_not_indexed: this folder has {unread} {args['modality']} file(s) that Atlas has not read, so "
@@ -1339,7 +1503,11 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
     parsed = {}, {}
     for _ in range(MEDIA_LOOKS if view == "search" else 0):
         answer = copy.deepcopy(payload)
-        _add_media(answer, bundle, args, rid, text_matched)
+        media_failed = _add_media(answer, bundle, args, rid, text_matched)
+        if asked and view == "search" and args["modality"] == "pdf" and not answer.get("hits") and not media_failed \
+                and not answer.get("media", {}).get("found") and not answer.get("media_omitted") and _pdf_text_match(bundle, args["query"]):
+            recovery = "No PDF pages matched. Matching extracted `.pdf.txt` files exist. Repeat this query with modality=\"text\"."
+            answer["hint"] = (answer["hint"] + " " + recovery) if "media_not_indexed" in answer.get("hint", "") else recovery
         answer = _enrich_code(answer, bundle, args, rid, parsed)
         _hint_at_sheets(answer, rid)
         now = _require_current(daemon, bundle, records=not asked, stats=stats, cited=[
@@ -1543,11 +1711,27 @@ def _no_pages(why: str) -> ToolError:
     return ToolError("invalid_arguments", argument="max_pages", expected=f"an integer from 1 to {MAX_OPEN_PAGES}", reason=why)
 
 
-def _refusal(exc: Exception, sid: str) -> ToolError:
+def _render_retry(kind: str) -> str:
+    what = "indexed keyframe observations" if kind == "video" else "available transcript and sound activity"
+    return f"{kind.capitalize()} rendering is unavailable. Open the same ptr_id without render for {what}."
+
+
+def _refusal(exc: Exception, sid: str, *, passage: Any = None, kind: str = "") -> ToolError:
     """A refusal of the parts that read media, as a tool tells it. What they say of a file never quotes it."""
     reason = getattr(exc, "reason", "verification_failed")
     detail = str(exc).partition(": ")[2]
-    return ToolError(reason, source_id=sid, **({"detail": detail} if detail else {}))
+    hint = None
+    if reason == "visual_uninspected_pixels":
+        consent = "Only request unchecked pixels with allow_uninspected_visual=true if explicitly authorized."
+        if kind == "pdf" and passage is not None:
+            hint = ("Pixels have not been checked for credentials. Open the same ptr_id without render for verified page text. " + consent)
+        elif kind == "pdf":
+            hint = ("Pixels have not been checked for credentials. Open the same ptr_id without render for available observations, or "
+                    "call atlas_map for a text pointer. " + consent)
+        elif kind == "image":
+            hint = ("Pixels have not been checked for credentials. Retry after inspection completes, or open the same ptr_id without "
+                    "render for available recognized observations. " + consent)
+    return ToolError(reason, source_id=sid, **({"detail": detail} if detail else {}), **({"hint": hint} if hint else {}))
 
 
 def _page_signature(store: Any, source: Any, page: int) -> str | None:
@@ -1568,15 +1752,16 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     census, store, passage, page, read_by, stats = bundle.media_census, bundle.media_obs, None, None, current_specs(), daemon.stats
     if args["ptr_id"].startswith("mptr:"):
         if (match := _MEDIA_PTR.fullmatch(args["ptr_id"])) is None or census is None:
-            raise ToolError("invalid_pointer", hint="pass a ptr_id returned by atlas_map")
+            raise ToolError("invalid_pointer")
         try:
             source = census.resolve(match[1])
         except ValueError as exc:
-            raise ToolError(getattr(exc, "reason", "invalid_pointer"), hint=HINTS["stale_media_pointer"]) from None
+            reason = getattr(exc, "reason", "invalid_pointer")
+            raise ToolError(reason, hint=HINTS["stale_media_pointer"] if reason == "stale_media_pointer" else HINTS["invalid_pointer"]) from None
         sid, sha256, kind, page = source.source_id, source.raw_sha256, source.modality, match[3] and int(match[3])
         if match[2] and match[2].partition(":")[0] != kind or kind == "pdf" and page is None:
             raise ToolError("invalid_pointer", source_id=sid, hint="name one page of a PDF: mptr:...#pdf:page=0" if kind == "pdf" else
-                            "pass a ptr_id returned by atlas_map")
+                            HINTS["invalid_pointer"])
         locator = match[2] or kind
     else:
         passage = _resolve(bundle, args["ptr_id"])
@@ -1593,7 +1778,7 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     if atlas.snapshot.is_withheld_path(sid) or _is_secret_path(sid):
         raise ToolError("secret_refused", reason="the file name looks like a credential")
     if args["render"] and kind not in ("image", "pdf"):
-        raise ToolError("visual_unsupported_type", source_id=sid)
+        raise ToolError("visual_unsupported_type", source_id=sid, hint=_render_retry(kind))
     if args["verify_semantic"] and kind != "pdf":
         raise ToolError("semantic_unsupported_type", source_id=sid)
 
@@ -1676,7 +1861,7 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
                 read_whole(stream)
     except visual_open.VisualOpenError as exc:
         if exc.reason != "stale_source":
-            raise _refusal(exc, sid) from None
+            raise _refusal(exc, sid, passage=passage, kind=kind) from None
         daemon.suspect(sid)
         raise ToolError("stale_source", source_id=sid, reason="changed") from None
     except FileNotFoundError:
@@ -1700,7 +1885,7 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
         about["semantic_objects"] = [{k: _safe(v, sid) if isinstance(v, str) and k != "value_digest" else v for k, v in o.items()} for o in objects]
         about |= {} if whole else {"semantic_objects_incomplete": True}
     if picture is None and not args["verify_semantic"]:
-        about |= _recognized(records, max(1, min(16000, args["max_chars"])), sid)
+        about |= _recognized(records, max(1, min(16000, args["max_chars"])), sid, kind)
         if kind == "audio":
             about |= _heard(daemon, store, source, about["observations"])
             if rest := records[len(about["observations"]):]:
@@ -1710,7 +1895,7 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
         try:
             visual_open.verify_visual_frame_budget(_reply(rid, result=_result_blocks(answer)))
         except visual_open.VisualOpenError as exc:
-            raise _refusal(exc, sid) from None
+            raise _refusal(exc, sid, passage=passage, kind=kind) from None
 
     def released() -> None:
         """The last look: what this answer was made from, and by, is still what is served, and no secret was found in it
@@ -1735,7 +1920,7 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     return answer
 
 
-def _recognized(records: Sequence[Mapping[str, Any]], room: int, sid: str) -> dict[str, Any]:
+def _recognized(records: Sequence[Mapping[str, Any]], room: int, sid: str, kind: str) -> dict[str, Any]:
     """What was recognized at one place, in up to `room` characters."""
     out, cut = [], False
     for r in records:
@@ -1749,8 +1934,15 @@ def _recognized(records: Sequence[Mapping[str, Any]], room: int, sid: str) -> di
                     **({"acoustic_occurrences": r["acoustic_occurrences"]} if r["modality"] == "audio_activity" else {}),
                     **{k: r["metadata"][k] for k in ("ocr_status", "duration_s", "ambiguous_occurrences", "transcript_text", "abstention",
                                                "stt_status") if k in r["metadata"]}})
-    return {"observations": out, "truncated": cut, "hint": "Recognized, not verified text: look at the picture with render=true before you "
-            "rely on it." if out else "Nothing was read of this yet; retry later, or look at a picture with render=true."}
+    if kind == "video":
+        hint = ("Recognized, not verified text from indexed video keyframes. Video rendering is unavailable; use these observations."
+                if out else "Nothing was read of this video yet; retry later. Open the same ptr_id without render for keyframe observations.")
+    elif kind == "audio":
+        hint = "Recognized, not verified audio. Open the same ptr_id without render for available transcript and sound activity."
+    else:
+        hint = ("Recognized, not verified text: look at the picture with render=true before you rely on it." if out else
+                "Nothing was read of this yet; retry later, or look at a picture with render=true.")
+    return {"observations": out, "truncated": cut, "hint": hint}
 
 
 def _heard(daemon: Any, store: Any, source: Any, told: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1805,13 +1997,13 @@ def _raw(daemon: Any, bundle: Any, p: Any, suspect: Any = lambda sid: None) -> b
     return _as_indexed(daemon, p.source_id, (bundle.pin.source_obs.get(p.source_id) or {}).get("content_sha256"), read, suspect)
 
 
-def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), limit: int = 1, paragraphs: Any = None) -> tuple:
+def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), limit: int = 1, paragraphs: Any = None, *, recover: bool = False) -> tuple:
     """The text of `raw` that a passage is in, where it is there, and `Daemon.derived_part`'s account of the rest, once the
     passage is found to be exactly what was indexed. What of it is protected is for the caller to look at."""
     sid = p.source_id
     if atlas.snapshot.is_derived_pointer(p):  # the one page, paragraph or block of rows the pointer names, and its place among the secrets
-        job, begun = (daemon.pdf.submit_book if p.locator.startswith("xlsx:") else lambda *a: (daemon.pdf.submit(*a), None))(
-            daemon.derived_part, raw, p, bundle.generation, following, limit, paragraphs)
+        job, begun = (daemon.pdf.submit_book if p.locator.startswith("xlsx:") else lambda *a, **k: (daemon.pdf.submit(*a, **k), None))(
+            daemon.derived_part, raw, p, bundle.generation, following, limit, paragraphs, recover=recover)
         try:
             if begun is not None and not begun.wait(XLSX_TURN_S):
                 raise TimeoutError
@@ -1824,7 +2016,7 @@ def _passage(daemon: Any, bundle: Any, p: Any, raw: bytes, following: Any = (), 
             raise ToolError("verification_failed", source_id=sid, reason=getattr(exc, "reason", type(exc).__name__)) from None
         start, end = p.utf8_start, p.utf8_end
     else:
-        data, rest, start, end = raw, (0, _secret_ranges(raw, sid), 0, (), frozenset(), None), p.byte_start, p.byte_end
+        data, rest, start, end = raw, (0, _secret_ranges(raw, sid), 0, (), frozenset(), None, None), p.byte_start, p.byte_end
     if hashlib.sha256(data[start:end]).hexdigest() != atlas.snapshot.pointer_content_sha256(p):
         raise ToolError("verification_failed", source_id=sid, reason="span_sha256_mismatch")
     return data, start, end, *rest
@@ -1837,16 +2029,23 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         raise _no_pages("out of range")
     if args["max_pages"] > 1 and (args["ptr_id"].startswith("mptr:") or args["render"] or args["verify_semantic"] or args["scope"] != "auto"):
         raise _no_pages("more than one page needs a p_... pointer and scope=\"auto\", without render or verify_semantic")
+    p, semantic_docx = None, False
+    if args["verify_semantic"] and not args["render"] and not args["ptr_id"].startswith("mptr:"):
+        p = _resolve(bundle, args["ptr_id"])
+        if getattr(p, "locator", "").startswith("docx:"):
+            semantic_docx, args = True, {**args, "verify_semantic": False}
     if args["ptr_id"].startswith("mptr:") or args["render"] or args["verify_semantic"]:
         return _open_media(daemon, bundle, args, session, rid)
-    p, limit = _resolve(bundle, args["ptr_id"]), max(1, min(16000, args["max_chars"]))
+    p, limit = p or _resolve(bundle, args["ptr_id"]), max(1, min(16000, args["max_chars"]))
     if atlas.snapshot.is_withheld_path(p.source_id) or _is_secret_path(p.source_id):
         raise ToolError("secret_refused", reason="the file name looks like a credential")
     derived, sid, following = atlas.snapshot.is_derived_pointer(p), p.source_id, _following(bundle, args, p)
     raw = _raw(daemon, bundle, p, daemon.suspect)
     by_paragraph = args["scope"] == "auto" and derived and p.locator.startswith("docx:")
     beside, paragraphs = _next_paragraphs(bundle, p) if by_paragraph else ([], None)  # None: only the one opened is given
-    data, start, end, at, protected, pages, more, withheld, after = _passage(daemon, bundle, p, raw, following, limit, paragraphs)
+    data, start, end, at, protected, pages, more, withheld, after, recovery = _passage(
+        daemon, bundle, p, raw, following, limit, paragraphs,
+        recover=args["scope"] == "auto" and derived and p.locator.startswith(("pdf:", "xlsx:")))
     file_sha256, unit_sha256 = bundle.pin.source_obs[sid]["content_sha256"], atlas.snapshot.pointer_content_sha256(p)
     how = {"pdf": "page", "docx": "paragraph", "xlsx": "rows"}[atlas.extract.parse_locator(p.locator)[0]] if derived else "python" if sid.lower().endswith(".py") else (
         "prose" if modality_of(sid) == "text" else "unit")
@@ -1869,6 +2068,17 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
         # secret, if any of it is. Nobody asked for the passage alone, so what only the guard of the index finds counts too.
         if (not auto or is_protected(at + start, at + end) or not _is_utf8(data[start:end])
                 or not is_clean_passage(data, start, end)):
+            if recovery is not None:
+                answer = {"status": "redacted_preview", "verified": False, "partial": True, "ptr_id": args["ptr_id"],
+                          "source_id": sid, "gen_cursor": bundle.cursor, "locator": _where(p), "redacted_preview": recovery,
+                          "hint": "Protected content was omitted. Use an unaffected pointer for verified evidence."}
+                _require_current(daemon, bundle)
+                with daemon.fence:
+                    now = daemon.current_bundle(0.0)
+                    if now is None or (now.cursor, now.generation) != (bundle.cursor, bundle.generation) or not _is_same(
+                            now, p, file_sha256):
+                        raise ToolError("stale_cursor", current_cursor=now and now.cursor)
+                return answer  # no text identity, following evidence, coaccess reinforcement, or exact-open credit
             raise ToolError("secret_refused", source_id=sid, reason="the text contains credential-like text")
         scope = _scope_open.Scope("unit", start, end, False, "withheld_neighbor")
     if by_paragraph and not _is_whole(p, beside, data):  # however much of it will be given, and whether or not anything follows
@@ -1909,6 +2119,9 @@ def atlas_open(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid
               **(_sheets_around(bundle, p, pages) if derived and how == "rows" else {}),
               **({"track_changes": redlines[:MAX_REDLINES]} if redlines else {}),
               **({"more_track_changes": n} if (n := len(redlines) - MAX_REDLINES) > 0 else {})}
+    if semantic_docx:
+        answer |= {"semantic_verified": False,
+                   "hint": "PDF annotation verification does not apply to DOCX. The returned document text was verified."}
     opened, room = [p], limit - len(window.text)
     for units, (text, begins) in zip(following, more) if following and complete else ():  # never a page behind one left out
         q, told = units[0], text.decode("utf-8")
