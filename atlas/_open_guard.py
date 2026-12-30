@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import bisect
 import collections
+import dataclasses
 import decimal
 import functools
 import hashlib
 import re
 import threading
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence
 from xml.etree import ElementTree
 
 from . import _xlsx, chunk, extract
@@ -1444,7 +1445,7 @@ def _excerpt(text: str, cap: int, *, whole: bool) -> tuple[str, bool]:
 
 
 def _guard_previews(document: GuardedDocument, units: Sequence[Any], title_rule: re.Pattern[str] | None,
-                    preview_chars: int, scope_chars: int) -> GuardedPreviews:
+                    preview_chars: int, scope_chars: int) -> tuple[GuardedPreviews, bool]:
     joined, begins, secrets, withheld, _ = document
     spans = [(begins[u.locator] + u.byte_start, begins[u.locator] + u.byte_end) for u in units]
     workbook = next(iter(begins), "").startswith("xlsx:")  # then `secrets` has what the guard of the index finds already
@@ -1476,7 +1477,21 @@ def _guard_previews(document: GuardedDocument, units: Sequence[Any], title_rule:
             if (named := title_rule.search(text)) is not None:
                 title, whole = _excerpt(_on_one_line(named[1].rstrip("# \t\r\"'")), scope_chars, whole=False)
                 title = title if whole else ""
-    return GuardedPreviews(title, tuple(shown), clean)
+    return GuardedPreviews(title, tuple(shown), clean), not (protected or withheld)
+
+
+def _judged_previews(document: GuardedDocument, units: Sequence[Any], *, source_id: str, title_rule: re.Pattern[str] | None,
+                     preview_chars: int, scope_chars: int) -> tuple[GuardedPreviews, bool]:
+    """`guard_previews`, and whether all of `document` was judged and nothing anywhere in it is protected."""
+    failed = document.failed
+    if not units:
+        return GuardedPreviews("", (), "", failed), False
+    try:
+        if not failed and not is_secret_path(source_id):
+            return _guard_previews(document, units, title_rule, preview_chars, scope_chars)
+    except Exception:  # what was not judged to its end is not shown
+        failed = True
+    return GuardedPreviews("", (_MARKER,) * len(units), "0" * len(units), failed), False
 
 
 def guard_previews(document: GuardedDocument, units: Sequence[Any], *, source_id: str,
@@ -1484,12 +1499,87 @@ def guard_previews(document: GuardedDocument, units: Sequence[Any], *, source_id
     """An excerpt on one line of each unit of `document`, its title, and which units are clean from end to end: their bytes
     are UTF-8, and neither guard finds anything in them, as they are or on one line. Both guards read the whole document,
     so what is split between units is found in each. When one fails nothing is shown and nothing is clean."""
-    failed = document.failed
-    if not units:
-        return GuardedPreviews("", (), "", failed)
+    return _judged_previews(document, units, source_id=source_id, title_rule=title_rule, preview_chars=preview_chars,
+                            scope_chars=scope_chars)[0]
+
+
+# ---------------------------------------------------------------------- excerpts of a large raw file
+# A large file can be judged by what is near a passage if nothing in it reaches further. Only a private key and the value of an
+# assignment have no end that is known beforehand, so a file with a beginning of either is read whole. All else ends at a line
+# that begins, indented or not, with a mark or a word that no rule reads as part of a number, a token or a row of a table. What
+# is found on both sides of white space is joined over it, so a word that a guard may itself protect is not such a word.
+_WHOLE_SCAN_BYTES, _CUT_BYTES = 64 * 1024, 4096
+_CUT_RE = re.compile(
+    rb"\n(?=[ \t]*(?:[#();<>|{}*]|"
+    rb"(?!(?i:bearer |akia|apikey[a-z]{3}|[a-f]{8,} ))"
+    rb"(?:(?=[A-Za-z]{1,9} )|(?=(?:[A-Za-z]*[AEIOUYaeiouy]){3}))"
+    rb"[A-Za-z]{1,11} ))"
+)
+# More than both guards take for a name and its delimiter, also once a finding beside it is masked.
+_PREFLIGHT_ASSIGN_RE = re.compile(
+    r"(?:api[_-]?key[0-9_-]?+[A-Za-z0-9_-]{0,64}+|"
+    r"secret[_-]?key?|"
+    r"(?:private[_-]?key|passw(?:or)?d|secret|token)"
+    r"(?:[_-][A-Za-z0-9_-]{0,64}+)?+)"
+    rf"""["']?[{_GAP}]*+[:=]""",
+    re.IGNORECASE,
+)
+
+
+def _cuts(raw: bytes, low: int, high: int) -> Iterator[int]:
+    """The places to cut after `low` and up to `high`, in order. What follows a place is read as far as it takes, also past `high`."""
+    while (low := raw.find(b"\n", low, high) + 1) > 0:
+        if _CUT_RE.match(raw, low - 1):
+            yield low
+
+
+def _neighborhoods(raw: bytes, units: Sequence[Any], source_id: str) -> Intervals | None:
+    """Stretches of a raw file that hold `units`, in which both guards find what they find there in the whole of it. None if
+    that is not certain."""
+    size = len(raw)
+    if size <= _WHOLE_SCAN_BYTES or chunk.container_kind(source_id) is not None or not all(
+            isinstance(u, chunk.RawUnit) and u.kind == "raw" and not u.locator and 0 <= u.byte_start < u.byte_end <= size for u in units):
+        return None
     try:
-        if not failed and not is_secret_path(source_id):
-            return _guard_previews(document, units, title_rule, preview_chars, scope_chars)
-    except Exception:  # what was not judged to its end is not shown
-        failed = True
-    return GuardedPreviews("", (_MARKER,) * len(units), "0" * len(units), failed)
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if "-----BEGIN" in text or _PREFLIGHT_ASSIGN_RE.search(text):
+        return None
+    around: list[tuple[int, int]] = []
+    for u in units:  # as far as is allowed on both sides, and never up to the edge of the passage itself
+        start, end = 0, size
+        if u.byte_start > _CUT_BYTES:
+            start = next(_cuts(raw, u.byte_start - _CUT_BYTES - 1, u.byte_start - 1), 0)
+            if not start:
+                return None
+        if size - u.byte_end > _CUT_BYTES:
+            end = max(_cuts(raw, u.byte_end, u.byte_end + _CUT_BYTES), default=0)
+            if not end:
+                return None
+        around.append((start, end))
+    windows = _coalesce(around)
+    for start, end in windows:
+        # On one line a stretch reads as in the whole file if it has a line break too, and digits are only those of ASCII.
+        near = raw[start:end].decode("utf-8")
+        if end - start == size or _CUT_RE.search(raw, start, end) is None or (
+                not near.isascii() and any(c.isdigit() and not c.isascii() for c in near)):
+            return None
+    return windows
+
+
+def _raw_previews(raw: bytes, units: Sequence[Any], *, source_id: str, preview_chars: int, scope_chars: int) -> tuple[GuardedPreviews, bool]:
+    """What `guard_previews` makes of these units of a raw file, without a title, and whether all of the file was judged and has
+    nothing that is protected. Of a large file only what is near the units is read, where that comes to the same."""
+    caps = {"source_id": source_id, "title_rule": None, "preview_chars": preview_chars, "scope_chars": scope_chars}
+    if (windows := _neighborhoods(raw, units, source_id)) is None:
+        return _judged_previews(guard_document(raw, source_id=source_id), units, **caps)
+    made: dict[int, tuple[str, str]] = {}
+    for start, end in windows:
+        inside = [n for n, u in enumerate(units) if start <= u.byte_start < end]
+        judged = guard_previews(guard_document(raw[start:end], source_id=source_id), [
+            dataclasses.replace(units[n], byte_start=units[n].byte_start - start, byte_end=units[n].byte_end - start) for n in inside], **caps)
+        if judged.failed:
+            return GuardedPreviews("", (_MARKER,) * len(units), "0" * len(units), True), False
+        made.update(zip(inside, zip(judged.shown, judged.clean, strict=True), strict=True))
+    return GuardedPreviews("", tuple(made[n][0] for n in range(len(units))), "".join(made[n][1] for n in range(len(units)))), False

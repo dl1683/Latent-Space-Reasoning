@@ -14,7 +14,6 @@ from collections import Counter
 from typing import Any, Collection, Mapping, Sequence
 
 import numpy as np
-from scipy.sparse import csr_matrix
 
 from .chunk import tokenize_generic
 
@@ -23,7 +22,30 @@ MIN_COSINE, MIN_JACCARD = 0.95, 0.75  # either makes two passages near-duplicate
 # Files alike before one of them makes way. Two that differ in one word may contradict each other, and both stay. Of three or
 # more the third can make way, also if it is the one that contradicts: similarity alone cannot tell which one that is.
 MIN_FLOOD = 3
+WORDS_AT_ONCE = 512  # columns of the table of counts: 256 KiB for `MAX_COMPARED` passages
+READ_AT_ONCE = 8192  # words looked through at a time, so that what is made of them stays small
+MAX_EXACT_WORDS = 4096  # its square is 2**24: up to there every sum of products of counts is exact in float32, in any order
 _CODE = re.compile(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*")
+
+
+def _in_common(row: np.ndarray, column: np.ndarray, m: int, *, exact: bool) -> np.ndarray:
+    """For each two of `m` passages, the sum over all words of how often one has it times how often the other does. Each word is a
+    `row` (its passage) and a `column` (which word). What is not `exact` is added up word by word, so that it is always rounded alike.
+    Beside its answer it needs well under 1 MiB, however many words there are: there is one table of counts, and nothing is sorted."""
+    both, counts = np.zeros((m, m), dtype=np.float32), np.zeros((m, WORDS_AT_ONCE), dtype=np.float32)
+    width = int(column.max()) + 1 if column.size else 0
+    for start in range(0, width, WORDS_AT_ONCE):
+        counts.fill(0.0)
+        for at in range(0, column.size, READ_AT_ONCE):
+            word = column[at:at + READ_AT_ONCE] - start
+            here = np.flatnonzero((word >= 0) & (word < WORDS_AT_ONCE))
+            np.add.at(counts, (row[at:at + READ_AT_ONCE][here], word[here]), 1.0)  # a word can be there more than once
+        if exact:
+            both += counts @ counts.T
+        else:
+            for word in counts.T[:width - start]:
+                both += np.outer(word, word)
+    return both
 
 
 def _near_duplicates(pin: Any, pos: np.ndarray, tokens: Sequence[np.ndarray]) -> np.ndarray:
@@ -37,8 +59,7 @@ def _near_duplicates(pin: Any, pos: np.ndarray, tokens: Sequence[np.ndarray]) ->
         _, column, files = np.unique(np.concatenate(tokens), return_inverse=True, return_counts=True)
         shared = files[column] >= 2  # a word of one passage alone is in no intersection
         row = np.repeat(np.arange(m), sizes.astype(np.int64))[shared]
-        words = csr_matrix((np.ones(row.size, dtype=np.float32), (row, column[shared])), shape=(m, files.size))
-        both = (words @ words.T).toarray()
+        both = _in_common(row, (np.cumsum(files >= 2) - 1)[column[shared]], m, exact=sizes.max() <= MAX_EXACT_WORDS)
         near |= both / np.maximum(sizes[:, None] + sizes[None, :] - both, 1.0) >= MIN_JACCARD
     np.fill_diagonal(near, True)
     return near

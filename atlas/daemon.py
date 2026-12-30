@@ -48,6 +48,7 @@ MAX_INLINE_BYTES = 512 * 1024  # of changed files searched for relationships bef
 FIRST_PREVIEW_BYTES = 256 * 1024  # of text files whose previews a first index waits for
 MAP_PREVIEW_FILES, MAP_PREVIEW_BYTES = 3, 2_000_000  # ranked sources and their total bytes, for one search
 MAP_PREVIEW_WAIT_S, MAP_PREVIEW_RAM = 2.0, 128 * 1024 * 1024
+MAX_EXCERPTS, MAX_EXCERPT_BYTES = 512, 256 * 1024  # made for searches and kept; bytes of them and of what they are kept by
 TRACE_WAIT_S, OPENED_WAIT_S = 30.0, 0.25  # for the writer to record a trace, and to note that a source was opened
 MAX_DEFERRED = 2  # checks in a row that may put off reading every file because somebody waits for them
 REST = 10  # after re-reading every file, leave that alone for this many times as long as it took
@@ -242,6 +243,46 @@ class _Extracts:
             while self._kept and (len(self._kept) >= MAX_EXTRACTS or self.size + extract.size > MAX_EXTRACT_BYTES):
                 self.size -= self._kept.popitem(last=False)[1].size
             self._kept[key], self.size = extract, self.size + extract.size
+
+    def clear(self) -> None:
+        with self._lock:
+            self._kept.clear()
+            self.size = 0
+
+
+class _Excerpts:
+    """The excerpts that searches asked for last, in memory only, each by all that it was made from: the cursor, the source and
+    its digest, the passage and its digest, and the rules. Only `Daemon.keep_excerpts` adds any."""
+
+    def __init__(self) -> None:
+        self._kept: collections.OrderedDict[tuple[Any, ...], tuple[str, int]] = collections.OrderedDict()
+        self.size = 0
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._kept)
+
+    def get(self, key: tuple[Any, ...]) -> str | None:
+        with self._lock:
+            if (found := self._kept.get(key)) is None:
+                return None
+            self._kept.move_to_end(key)
+            return found[0]
+
+    def put(self, key: tuple[Any, ...], excerpt: str) -> None:
+        size = len(repr(key).encode()) + len(excerpt.encode())
+        with self._lock:
+            if size > MAX_EXCERPT_BYTES or key in self._kept:
+                return
+            while self._kept and (len(self._kept) >= MAX_EXCERPTS or self.size + size > MAX_EXCERPT_BYTES):
+                self.size -= self._kept.popitem(last=False)[1][1]
+            self._kept[key], self.size = (excerpt, size), self.size + size
+
+    def forget(self, source_id: str) -> None:
+        """Let go of what was made from a file that is not what it was."""
+        with self._lock:
+            for key in [key for key in self._kept if key[1] == source_id]:
+                self.size -= self._kept.pop(key)[1]
 
     def clear(self) -> None:
         with self._lock:
@@ -658,7 +699,7 @@ class Daemon:
         self.mapped, self.built = True, False  # does the index serve from its files; was it first built by this process
         self.atlas = self.encoder = self.manifest_stat = self.last_quiet = None
         self.policy, self.read_only, self.notices, self.sidecars = True, False, [], {}
-        self.extracts = _Extracts()
+        self.extracts, self.excerpts = _Extracts(), _Excerpts()
         self.line_counts: dict[tuple[str, str], int] = {}  # of the files being served, and of those read since
         self.skipped: dict[str, Any] = {}  # what the last look at the folder left out
         self.ignore_notices: list[str] = []  # the ignore rules it could not read
@@ -2005,6 +2046,7 @@ class Daemon:
             net = journal.query_since()["summary"] or {"added": (), "modified": ()}
             changed = frozenset([*net["added"], *(m["source_id"] for m in net["modified"])])
             self.opens = {}
+            self.excerpts.clear()
             self.bundle = Bundle(pin, generation.cursor, traces, journal, coverage, modalities, changed, backend, bridges,
                                  generation, tensions, **shown, encoder_mode=self.encoder_mode, encoder_reason=self.encoder_reason,
                                  media_census=media, media_obs=store, nli_enabled=self.nli_enabled)
@@ -2017,6 +2059,17 @@ class Daemon:
         del self.steps[:-1], old
         if not attached:  # what was served before, and all that made this, is let go at once
             gc.collect()
+
+    def keep_excerpts(self, cursor: str, made: Mapping[tuple[Any, ...], str]) -> None:
+        """Keep excerpts of files in which nothing is protected, unless another generation is served by now. While one is being
+        published nothing is kept: no search waits for that."""
+        if made and self.fence.acquire(blocking=False):
+            try:
+                if self.bundle is not None and self.bundle.cursor == cursor:
+                    for key, excerpt in made.items():
+                        self.excerpts.put(key, excerpt)
+            finally:
+                self.fence.release()
 
     def _save_optional(self, store: _Sidecar) -> None:
         """Save what quiet time can rebuild. If that fails the old file stays, and does not fit any later generation."""

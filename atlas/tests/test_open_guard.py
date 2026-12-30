@@ -1,4 +1,5 @@
 """Delivery guard adversarial coverage and real-corpus false-positive receipt."""
+import dataclasses
 from datetime import date, timedelta
 import itertools
 from pathlib import Path
@@ -611,3 +612,143 @@ def test_generated_keys_are_found_by_both_guards_and_older_rules_stay_as_they_we
     assert not any(map(chunk._random_body_token_v3, ("PytestUnraisableExceptionWarning", "getHttpResponseFromServer", "a" * 40, "0123456789" * 3)))
     for version in (1, 2):  # what an index of an older version hides and finds
         assert chunk.scrub_secret_spans("1990-01-02,17.24,17.24,17.24,17.24 x", version=version).strip() == ("1990-01-02,17.24,17.24,17.24,17.24 x" if version == 1 else "x")
+
+
+# --- excerpts of a large raw file ------------------------------------------------------------------------
+
+CAPS = {"preview_chars": 108, "scope_chars": 48}
+PROSE = "the harbour crane was looked at by two of them in spring,\nand (as told) it was open: 17.24 of 1,200 parts.\n"
+
+
+def whole_and_near(raw, units, sid="a.md"):
+    whole = guard.guard_previews(guard.guard_document(raw, source_id=sid), units, source_id=sid, title_rule=None, **CAPS)
+    return whole, guard._raw_previews(raw, units, source_id=sid, **CAPS)
+
+
+def unit_of(raw, start, end):
+    return chunk.RawUnit("a.md", "v", start, end, "", raw[start:end].decode("utf-8", "replace"))
+
+
+@pytest.fixture
+def small_files_count_as_large(monkeypatch):
+    monkeypatch.setattr(guard, "_WHOLE_SCAN_BYTES", 2000)
+    monkeypatch.setattr(guard, "_CUT_BYTES", 300)
+
+
+FAMILIES = [
+    "sk-abcdefghij0123456789", "ghp_abcdefghijkl0123", "AKIAIOSFODNN7EXAMPLE", "xoxb-123456-abcdef", "Bearer abcdefghijklmnopqrstuvwxyz",
+    "eyJabcdefgh.abcdefgh.abcdefgh", "ab1cd2ef3gh4ij5", "deadbeefcafebabe1234", "DSKJLZT7X2PROD", "= DSKJLZT7X2PROD", "4111111111111111",
+    "4111 1111 1111 1111", "4111-1111 1111-1111", "3782 822463 10005", "4111/11.11.111/1111-13", "41111111 1990-01-02", "411111 1111111111",
+    "4111 1111\n1111 1111", "card 411111111111\r\n1111", "Card 4111 1111\n\n1111 1111", "4111\u200b1111\u00a01111 1111",
+    "1990-01-02,17.24,4111\n1111,1990-01-03,17.25", "2024-01-02T03:04:05Z 192.168.1.1:8080", "9" * 700, "1111 " * 90, "caf\u00e9 \u8acb\u6c42 \u20ac5",
+]
+
+
+@pytest.mark.parametrize("text", FAMILIES, ids=range(len(FAMILIES)))
+def test_near_a_passage_is_found_what_is_found_there_in_the_whole_file(small_files_count_as_large, text):
+    near = 0
+    for eol, mark, at in itertools.product(("\n", "\r\n", " \n\n"), ("(", "| ", "abc ", "# ", " \tharbour ", "information "), (0, len(text) // 2, len(text))):
+        seam = text[:at] + eol + mark + text[at:]  # a place to cut before, in and behind it
+        raw = (PROSE * 12 + "it was " + seam + eol + "of " + text + " more\n" + PROSE * 12).encode()
+        start = raw.index(b"it was " + seam.encode()[:8])
+        end = start + len(("it was " + seam + eol).encode())
+        units = [unit_of(raw, *span) for span in ((start, end), (start - 40, start + 12), (end, end + 60), (0, 80), (end - 1, len(raw)))
+                 if (raw[span[0]] & 0xC0) != 0x80 and (raw[span[1]:span[1] + 1] or b" ")[0] & 0xC0 != 0x80]
+        for some in (units, units[:1]):
+            near += guard._neighborhoods(raw, some, "a.md") is not None
+            whole, (made, judged_whole) = whole_and_near(raw, some)
+            assert made == whole and (not judged_whole or "0" not in whole.clean), (eol, mark, at)
+    assert near or len(text) > 299  # what is longer than the way to a cut has none
+
+
+def test_neighborhoods_of_a_large_file_are_cut_at_sure_places_and_never_joined():
+    raw = (PROSE * 1200 + "the key AKIAIOSFODNN7EXAMPLE of it\n" + PROSE * 1200).encode()
+    at = raw.index(b"the key AKIA")
+    units = [unit_of(raw, *span) for span in ((at, at + 60), (20, 300), (at + 20, at + 400), (len(raw) - 100, len(raw)))]
+    windows = guard._neighborhoods(raw, units, "a.md")
+    assert len(raw) > 64 * 1024 and len(windows) == 3 and windows[0][0] == 0 and windows[-1][1] == len(raw)
+    assert all(b - a <= 2 * 4096 + 500 for a, b in windows) and all(raw[a - 1:a] in (b"", b"\n") for a, _ in windows)
+    whole, (made, judged_whole) = whole_and_near(raw, units)
+    assert made == whole and not judged_whole and made.clean == "0101" and "[REDACTED]" in made.shown[0]
+
+
+@pytest.mark.parametrize("far", [
+    'token="', "client_secret:", "accessToken =", "API-KEY-2:", "apikeyabc = x", "passwd\u200b\n=\n", '"private_key" : 1', "secret_ke:", "\u017fecret:",
+    "-----BEGIN PRIVATE KEY-----", "-----BEGIN\\u0020RSA", "\ntoken:\n  a\n  b\n",
+])
+def test_a_file_with_the_beginning_of_what_has_no_sure_end_is_read_whole(far):
+    raw = (PROSE * 700 + far + "\n" + PROSE * 700).encode()
+    units = [unit_of(raw, len(raw) - 9000, len(raw) - 8000)]
+    assert guard._neighborhoods(raw, units, "a.md") is None
+    whole, (made, _) = whole_and_near(raw, units)
+    assert made == whole
+
+
+@pytest.mark.parametrize("anchor", [
+    "Bearer " + "a" * 20, "AKIA company", "akiable of it", "apikeyabc of it", "deadbeef of it", "bcdfghjklm of it",
+])
+def test_a_word_that_is_itself_protected_is_no_place_to_cut(monkeypatch, anchor):
+    seam = f"x\nA sk-test  \n \t {anchor}".encode()  # what is found on both sides of the white space is joined over it
+    far, prose = b"\n" + b"- 1 of it\n" * 900, (PROSE * 700).encode()  # no line of `far` is a place to cut
+    raw = prose + seam + far + prose
+    at = raw.index(b"  \n \t ")
+    units = [unit_of(raw, at, at + 2)]
+    whole, (made, judged_whole) = whole_and_near(raw, units)
+    assert guard._neighborhoods(raw, units, "a.md") is None
+    assert made == whole == ("", ("[REDACTED]",), "0", False) and not judged_whole
+    monkeypatch.setattr(guard, "_CUT_RE", re.compile(rb"\n(?=[ \t]*(?:[A-Za-z]{1,11} |[#();<>|{}*]))"))  # any short word: it is lost
+    assert guard._neighborhoods(raw, units, "a.md") and guard._raw_previews(raw, units, source_id="a.md", **CAPS)[0].clean == "1"
+
+
+def test_a_large_file_without_sure_cuts_is_read_whole():
+    raw = (PROSE * 1400).encode()
+    size, one = len(raw), [unit_of(raw, 70_000, 70_500)]
+    assert guard._neighborhoods(raw, one, "a.md") and guard._neighborhoods(raw[:65_536], [unit_of(raw, 9000, 9500)], "a.md") is None
+    assert guard._neighborhoods(raw, one, "a.pdf") is None
+    for start, end in ((-1, 9), (9, 9), (9, 8), (size - 1, size + 1)):
+        assert guard._neighborhoods(raw, [*one, dataclasses.replace(one[0], byte_start=start, byte_end=end)], "a.md") is None
+    for wrong in ({"kind": "derived"}, {"locator": "pdf:page=1"}):
+        assert guard._neighborhoods(raw, [dataclasses.replace(one[0], **wrong)], "a.md") is None
+    for near in ("\u0664", "\u00b2"):  # a digit, but none of ASCII
+        assert guard._neighborhoods(raw[:69_000] + near.encode() + raw[69_000:], one, "a.md") is None
+        assert guard._neighborhoods(raw[:9000] + near.encode() + raw[9000:], one, "a.md") is not None
+    assert guard._neighborhoods(raw[:9000] + b"\xff" + raw[9000:], one, "a.md") is None
+    assert guard._neighborhoods(raw.replace(b"\nand (", b"\n\t indeed (").replace(b"\nthe ", b"\ninformation "), one, "a.md")
+    assert guard._neighborhoods(raw.replace(b"\nand (", b"\n- and (").replace(b"\nthe ", b"\nundoubtedly, "), one, "a.md") is None
+
+
+@pytest.mark.parametrize("before, after, sure", [
+    (1, 4085, True), (9, 4096, True), (1, 4096, True), (4096, 1, True), (0, 100, False), (4097, 100, False), (100, 0, False), (100, 4097, False),
+])
+@pytest.mark.parametrize("anchor", [b"information ", b" \t" * 300 + b"information ", b"("], ids=["word", "indented", "mark"])
+def test_how_far_a_cut_may_be_does_not_limit_what_is_read_after_it(before, after, sure, anchor):
+    """The only cuts are inside the passage and `before` and `after` bytes from it; the word that makes them sure may reach further."""
+    filler = b"- 1 of it\n" * 7000  # no line of it is a place to cut
+    passage = b"x" * 1000 + b"\n(" + b"x" * 1000
+    lead, tail = anchor + b"x" * 5000, b"x" * (after - 1) + b"\n" if after else b""
+    if after == 0:  # the passage itself ends with the line break
+        passage = passage[:-1] + b"\n"
+    raw = filler + b"\n" + lead[:before].ljust(before, b"x")
+    if before < len(anchor):  # the word begins before the passage and ends in it
+        passage = anchor[before:] + passage
+    start = len(raw)
+    raw += passage + tail + anchor + b"of it\n" + filler
+    windows = guard._neighborhoods(raw, [unit_of(raw, start, start + len(passage))], "a.md")
+    assert windows == (((start - before, start + len(passage) + after),) if sure else None)
+    whole, (made, _) = whole_and_near(raw, [unit_of(raw, start, start + len(passage))])
+    assert made == whole
+
+
+def test_only_a_whole_judgment_that_finds_nothing_tells_a_file_is_free_of_secrets(monkeypatch):
+    raw = (PROSE * 1400).encode()
+    near, small = [unit_of(raw, 70_000, 70_500)], [unit_of(raw, 0, 500)]
+    assert whole_and_near(raw, near)[1][1] is False and whole_and_near(raw[:9000], small)[1][1] is True
+    assert whole_and_near(raw[:9000] + b"\nAKIAIOSFODNN7EXAMPLE\n", small)[1][1] is False
+    assert whole_and_near(raw[:9000] + b"\n4111 1111\n\n1111 1111\n", small)[1][1] is False  # a card on one line only
+    assert whole_and_near(raw[:9000], small, ".env")[1] == (guard.GuardedPreviews("", ("[REDACTED]",), "0"), False)
+    real = guard._folded_cards
+    for text, units in ((raw, [*near, *small]), (raw[:9000], small)):  # near them, and all of it
+        calls = []
+        monkeypatch.setattr(guard, "_folded_cards", lambda joined: calls.append(1) or (real(joined) if len(calls) == 1 < len(units) else 1 / 0))
+        made, free = guard._raw_previews(text, units, source_id="a.md", **CAPS)
+        assert made == ("", ("[REDACTED]",) * len(units), "0" * len(units), True) and not free and len(calls) == len(units)

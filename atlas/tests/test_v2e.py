@@ -4,6 +4,9 @@ import contextlib
 import functools
 import itertools
 import json
+from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -24,6 +27,7 @@ from atlas.tests.test_mcp_living_v2a import docx
 from atlas.tests.test_v2d import call, pdf, pointers_of, put, until
 from atlas.traces import make_ptr_id
 
+REPO = Path(__file__).resolve().parents[2]
 SECRET = "hunter2-Correct-Horse-9"
 CLONES = 62
 LOCAL_MODEL = embed.local_bge_onnx()
@@ -1008,3 +1012,61 @@ def test_comparing_the_most_candidates_is_quick(flooded):
             times.append(time.perf_counter() - began)
         rounds.append(np.percentile(times, 95) * 1e3)
     assert min(rounds) < 10, f"p95 of each round in ms: {rounds}"  # the best round: other work on the computer is not what is measured
+
+
+def _by_sparse_product(tokens):
+    """What was compared before: the counts of every word, as a sparse table."""
+    from scipy.sparse import csr_matrix
+
+    sizes = np.array([t.size for t in tokens], dtype=np.float32)
+    _, column, files = np.unique(np.concatenate(tokens), return_inverse=True, return_counts=True)
+    shared = files[column] >= 2
+    row = np.repeat(np.arange(len(tokens)), sizes.astype(np.int64))[shared]
+    words = csr_matrix((np.ones(row.size, dtype=np.float32), (row, column[shared])), shape=(len(tokens), files.size))
+    both = (words @ words.T).toarray()
+    near = both / np.maximum(sizes[:, None] + sizes[None, :] - both, 1.0) >= _diversify.MIN_JACCARD
+    np.fill_diagonal(near, True)
+    return both, near
+
+
+def _token_cases():
+    ids, rng = lambda *parts: np.concatenate([np.asarray(p, dtype=np.int32) for p in parts]), np.random.default_rng(5)
+    yield "empty and disjoint", [ids([]), ids([1, 2]), ids([]), ids([3, 4])]
+    yield "at the threshold", [ids(range(8)), ids(range(6)), ids(range(7), [99]), ids(range(5), [98])]  # 6 of 8 is 0.75
+    yield "words more than once", [ids([1] * 5, [2, 3]), ids([1] * 5, [2, 3]), ids([1, 2, 3]), ids([7, 7, 7])]
+    for width in (1023, 1024, 1025, 2049):  # words that two passages share
+        yield f"{width} words", [ids(range(width)), ids(range(width)), ids(range(width // 2, width)), ids([width - 1])]
+    yield "the most passages", [rng.integers(0, 3000, rng.integers(0, 300)).astype(np.int32) for _ in range(MAX_COMPARED)]
+    often = [ids(rng.integers(0, 40, n), [0] * times, rng.integers(41, 2000, n)) for n, times in ((3001, 4999), (2999, 5003), (1501, 4801), (7, 3))]
+    yield "sums that float32 has to round", often
+
+
+@pytest.mark.parametrize("tokens", [pytest.param(t, id=name) for name, t in _token_cases()])
+def test_words_in_common_are_counted_as_by_a_sparse_product(tokens, monkeypatch):
+    seen, counted = [], _diversify._in_common
+    monkeypatch.setattr(_diversify, "_in_common", lambda *a, **k: seen.append((counted(*a, **k), k["exact"])) or seen[-1][0])
+    both, near = _by_sparse_product(tokens)
+    made = _diversify._near_duplicates(SimpleNamespace(dense_loaded=False), np.arange(len(tokens)), tokens)
+    assert np.array_equal(made, near) and np.array_equal(seen[0][0], both) and seen[0][0].dtype == np.float32
+    assert seen[0][1] == (max(t.size for t in tokens) <= 4096) and (seen[0][1] or both.max() > 2**24)
+    paths = [(f"{n}.md", [f"w{w}" for w in t]) for n, t in enumerate(tokens)]
+    if len(tokens) > 8:  # the whole choice too: which passages are given, and which files made way
+        now = order(rows(*paths), 8)
+        monkeypatch.setattr(_diversify, "_near_duplicates", lambda pin, pos, tokens: _by_sparse_product(tokens)[1])
+        assert order(rows(*paths), 8) == now
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_counting_words_in_common_needs_little_memory(exact):
+    code = ("import tracemalloc, numpy as np; from atlas import _diversify as d\n"  # a process of its own: threads of other tests count too
+            "row, column = np.repeat(np.arange(128), 2048), np.tile(np.arange(2048), 128)  # four tables of counts\n"
+            f"tracemalloc.start(); both = d._in_common(row, column, 128, exact={exact}); peak = tracemalloc.get_traced_memory()[1]\n"
+            "assert (both == 2048).all() and peak < 2**20, peak")
+    made = subprocess.run([sys.executable, "-B", "-c", code], cwd=REPO, timeout=60, capture_output=True, text=True)
+    assert made.returncode == 0, made.stderr
+
+
+def test_comparing_passages_loads_no_sparse_matrices():
+    code = ("import sys, numpy as np; from types import SimpleNamespace as N; from atlas import _diversify as d; w = np.arange(9, dtype=np.int32)\n"
+            "assert d._near_duplicates(N(dense_loaded=False), np.arange(2), [w, w]).all(); sys.exit('scipy' in sys.modules)")
+    assert subprocess.run([sys.executable, "-B", "-c", code], cwd=REPO, timeout=60).returncode == 0

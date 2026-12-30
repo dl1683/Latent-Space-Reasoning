@@ -3280,6 +3280,88 @@ def test_first_search_previews_deferred_ranked_text_before_quiet(shop, monkeypat
         until(lambda: not replacement.is_alive(), "the replacement worker terminates")
 
 
+def test_excerpts_are_kept_within_bounds_and_the_oldest_go():
+    kept, key = daemon_module._Excerpts(), lambda n, sid="a.md": ("c", sid, "d" * 64, n, 0, 9, "e" * 64, "rules", 108)
+    for n in range(600):
+        kept.put(key(n), "x" * 20)
+        assert kept.get(key(0)) == "x" * 20  # asked for again and again, so it stays
+    assert len(kept) == 512 and kept.get(key(88)) is None and kept.get(key(89)) and kept.size <= 256 * 1024
+    for n in range(100):
+        kept.put(key(n, "\u8acb" * 40 + ".md"), "\u20ac" * 5000)
+        assert kept.size == sum(len(repr(k).encode()) + len(t.encode()) for k, (t, _) in kept._kept.items()) <= 256 * 1024
+    held, size = len(kept), kept.size
+    kept.put(key(-1), "x" * 256 * 1024)
+    assert (len(kept), kept.size) == (held, size) and 0 < held < 18
+    kept.put(key(1, "b.md"), "b")
+    kept.forget("\u8acb" * 40 + ".md")
+    assert len(kept) == 1 and kept.get(key(1, "b.md")) == "b"
+    kept.clear()
+    assert (len(kept), kept.size) == (0, 0)
+
+
+def test_searches_keep_only_excerpts_of_files_without_any_secret(shop, monkeypatch):
+    long = "the harbour crane was looked at by two of them in spring,\nand (as told) it was open.\n" * 900
+    put(shop, {"clean.md": "quixotic evidence stands here\n", "leaky.md": "quixotic evidence stands here\n" + "calm words\n" * 200 + SECRET + "\n",
+               "large.md": "quixotic evidence stands here\n" + long})
+    monkeypatch.setattr(daemon_module, "FIRST_PREVIEW_BYTES", 0)
+    monkeypatch.setattr(Daemon, "_quiet", lambda self: None)
+    with running(shop, "--encoder", "hash") as daemon:
+        first, scans, whole = indexed(daemon), [], _open_guard._raw_previews
+        monkeypatch.setattr(_open_guard, "_raw_previews", lambda raw, *a, **k: scans.append(k["source_id"]) or whole(raw, *a, **k))
+        at = lambda bundle, sid: bundle.pin.pointers[min(map(int, bundle.pin._generation.source_to_units[sid]))]
+        look = lambda *sids, bundle=first: mcp_living._guarded_raw_previews(daemon, bundle, [at(bundle, s) for s in sids], 2_000_000)
+        names = ("clean.md", "leaky.md", "large.md")
+        once = look(*names)
+        assert len(once) == 3 and all("quixotic evidence" in t for t in once.values()) and scans == [*names]
+        assert [key[1] for key in daemon.excerpts._kept] == ["clean.md"]  # the others have a secret, or were not judged whole
+        assert look(*names) == once and scans[3:] == ["leaky.md", "large.md"]
+        assert not first.previews and not first.clean_units
+
+        clean, scans[:] = at(first, "clean.md"), []
+        monkeypatch.setattr(_open_guard, "GUARD_VERSION", "other rules")  # none of these was made by them
+        assert look("clean.md") and scans == ["clean.md"] and len(daemon.excerpts) == 2
+        monkeypatch.setattr(_open_guard, "GUARD_VERSION", "open-guard-v3")
+        wrong = first._replace(pin=SimpleNamespace(source_obs=first.pin.source_obs))
+        assert mcp_living._guarded_raw_previews(daemon, wrong, [dataclasses.replace(clean, sha256="0" * 64)], 2_000_000) == {}
+
+        for made, free in ((_open_guard.GuardedPreviews("", ("x",), "0", True), True), (_open_guard.GuardedPreviews("", ("word",), "0"), True),
+                           (_open_guard.GuardedPreviews("", ("[REDACTED]",), "1"), True), (_open_guard.GuardedPreviews("", ("word",), "1"), False)):
+            daemon.excerpts.clear()  # it failed; it is not clean; nothing is left of it; not all of the file was judged
+            with monkeypatch.context() as judged:
+                judged.setattr(_open_guard, "_raw_previews", lambda *a, **k: (made, free))
+                assert bool(look("clean.md")) == (made.shown == ("word",)) and len(daemon.excerpts) == 0
+
+        key = ("c", "clean.md")
+        daemon.keep_excerpts("an older cursor", {key: "late"})
+        assert len(daemon.excerpts) == 0  # a search that ends after the next generation is served
+        busy, go = threading.Event(), threading.Event()
+        other = threading.Thread(target=lambda: daemon.fence.acquire() and (busy.set(), go.wait(PATIENCE_S), daemon.fence.release()))
+        other.start()
+        busy.wait(PATIENCE_S)
+        assert look("clean.md") and len(daemon.excerpts) == 0  # one is being published: it is given, not kept, and nobody waits
+        go.set()
+        other.join()
+
+        assert look("clean.md") and len(daemon.excerpts) == 1
+        read, told = chunk._read_scanned_file, []
+        with monkeypatch.context() as changed:  # the same size, and told apart only by what is in it
+            changed.setattr(chunk, "_read_scanned_file", lambda path, *a, **k: read(path, *a, **k).replace(b"stands", b"sleeps"))
+            changed.setattr(daemon, "suspect", told.append)
+            assert look("clean.md") == {} and told == ["clean.md"] and len(daemon.excerpts) == 0
+        assert look("clean.md") and len(daemon.excerpts) == 1
+        with monkeypatch.context() as excluded:
+            excluded.setattr(chunk, "is_excluded_relpath", lambda *a: True)
+            excluded.setattr(daemon, "suspect", told.append)
+            assert look("clean.md") == {} and len(daemon.excerpts) == 0
+
+        assert look("clean.md") and len(daemon.excerpts) == 1
+        (shop / "clean.md").write_text("quixotic evidence sleeps here\n", "utf-8", newline="\n")
+        second = until(lambda: daemon.bundle.cursor != first.cursor and daemon.bundle, "the change is served")
+        assert len(daemon.excerpts) == 0
+        assert look("clean.md") == {} and len(daemon.excerpts) == 0  # by the older generation
+        assert "full refund" in "".join(look("policy.md", bundle=second).values()) and [key[0] for key in daemon.excerpts._kept] == [second.cursor]
+
+
 @pytest.mark.parametrize("case", ["pdf", "ledger", "budget", "credentials", "cards"])
 def test_guarded_numeric_and_code_passages_recover_without_credit(shop, monkeypatch, case):
     def call(daemon, tool, **arguments):

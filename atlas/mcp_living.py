@@ -494,7 +494,8 @@ def _preview(bundle: Any, p: Any) -> dict[str, str]:
 def _guarded_raw_previews(daemon: Any, bundle: Any, pointers: Sequence[Any], byte_limit: int, *,
                           deadline: float | None = None, out: dict[int, str] | None = None,
                           out_lock: threading.Lock | None = None) -> dict[int, str]:
-    """Guard selected raw passages against their exact current files. Nothing here is saved or certified."""
+    """Guard selected raw passages against their exact current files. Nothing here is certified or saved: only excerpts of files
+    that were judged whole, and have nothing that is protected, are kept in memory for the next search."""
     from . import _open_guard, daemon as daemon_module
 
     out = {} if out is None else out
@@ -506,6 +507,11 @@ def _guarded_raw_previews(daemon: Any, bundle: Any, pointers: Sequence[Any], byt
             grouped[sid].append(p)
         elif sid in bundle.deferred_previews and len(grouped) < daemon_module.MAP_PREVIEW_FILES:
             grouped[sid] = [p]
+
+    def changed(sid: str) -> None:
+        daemon.excerpts.forget(sid)
+        daemon.suspect(sid)
+
     for sid, units in grouped.items():
         if deadline is not None and time.monotonic() >= deadline:
             break
@@ -516,7 +522,7 @@ def _guarded_raw_previews(daemon: Any, bundle: Any, pointers: Sequence[Any], byt
                 if (daemon.root / sid).stat().st_size > byte_limit:
                     continue
             except FileNotFoundError:
-                daemon.suspect(sid)
+                changed(sid)
                 continue
             expected = (bundle.pin.source_obs.get(sid) or {}).get("content_sha256")
 
@@ -534,27 +540,33 @@ def _guarded_raw_previews(daemon: Any, bundle: Any, pointers: Sequence[Any], byt
                 return raw if isinstance(raw, bytes) else None, (
                     hashlib.sha256(raw).hexdigest() if isinstance(raw, bytes) else None)
 
-            raw = _as_indexed(daemon, sid, expected, read, daemon.suspect)
+            raw = _as_indexed(daemon, sid, expected, read, changed)
             if raw is None:
                 continue
             raw.decode("utf-8")
             for p in units:
                 if atlas.snapshot.is_derived_pointer(p) or hashlib.sha256(raw[p.byte_start:p.byte_end]).hexdigest() != p.sha256:
                     raise ValueError("span_sha256_mismatch")
-            raw_units = [atlas.chunk.RawUnit(sid, p.source_version, p.byte_start, p.byte_end, p.sha256,
-                                             raw[p.byte_start:p.byte_end].decode("utf-8"), p.line_start, p.line_end) for p in units]
-            document = _open_guard.guard_document(raw, source_id=sid)
-            judged = _open_guard.guard_previews(document, raw_units, source_id=sid, title_rule=None,
-                                                preview_chars=daemon_module.PREVIEW_CHARS, scope_chars=daemon_module.SCOPE_CHARS)
-            if judged.failed:
-                continue
-            completed = {}
-            for p, excerpt in zip(units, judged.shown, strict=True):
-                excerpt = _safe(excerpt, sid)
-                if any(c.isalnum() for c in excerpt.replace("[REDACTED]", "")):
-                    completed[int(p.unit_id)] = excerpt
+            keys = {int(p.unit_id): (bundle.cursor, sid, expected, int(p.unit_id), p.byte_start, p.byte_end, p.sha256,
+                                     _open_guard.GUARD_VERSION, daemon_module.PREVIEW_CHARS) for p in units}
+            completed = {uid: kept for uid, key in keys.items() if (kept := daemon.excerpts.get(key)) is not None}
+            keep = {}
+            if units := [p for p in units if int(p.unit_id) not in completed]:
+                raw_units = [atlas.chunk.RawUnit(sid, p.source_version, p.byte_start, p.byte_end, p.sha256,
+                                                 raw[p.byte_start:p.byte_end].decode("utf-8"), p.line_start, p.line_end) for p in units]
+                judged, nothing_protected = _open_guard._raw_previews(raw, raw_units, source_id=sid, preview_chars=daemon_module.PREVIEW_CHARS,
+                                                                      scope_chars=daemon_module.SCOPE_CHARS)
+                if judged.failed:
+                    continue
+                for p, excerpt, clean in zip(units, judged.shown, judged.clean, strict=True):
+                    excerpt = _safe(excerpt, sid)
+                    if any(c.isalnum() for c in excerpt.replace("[REDACTED]", "")):
+                        completed[int(p.unit_id)] = excerpt
+                        if nothing_protected and clean == "1":
+                            keep[keys[int(p.unit_id)]] = excerpt
             with out_lock:
                 out.update(completed)
+            daemon.keep_excerpts(bundle.cursor, keep)
         except (OSError, UnicodeError, ValueError, ToolError):
             continue
         except Exception:  # noqa: BLE001 - an optional excerpt never displaces the safe pointer-and-cue answer
