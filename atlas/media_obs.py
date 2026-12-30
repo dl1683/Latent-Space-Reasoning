@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 from .extract import canonical_json
-from .traces import _MEDIA_PTR, MAX_SIDECAR_BYTES, Generation, MediaRef, _count, _hex, _require, _Sidecar
+from .traces import _MEDIA_PTR, MAX_SIDECAR_BYTES, Generation, MediaRef, _count, _hex, _require, _Sidecar, video_at, video_moment, video_span
 
 MEDIA_SUFFIXES = {**dict.fromkeys(("png", "jpg", "jpeg", "webp"), "image"), "wav": "audio",
                   **dict.fromkeys(("mp4", "mkv", "webm"), "video"), "pdf": "pdf"}
@@ -116,6 +116,30 @@ def _is_video_state(at: Mapping[str, Any]) -> bool:
             and all(at[n] is None or _count(at[n]) for n in ("audio_stream", "stt_context_sample"))
             and all(_are_gaps(at[n]) and _count(at.get(f"{n}_omitted", 0)) for n in ("gaps", "stt_gaps"))
             and _are_shards(at["shards"], at["complete_until_ms"]))
+
+
+def _touches(locator: str, span: tuple[int, int], slack: int = 0) -> bool:
+    """Whether a place in a video, the whole of it, a moment or a span, has any part in `span`. A moment may be up to `slack`
+    milliseconds outside. Whatever cannot be told to be a moment or a span counts as the whole."""
+    if (at := video_moment(locator)) is not None:
+        return span[0] - slack <= at < span[1] + slack
+    start, end = video_span(locator) or (0, math.inf)
+    return start < span[1] and end > span[0]
+
+
+def secret_touches(ms: int, span: tuple[int, int]) -> bool:
+    """Whether a secret seen in the picture of `ms` may be in `span`. A moment is the whole millisecond its picture begins in, but some
+    were once rounded to the nearest: those at its very edges count, so that no such secret is ever shown."""
+    return _touches(video_at(ms), span, 1)
+
+
+def _blind(at: Mapping[str, Any], span: tuple[int, int]) -> bool:
+    """Whether it is known that all of `span` is missing from both the pictures and the sound of a video, or from what it has of them."""
+    lost = {why: [(max(a, span[0]), min(b, span[1])) for a, b, reason in at["gaps"] if reason == why] for why in ("no_video", "no_audio")}
+    if at["audio_stream"] is None:
+        lost["no_audio"] = [span]
+    both = [(max(a, c), min(b, d)) for a, b in lost["no_video"] for c, d in lost["no_audio"]]
+    return _covers(*span, [(a, b) for a, b in both if a < b])
 
 
 def _digest(value: Any) -> str:
@@ -373,6 +397,38 @@ class MediaObservationStore(_Sidecar):
         self.next_seq += 1
         return record["obs_id"]
 
+    def note_secret_pixels(self, census: MediaCensus, source: MediaSource, locators: Iterable[str]) -> None:
+        """Remember that a secret was seen at these places of a current file, whatever else was or will be read of it."""
+        self._check(census, source)
+        known = self.pixel_verdicts.get(source.source_id)
+        held = known[2] if known and known[1] == source.raw_sha256 and known[0] in (None, source.occurrence_id) else {}
+        self.pixel_verdicts[source.source_id] = [*source[1:3], {**held, **dict.fromkeys(locators, "secret")}]
+
+    def spoken_spec(self, source: MediaSource, base: str | None = None) -> str | None:
+        """What the transcript of a video must have been made by if `base`, or without one what is installed now, transcribes speech; None
+        while that is not known. Searching, opening and recording all ask this, so none of them tells of speech that another withholds."""
+        from .media_worker import video_stt_spec
+
+        at = self.video_entry(source)
+        if at is None or at["origin_us"] is None:
+            return None
+        return video_stt_spec(at["audio_stream"], at["origin_us"], base)
+
+    def video_spans(self, source: MediaSource) -> list[tuple[int, int]]:
+        """The parts of a current video of which there are measurements, made as they are now, each without a break."""
+        from .temporal import covered_spans, temporal_spec
+
+        at = self.video_temporal_state(source, temporal_spec())
+        return covered_spans(at["shards"]) if at else []
+
+    def span_shards(self, source: MediaSource, span: tuple[int, int], temporal_spec: str) -> list[str] | None:
+        """The digests of the files that hold what was measured of a part of a video; None unless that is all of it, and
+        something could be seen or heard there."""
+        at = self.video_temporal_state(source, temporal_spec)
+        held = [s for s in at["shards"] if s["start_ms"] < span[1] and s["end_ms"] > span[0]] if at else []
+        whole = at and span[1] <= at["duration_ms"] and _covers(*span, [(max(s["start_ms"], span[0]), min(s["end_ms"], span[1])) for s in held])
+        return [s["sha256"] for s in held] if whole and not _blind(at, span) else None
+
     def on_corpus_delta(self, generation: Generation, census: MediaCensus, *,
                         preserved: Iterable[str] = ()) -> list[str]:
         """Rebind to `generation` and its census, and return the ids of the observations that went. Every one whose file
@@ -608,7 +664,8 @@ class MediaObservationStore(_Sidecar):
     def pixel_inspection(self, active_census: MediaCensus, source_id: str, locator: str | None = None) -> str | None:
         """`clean` if text recognition read all of a current image, or of the PDF page `locator`, and found no secret;
         `secret` if any observation of that place ever held one; None if it was not read, or only in part. A whole PDF
-        is never `clean`: name a page. Only `clean` lets a caller tell the renderer `full_page_inspected=True`."""
+        is never `clean`: name a page. Nor is a span of a video, for the few pictures of it that were read say nothing of the
+        others: it is `secret` if any of them that is in it, or at its very edge, is. Only `clean` lets a caller tell the renderer `full_page_inspected=True`."""
         self._check(active_census)
         verdicts = self.pixel_verdicts.get(source_id)
         if verdicts is None:
@@ -618,25 +675,32 @@ class MediaObservationStore(_Sidecar):
         preserved = verdicts[0] is None and current is not None and current.raw_sha256 == verdicts[1]
         if not (exact or preserved):
             return None
+        if locator is not None and (span := video_span(locator)):
+            return "secret" if any(v == "secret" and _touches(place, span, 1) for place, v in verdicts[2].items()) else None
         found = [v for place, v in verdicts[2].items() if locator in (None, place)]
         if "secret" in found:
             return "secret"
         return "clean" if exact and found and (locator is not None or media_modality(source_id) != "pdf") else None
 
     def search(self, query: str, active_census: MediaCensus, k: int = 8,
-               admits: Callable[[MediaSource], bool] = lambda source: True) -> list[dict[str, Any]]:
+               admits: Callable[[MediaSource], bool] = lambda source: True, *, stt_spec: str | None = None) -> list[dict[str, Any]]:
         """The best `k` observations by weighted word match, oldest first among equals, each with its `score` and
         the `media_ptr` of its source.
-        Only observations of files that `active_census` still lists, and that `admits` lets through, are considered. A window
-        of a recording is found by what was said in it; the name of the file finds the recording as a whole."""
+        Only observations of files that `active_census` still lists, and that `admits` lets through, are considered, and of what was said
+        in videos only that of `spoken_spec`, for `stt_spec` or what is installed now: nothing else could be opened. A window
+        of a recording or of a video is found by what was said in it; the name of the file finds it as a whole. What was said in a video
+        also has `ptr_id`, a pointer to a part of it that can be shown, and if that is not all of it `subwindow_ptr_ids`, to every such
+        part. As it is not known when a word was said, the first is of the part in which it is if the words are spread evenly, or the
+        nearest that can be opened. If there is none, `ptr_id` is that of the whole file."""
         from .chunk import tokenize_generic
 
         self._check(active_census)
-        # What is said in a video is kept, but not found yet: there is no pointer to a span of a video that could be opened.
         terms = list(dict.fromkeys(tokenize_generic(query)))[:MAX_QUERY_TERMS]
+        spoken = {sid: self.spoken_spec(active_census.sources[sid], stt_spec) for sid in self.video_temporal_progress if sid in active_census.sources}
         texts = {i: "\n".join(("" if r["modality"] in SPOKEN else r["source_id"], r["text_excerpt"],
                                *_strings(r["semantic_objects"]))).lower()
-                 for i, r in self.observations.items() if r["modality"] != "video_transcript" and active_census.is_active(*(r[n] for n in _IDENTITY[:3]))
+                 for i, r in self.observations.items() if active_census.is_active(*(r[n] for n in _IDENTITY[:3]))
+                 and (r["modality"] != "video_transcript" or r["extractor_spec"] == spoken.get(r["source_id"]))
                  and admits(active_census.sources[r["source_id"]])}
         scores: dict[str, float] = {}
         for term in terms:
@@ -647,7 +711,20 @@ class MediaObservationStore(_Sidecar):
                 scores[i] = scores.get(i, 0.0) + weight * n / (n + 1.5)
         best = sorted(scores, key=lambda i: (-scores[i], self.observations[i]["seq"]))[:max(1, min(MAX_RESULTS, k))]
         return [{**copy.deepcopy(self.observations[i]), "score": round(scores[i], 6),
-                 "media_ptr": active_census.sources[self.observations[i]["source_id"]].pointer} for i in best]
+                 "media_ptr": (source := active_census.sources[self.observations[i]["source_id"]]).pointer,
+                 **(self._where_said(source, self.observations[i], terms) if self.observations[i]["modality"] == "video_transcript" else {})}
+                for i in best]
+
+    def _where_said(self, source: MediaSource, record: Mapping[str, Any], terms: Sequence[str]) -> dict[str, Any]:
+        from .temporal import subwindows, temporal_spec
+
+        parts, text, spec = subwindows(*video_span(record["locator"]), self.video_spans(source)), record["text_excerpt"].lower(), temporal_spec()
+        pointers = {i: f"{source.pointer}#video:t={a}..{b}" for i, (a, b) in enumerate(parts) if self.span_shards(source, (a, b), spec)}
+        if not pointers:
+            return {"ptr_id": source.pointer}
+        share = min((m.start() / len(text) for t in terms if (m := re.search(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])", text))), default=0.0)
+        nearest = min(pointers, key=lambda i: abs(i - int(share * len(parts))))
+        return {"ptr_id": pointers[nearest], **({"subwindow_ptr_ids": [*pointers.values()]} if len(pointers) > 1 else {})}
 
     def _doc(self) -> dict[str, Any]:
         """Without the progress of recordings or videos when that is empty, as in every file saved before it existed: such a file
@@ -721,20 +798,23 @@ def media_pointer(key: Sequence[Any]) -> str:
     return MediaSource(*key[:3], 0, "").pointer + (f"#{key[3]}" if key[3] else "")
 
 
-def current_specs() -> tuple[str, str]:
-    """What media are read by now, and what transcribes speech. For that in a video see `video_stt_spec`, which is made from it."""
+def current_specs() -> tuple[str, str, str]:
+    """What media are read by now, what transcribes speech, and what measures videos. For speech in a video see `video_stt_spec`, which is
+    made from the second."""
     from .media_worker import extractor_spec, stt_spec
+    from .temporal import temporal_spec
 
-    return extractor_spec(), stt_spec()
+    return extractor_spec(), stt_spec(), temporal_spec()
 
 
 def resolve_endpoint(census: MediaCensus | None, store: MediaObservationStore | None, pointer: str,
-                     specs: tuple[str, str] | None = None) -> tuple[MediaRef, bool]:
+                     specs: tuple[str, str, str] | None = None) -> tuple[MediaRef, bool]:
     """What a media pointer names now, and whether anything was read there. It reads no file and changes nothing. TraceError
     `stale_media_pointer` once those bytes are not current, `secret_refused` where a secret was found, else `invalid_pointer`: also
-    for a PDF without a page, and for a place in a file of which there is no current observation, made by `specs` and with success."""
+    for a PDF without a page, and for a place in a file of which there is no current observation, made by `specs` and with success. A
+    span of a video is a place if all of it was measured, whether or not anything was recognized or said in it. It is known by the
+    very files the measurements are in and by what is said in it, so it ends with either."""
     from ._open_guard import is_secret_path
-    from .media_worker import video_stt_spec
     from .snapshot import is_withheld_path
 
     match, specs = _MEDIA_PTR.fullmatch(pointer), specs or current_specs()
@@ -744,16 +824,21 @@ def resolve_endpoint(census: MediaCensus | None, store: MediaObservationStore | 
     _require(census.is_active(*source[:3]), "stale_media_pointer")
     _require(kind in ("", source.modality) and (kind != "audio" or int.__lt__(*map(int, at[2:].split("-")))), "invalid_pointer", "place")
     _require(kind or source.modality != "pdf", "invalid_pointer", "page")
+    span = video_span(locator)
+    _require(span or ".." not in locator, "invalid_pointer", "place")
     known = [r for r in map(store.observations.__getitem__, store.source_index.get(sid, ()))
              if tuple(r[n] for n in _IDENTITY[:3]) == source[:3] and r["modality"].partition("_")[0] == source.modality
-             and locator in ("", r["locator"])]
-    video = store.video_entry(source)
-    by = {"audio_transcript": specs[1], "video_transcript": video_stt_spec(video["audio_stream"], video["origin_us"], specs[1])
-          if video and video["origin_us"] is not None else None}
+             and (_touches(r["locator"], span) and r["locator"] != "video" if span else locator in ("", r["locator"]))]
+    by = {"audio_transcript": specs[1], "video_transcript": store.spoken_spec(source, specs[1])}
     found = [r for r in known if r["extractor_spec"] == by.get(r["modality"], specs[0]) and (
         (status := r["metadata"].get("ocr_status", "ok")) == "ok" or status == "partial" and r["text_excerpt"])]
     _require(not is_withheld_path(sid) and not is_secret_path(sid) and not any(r["metadata"].get("secret_hits") for r in known)
              and store.pixel_inspection(census, sid, locator or None) != "secret", "secret_refused")
+    if span:
+        shards = store.span_shards(source, span, specs[2])
+        _require(shards, "invalid_pointer", "place")
+        said = sorted([r["extractor_spec"], r["derived_digest"]] for r in found if r["modality"] == "video_transcript")
+        return MediaRef(*source[:3], locator, _digest([store.policy_digest, *source[:3], specs[2], shards, *([said] if said else [])])), True
     _require(found or not locator, "invalid_pointer", "place")
     seen = [sorted([r[n] for n in ("modality", "extractor_spec", "derived_digest", "obs_id")] for r in found)] if locator else source[:3]
     return MediaRef(*source[:3], locator, _digest([store.policy_digest, *seen])), bool(found)

@@ -332,3 +332,70 @@ def test_limits_match_the_stored_policy():
     p = media_obs.POLICY
     assert (p["max_dpi"], p["max_edge"], p["max_pixels"], p["max_input_pixels"], p["max_png_bytes"]) == (
         vo.MAX_DPI, vo.MAX_EDGE, vo.MAX_PIXELS, vo.MAX_INPUT_PIXELS, vo.MAX_PNG_BYTES)
+
+
+def frames(count, first=0, step=500, noise=False):
+    make = lambda n: Image.frombytes("RGB", (640, 200), random.Random(n).randbytes(640 * 200 * 3)) if noise else Image.new("RGB", (640, 200), (20 * n, 90, 200))
+    return [(first + n * step, make(n)) for n in range(count)]
+
+
+def test_a_contact_sheet_shows_frames_in_order_with_their_time_and_stays_within_every_limit(monkeypatch):
+    asked = []
+    clean = lambda tiles, shown: asked.append(tiles) or ["clean"] * len(tiles)
+    for count, layout in ((1, (1, 1)), (3, (2, 2)), (5, (2, 3)), (9, (3, 3))):
+        sheet = vo.render_video_contact_sheet("a.mp4", frames(count, 4000), 4000, 9000, clean)
+        assert sheet.layout == layout and sheet.frame_ms == tuple(range(4000, 4000 + 500 * count, 500)) and sheet.picture.pixels == "inspected"
+        im = Image.open(io.BytesIO(sheet.picture.png))
+        assert im.size == (sheet.picture.width, sheet.picture.height) == (layout[1] * 320, layout[0] * 180)
+        assert sheet.tile_sha256 == tuple(asked.pop()) and len(set(sheet.tile_sha256)) == count
+        for n, (_, frame) in enumerate(frames(count)):  # each at its place, letterboxed, with a label that is not of the picture
+            left, top = n % layout[1] * 320, n // layout[1] * 180
+            tile = im.convert("RGB").crop((left, top, left + 320, top + 180))
+            near = lambda a, b: all(abs(x - y) <= 6 for x, y in zip(a, b))
+            assert near(tile.getpixel((160, 90)), frame.getpixel((0, 0))) and tile.getpixel((300, 10)) == (0, 0, 0)
+            assert any(sum(p) > 600 for p in tile.crop((0, 145, 100, 180)).get_flattened_data())
+    heavy = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, clean)
+    again = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, clean)
+    assert len(heavy.picture.png) <= vo.MAX_PNG_BYTES and heavy.picture.png_sha256 == again.picture.png_sha256 == sha(heavy.picture.png)
+    vo.verify_visual_frame_budget({"png": "x" * (4 * len(heavy.picture.png) // 3)})
+    monkeypatch.setattr(vo, "MAX_PNG_BYTES", 60_000)  # it becomes smaller before it is given up
+    small = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, clean).picture
+    assert len(small.png) <= 60_000 and small.width < heavy.picture.width
+
+
+def test_what_is_inspected_is_every_tile_as_it_is_served_and_smaller_tiles_come_before_fewer_colours(monkeypatch):
+    seen = []
+    inspect = lambda tiles, shown: seen.append((tiles, shown)) or ["clean"] * len(tiles)
+    full = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, inspect).picture
+    sizes = [len(vo._png(vo._draw_sheet(frames(9, noise=True), size, 3), False) or b"x" * vo.MAX_PNG_BYTES) for size in vo.TILE_SIZES]
+    assert sizes[-1] < sizes[0]
+    monkeypatch.setattr(vo, "MAX_PNG_BYTES", sizes[-1])  # the smallest just fits as it is
+    small = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, inspect).picture
+    assert small.width == 3 * vo.TILE_SIZES[-1][0] and not small.quantized
+    monkeypatch.setattr(vo, "MAX_PNG_BYTES", 60_000)
+    poor = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, inspect).picture
+    assert poor.quantized
+    for picture, (tiles, shown) in zip((full, small, poor), seen, strict=True):
+        served = Image.open(io.BytesIO(picture.png)).convert("RGB")
+        width, height = served.width // 3, served.height // 3
+        assert width <= 320 and height <= 180
+        for n, (digest, tile) in enumerate(zip(tiles, shown, strict=True)):
+            left, top = n % 3 * width, n // 3 * height
+            assert tile.size == (width, height) and tile.tobytes() == served.crop((left, top, left + width, top + height)).tobytes()
+            assert digest == sha(b"%dx%d:" % (width, height) + tile.tobytes())
+    assert [vo.video_clock(ms) for ms in (0, 42_041, 3_599_999, 1001)] == ["0:00.000", "0:42.041", "59:59.999", "0:01.001"]
+
+
+def test_one_tile_with_a_secret_refuses_the_sheet_and_one_that_was_not_read_needs_consent():
+    render = lambda verdicts, count=3, start=0, end=5000, **kw: vo.render_video_contact_sheet(
+        "a.mp4", frames(count), start, end, lambda tiles, shown: verdicts, **kw)
+    for consent in (False, True):
+        for verdicts in (["clean", "clean", "secret"], [None, "secret", None]):
+            refused("secret_refused", render, verdicts, allow_uninspected_visual=consent)
+    refused("visual_uninspected_pixels", render, ["clean", None, "clean"])
+    assert render(["clean", None, "clean"], allow_uninspected_visual=True).picture.pixels == "uninspected"
+    refused("invalid_inspection", render, ["clean", "clean"], allow_uninspected_visual=True)
+    refused("visual_interval_too_long", render, ["clean"] * 3, end=15_001)
+    refused("visual_no_frames", render, [], count=0)
+    for wrong in ({"start": 1}, {"end": 1000}, {"start": 5000}, {"count": 10, "end": 15_000}):  # a frame of another part, or too many
+        refused("invalid_interval", render, ["clean"] * wrong.get("count", 3), **wrong)

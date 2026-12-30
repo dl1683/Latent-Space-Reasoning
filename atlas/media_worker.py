@@ -18,7 +18,10 @@ A video names also the `corpus_root` it is in and the `index_dir` it must not be
 that one. It is asked for in three ways, one per request, so that what each needs in memory is never held together. As it is: some
 of its keyframes, and the text in them. With `task_start_ms`: the numbers of `temporal.py` for the next `slice_ms`, written to
 `shard_dir`, or without one sent back as `shard_b64`; `complete_until_ms` says where to go on. With `start_sample`: what is said
-in it, as for an audio file. All its times count from the first moment of any of its streams, in every answer.
+in it, as for an audio file. Two more ways are for somebody who waits for them. With `sheet` as `[start_ms, end_ms]`: one PNG of up to nine
+pictures of that part, if each may be shown, and in `tiles` what was found in each, also if they may not. With `refine` as a list of such
+parts, and perhaps a `region` of the picture: how the pictures in them move, looked at much more closely than a slice is, until
+`refine_until_ms` by the clock at the latest. All its times count from the first moment of any of its streams, in every answer.
 RapidOCR (as `rapidocr` or `rapidocr-onnxruntime`) and PyAV are optional: without them the status is `unavailable`.
 """
 from __future__ import annotations
@@ -52,9 +55,10 @@ from . import _moonshine, chunk, extract, ram_guard, temporal
 from .extract import canonical_json
 from .media_obs import (MAX_EXCERPT_CHARS, MAX_ITEMS, MIN_LINE_SCORE, OCR_PACKAGES, TRUST_TIER, canonical_rect,
                         canonicalize_pdf_link, ocr_backend)
-from .visual_open import (MAX_DPI, MAX_EDGE, MAX_INPUT_BYTES, MAX_INPUT_PIXELS, MAX_PIXELS, VisualOpenError,
-                          fit_page_scale, image_header_size, load_bounded_image, pdf_semantic_objects,
-                          redact_visual_text, secret_spans)
+from .traces import _hex, video_at
+from .visual_open import (MAX_DPI, MAX_EDGE, MAX_INPUT_BYTES, MAX_INPUT_PIXELS, MAX_PIXELS, MAX_TILES, MAX_VIDEO_RENDER_MS,
+                          VisualOpenError, fit_page_scale, image_header_size, load_bounded_image, pdf_semantic_objects,
+                          redact_visual_text, render_video_contact_sheet, secret_spans)
 
 MAX_BYTES, MAX_CUSTODY_BYTES, MAX_UNITS, THREADS = 4 * 1024 * 1024, 64 * 1024, 32, 1
 # The caller ends this process at 60 s and then gets nothing, so work stops earlier. A raster is started only if it would
@@ -75,6 +79,12 @@ VIDEO_SLICE_MS, MAX_SLICE_MS, MAX_VIDEO_MS, VISUAL_SHARE = 30_000, 120_000, 6 * 
 # holds several whole pictures: this many are assumed, and a video whose would not fit is refused before it is begun. What they may
 # take leaves room for the rest: 4K at 10 bits, 174 MB by this count, really takes from 183 to 231 MB, and at 8 bits up to 142 MB.
 DECODER_PICTURES, MAX_DECODER_BYTES, MAX_CLIP_BYTES = 7, 160_000_000, 200_000_000
+# Somebody waits for these. A tile is read only if it is expected to be done by `SHEET_S`; what was read by then is remembered. Up to
+# `MAX_REFINED` parts of `MAX_REFINED_MS` together are looked at more closely, until `REFINE_S`.
+SHEET_S, TILE_S, REFINE_S, MAX_REFINED, MAX_REFINED_MS, MAX_KNOWN_TILES, MAX_TILE_TEXT = 40.0, 6.0, 8.0, 3, 30_000, 512, 600
+# All that one such request may decode, the pictures before the parts it asks for included, and how much time these may be of. Parts within
+# `ONE_PASS_MS` are read in one go, for what lies between them would mostly be decoded for each of them anyway.
+MAX_DECODED_FRAMES, MAX_PREROLL_MS, ONE_PASS_MS = 9_000, 300_000, 15_000
 SEEK_BACK_MS = 0, 2_000, 10_000, 60_000  # how much further back to look for a place from which decoding can begin
 # Sound: how much is kept to be read again, how far ahead is decoded rather than jumped to, what is decoded before a place so that
 # the codec has settled, and how much the last frame of a codec may reach beyond the end of a part that is the last one.
@@ -590,6 +600,20 @@ def open_source(task: dict[str, Any]) -> Iterator[Bounded]:
         raise Refused("failed" if type(exc).__module__.startswith("av") else "unreadable", type(exc).__name__) from exc
 
 
+class Work:
+    """What may still be decoded for somebody who waits. More than that, or going on after `deadline`, ends it: `Refused`."""
+
+    def __init__(self, deadline: float):
+        self.deadline, self.frames, self.preroll_ms = deadline, MAX_DECODED_FRAMES, MAX_PREROLL_MS
+
+    def take(self, frames: int = 0, preroll_ms: int = 0) -> None:
+        if time.monotonic() >= self.deadline:
+            raise Refused("deferred")
+        self.frames, self.preroll_ms = self.frames - frames, self.preroll_ms - preroll_ms
+        if self.frames < 0 or self.preroll_ms < 0:
+            raise Refused("visual_decode_limit")
+
+
 class Video:
     """A video being decoded from an open handle, with one thread. All times are in milliseconds from the first moment of its
     first video or audio stream, so that a stream that begins later keeps its distance."""
@@ -600,6 +624,7 @@ class Video:
         if self.format is None:
             raise Refused("unsupported_video")
         self.handle, self.container, self.envelope, self.admitted = handle, None, envelope or Envelope(), None
+        self.work: Work | None = None  # counts the pictures that are decoded, if there is a limit to them
         self.sound_read: Fraction | None = None  # up to which second the file was seen to hold sound, whether or not it can be decoded
         self.rewind()
         streams = [s for s in (self.picture, self.sound) if s is not None]
@@ -681,7 +706,9 @@ class Video:
                 try:
                     found = packet.decode()
                 except av.FFmpegError:
-                    continue
+                    found = []
+                if self.work is not None and not sound:
+                    self.work.take(frames=max(1, len(found)))  # a packet without a picture is work too
                 self.envelope.check(now=False)
                 for frame in found:
                     if not sound:
@@ -725,8 +752,19 @@ def read_video(task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) ->
             read_video_speech(video, task, result, ocr.deadline)
         elif task.get("task_start_ms") is not None:
             read_slice(video, task, result, ocr.deadline)
+        elif task.get("sheet") is not None:
+            read_sheet(video, task, result, ocr)
+        elif task.get("refine") is not None:
+            left = REFINE_S if (until := task.get("refine_until_ms")) is None else min(REFINE_S, until / 1000 - time.time())
+            read_closely(video, task, result, min(ocr.deadline, time.monotonic() + left))
         else:
             read_keyframes(video, result, ocr)
+
+
+def _whole_ms(seconds: Fraction) -> int:
+    """The millisecond in which a picture begins to be shown. The one way in which a moment of a picture is ever told, whether it is
+    indexed, checked for secrets or shown: it is in a part of a video if, and only if, its exact time is."""
+    return math.floor(seconds * 1000)
 
 
 def read_keyframes(video: Video, result: dict[str, Any], ocr: Recognizer) -> None:
@@ -751,9 +789,9 @@ def read_keyframes(video: Video, result: dict[str, Any], ocr: Recognizer) -> Non
             seen.add(frame.pts)
             video.admit(frame.width, frame.height, frame.format)
             video.envelope.check()
-            at = max(0.0, float(frame.pts * stream.time_base - video.origin))
-            observation = _observation("video_keyframe", f"video:t={at:.3f}", metadata={
-                "time_s": round(at, 6), "width": frame.width, "height": frame.height, "keyframes": len(marks)})
+            seconds = max(Fraction(0), frame.pts * stream.time_base - video.origin)
+            observation = _observation("video_keyframe", video_at(_whole_ms(seconds)), metadata={
+                "time_s": round(float(seconds), 6), "width": frame.width, "height": frame.height, "keyframes": len(marks)})
             result["observations"].append(observation)
             if ready:  # made small while it is converted: it never exists as a whole RGB picture
                 ratio = min(1.0, KEYFRAME_EDGE / max(frame.width, frame.height))
@@ -768,6 +806,113 @@ def read_keyframes(video: Video, result: dict[str, Any], ocr: Recognizer) -> Non
         raise
     video.close()  # what the decoder holds is not needed to read them
     ocr.run(first, video.envelope.check)
+
+
+def _shown_in(video: Video, start: int, end: int) -> Iterator[tuple[int, Any]]:
+    """`(ms, frame)` of every picture that begins to be shown in `[start, end)`, in the order of their time and by nothing but their
+    time. What had to be decoded before them is passed over, and how much that will be is known from the first of it."""
+    last, begun = -1, False
+    for seconds, frame in video.frames(False, start):
+        at = _whole_ms(seconds)
+        if not begun and at < start:
+            video.work.take(preroll_ms=start - at)
+        begun = True
+        if at >= end:
+            return
+        if at >= start and at > last:
+            last = at
+            yield at, frame
+
+
+def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) -> None:
+    """The first and the last picture of a part, the one in its middle, and between them, one from each ninth of it, those that differ
+    most from the one before. Text is looked for in every tile exactly as it would be served, so that what was found is of nothing
+    else, and all tiles are searched for secrets together, those that were read earlier by the text that was found in them then."""
+    from PIL import Image
+
+    (start, end), known = task["sheet"], dict(task.get("known_tiles") or {})
+    ocr.deadline, ocr.slowest = min(ocr.deadline, time.monotonic() + SHEET_S), TILE_S
+    video.work = Work(ocr.deadline)
+    ready = ocr.ready()
+    video.envelope.check()
+    chosen: dict[int, tuple[float, int, Any]] = {}  # which ninth -> (how much it differs, when, the picture)
+    final: tuple[int, Any] | None = None
+    before, middle = None, MAX_TILES // 2
+
+    def picture(frame: Any) -> Any:
+        ratio = min(1.0, KEYFRAME_EDGE / max(frame.width, frame.height))
+        width, height = (max(1, round(edge * ratio)) for edge in (frame.width, frame.height))
+        return Image.fromarray(frame.reformat(width=width, height=height, format="rgb24", interpolation="AREA").to_ndarray())
+
+    for at, frame in _shown_in(video, start, end):
+        part = (at - start) * MAX_TILES // (end - start)
+        tiny = frame.reformat(width=64, height=48, format="gray", interpolation="AREA").to_ndarray().astype(np.int16)
+        differs = 0.0 if before is None else float(np.abs(tiny - before).mean())
+        before = tiny
+        if part not in chosen or part not in (0, middle) and differs > chosen[part][0] + 1.0:
+            chosen[part] = differs, at, picture(frame)
+        if part == MAX_TILES - 1:
+            final = at, frame
+        video.envelope.check(now=False)
+    if final is not None:
+        chosen[MAX_TILES - 1] = 0.0, final[0], picture(final[1])
+    frames = [(at, image) for _, (_, at, image) in sorted(chosen.items())]
+    final = frame = before = None
+    video.close()  # what the decoder holds is not needed to read them
+    result["tiles"], result["tile_texts"] = [], {}
+
+    def inspect(tiles: list[str], shown: list[Any]) -> list[str | None]:
+        first, looked = len(ocr.waiting), []
+        for (at, _), digest, tile in zip(frames, tiles, shown):
+            looked.append(seen := _observation("video_tile", video_at(at)))
+            if digest in known:
+                seen["text_excerpt"], seen["metadata"]["ocr_status"] = known[digest], "ok"
+            elif ready:
+                ocr.add(seen, tile)
+            else:
+                seen["metadata"]["ocr_status"] = ocr.missing
+        ocr.run(first, video.envelope.check)
+        _finish_text(looked)
+        verdicts = ["secret" if o["metadata"].get("secret_hits") else "clean" if o["metadata"]["pixels_inspected"] else None for o in looked]
+        result["tiles"] = [[at, digest, verdict] for (at, _), digest, verdict in zip(frames, tiles, verdicts)]
+        result["tile_texts"] = {digest: o["text_excerpt"] for digest, verdict, o in zip(tiles, verdicts, looked) if verdict == "clean"
+                                and len(o["text_excerpt"]) <= MAX_TILE_TEXT and not o["metadata"]["excerpt_truncated"]}
+        return verdicts
+
+    sheet = render_video_contact_sheet(task["source_id"], frames, start, end, inspect,
+                                       allow_uninspected_visual=task.get("allow_uninspected_visual") is True)
+    shown = sheet.picture
+    result["sheet"] = {"png_b64": base64.b64encode(shown.png).decode("ascii"), "layout": sheet.layout, "frame_ms": sheet.frame_ms,
+                       **{k: getattr(shown, k) for k in ("png_sha256", "width", "height", "quantized", "pixels")}}
+
+
+def read_closely(video: Video, task: dict[str, Any], result: dict[str, Any], deadline: float) -> None:
+    """How the pictures of some parts move, in all of the picture or in a region of it. Parts that touch or lie close together are read in
+    one go. A part that was not read to its end, for want of time or because too much would have to be decoded, is left out."""
+    parts = {tuple(part): temporal.DenseTrack(task.get("region")) for part in task["refine"]}
+    runs: list[list[int]] = []
+    for start, end in sorted(parts):
+        if runs and (start <= runs[-1][1] or end - runs[-1][0] <= ONE_PASS_MS):
+            runs[-1][1] = max(runs[-1][1], end)
+        else:
+            runs.append([start, end])
+    result["refined"], video.work = [], Work(deadline)
+    for start, end in runs:
+        inside, reached = [(part, track) for part, track in parts.items() if start <= part[0] and part[1] <= end], start
+        try:
+            for at, frame in _shown_in(video, start, end):
+                reached = at
+                if wanted := [track for (a, b), track in inside if a <= at < b and track.wants(at)]:
+                    light = frame.reformat(width=temporal.TINY[1], height=temporal.TINY[0], format="gray", interpolation="AREA").to_ndarray().astype(np.float32)
+                    for track in wanted:
+                        track.add(at, light)
+            reached = end
+        except Refused as exc:
+            if exc.reason not in ("deferred", "visual_decode_limit"):
+                raise
+        result["refined"] += [{"start_ms": a, "end_ms": b, **track.result()} for (a, b), track in inside if b <= reached]
+        if reached < end:
+            return
 
 
 def _missing(rows: np.ndarray, missing: np.ndarray, reason: str) -> list[list[Any]]:
@@ -1359,6 +1504,21 @@ def _check_video_task(task: dict[str, Any]) -> None:
     if folder is not None and not (isinstance(folder, str) and Path(folder).is_absolute() and Path(folder).name == temporal.FOLDER
                                    and _moonshine._safe_local_path(folder) is not None):
         raise ValueError(f"shard_dir must be an absolute path on this computer that ends in {temporal.FOLDER}")
+    part = lambda p, most: isinstance(p, list) and len(p) == 2 and all(type(at) is int for at in p) and 0 <= p[0] < p[1] <= min(MAX_VIDEO_MS, p[0] + most)
+    sheet, refine, known = task.get("sheet"), task.get("refine"), task.get("known_tiles") or {}
+    if sum(task.get(name) is not None for name in ("task_start_ms", "start_sample", "sheet", "refine")) > 1:
+        raise ValueError("task_start_ms, start_sample, sheet and refine are for separate requests")
+    if sheet is not None and not part(sheet, MAX_VIDEO_RENDER_MS) or not (isinstance(known, dict) and len(known) <= MAX_KNOWN_TILES and all(
+            _hex(k) and isinstance(v, str) and len(v) <= MAX_TILE_TEXT for k, v in known.items())):
+        raise ValueError(f"sheet must be [start_ms, end_ms] of at most {MAX_VIDEO_RENDER_MS} ms, and known_tiles the text of clean tiles by digest")
+    if refine is not None and not (isinstance(refine, list) and 0 < len(refine) <= MAX_REFINED and all(part(p, MAX_REFINED_MS) for p in refine)
+                                   and sum(b - a for a, b in refine) <= MAX_REFINED_MS):
+        raise ValueError(f"refine must list at most {MAX_REFINED} parts of {MAX_REFINED_MS} ms together")
+    region, until = task.get("region"), task.get("refine_until_ms")
+    if (region, until) != (None, None) and refine is None or not count("refine_until_ms") or region is not None and not (
+            isinstance(region, list) and len(region) == 4 and all(type(at) is int for at in region)
+            and 0 <= region[0] < region[1] <= temporal.GRID[0] and 0 <= region[2] < region[3] <= temporal.GRID[1]):
+        raise ValueError("region must be [first row, end, first column, end] of the grid, and refine_until_ms a time, both only with refine")
     root, index = task.get("corpus_root"), task.get("index_dir")
     if any(at is not None and not (isinstance(at, str) and Path(at).is_absolute()) for at in (root, index)) or (
             root is not None and Path(root, task["source_id"]) != Path(task["path"])) or (
@@ -1453,6 +1613,11 @@ def answer(raw: bytes) -> dict[str, Any]:
                 reason = getattr(exc, "reason", "failed")
                 # Only the type: a library's message may quote the file.
                 result.update(status="unavailable" if missing else reason, error=type(exc).__name__, observations=[])
+                for name in ("refined", "sheet"):
+                    result.pop(name, None)
+                if reason in ("stale_source", "unreadable"):  # what was seen was not in this file; else a secret is told of all the same
+                    for name in ("tiles", "tile_texts"):
+                        result.pop(name, None)
         ocr.run()
         for result in results:
             _finish_text(result["observations"])

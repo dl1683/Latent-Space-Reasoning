@@ -1,6 +1,6 @@
 # Latent Atlas Design
 
-> **Active design and shipped-system contract:** Living Atlas V3.1 at `537c341d` on `research-review`, including V3.0 (`fa31b567`), Slice C (`95625ecb`), Slice A (`9a430ec9`), and the current container and conflict-query behavior.
+> **Active design and shipped-system contract:** Living Atlas V3.1 at `537c341d` on `research-review`, including V3.0 (`fa31b567`), Slice C (`95625ecb`), Slice A (`9a430ec9`), and the current container and conflict-query behavior. Video measurement and frame sheets are newer than that commit and are current on `research-review`.
 >
 > [GOAL.md](GOAL.md) defines the mission. This document is the normative shipped-system and custody contract and explains active design rationale and the roadmap. [README.md](README.md) preserves current receipts and evaluation status; [LESSONS.md](LESSONS.md) records empirical decisions.
 
@@ -20,9 +20,9 @@ Standalone large-model and GPU KV-cache research is retired and archived. It is 
 
 ## 2. V3.1 shipped boundary and what is open
 
-| Area | Shipped at `537c341d` | Open |
+| Area | Current on `research-review` | Open |
 |---|---|---|
-| Corpus modalities | Text, code, PDF, DOCX, and XLSX passages; observations of PDF pages, images, WAV sound activity and speech, and bounded video keyframes | Charts and pictures without readable text; speech in other formats and in video; deeper temporal video understanding |
+| Corpus modalities | Text, code, PDF, DOCX, and XLSX passages; observations of PDF pages, images, WAV sound activity and speech, video keyframes and speech, and movement, color, cuts and sound of the seconds of a video that were measured so far and could be decoded | Charts and pictures without readable text; speech in other audio formats; objects, people and actions in video |
 | MCP tools | Exactly `atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace`; fixed descriptions and server instructions total `2,982/3,000` characters | Same four-tool surface; no parallel replacement API |
 | Evidence opening | Enclosing code declaration, prose section, PDF page, DOCX paragraph group, or XLSX row block; exact-interval `focus_window()` with explicit completeness and whole-scope withheld checks; `page_nav`, `para_nav`, `sheet_nav`, rendering, and timed media pointers | More languages and declaration forms; region-level opening of images |
 | Search results | Independent file ranking, near-duplicate diversification, normalized `view="conflicts"` subjects, and lazy code cues with up to two witnessed one-hop candidate leads | Answer quality and economics on each real workload |
@@ -30,7 +30,7 @@ Standalone large-model and GPU KV-cache research is retired and archived. It is 
 | Compute | Consumer-CPU hash or local ONNX serving, zero PyTorch at serving time, adaptive host-RAM admission, bounded media/NLI subprocesses, cached-only code grammars, and a disposable certified code-byte cache capped at `16 MiB` in RAM | Fresh V3.1 resource receipts across corpora |
 | Evaluation | Mechanical and custody tests; `atlas selftest`; scoped blind-graded multi-document and multimodal results in section 10 | Slice A live code economics and Slice C matched two-session economics |
 
-Recognized media text is an untrusted observation, not source text. Video support extracts a bounded spread of keyframes and recognizes their text; deeper temporal video understanding is future work. `atlas_open` returns audio transcripts with `trust_tier="derived_untrusted"` and `transcript_verified=false`, while `atlas_map` carries the enclosing `trust_tier="derived_untrusted"`.
+Recognized media text is an untrusted observation, not source text. Video support recognizes text in a bounded spread of keyframes and measures movement, color, cuts and sound second by second, in quiet time and as far as the file can be decoded; what is missing is kept as gaps and lowers `coverage`. A question is ranked against these measurements over windows of 5, 10 and 15 seconds, and a hit names one as `video:t=<start_ms>..<end_ms>`. Such a pointer is valid only while all of it is covered by measurements of exactly these bytes and at least some of it could be seen or heard. The digests of the measurements, and the words transcribed in it, are part of its recorded identity, so a trace on it ends when either changes. With `render=true` a separate process decodes at most 15 seconds of the file it has verified into up to nine labelled frames. Each frame is checked for credentials exactly as it would be served: one secret refuses the whole sheet whatever is allowed, also if it is found just before the answer leaves or could not be written to disk, and one unread frame needs explicit consent. How much may be decoded for one request is bounded. Beyond that a sheet is refused with `visual_decode_limit`, and a closer look at movement is told as `unavailable`. `atlas_open` returns audio transcripts with `trust_tier="derived_untrusted"` and `transcript_verified=false`, while `atlas_map` carries the enclosing `trust_tier="derived_untrusted"`.
 
 ## 3. Working state
 

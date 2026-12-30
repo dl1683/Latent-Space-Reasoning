@@ -6,8 +6,10 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import sys
+import time
 import types
 import wave
 import zlib
@@ -789,6 +791,200 @@ def test_changes_are_measured_within_a_shot_only_and_nothing_missing_is_called_s
     parts = [rows[:18].copy(), rows[18:].copy()]
     temporal.fill_cross_modal(parts[0], rows[:0]), temporal.fill_cross_modal(parts[1], parts[0])
     assert np.concatenate(parts).tobytes() == whole.tobytes()  # where a video is cut into tasks changes nothing
+
+
+def together(seconds, of=lambda x, noise: noise, seed=0):
+    """Rows of which the loudness is `of` the movement and a noise that has nothing to do with it."""
+    x, noise = np.random.default_rng(seed).normal(0, 1, (2, seconds + 3))
+    rows = temporal.empty_rows(0, seconds * 1000)
+    rows["flags"] = BOTH
+    rows["visual_features"][:, temporal.V["comp_motion_peak"]] = 0.5 + 0.02 * x[3:]
+    rows["acoustic_features"][:, temporal.A["log_rms"]] = -40 + 3 * of(x, noise)[3:]
+    temporal.fill_cross_modal(rows, rows[:0])
+    return rows["cross_modal_features"][:, 3]
+
+
+def test_a_lag_is_told_only_if_enough_seconds_speak_for_every_lag_and_agree_well(monkeypatch):
+    late = lambda x, noise: np.roll(x, 2)  # the sound follows by two seconds
+    told = together(30, late)
+    assert np.isnan(told[:10]).all()  # what is usual takes ten seconds to know, as before
+    assert (told[10:17] == temporal.LAG_UNDEFINED).all() and (told[17:] == 2).all()  # with three seconds of lag, 18 rows give 15 pairs
+    monkeypatch.setattr(temporal, "BASE_MAX", 16)  # never more than 17 rows
+    assert (together(30, late)[10:] == temporal.LAG_UNDEFINED).all()
+    monkeypatch.undo()
+
+    weak = lambda x, noise: 0.5 * np.roll(x, 2) + 0.87 * noise  # they agree by a half
+    known = [together(21, weak, seed)[20] for seed in range(40)]
+    assert sum(lag == temporal.LAG_UNDEFINED for lag in known) >= 30
+    unrelated = [together(21, seed=seed)[20] for seed in range(100)]
+    assert sum(lag != temporal.LAG_UNDEFINED for lag in unrelated) <= 5
+    specs = {temporal.temporal_spec()}
+    for name, other in (("LAG_MIN_PAIRS", 14), ("LAG_MIN_R", 0.6)):
+        with monkeypatch.context() as patch:
+            patch.setattr(temporal, name, other)
+            specs.add(temporal.temporal_spec())
+    assert len(specs) == 3  # what was measured by other limits is measured again
+
+
+@pytest.mark.parametrize("feature,usual,here,told", [("cadence", 1.0, 0.25, "time between onsets of sound became shorter"),
+                                                     ("cadence", 0.3, 1.2, "time between onsets of sound became longer"),
+                                                     ("active_run_mean", 0.4, 1.6, "stretches of sound became longer")])
+def test_a_question_about_cadence_is_answered_by_the_cadence_that_was_measured(feature, usual, here, told):
+    rows = temporal.empty_rows(0, 60_000)
+    rows["flags"], rows["acoustic_features"] = temporal.FLAG_ACOUSTIC_VALID, 0.5
+    rows["acoustic_features"][:, temporal.A["log_rms"]] = -30
+    rows["acoustic_features"][:, temporal.A[feature]] = usual
+    query = temporal.parse_temporal_query("does the cadence of the speaker change")
+    assert "cadence" in query.concepts and "pauses" not in query.concepts
+    best = lambda: temporal.rank_windows(rows, query, 1)[0]
+    before = best()
+    rows["acoustic_features"][30:40, temporal.A[feature]] = here  # nothing else changes
+    after = best()
+    assert after.score > before.score + 0.05 and 30_000 <= after.start_ms and after.end_ms <= 40_000 and told in after.signals
+    assert not any("became" in signal for signal in before.signals)
+
+
+def test_a_share_of_pauses_is_never_told_as_their_length():
+    rows = temporal.empty_rows(0, 40_000)
+    rows["flags"], rows["acoustic_features"] = temporal.FLAG_ACOUSTIC_VALID, 0.5
+    pauses = rows["acoustic_features"][:, temporal.A["pause_density"]]
+    for here, usual, told in ((0.6, 0.1, "elevated pause fraction"), (0.1, 0.6, "reduced pause fraction"), (0.5, 0.5, "high acoustic pause fraction, about 50%")):
+        pauses[:], pauses[20:30] = usual, here
+        signals, _ = temporal.describe(rows, 20, 30, temporal.parse_temporal_query("long pauses"))
+        assert signals[0] == told and not any(re.search("pauses? became|speech", s) for s in signals)
+
+
+def shades(*of, size=(180, 320)):
+    """Pictures of one grey each, by which a stand-in for text recognition knows them."""
+    return [np.full((*size, 3), shade, np.uint8) for shade in of]
+
+
+def reads(monkeypatch, says):
+    """Have text recognition read `says(shade of the picture)`, and note the shape of whatever it is given."""
+    given = []
+
+    def engine(pixels):
+        given.append(pixels.shape)
+        text = says(int(pixels[pixels.shape[0] // 2, pixels.shape[1] // 2, 0]))
+        return ([([[0, 0]] * 4, text, 1.0)] if text else []), None
+    monkeypatch.setattr(media_worker.Recognizer, "_load", staticmethod(lambda: engine))
+    return given
+
+
+def test_text_is_looked_for_in_exactly_the_tiles_that_are_shown(tmp_path, monkeypatch):
+    path = movie(tmp_path / "clip.mp4", shades(20, 80, 140, 200, size=(720, 1280)), rate=1)
+    given = reads(monkeypatch, lambda shade: "Agenda" if shade < 110 else "")
+    result = read(monkeypatch, path, sheet=[0, 4000])
+    assert given == [(180, 320, 3)] * 4 and result["sheet"]["frame_ms"] == (0, 1000, 2000, 3000)
+    assert [verdict for *_, verdict in result["tiles"]] == ["clean"] * 4 and result["sheet"]["pixels"] == "inspected"
+    served = Image.open(io.BytesIO(base64.b64decode(result["sheet"]["png_b64"]))).convert("RGB")
+    for n, (_, digest, _) in enumerate(result["tiles"]):
+        left, top = n % 2 * 320, n // 2 * 180
+        assert digest == hashlib.sha256(b"320x180:" + served.crop((left, top, left + 320, top + 180)).tobytes()).hexdigest()
+
+    again = read(monkeypatch, path, sheet=[0, 4000], known_tiles=result["tile_texts"])
+    assert len(given) == 4 and again["tiles"] == result["tiles"] and again["sheet"]["png_sha256"] == result["sheet"]["png_sha256"]  # none is read twice
+
+
+def test_a_secret_is_found_over_tiles_of_which_some_were_read_before(tmp_path, monkeypatch):
+    path = movie(tmp_path / "clip.mp4", shades(20, 200), rate=1)
+    words = {True: "password:", False: SECRET}
+    given = reads(monkeypatch, lambda shade: words[shade < 110])
+    first = read(monkeypatch, path, sheet=[0, 1000])
+    assert first["tile_texts"] and [verdict for *_, verdict in first["tiles"]] == ["clean"] and len(given) == 1  # a label alone is none
+    for consent in (False, True):
+        given.clear()
+        result = {"observations": []}
+        with pytest.raises((media_worker.Refused, visual_open.VisualOpenError), match="secret_refused"):
+            media_worker.read_video(task(path, sheet=[0, 2000], known_tiles=first["tile_texts"], allow_uninspected_visual=consent), result,
+                                    media_worker.Recognizer(float("inf")))
+        assert len(given) == 1 and "secret" in [verdict for *_, verdict in result["tiles"]] and "sheet" not in result
+        assert SECRET not in json.dumps(result)
+
+
+def test_a_picture_has_one_time_wherever_it_is_told(tmp_path, monkeypatch):
+    """The 601st picture, a keyframe, is shown at 26086.96 ms: before 26087, however it is looked at."""
+    path = movie(tmp_path / "clip.mp4", [TEXTURE[:48, :64]] * 610, rate=23)
+    reads(monkeypatch, lambda shade: "Agenda")
+    looked = read(monkeypatch, path)
+    assert "video:t=26.086" in [o["locator"] for o in looked["observations"]]
+    shown = lambda a, b: list(read(monkeypatch, path, sheet=[a, b])["sheet"]["frame_ms"])
+    assert shown(26_086, 26_087) == [26_086] and shown(26_080, 26_087) == [26_086]
+    with pytest.raises((media_worker.Refused, visual_open.VisualOpenError), match="visual_no_frames"):
+        shown(26_087, 26_100)
+    assert set(shown(0, 1000)) <= {n * 1000 // 23 for n in range(23)}
+    assert media_obs.secret_touches(26_086, (26_086, 26_087)) and media_obs.secret_touches(26_087, (26_080, 26_087))  # as it was once rounded
+
+
+def test_only_so_much_is_decoded_for_somebody_who_waits(tmp_path, monkeypatch):
+    path = movie(tmp_path / "long.mp4", [TEXTURE[:96, :128]] * 600, rate=20)  # thirty seconds with one keyframe
+    reads(monkeypatch, lambda shade: "")
+    sheet = lambda a, b: read(monkeypatch, path, sheet=[a, b])
+    refine = lambda *parts, **more: [(r["start_ms"], r["end_ms"], r["frames"]) for r in read(monkeypatch, path, refine=[*map(list, parts)], **more)["refined"]]
+    assert sheet(25_000, 26_000)["sheet"] and refine((25_000, 26_000)) == [(25_000, 26_000, 20)]
+    for name, most in (("MAX_PREROLL_MS", 10_000), ("MAX_DECODED_FRAMES", 300)):
+        with monkeypatch.context() as patch:
+            patch.setattr(media_worker, name, most)
+            assert sheet(5000, 6000)["sheet"]
+            with pytest.raises(media_worker.Refused) as caught:
+                sheet(25_000, 26_000)
+            assert caught.value.reason == "visual_decode_limit"
+            assert refine((25_000, 26_000)) == [] and refine((1000, 2000), (25_000, 26_000)) == [(1000, 2000, 20)]  # what was over by then is told
+
+    passes, frames = [], media_worker.Video.frames
+    monkeypatch.setattr(media_worker.Video, "frames", lambda self, sound, at: passes.append(at) or frames(self, sound, at))
+    for parts, begins in ((((12_000, 13_000), (1000, 2000), (5000, 6000)), [1000]), (((0, 10_000), (10_000, 20_000), (20_000, 30_000)), [0]),
+                          (((1000, 2000), (20_000, 21_000)), [1000, 20_000])):
+        passes.clear()
+        assert sorted(r[:2] for r in refine(*parts)) == sorted(parts) and passes == begins, parts
+
+    with pytest.raises(media_worker.Refused, match="visual_decode_limit"):  # it adds up over all that is read for one request
+        work = media_worker.Work(float("inf"))
+        for _ in range(4):
+            work.take(preroll_ms=100_000)
+    begun = time.monotonic()
+    assert refine((25_000, 26_000), refine_until_ms=int(time.time() * 1000) - 1) == [] and time.monotonic() - begun < 5
+    clock = iter(range(0, 10_000))
+    monkeypatch.setattr(media_worker.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(media_worker.time, "monotonic", lambda: next(clock) / 100)
+    assert refine((0, 1000), (20_000, 21_000), refine_until_ms=1_001_000) in ([], [(0, 1000, 20)])  # the second of time ends within it
+
+
+def test_a_closer_look_at_a_region_sees_nothing_of_what_moves_outside(tmp_path, monkeypatch):
+    pictures = [TEXTURE[:, :256].copy() for _ in range(100)]
+    for i in range(20, 80):
+        pictures[i][:96, 192:] = np.roll(pictures[i][:96, 192:], 4 * (i % 2), axis=1)  # the upper right corner shakes
+    path = movie(tmp_path / "clip.mp4", pictures, rate=20)
+    grid, left = temporal.GRID, [0, 12, 0, 8]
+    assert grid == (12, 16)
+    look = lambda region=None, part=(1000, 4000): read(monkeypatch, path, refine=[[*part]], **({"region": region} if region else {}))["refined"][0]
+    for region in (None, [0, 12, 8, 16], [0, 6, 8, 16]):
+        found = look(region)
+        assert found["displacement_px"] >= 0.25 and found["reversals_per_s"] >= 2 and temporal.dense_signal(found).startswith("rapid back-and-forth"), region
+        assert temporal.is_enough(found)
+    for region in (left, [6, 12, 0, 16]):
+        found = look(region)
+        assert found["displacement_px"] == found["reversals_per_s"] == 0 and temporal.dense_signal(found) is None and temporal.is_enough(found), region
+    beyond = look(part=(8000, 9000))  # the video ends at five seconds
+    assert beyond["frames"] == 0 and not temporal.is_enough(beyond)
+    edge = look(part=(4800, 9000))  # four pictures say nothing of four seconds
+    assert edge["frames"] >= 2 and not temporal.is_enough(edge)
+
+
+def test_what_a_file_that_changed_gave_is_not_answered(tmp_path, monkeypatch):
+    path = movie(tmp_path / "clip.mp4", burst(), rate=20)
+    reads(monkeypatch, lambda shade: "Agenda")
+    real = media_worker.open_source
+
+    @contextlib.contextmanager
+    def replaced(request):
+        with real(request) as handle:
+            yield handle
+        raise media_worker.Refused("stale_source")
+    monkeypatch.setattr(media_worker, "open_source", replaced)
+    for request, name in (({"refine": [[0, 1000]]}, "refined"), ({"sheet": [0, 1000]}, "sheet")):
+        [result] = media_worker.answer(json.dumps({"custody": CUSTODY, "videos": [task(path, **request)]}).encode())["results"]
+        assert result["status"] == "stale_source" and not {name, "tiles", "tile_texts"} & result.keys(), result
 
 
 def test_the_sound_of_a_video_is_measured_without_a_model_and_transcribed_in_the_same_windows_as_a_recording(tmp_path, monkeypatch):

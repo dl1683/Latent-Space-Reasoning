@@ -1,5 +1,6 @@
 """What an agent reads from the four tools: relations, previews, exact reply sizes, readiness and verified openings.
 Replies are measured as the bytes the server writes for a real request line."""
+import base64
 import contextlib
 import copy
 import hashlib
@@ -8,20 +9,25 @@ import itertools
 import json
 import os
 import re
+import sys
 import threading
 import time
 import zipfile
+from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from atlas import _open_guard, _scope_open, daemon as daemon_module, embed, mcp_living, nli_worker
+from atlas import _moonshine, _open_guard, _scope_open, daemon as daemon_module, embed, mcp_living, nli_worker, ram_guard, temporal, visual_open
 from atlas.daemon import Daemon
 from atlas.mcp_living import CHANGES_BUDGET, MAP_BUDGET, LivingSession, parse_place
 from atlas.mcp_orient import _reply_text
-from atlas.media_obs import MediaCensus, MediaObservationStore
-from atlas.traces import ChangeJournal, Generation, UnitRef, make_ptr_id
+from atlas.media_obs import MediaCensus, MediaObservationStore, ocr_backend
+from atlas.tests.test_media_worker import SECRET, TEXTURE, glide, movie, picture as written
+from atlas.traces import ChangeJournal, Generation, UnitRef, make_ptr_id, video_span
+from atlas.worker_sup import WorkerResult
 
 PATIENCE_S = 40.0  # a loaded machine is slow, not wrong
 TIGHT = 3500  # bytes: with this little room, what a small folder has to say must already be trimmed
@@ -1099,3 +1105,471 @@ def test_bridges_come_only_when_asked_for_and_only_in_a_folder_of_modest_size(bo
     monkeypatch.setattr(mcp_living, "MAP_BUDGET", TIGHT)  # room is kept for a few of them
     tight, size = ask(include_bridges=True, k=14)
     assert size <= TIGHT and tight["truncated"] and tight["bridges"] and tight["hits"]
+
+
+# --- parts of videos ---
+RATE = 10  # pictures a second
+
+
+def film(path):
+    """Forty seconds, grey and still but for one thing that moves on the left from 5 s, one on the right from 15 s, color that comes and
+    goes from 24 s, and another scene from 35 s. There is sound throughout."""
+    grey = np.repeat(TEXTURE[:, :256].mean(axis=2, keepdims=True), 3, axis=2)
+    tint, out = np.array([230.0, 30.0, 40.0]), []
+    for i in range(40 * RATE):
+        at, picture = i / RATE, grey.copy()
+        if 24 <= at < 32:
+            much = min(1.0, (at - 24) / 2, (32 - at) / 2)
+            picture = picture * (1 - much) + picture / 128 * tint * much
+        if at >= 35:
+            picture = 255 - grey[::-1, ::-1] * 0.5
+        for begin, x in ((5, 16), (15, 192)):
+            if begin <= at < begin + 5:
+                picture[64:112, x + 12 * (i % 3):x + 12 * (i % 3) + 24] = 250
+        out.append(np.clip(picture, 0, 255).astype(np.uint8))
+    return movie(path, out, rate=RATE, sound=np.concatenate([glide(200, 400, 1.0)] * 40))
+
+
+def badge(path):
+    """Twelve seconds in which a password can be read from 4 s to 8 s."""
+    still = lambda *lines: np.asarray(written(*lines).resize((640, 360)))
+    plain, secret = still("Weekly planning", "Agenda", "Budget", "Hiring"), still("Weekly planning", f"password: {SECRET}", "Budget", "Hiring")
+    return movie(path, [secret if 4 <= i / RATE < 8 else plain for i in range(12 * RATE)], rate=RATE)
+
+
+@pytest.fixture(scope="module")
+def films(tmp_path_factory):
+    """A served folder with two videos that were measured by the real worker; a stand-in heard what was said."""
+    pytest.importorskip("av")
+    with pytest.MonkeyPatch.context() as patch:
+        workers, root = tmp_path_factory.mktemp("workers"), tmp_path_factory.mktemp("films")
+        put(workers, {"speaking_video.py": """
+import types
+from atlas import _moonshine, media_worker
+_moonshine.find_model = lambda: ("ready", ".")
+_moonshine.load = lambda folder: types.SimpleNamespace(transcribe=lambda sound, deadline: "welcome to the harbour")
+raise SystemExit(media_worker.main())
+"""})
+        patch.setenv("PYTHONPATH", str(workers))
+        for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+            patch.setenv(name, str(workers / "none"))
+        patch.setattr(_moonshine, "find_model", lambda: ("ready", None))
+        patch.setattr(daemon_module, "MEDIA_MODULE", "speaking_video")
+        put(root, {"notes.md": "# Notes\n\nThe color of the harbour gate is red, and the scene there moves visitors.\n",
+                   "plan.md": "# Plan\n\nThe colors of the new brand are vivid.\n"})
+        film(root / "tour.mp4"), badge(root / "badge.mp4")
+        with running(root) as daemon:
+            def done():
+                b, spec = daemon.bundle, temporal.temporal_spec()
+                states = b and [b.media_obs.video_temporal_state(s, spec) for s in b.media_census.sources.values()]
+                return b and len(states) == 2 and all(s and s["complete"] and s["stt_complete"] in (True, s["audio_stream"] is not None) for s in states)
+            patch.setattr(sys.modules[__name__], "PATIENCE_S", 100.0)
+            until(done, "both videos are measured")
+            until(lambda: not daemon.shards_due and daemon.media_job is None and not daemon._worker_sup.is_slot_occupied(), "their measurements are joined")
+            yield daemon
+
+
+def moments(daemon, query, **more):
+    answer, size = call(daemon, "atlas_map", query=query, **more)
+    assert size <= MAP_BUDGET
+    return [m for m in answer.get("media", {}).get("found", ()) if "signals" in m], answer
+
+
+overlap = lambda m, a, b: min(m["end_ms"], b) - max(m["start_ms"], a) > 0
+
+
+def test_a_question_about_what_moves_or_changes_leads_to_the_parts_of_a_video_where_it_was_measured(films):
+    for query, start, end, word in (("movement on the left side", 5000, 10_000, "left"), ("movement on the right side", 15_000, 20_000, "right"),
+                                    ("vivid saturated colors", 24_000, 32_000, "satur"), ("scene transition", 33_000, 37_000, "scene transition")):
+        found, answer = moments(films, query, modality="video")
+        best = next(m for m in found if m["source_id"] == "tour.mp4")
+        assert overlap(best, start, end), (query, best)
+        assert best["signals"] and any(word in s.lower() for s in best["signals"]), (query, best["signals"])
+        assert best["ptr_id"].endswith(f"#video:t={best['start_ms']}..{best['end_ms']}") and best["end_ms"] - best["start_ms"] <= 15_000
+        assert best["modality"] == "video" and best["trust_tier"] == "derived_untrusted" and best["open_hint"] == "render=true"
+        assert best["refinement"] in ("complete", "coarse", "unavailable", "pending") and 0 < best["coverage"] <= 1 and type(best["baseline_ms"]) is list
+        assert not any(overlap(m, 0, 4000) for m in found if m["source_id"] == "tour.mp4"), (query, found)  # nothing happens there
+        for a, b in itertools.combinations([m for m in found if m["source_id"] == "tour.mp4"], 2):  # not the same moment twice
+            assert not overlap(a, b["start_ms"], b["end_ms"])
+        assert not re.search(r"nervous|anxi|defensive|emotion|lying|angry", json.dumps(found).lower())
+    found, answer = moments(films, "does he get defensive or nervous", modality="video")
+    assert found and "do not show what anybody felt" in answer["media"]["note"]
+    for other in ("audio", "text"):  # nothing of a video, which is no error
+        found, answer = moments(films, "movement", modality=other)
+        assert not found and "error" not in answer, other
+
+
+def test_videos_that_do_not_fit_into_one_search_are_told_of(films, monkeypatch):
+    found, answer = moments(films, "movement", modality="video")
+    assert {m["source_id"] for m in found} >= {"tour.mp4"} and "Not all" not in answer["media"].get("note", "")
+    monkeypatch.setattr(mcp_living, "MAX_SEARCHED_ROWS", 20)  # one has 12 seconds, the other 40
+    found, answer = moments(films, "movement", modality="video")
+    assert "tour.mp4" not in {m["source_id"] for m in found} and "1 video did not fit" in answer["media"]["note"]
+
+
+def test_what_was_said_in_a_video_is_found_with_pointers_that_can_be_shown(films):
+    answer, _ = call(films, "atlas_map", query="welcome harbour", modality="video")
+    said = [m for m in answer["media"]["found"] if m.get("kind") == "video_transcript"]
+    assert said and "welcome to the harbour" in said[0]["text"]
+    longer = [m for m in said if "subwindow_ptr_ids" in m]
+    assert longer, said  # a stretch of more than 15 s is told by the parts that can be shown
+    for m in said:
+        for ptr_id in [m["ptr_id"], *m.get("subwindow_ptr_ids", ())]:
+            start, end = video_span(ptr_id.partition("#")[2])
+            assert end - start <= 15_000
+        opened, _ = call(films, "atlas_open", ptr_id=m["ptr_id"])
+        assert opened["verified"] and any(o["kind"] == "video_transcript" for o in opened["observations"])
+
+
+def test_videos_take_no_place_of_text_and_what_does_not_fit_is_counted(films, monkeypatch):
+    asked = "color of the harbour gate"
+    text, both = call(films, "atlas_map", query=asked, modality="text")[0], call(films, "atlas_map", query=asked)[0]
+    assert [h["source_id"] for h in both["hits"]] == [h["source_id"] for h in text["hits"]] and both["hits"][0]["source_id"] == "notes.md"
+    assert len(both["media"]["found"]) <= mcp_living.MAX_MEDIA_FOUND
+    assert not moments(films, "who opens the gate in the morning")[0]  # nothing that is measured is asked for
+    full, _ = call(films, "atlas_map", query="what happens in the video", modality="video", k=12)
+    count = len(full["media"]["found"])
+    monkeypatch.setattr(mcp_living, "MAP_BUDGET", 1300)
+    tight, size = call(films, "atlas_map", query="what happens in the video", modality="video", k=12)
+    kept = len(tight.get("media", {}).get("found", ()))
+    omitted = tight["media_omitted"]
+    assert size <= 1300 and kept < count and (omitted if type(omitted) is int else sum(omitted.values())) == count - kept
+
+
+def test_a_closer_look_at_a_video_never_holds_up_or_fails_a_search(films, monkeypatch):
+    films.closer.clear()
+    found, _ = moments(films, "does anybody move on the left", modality="video", k=2)
+    assert {m["refinement"] for m in found} <= {"complete", "unavailable", "pending"}
+    until(lambda: not films._show_sup.is_slot_occupied(), "the closer look is over")
+    films.closer.clear()
+
+    def full(*_args, **_more):
+        raise RuntimeError("no memory")
+    monkeypatch.setattr(ram_guard, "admit_host_ram_allocation", full)
+    again, _ = moments(films, "does anybody move on the left", modality="video", k=2)
+    assert [m["ptr_id"] for m in again] and {m["refinement"] for m in again} == {"unavailable"}
+    monkeypatch.setattr(Daemon, "look_closer", full)
+    assert "error" not in call(films, "atlas_map", query="movement", modality="video")[0]
+
+
+@pytest.fixture
+def shown(films, monkeypatch):
+    """Opens parts of the films. That this computer may be short of memory is another test's concern."""
+    monkeypatch.setattr(ram_guard, "admit_host_ram_allocation", lambda *a, **k: None)
+    monkeypatch.setattr(ram_guard, "admit_process_tree_rss", lambda *a, **k: None)
+    sources = films.bundle.media_census.sources
+
+    def show(sid, start, end, **more):
+        line = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "atlas_open", "arguments": {
+            "ptr_id": f"{sources[sid].pointer}#video:t={start}..{end}", **more}}}
+        text = _reply_text(LivingSession(films, "one"), json.dumps(line).encode())
+        assert len(text.encode()) <= visual_open.MAX_FRAME_BYTES
+        content = json.loads(text)["result"]["content"]
+        return json.loads(content[0]["text"]), [base64.b64decode(c["data"]) for c in content[1:]]
+    return show
+
+
+def test_a_part_of_a_video_opens_as_what_was_measured_and_as_a_sheet_of_its_frames(shown, films):
+    about, pictures = shown("tour.mp4", 5000, 10_000)
+    source = films.bundle.media_census.sources["tour.mp4"]
+    assert not pictures and about["verified"] is True and about["trust_tier"] == "derived_untrusted" and about["raw_sha256"] == source.raw_sha256
+    assert (about["start_ms"], about["end_ms"]) == (5000, 10_000) and about["locator"].endswith("#video:t=5000..10000")
+    assert about["signals"] and about["coverage"] == 1.0 and about["open_hint"] == "render=true"
+    long, _ = shown("tour.mp4", 0, 40_000)
+    parts = [video_span(p.partition("#")[2]) for p in long["subwindow_ptr_ids"]]
+    assert parts[0][0] == 0 and parts[-1][1] == 40_000 and all(a[1] == b[0] for a, b in zip(parts, parts[1:])) and all(b - a <= 15_000 for a, b in parts)
+    refused, pictures = shown("tour.mp4", 0, 40_000, render=True, allow_uninspected_visual=True)
+    assert refused["error"] == "visual_interval_too_long" and refused["subwindow_ptr_ids"] == long["subwindow_ptr_ids"] and not pictures
+
+    about, [png] = shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)
+    told = about["render"]
+    assert hashlib.sha256(png).hexdigest() == told["png_sha256"] and len(png) <= visual_open.MAX_PNG_BYTES
+    times = told["frame_ms"]
+    assert times == sorted(set(times)) and 5000 <= times[0] and times[-1] < 10_000 and 1 < len(times) <= 9
+    assert told["layout"] == [3, 3] and told["pixels"] in ("inspected", "uninspected") and about["verified"] is True
+    for start, end in ((0, 40_001), (9000, 8000)):
+        assert shown("tour.mp4", start, end)[0]["error"] == "invalid_pointer"
+
+
+@pytest.mark.skipif(ocr_backend() is None, reason="no text recognition is installed")
+def test_a_secret_in_any_video_frame_that_would_be_shown_refuses_the_sheet_whatever_is_allowed(shown, films):
+    about, [png] = shown("badge.mp4", 0, 3000, render=True)  # every tile of it was read
+    assert about["render"]["pixels"] == "inspected"
+    for consent in (False, True):
+        refused, pictures = shown("badge.mp4", 1000, 11_000, render=True, allow_uninspected_visual=consent)
+        assert refused["error"] == "secret_refused" and not pictures and SECRET not in json.dumps(refused)
+    source = films.bundle.media_census.sources["badge.mp4"]
+    until(lambda: films.bundle.media_obs.pixel_inspection(films.bundle.media_census, "badge.mp4", "video:t=1000..11000") == "secret", "it is written down")
+    assert shown("badge.mp4", 1000, 11_000, render=True, allow_uninspected_visual=True)[0]["error"] == "secret_refused"
+    assert shown("badge.mp4", 0, 3000, render=True)[1] and source.source_id == "badge.mp4"  # the part without it is still shown
+
+
+def told(films, source, **about):
+    """The answer to a request about `source`, as the worker would give it."""
+    return WorkerResult(True, "ok", {"custody": films._show_custody(films.bundle), "status": "ok", "results": [
+        {**dict(zip(("source_id", "occurrence_id", "raw_sha256"), source)), "status": "ok", **about}]})
+
+
+def at_once(result):
+    done = Future()
+    done.set_result(result)
+    return done
+
+
+@pytest.fixture
+def forgetful(films):
+    """What these tests have it remember is not true of the films."""
+    before = films.secret_tiles, films.secret_moments
+    films.secret_tiles, films.secret_moments = set(before[0]), {key: set(found) for key, found in before[1].items()}
+    yield films
+    with films.fence:
+        films.secret_tiles, films.secret_moments = before
+    films.clean_tiles.clear()
+
+
+def test_a_secret_that_is_found_before_the_pictures_are_let_go_refuses_them_whatever_is_allowed(shown, forgetful, monkeypatch):
+    films, source, show = forgetful, forgetful.bundle.media_census.sources["tour.mp4"], Daemon.show_video
+    held = []
+
+    def meanwhile(self, seen, source, *args, **more):
+        picture, about, tiles = show(self, seen, source, *args, **more)
+        assert len(tiles) == len(about["frame_ms"])
+        found(about["frame_ms"], tiles)
+        return picture, about, tiles
+
+    monkeypatch.setattr(Daemon, "show_video", meanwhile)
+    monkeypatch.setattr(Daemon, "_keep_secrets", lambda self: None)  # it is known in memory alone
+    is_secret = Daemon.is_secret
+    monkeypatch.setattr(Daemon, "is_secret", lambda self, *args: held.append(self.fence._is_owned()) or is_secret(self, *args))
+    for found in (lambda times, tiles: films.secret_tiles.add((*source[:3], tiles[-1])),
+                  lambda times, tiles: films.remember_secrets(source, [times[-1]])):
+        films.secret_tiles.clear(), films.secret_moments.clear(), held.clear()
+        refused, pictures = shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)
+        assert refused["error"] == "secret_refused" and not pictures and held[-1] is True  # the last look is under the fence
+    films.secret_tiles.clear(), films.secret_moments.clear()
+    films.secret_tiles.add(("tour.mp4", source.occurrence_id, "0" * 64, "0" * 64))  # of other bytes
+    found = lambda times, tiles: films.remember_secrets(source, [4998, 10_001])  # beside it
+    assert shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)[1]
+
+
+def test_a_secret_tile_is_refused_for_good_even_if_it_cannot_be_written_down(shown, forgetful, monkeypatch):
+    films, source = forgetful, forgetful.bundle.media_census.sources["badge.mp4"]
+    digests, real, published = [f"{n:064x}" for n in range(9)], Daemon._read_video, []
+    monkeypatch.setattr(daemon_module, "MAX_CLEAN_TILES", 4)
+    monkeypatch.setattr(Daemon, "_publish_media", lambda *args, **more: published.append(1) and None or (_ for _ in ()).throw(OSError("the disk is full")))
+    monkeypatch.setattr(Daemon, "_read_video", lambda self, seen, source, **about: at_once(told(
+        films, source, status="secret_refused", tiles=[[9500, digests[0], "secret"], [10_000, digests[1], "clean"]], tile_texts={digests[1]: "Agenda"})))
+    for consent in (False, True):
+        refused, pictures = shown("badge.mp4", 9200, 12_000, render=True, allow_uninspected_visual=consent)
+        assert refused["error"] == "secret_refused" and not pictures
+    store, census = films.bundle.media_obs, films.bundle.media_census
+    assert published and store.pixel_inspection(census, "badge.mp4", "video:t=9200..12000") is None  # nobody else knows
+    monkeypatch.setattr(Daemon, "_read_video", lambda self, seen, source, **about: at_once(told(
+        films, source, status="unreadable", tiles=[], tile_texts={digest: "Agenda" for digest in digests[1:]})))
+    assert shown("badge.mp4", 0, 1000, render=True)[0]["error"] == "visual_busy"
+    assert len(films.clean_tiles) == 4 and (source, digests[8]) in films.clean_tiles  # that is all it remembers of clean ones
+    assert films.is_secret(source, (0, 1), [digests[0]]) and films.is_secret(source, (9500, 9600)) and not films.is_secret(source, (8500, 9400), digests[1:])
+    monkeypatch.setattr(Daemon, "_read_video", real)
+    asked = []
+    monkeypatch.setattr(films._show_sup, "try_start", lambda *args, **more: asked.append(args))
+    refused, pictures = shown("badge.mp4", 9501, 12_000, render=True, allow_uninspected_visual=True)  # its last millisecond counts
+    assert refused["error"] == "secret_refused" and not pictures and not asked  # it is not even read again
+
+
+def test_only_a_closer_look_at_exactly_what_was_asked_that_saw_enough_is_kept(films, monkeypatch):
+    until(lambda: not films._show_sup.is_slot_occupied() and films.media_job is None and films.job is None and not films._bg_worker_reserved, "it is idle")
+    source, asked, region = films.bundle.media_census.sources["tour.mp4"], [], (0, 12, 0, 8)
+    part = source, 5000, 10_000
+    fine = {"start_ms": 5000, "end_ms": 10_000, "frames": 100, "pairs": 99, "covered_ms": 4950, "oscillation": 0.0, "reversals_per_s": 0.0, "displacement_px": 0.0}
+    monkeypatch.setattr(Daemon, "_read_video", lambda self, seen, source, **about: asked.append(about) or at_once(answer))
+
+    def look(region=None):
+        return films.look_closer(films.bundle, [part], time.monotonic() + 4, region)
+    films.closer.clear()
+    good = told(films, source, refined=[fine])
+    other = lambda **more: good._replace(payload={**good.payload, **more})
+    for answer in (told(films, source, status="stale_source", refined=[fine]), told(films, source, status="unreadable", refined=[fine]),
+                   good._replace(ok=False, status="timeout"), good._replace(payload=None), other(status="failed"), other(custody=None),
+                   other(custody={**good.payload["custody"], "media_rev": -1}), told(films, source._replace(raw_sha256="0" * 64), refined=[fine]),
+                   told(films, source, refined=[{**fine, "frames": 0, "pairs": 0, "covered_ms": 0}]), told(films, source, refined=[{**fine, "frames": 1}]),
+                   told(films, source, refined=[{**fine, "covered_ms": 1000}]), told(films, source, refined=[{**fine, "end_ms": 9000}]), told(films, source)):
+        assert look() == ({}, "unavailable") and not films.closer, answer
+    found, _ = moments(films, "does anybody move on the left", modality="video", k=1)
+    assert [m["refinement"] for m in found] == ["unavailable"]
+
+    answer = good
+    asked.clear()
+    assert look()[0] == {part: fine} == look()[0] and len(asked) == 1 and 0 < asked[0]["deadline"] - time.monotonic() <= 4  # and never after the caller is gone
+    assert asked[0]["refine_until_ms"] / 1000 < time.time() + 4
+    assert look(region)[0] and [a["region"] for a in asked] == [None, [*region]]  # what was seen of all says nothing of a region
+    monkeypatch.setattr(temporal, "LAG_MIN_R", 0.6)
+    assert look()[0] == {}  # these are other measurements
+    monkeypatch.undo()
+    films.closer.clear()
+
+
+def test_reading_for_somebody_who_waits_begins_only_when_nothing_else_is_being_admitted(films, monkeypatch):
+    until(lambda: not films._show_sup.is_slot_occupied() and films.media_job is None, "it is idle")
+    monkeypatch.setattr(ram_guard, "admit_host_ram_allocation", lambda *a, **k: None)
+    monkeypatch.setattr(ram_guard, "admit_process_tree_rss", lambda *a, **k: None)
+    source, began, result = films.bundle.media_census.sources["tour.mp4"], [], Future()
+
+    def start(*args, **more):
+        began.append(films._scheduler._is_owned())  # so nobody decides meanwhile that there is room for something else as well
+        return result
+    monkeypatch.setattr(films._show_sup, "try_start", start)
+    reader = threading.Thread(target=films._read_video, args=(films.bundle, source), kwargs={"sheet": [0, 1000]})
+    with films._scheduler:
+        reader.start()
+        reader.join(0.2)
+        assert reader.is_alive() and not began
+    reader.join(PATIENCE_S)
+    assert began == [True] and not reader.is_alive()
+    monkeypatch.setattr(films._show_sup, "is_slot_occupied", lambda: True)
+    with pytest.raises(OSError, match="busy"):
+        films._read_video(films.bundle, source, sheet=[0, 1000])
+    result.set_result(WorkerResult(False, "cancelled"))
+
+
+def test_a_closer_look_at_a_video_neither_begins_nor_is_kept_after_its_deadline(films, monkeypatch):
+    until(lambda: not films._show_sup.is_slot_occupied() and films.media_job is None and films.job is None and not films._bg_worker_reserved, "it is idle")
+    monkeypatch.setattr(ram_guard, "admit_host_ram_allocation", lambda *a, **k: None)
+    monkeypatch.setattr(ram_guard, "admit_process_tree_rss", lambda *a, **k: None)
+    source, began, asked, read, found_in = films.bundle.media_census.sources["tour.mp4"], [], threading.Event(), Daemon._read_video, Daemon._found_in
+    part, deadline = (source, 5000, 10_000), 0.0
+    good = told(films, source, refined=[{"start_ms": 5000, "end_ms": 10_000, "frames": 100, "pairs": 99, "covered_ms": 4950, "oscillation": 0.0,
+                                         "reversals_per_s": 0.0, "displacement_px": 0.0}])
+
+    def too_late():
+        while time.monotonic() <= deadline:
+            time.sleep(0.01)
+
+    def look(seconds):
+        nonlocal deadline
+        films.closer.clear(), began.clear()
+        deadline = time.monotonic() + seconds
+        return films.look_closer(films.bundle, [part], deadline)
+
+    monkeypatch.setattr(films._show_sup, "try_start", lambda *args, timeout_s: began.append(timeout_s) or answer)
+    monkeypatch.setattr(Daemon, "_read_video", lambda *args, **more: asked.set() or read(*args, **more))
+    answer, results = at_once(good), []
+    reader = threading.Thread(target=lambda: results.append(look(0.25)))
+    with films._scheduler:  # something else is being admitted all that time, and for longer: nobody waits for that
+        reader.start()
+        reader.join(PATIENCE_S)
+        assert not reader.is_alive() and asked.is_set() and time.monotonic() >= deadline
+        assert results == [({}, "unavailable")] and not began and not films.closer
+
+    answer = Future()  # it is not over in time
+    assert look(0.3) == ({}, "unavailable") and len(began) == 1 and 0 < began[0] <= 0.3
+    answer.set_result(good)
+    assert not films.closer
+    answer = at_once(good)
+    monkeypatch.setattr(Daemon, "_found_in", lambda *args: too_late() or found_in(*args))  # it is over in time, but not looked at in time
+    assert look(0.3) == ({}, "unavailable") and began and not films.closer
+    monkeypatch.setattr(Daemon, "_found_in", found_in)
+    assert [*look(4.0)[0]] == [part] and 0 < began[0] <= 4 and films.closer
+    films.closer.clear()
+
+
+def test_work_that_can_wait_does_not_begin_while_a_video_is_read_for_somebody(monkeypatch):
+    from atlas.tests.test_daemon_v2a import encoding_checkpoint, scheduler_daemon
+
+    d, _ = scheduler_daemon(monkeypatch)
+    showing, launched = [1], []
+    d._show_sup = SimpleNamespace(is_slot_occupied=lambda: bool(showing), active_worker_pid=lambda: None)
+    d._start_media = lambda: launched.append(1) or False
+    d._encode_paused = d._bg_worker_wanted = True
+    d._encode_turn_seq = 1
+    d._start_worker()
+    assert not launched and not d._bg_worker_reserved
+    d.warm_due, d.encoder = True, SimpleNamespace(encode_queries=launched.append)
+    encoding, d.encoding = d.encoding, None
+    d._warm_up()
+    assert d.warm_due and not launched
+    d.encoding = encoding
+    d._release_worker()
+    assert not d._bg_worker_wanted  # it asks for its turn anew
+    waiting = encoding_checkpoint(d, wait=False)
+    waiting.join(0.2)
+    assert waiting.is_alive() and d._encode_paused
+    showing.clear()
+    d._show_over(None)
+    waiting.join(PATIENCE_S)
+    assert not waiting.is_alive() and not d._encode_paused
+
+
+def test_the_end_of_a_daemon_ends_both_of_its_workers(tmp_path, monkeypatch):
+    put(tmp_path / "workers", {"endless.py": "import time\ntime.sleep(600)\n"})
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "workers"))
+    put(tmp_path / "shop", {"a.md": "# A\n\nWords.\n"})
+    with running(tmp_path / "shop") as daemon:
+        until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed")
+        workers = daemon._show_sup, daemon._worker_sup
+        futures = [worker.try_start("endless", {}, timeout_s=600) for worker in workers]
+        pids = [until(worker.active_worker_pid, "it runs") for worker in workers]
+        assert len(set(pids)) == 2 and daemon._showing()
+        begun = time.monotonic()
+    assert time.monotonic() - begun < PATIENCE_S and all(future.done() and not future.result().ok for future in futures)
+    assert not any(worker.is_slot_occupied() or worker.active_worker_pid() for worker in workers)
+    assert not any(ram_guard.process_rss_bytes(pid) for pid in pids)
+    assert all(worker.try_start("endless", {}).result(1).status == "closed" for worker in workers)
+
+
+def test_how_much_of_what_is_said_in_a_video_was_transcribed_is_told_as_it_is(films):
+    served = films.bundle
+
+    def opened(sid="tour.mp4", **change):
+        store = copy.deepcopy(served.media_obs)
+        store.video_entry(served.media_census.sources[sid]).update(change)
+        films.bundle = served._replace(media_obs=store)
+        try:
+            return call(films, "atlas_open", ptr_id=served.media_census.sources[sid].pointer)[0]
+        finally:
+            films.bundle = served
+
+    whole = opened()
+    assert whole["transcript_complete"] is True and whole["transcript_verified"] is False and not {"transcript_gaps", "transcript_gap_count"} & whole.keys()
+    lost = [[n * 1000, n * 1000 + 500, "failed"] for n in range(12)]
+    some = opened(stt_gaps=lost[:2])
+    assert some["transcript_complete"] is False and some["transcript_gaps"] == lost[:2] and some["transcript_gap_count"] == 2
+    many = opened(stt_gaps=lost, stt_gaps_omitted=30)
+    assert many["transcript_complete"] is False and many["transcript_gaps"] == lost[:mcp_living.MAX_GAPS] and many["transcript_gap_count"] == 42
+    begun = opened(stt_complete=False)
+    assert begun["transcript_complete"] is False and "transcript_gaps" not in begun
+    assert opened("badge.mp4")["transcript_complete"] is False  # it has no sound
+
+
+def test_video_frames_that_were_not_read_need_consent_and_a_change_meanwhile_shows_nothing(shown, films, monkeypatch):
+    real = Daemon._read_video
+
+    def unread(self, seen, source, **about):
+        """What is answered where no text recognition is installed."""
+        answer = real(self, seen, source, **{**about, "allow_uninspected_visual": True, "known_tiles": {}}).result(60)
+        [found] = answer.payload["results"]
+        found["tiles"] = [[at, digest, None] for at, digest, _ in found["tiles"]]
+        found["sheet"]["pixels"] = "uninspected"
+        done = Future()
+        done.set_result(answer)
+        return done
+
+    monkeypatch.setattr(Daemon, "_read_video", unread)
+    refused, pictures = shown("tour.mp4", 5000, 10_000, render=True)
+    assert refused["error"] == "visual_uninspected_pixels" and "allow_uninspected_visual" in refused["hint"] and not pictures
+    about, pictures = shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)
+    assert about["render"]["pixels"] == "uninspected" and pictures
+    served, show = films.bundle, Daemon.show_video
+
+    def withdrawn(self, seen, source, *args, **more):
+        found = show(self, seen, source, *args, **more)
+        store = copy.deepcopy(served.media_obs)
+        store.video_temporal_progress.pop("tour.mp4")
+        films.bundle = served._replace(media_obs=store)
+        return found
+
+    monkeypatch.setattr(Daemon, "show_video", withdrawn)
+    try:
+        refused, pictures = shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)
+        assert "error" in refused and not pictures, refused
+    finally:
+        films.bundle = served

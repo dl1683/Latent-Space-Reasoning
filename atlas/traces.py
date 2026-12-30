@@ -27,7 +27,10 @@ UNIT_ALPHAS = (ALPHA_FAST, ALPHA_SLOW, ALPHA_FAST)  # access_fast, access_slow, 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _PTR_ID = re.compile(r"p_[0-9a-f]{12}_(0|[1-9][0-9]*)")
 _MEDIA_PTR = re.compile(r"(mptr:[0-9a-f]{32})(?:#(pdf:page=(0|[1-9][0-9]{0,6})|video:t=[0-9]{1,9}\.[0-9]{3}|"
+                        r"video:t=(?:0|[1-9][0-9]{0,8})\.\.[1-9][0-9]{0,8}|"
                         r"audio:t=(?:0|[1-9][0-9]{0,7})-[1-9][0-9]{0,7}))?")
+_VIDEO_SPAN = re.compile(r"video:t=(0|[1-9][0-9]{0,8})\.\.([1-9][0-9]{0,8})")
+_VIDEO_MOMENT = re.compile(r"video:t=([0-9]+)(?:\.([0-9]+))?")
 _CURSOR = re.compile(r"([0-9a-f]{1,64}):(0|[1-9][0-9]*):(0|[1-9][0-9]*):([0-9a-f]{16})")
 
 
@@ -112,6 +115,23 @@ class MediaRef(NamedTuple):
     observation_digest: str
 
 
+def video_span(locator: str) -> tuple[int, int] | None:
+    """The `(start_ms, end_ms)` that `locator` names in a video, None if it names anything else or no time at all."""
+    match = _VIDEO_SPAN.fullmatch(locator)
+    return span if match and (span := (int(match[1]), int(match[2])))[0] < span[1] else None
+
+
+def video_moment(locator: str) -> int | None:
+    """The whole milliseconds that `locator` names in a video, from its digits alone: no fraction in binary is ever involved."""
+    match = _VIDEO_MOMENT.fullmatch(locator)
+    return int(match[1]) * 1000 + int((match[2] or "").ljust(3, "0")[:3]) if match else None
+
+
+def video_at(ms: int) -> str:
+    """The locator of a moment in a video, of which `video_moment` gives `ms` back."""
+    return f"video:t={ms // 1000}.{ms % 1000:03d}"
+
+
 def endpoint_key(ref: UnitRef | MediaRef) -> tuple[Any, ...]:
     """What is kept of an endpoint: four fields name a passage, five a place in a media file."""
     return ref if isinstance(ref, MediaRef) else ref[:4]
@@ -121,7 +141,8 @@ def _is_endpoint(key: Sequence[Any]) -> bool:
     if len(key) not in (4, 5) or not (isinstance(key[0], str) and key[0] and "\0" not in key[0] and _count(key[1])):
         return False
     return _count(key[2]) and _hex(key[3]) if len(key) == 4 else _hex(key[2]) and _hex(key[4]) and (
-        key[3] == "" or isinstance(key[3], str) and _MEDIA_PTR.fullmatch(f"mptr:{'0' * 32}#{key[3]}") is not None)
+        key[3] == "" or isinstance(key[3], str) and _MEDIA_PTR.fullmatch(f"mptr:{'0' * 32}#{key[3]}") is not None
+        and (".." not in key[3] or video_span(key[3]) is not None))
 
 
 def _order(key: Any) -> Any:

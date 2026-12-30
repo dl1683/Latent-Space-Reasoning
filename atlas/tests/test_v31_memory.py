@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import fitz
 import pytest
 
-from atlas import daemon as daemon_module, embed, mcp_living, media_obs, media_worker, nli_worker, traces, visual_open
+from atlas import daemon as daemon_module, embed, mcp_living, media_obs, media_worker, nli_worker, temporal, traces, visual_open
 from atlas.daemon import Daemon, _own_copy
 from atlas.mcp_living import LONGEST_ID, MAP_BUDGET, LivingSession
 from atlas.mcp_orient import _reply_text
@@ -1069,3 +1069,148 @@ def test_c25_only_whole_and_valid_endpoints_are_kept_or_loaded(tmp_path, monkeyp
 
 def _shape(key):
     return type(key) in (tuple, MediaRef) and len(key) in (4, 5)
+
+
+def measure(daemon, *shards, duration=40_000, seal="a", lost=(), **more):
+    """As if the seconds of these parts of `tour.mp4` had been measured, and nothing could be seen or heard in those that are `lost`."""
+    def change(census, store, _):
+        spec, source = temporal.temporal_spec(), census.sources["tour.mp4"]
+        for start, end in shards:
+            rows = temporal.empty_rows(start, end)
+            rows["flags"], rows["visual_features"][:, :6] = temporal.FLAG_APPEARANCE_VALID, ord(seal) / 256
+            for a, b in lost:
+                rows["flags"][(rows["start_ms"] >= a) & (rows["start_ms"] < b)] = temporal.FLAG_GAP
+            shard = temporal.save_temporal_shard(daemon.shard_folder, source[:3], spec, rows, start, end)
+            store.advance_video_temporal(census, source, **{
+                "temporal_spec": spec, "task_start_ms": start, "complete_until_ms": end, "duration_ms": duration, "origin_us": 0, "video_stream": 0,
+                "audio_stream": None, "complete": False, "gaps": [[a, b, why] for a, b in lost for why in ("no_audio", "no_video")],
+                "stt_spec": "speech.v1:x", "stt_rate": 16_000, "stt_samples": 0, "shard": shard, **more})
+    replace_media(daemon, change)
+
+
+def say(daemon, **said):
+    """As if this had been said in `tour.mp4`, whose sound is measured, and all of it was transcribed: `t5000_9000="these words"`."""
+    def change(census, store, _):
+        source = census.sources["tour.mp4"]
+        for at, text in said.items():
+            start, end = map(int, at[1:].split("_"))
+            store.add(census, source, modality="video_transcript", locator=f"video:t={start}..{end}", extractor_spec=store.spoken_spec(source),
+                      text_excerpt=text, metadata={"start_ms": start, "end_ms": end, "stt_status": "ok"})
+        store.advance_video_stt(census, source, store.spoken_spec(source), next_sample=640_000, context_sample=None)
+    replace_media(daemon, change)
+
+
+SOUND = {"audio_stream": 1, "stt_samples": 640_000}
+
+
+def test_a_confirmed_interval_of_a_video_ends_when_what_was_said_in_it_is_withdrawn(shop, monkeypatch):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    with serving(shop) as daemon:
+        measure(daemon, (0, 40_000), stt_spec=media_worker.video_stt_spec(1, 0), **SOUND)
+        say(daemon, t5000_9000="welcome to the harbour")
+        whole = daemon.bundle.media_census.sources["tour.mp4"].pointer
+        spoken, silent = f"{whole}#video:t=4000..10000", f"{whole}#video:t=20000..30000"
+        assert [o["text"] for o in opened(daemon, spoken)["observations"]] == ["welcome to the harbour"] and opened(daemon, silent)["verified"]
+        assert trace(daemon, [spoken], "confirmed")["status"] == trace(daemon, [silent], "confirmed")["status"] == "recorded"
+        places = lambda: {k[3] for k in daemon.bundle.traces.media_endpoints()}
+        in_file = lambda: {u[3] for u in stored(shop)["units"] if u[0] == "tour.mp4"}
+        assert places() == in_file() == {"video:t=4000..10000", "video:t=20000..30000"}
+        replace_media(daemon, lambda census, store, _: store._drop([
+            i for i in store.source_index["tour.mp4"] if store.observations[i]["modality"] == "video_transcript"]))
+        assert places() == in_file() == {"video:t=20000..30000"}  # the measurements are the same, and so is what stands on them alone
+        assert trace(daemon, [spoken], "confirmed")["error"] == "unverified"  # it must be opened anew
+        assert opened(daemon, spoken)["observations"] == [] and trace(daemon, [spoken], "confirmed")["status"] == "recorded"
+
+
+def test_no_pointer_is_given_to_an_interval_in_which_nothing_could_be_seen_or_heard(shop, monkeypatch):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    with serving(shop) as daemon:
+        measure(daemon, (0, 40_000), lost=((0, 15_000), (30_000, 40_000)), stt_spec=media_worker.video_stt_spec(1, 0), **SOUND)
+        say(daemon, t0_30000="welcome to the harbour", t32000_40000="farewell sailor")
+        whole = daemon.bundle.media_census.sources["tour.mp4"].pointer
+        part = lambda a, b: f"{whole}#video:t={a}..{b}"
+        assert opened(daemon, part(0, 15_000))["error"] == opened(daemon, part(32_000, 40_000))["error"] == "invalid_pointer"
+
+        def found(query):
+            [hit] = [m for m in call(daemon, "atlas_map", query=query, modality="video")["media"]["found"] if m.get("kind") == "video_transcript"]
+            return hit
+        assert found("harbour")["ptr_id"] == part(15_000, 30_000) and "subwindow_ptr_ids" not in found("harbour")
+        assert found("sailor")["ptr_id"] == whole
+        about, refused = opened(daemon, part(0, 40_000)), opened(daemon, part(0, 40_000), render=True)
+        assert about["subwindow_ptr_ids"] == refused["subwindow_ptr_ids"] == [part(13_333, 26_666), part(26_666, 40_000)]
+        assert refused["error"] == "visual_interval_too_long" and all(opened(daemon, p)["verified"] for p in about["subwindow_ptr_ids"])
+        cut = opened(daemon, part(0, 40_000), max_chars=5)
+        assert cut["truncated"] and len(cut["observations"]) == 1 and "next_ptr_id" not in cut  # only what cannot be opened is left
+
+
+def test_what_another_way_to_transcribe_heard_in_a_video_is_not_told_and_does_not_count_as_complete(shop, monkeypatch):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    with serving(shop) as daemon:
+        measure(daemon, (0, 40_000), stt_spec=media_worker.video_stt_spec(1, 0), **SOUND)
+        say(daemon, t5000_9000="welcome to the harbour")
+        census, store = daemon.bundle.media_census, daemon.bundle.media_obs
+        source = census.sources["tour.mp4"]
+        places = source.pointer, f"{source.pointer}#video:t=4000..10000"
+        for ptr_id in places:
+            about = opened(daemon, ptr_id)
+            assert about["transcript_complete"] is True and [o["kind"] for o in about["observations"]] == ["video_transcript"]
+        assert len(store.search("harbour", census)) == 1
+        monkeypatch.setattr(media_worker, "stt_spec", lambda: "moonshine.v9:other")
+        assert daemon.bundle.media_obs is store and store.video_entry(source)["stt_complete"]  # nothing was retired yet
+        assert store.search("harbour", census) == []
+        for ptr_id in places:
+            about = opened(daemon, ptr_id)
+            assert about["transcript_complete"] is False and about["observations"] == []
+
+
+def test_a_pointer_to_a_part_of_a_video_names_only_what_was_measured_and_a_note_on_it_ends_with_that(shop, monkeypatch):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)  # the files stay as `measure` left them
+    with serving(shop) as daemon:
+        whole = daemon.bundle.media_census.sources["tour.mp4"].pointer
+        part = lambda a, b: f"{whole}#video:t={a}..{b}"
+        b = lambda: daemon.bundle
+        found = lambda ptr_id: resolve_endpoint(b().media_census, b().media_obs, ptr_id)
+        with pytest.raises(TraceError, match="invalid_pointer"):
+            found(part(0, 5000))  # nothing was measured
+        measure(daemon, (0, 10_000), (10_000, 20_000))
+        ref, scoped = found(part(8000, 12_000))  # over two files
+        assert ref.locator == "video:t=8000..12000" and scoped and media_alive(b().media_census, b().media_obs)(ref)
+        assert ref.observation_digest != found(part(0, 5000))[0].observation_digest
+        for bad in (part(5000, 5000), part(9000, 8000), part(15_000, 20_001), part(0, 40_001), part("00", 1), part("-1", 5), f"{whole}#video:t=1000-2000"):
+            with pytest.raises(TraceError, match="invalid_pointer"):
+                found(bad)
+            assert trace(daemon, [bad])["error"] == "invalid_pointer"
+        assert daemon.video_rows(b().media_obs, b().media_census.sources["tour.mp4"], 8000, 12_000).size == 4
+        file = next(p for p in daemon.shard_folder.iterdir() if hashlib.sha256(p.read_bytes()).hexdigest()
+                    == b().media_obs.span_shards(b().media_census.sources["tour.mp4"], (0, 1000), temporal.temporal_spec())[0])
+        good = file.read_bytes()
+        file.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))  # it is still named, but is not what was measured
+        refused = trace(daemon, [part(8000, 12_000)], summary="Somebody waves")
+        assert refused["error"] == "stale_media_pointer" and notes(daemon) == [] and daemon.shards_due
+        assert trace(daemon, [part(11_000, 12_000)], "confirmed")["error"] == "unverified"  # this one stands on the other file alone
+        file.unlink()
+        assert trace(daemon, [part(8000, 12_000)], summary="Somebody waves")["error"] == "stale_media_pointer"
+        file.write_bytes(good)
+        observe(daemon, "tour.mp4")
+        assert found(f"{whole}#video:t=1.000")[0].locator == "video:t=1.000"  # a keyframe is what it was
+        assert trace(daemon, [part(8000, 12_000)], "confirmed")["error"] == "unverified"  # it was not opened
+        note = trace(daemon, [part(8000, 12_000)], summary="Somebody waves")
+        assert note["status"] == "recorded" and [n["summary"] for n in notes(daemon)] == ["Somebody waves"]
+        measure(daemon, (20_000, 30_000))  # more of the video changes nothing about this part
+        assert found(part(8000, 12_000))[0] == ref and notes(daemon)
+
+        def measured_anew(census, store, _):
+            store.video_temporal_progress.pop("tour.mp4")
+        replace_media(daemon, measured_anew)
+        measure(daemon, (0, 10_000), (10_000, 20_000), seal="b")
+        assert found(part(8000, 12_000))[0].observation_digest != ref.observation_digest and not media_alive(b().media_census, b().media_obs)(ref)
+        assert notes(daemon) == []
+
+        replace_media(daemon, lambda census, store, _: store.note_secret_pixels(census, census.sources["tour.mp4"], ["video:t=9.000"]))
+        with pytest.raises(TraceError, match="secret_refused"):
+            found(part(8000, 12_000))
+        assert found(part(0, 5000))[1]  # the secret is not in this one
+        assert trace(daemon, [part(0, 5000)], summary="Nothing moves")["status"] == "recorded"
+        edit(daemon, shop, {"tour.mp4": b"\1" * 900})
+        until(lambda: daemon.bundle.media_census.sources["tour.mp4"].pointer != whole, "the edit is seen")
+        assert notes(daemon) == [] and trace(daemon, [part(0, 5000)])["error"] in ("stale_media_pointer", "invalid_pointer")

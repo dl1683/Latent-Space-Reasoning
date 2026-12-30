@@ -1,4 +1,4 @@
-"""Bounded, secret-checked pictures of standalone images and PDF pages, and live checks of PDF notes and links.
+"""Bounded, secret-checked pictures of standalone images, PDF pages and short parts of videos, and live checks of PDF notes and links.
 
 Every size limit is checked before the memory it limits is allocated: an image's dimensions come from its own header
 bytes, a page's from the exact integer box it would render to. A picture is refused when the document's text holds a
@@ -10,10 +10,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import itertools
 import math
 import re
 import threading
-from typing import Any, BinaryIO, Iterator, Mapping, NamedTuple
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, NamedTuple, Sequence
 
 from . import extract
 
@@ -21,6 +22,7 @@ MAX_INPUT_BYTES, MAX_HEADER_BYTES, MAX_INPUT_PIXELS = 64 * 1024 * 1024, 64 * 102
 MAX_DPI, MAX_EDGE, MAX_PIXELS = 150, 2048, 3_000_000
 MAX_PNG_BYTES, MAX_FRAME_BYTES = 720 * 1024, 1024 * 1024
 MAX_CONCURRENT_VISUAL, SLOT_WAIT_S, MAX_FIELD_CHARS = 2, 5.0, 2000
+MAX_VIDEO_RENDER_MS, MAX_TILES, TILE_SIZES = 15_000, 9, ((320, 180), (256, 144), (192, 108), (128, 72))  # sizes in the order they are tried
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT_VISUAL)
 
 
@@ -219,17 +221,22 @@ def load_bounded_image(fh: BinaryIO, byte_len: int, raw_sha256: str) -> Any:
         raise VisualOpenError("visual_input_malformed", type(exc).__name__) from exc
 
 
-def _encode_png(im: Any) -> tuple[bytes, bool]:
-    """`(png, quantized)` of an RGB image: full colour if it fits, else one fixed reduction to 256 colours."""
+def _png(im: Any, quantized: bool) -> bytes | None:
+    """An RGB image in full colour or by one fixed reduction to 256 colours; None if it is too large."""
     from PIL import Image
 
+    if quantized:
+        im = im.quantize(256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    out = io.BytesIO()
+    im.save(out, "PNG", optimize=False, compress_level=6)
+    return out.getvalue() if out.tell() <= MAX_PNG_BYTES else None
+
+
+def _encode_png(im: Any) -> tuple[bytes, bool]:
+    """`(png, quantized)` of an RGB image: full colour if it fits."""
     for quantized in (False, True):
-        if quantized:
-            im = im.quantize(256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-        out = io.BytesIO()
-        im.save(out, "PNG", optimize=False, compress_level=6)
-        if out.tell() <= MAX_PNG_BYTES:
-            return out.getvalue(), quantized
+        if (png := _png(im, quantized)) is not None:
+            return png, quantized
     raise VisualOpenError("visual_payload_too_large", "the picture does not compress to 720 KiB")
 
 
@@ -246,6 +253,79 @@ def render_image(source_id: str, fh: BinaryIO, byte_len: int, *, raw_sha256: str
     _check_source(source_id)
     pixels = _check_pixels(inspection, full_page_inspected, allow_uninspected_visual)
     return _rendered(load_bounded_image(fh, byte_len, raw_sha256), None, pixels)
+
+
+# ---------------------------------------------------------------------- parts of videos
+class ContactSheet(NamedTuple):
+    picture: VisualRender
+    layout: tuple[int, int]  # rows, columns
+    frame_ms: tuple[int, ...]  # when each picture is shown, in the order of the tiles
+    tile_sha256: tuple[str, ...]  # of the pixels of each tile exactly as they are served
+
+
+def check_video_interval(start_ms: int, end_ms: int, duration_ms: int) -> None:
+    _require(0 <= start_ms < end_ms <= duration_ms, "invalid_interval", f"the video is {duration_ms} ms long")
+    _require(end_ms - start_ms <= MAX_VIDEO_RENDER_MS, "visual_interval_too_long", f"at most {MAX_VIDEO_RENDER_MS} ms can be shown at once")
+
+
+def video_clock(ms: int) -> str:
+    """To the millisecond, so that no two pictures of a sheet say the same."""
+    return f"{ms // 60_000}:{ms // 1000 % 60:02d}.{ms % 1000:03d}"
+
+
+def _draw_sheet(frames: Sequence[tuple[int, Any]], size: tuple[int, int], columns: int) -> Any:
+    from PIL import Image, ImageDraw, ImageFont
+
+    width, height = size
+    sheet = Image.new("RGB", (columns * width, -(-len(frames) // columns) * height))
+    draw, font = ImageDraw.Draw(sheet), ImageFont.load_default(max(11, height // 9))
+    for n, (ms, frame) in enumerate(frames):
+        scale = min(width / frame.width, height / frame.height)
+        shown = frame.convert("RGB").resize([max(1, min(edge, round(of * scale))) for of, edge in zip(frame.size, size)],
+                                            Image.Resampling.LANCZOS)
+        left, top = n % columns * width, n // columns * height
+        sheet.paste(shown, (left + (width - shown.width) // 2, top + (height - shown.height) // 2))
+        at = left + 4, top + height - 4
+        a, b, c, d = draw.textbbox(at, video_clock(ms), font=font, anchor="ls")
+        draw.rectangle((a - 3, b - 2, c + 3, d + 2), fill="black")
+        draw.text(at, video_clock(ms), font=font, anchor="ls", fill="white")
+    return sheet
+
+
+def render_video_contact_sheet(source_id: str, frames: Sequence[tuple[int, Any]], start_ms: int, end_ms: int,
+                               inspect: Callable[[Sequence[str], Sequence[Any]], Sequence[str | None]], *,
+                               allow_uninspected_visual: bool = False) -> ContactSheet:
+    """Up to `MAX_TILES` pictures of a video, `(ms, RGB image)` in the order of their time and all of them within `[start_ms, end_ms)`, as one
+    PNG on which each says when it is shown. Smaller tiles are tried before fewer colours. `inspect` is given the digest and the picture of
+    every tile, both exactly as they would be served, and says of each `clean`, `secret` or None if not all of it was read. One secret refuses all, whatever is allowed. One tile that was not read needs
+    `allow_uninspected_visual`: no other tile, nor any other picture of the video, can speak for it."""
+    from PIL import Image
+
+    _check_source(source_id)
+    check_video_interval(start_ms, end_ms, end_ms)
+    times = [ms for ms, _ in frames]
+    _require(frames, "visual_no_frames", "no picture begins to be shown in this part of the video")
+    _require(len(frames) <= MAX_TILES and times == sorted(set(times)) and start_ms <= times[0] and times[-1] < end_ms, "invalid_interval",
+             "the pictures are not of this part")
+    columns = math.ceil(math.sqrt(len(frames)))
+    for quantized, size in itertools.product((False, True), TILE_SIZES):
+        sheet = _draw_sheet(frames, size, columns)
+        if (png := _png(sheet, quantized)) is not None:
+            break
+    else:
+        raise VisualOpenError("visual_payload_too_large", "the pictures do not compress to 720 KiB")
+    if quantized:  # what is served is not what was drawn
+        sheet = Image.open(io.BytesIO(png)).convert("RGB")
+    width, height = size
+    places = [(n % columns * width, n // columns * height) for n in range(len(frames))]
+    shown = [sheet.crop((left, top, left + width, top + height)) for left, top in places]
+    tiles = [hashlib.sha256(b"%dx%d:" % size + tile.tobytes()).hexdigest() for tile in shown]
+    verdicts = list(inspect(tiles, shown))
+    _require(len(verdicts) == len(tiles), "invalid_inspection")
+    told = [_check_pixels(v, True, allow_uninspected_visual) for v in sorted(verdicts, key=lambda v: v != "secret")]  # a secret is found first
+    picture = VisualRender(png, hashlib.sha256(png).hexdigest(), sheet.width, sheet.height, None, quantized,
+                           "inspected" if set(told) == {"inspected"} else "uninspected")
+    return ContactSheet(picture, (-(-len(frames) // columns), columns), tuple(times), tuple(tiles))
 
 
 # ---------------------------------------------------------------------- PDF pages: only ever on the PyMuPDF thread

@@ -12,8 +12,9 @@ and scores pairs of passages in a short-lived child process. It gives way as soo
 it found only if that exact generation is still the latest. None of this can delay or fail an index update.
 
 Images, sound, video and the pages of PDFs are read in the same way, one page or file at a time, by a child process of their
-own. Only one child runs at once, and the two kinds of work take turns. What was read of them is kept beside the index and
-never becomes a part of it, so a change of nothing but such files makes no new generation: `media_rev` counts those.
+own. Only one such child runs at once, and the two kinds of work take turns. One more runs only while somebody waits to see a
+part of a video. What was read of them is kept beside the index and never becomes a part of it, so a change of nothing but such
+files makes no new generation: `media_rev` counts those.
 
 A new index that is to use an ONNX model is first built with the hashing encoder, which takes seconds, and served. One
 background thread then builds the ONNX index in memory from the very same files. The writer publishes it, if nothing it was
@@ -21,7 +22,7 @@ made from has changed: HASH_READY -> ENRICHING -> COMMITTING -> ONNX_READY. An e
 """
 from __future__ import annotations
 
-import array, collections, contextlib, copy, gc, hashlib, itertools, json, os, queue, re, socket, socketserver, subprocess, sys
+import array, collections, contextlib, copy, gc, hashlib, itertools, json, math, os, queue, re, socket, socketserver, subprocess, sys
 import threading, time, traceback, uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -36,7 +37,7 @@ from .mcp_living import (LOCK_HELD_EXIT, MAX_TEXT_BYTES, LivingSession, Place, a
                          daemon_options, ensure_daemon, modality_of, parse_place, read_descriptor)
 from .mcp_orient import AtlasBackend, _NoEncoder
 from .traces import (MAX_BUFFERED_SESSIONS, MAX_LOCATORS, MAX_VERIFIED_OPENS, ChangeJournal, Generation, MediaRef, TraceStore, _require,
-                     _Sidecar, endpoint_key, make_ptr_id)
+                     _Sidecar, endpoint_key, make_ptr_id, video_at, video_moment)
 from .worker_sup import WorkerResult, WorkerSupervisor
 
 if TYPE_CHECKING:  # it loads NumPy: the functions that need it import it
@@ -68,6 +69,9 @@ MAX_SAMPLES = 5  # names of files that are too large, in the overview
 WARM_ROOM = 256 * 1024 * 1024  # memory that must be free before the search model is loaded ahead of the first question
 MEDIA_ROOM = 128 * 1024 * 1024
 VIDEO_ROOM = 200_000_000  # the most that reading a part of a video may need, in whatever way; the process itself stops there
+# What somebody waits for: the pictures of a part of a video, and a closer look at parts that a search found. The process that makes the
+# pictures ends itself at `WORK_S`; the one that looks more closely ends when the search stops waiting for it.
+SHOW_WAIT_S, MAX_CLEAN_TILES, MAX_CLOSER = 60.0, 512, 256
 # Why a part of a video could not be measured, by an answer about exactly that part of exactly that file, that is a fault of what is
 # in it. Only then is it ever left out. Any other reason says nothing about the file, and it is still due.
 UNMEASURABLE = "failed", "memory_budget_exceeded", "visual_input_too_large"
@@ -705,6 +709,20 @@ class Daemon:
         self.page_sigs: dict[MediaSource, list[str]] = {}  # PDF -> the signatures of all its pages
         self.pdf_scans: collections.OrderedDict[str, tuple] = collections.OrderedDict()  # only the PDF thread touches it
         self._worker_sup = WorkerSupervisor()
+        # The one process that reads a video for somebody who waits. It has a place of its own, for what is read in quiet time may take a
+        # minute. It writes nothing.
+        self._show_sup = WorkerSupervisor()
+        self._show_lock = threading.Lock()  # for the next two
+        # (source, digest of a tile as it was served) -> the text on it, once it was found clean; (source, start_ms, end_ms, how it was
+        # measured, the files it was measured in, region) -> what a closer look found. Either can be found again: the oldest go.
+        self.clean_tiles: collections.OrderedDict[tuple[Any, ...], str] = collections.OrderedDict()
+        self.closer: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
+        # Every secret that was seen in a video since the start: (source_id, occurrence_id, raw_sha256, digest of a tile), and by the first three
+        # the milliseconds of its pictures. Nothing is ever taken out, whether or not it could be written down. Only with the fence held.
+        self.secret_tiles: set[tuple[Any, ...]] = set()
+        self.secret_moments: dict[tuple[Any, ...], set[int]] = {}
+        self.shards_bad: set[str] = set()  # videos of which a reader found a file of measurements that is not what it should be
+        self._shards_lock = threading.Lock()  # for it and `shards_due`: a reader may find one while the writer looks after the others
         # The ONNX index that is to replace the one being served, which was built to answer sooner.
         self.chosen: dict[str, Any] = {}  # the content of living.v1.json
         self.target: Any = None  # the encoder it is to have; None when there is nothing to replace
@@ -751,9 +769,25 @@ class Daemon:
         atlas.ram_guard.timing_event(stage, **extra)
 
     def _tree_rss(self) -> dict[str, int] | None:
-        supervisor = getattr(self, "_worker_sup", None)
-        pid = supervisor.active_worker_pid() if supervisor is not None else None
-        return atlas.ram_guard.process_tree_rss_bytes(extra_pids=(pid,) if pid is not None else ())
+        return atlas.ram_guard.process_tree_rss_bytes(extra_pids=self._worker_pids())
+
+    def _worker_pids(self) -> tuple[int, ...]:
+        """The processes that work for this one now."""
+        supervisors = (getattr(self, name, None) for name in ("_worker_sup", "_show_sup"))
+        return tuple(pid for one in supervisors if one is not None and (pid := one.active_worker_pid()) is not None)
+
+    def _showing(self) -> bool:
+        """Whether a video is being read for somebody who waits. Work that can wait does not begin meanwhile. Ask with `_scheduler` held:
+        it is held from when such reading is admitted until it has begun."""
+        return (one := getattr(self, "_show_sup", None)) is not None and one.is_slot_occupied()
+
+    def _unseen_room(self) -> int:
+        """Memory that was promised to work which began already, but does not show yet in what this process and its workers hold."""
+        promised = WARM_ROOM if self._is_warming() else 0
+        if self._bg_worker_reserved or self._worker_sup.is_slot_occupied():
+            pid = self._worker_sup.active_worker_pid()
+            promised += max(0, max(VIDEO_ROOM, MEDIA_ROOM, SCORE_ROOM) - (atlas.ram_guard.process_rss_bytes(pid) or 0 if pid else 0))
+        return promised
 
     def current_bundle(self, wait_s: float) -> Bundle | None:
         """The generation to answer from. None while an index that was just opened, or that another process just
@@ -1234,6 +1268,200 @@ class Daemon:
             yield stream, os.fstat(stream.fileno()).st_size
             check()
 
+    # --- parts of videos, for somebody who waits ---
+
+    def video_rows(self, store: MediaObservationStore, source: MediaSource, start_ms: int = 0, end_ms: int | None = None) -> Any:
+        """What was measured of the seconds of a video that lie in `[start_ms, end_ms)`, copied from files of which every byte was checked, or
+        None if there is nothing or one of them is not what it should be. Then that video is measured again."""
+        import numpy as np
+        from . import temporal
+
+        spec = temporal.temporal_spec()
+        if (state := store.video_temporal_state(source, spec)) is None:
+            return None
+        named = [s for s in state["shards"] if s["end_ms"] > start_ms and (end_ms is None or s["start_ms"] < end_ms)]
+        try:
+            rows = [np.array(temporal.load_reference(self.shard_folder, source[:3], spec, s)) for s in named]
+        except (ValueError, OSError) as exc:
+            print(f"atlas: the measurements of a video could not be read: {getattr(exc, 'reason', type(exc).__name__)}", file=sys.stderr)
+            if self.bundle.media_obs is store:  # else the files may only have been joined meanwhile
+                self._look_after_shards(source.source_id)
+                self.wake.set()
+            return None
+        if not rows:
+            return None
+        rows = np.concatenate(rows)
+        begins = rows["start_ms"].astype(np.int64)
+        return rows[(begins + rows["duration_ms"] > start_ms) & (begins < (math.inf if end_ms is None else end_ms))]
+
+    @staticmethod
+    def _show_custody(seen: Bundle) -> dict[str, Any]:
+        return {"generation": list(seen.generation), "media_rev": seen.media_census.media_rev, "policy_digest": seen.media_obs.policy_digest}
+
+    def _read_video(self, seen: Bundle, source: MediaSource, *, deadline: float | None = None, **about: Any) -> Future:
+        """Have a process of its own read a part of a current video, which starts at once or not at all: OSError if there is no place or no
+        memory for it, or if it is past `deadline` once it is admitted. Then it is ended, or after `SHOW_WAIT_S` without one. No other work can be admitted between when this is and when it has begun, and what
+        was promised to work that only just began counts as used."""
+        wait = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
+        if not self._scheduler.acquire(timeout=wait):
+            raise OSError("timeout")
+        try:
+            if self._showing():
+                raise OSError("busy")
+            try:
+                room = VIDEO_ROOM + self._unseen_room()
+                atlas.ram_guard.admit_host_ram_allocation(room, "reading a video")
+                atlas.ram_guard.admit_process_tree_rss(room, "reading a video", extra_pids=self._worker_pids())
+            except RuntimeError as exc:
+                raise OSError("no memory") from exc
+            remaining = SHOW_WAIT_S if deadline is None else deadline - time.monotonic()  # only now: getting here may have taken long
+            if remaining <= 0:
+                raise OSError("timeout")
+            future = self._show_sup.try_start(MEDIA_MODULE, {"custody": self._show_custody(seen), "videos": [{
+                **dict(zip(("source_id", "occurrence_id", "raw_sha256"), source)), "path": str(self.root / source.source_id),
+                "corpus_root": str(self.root), "index_dir": str(self.index), **about}]}, timeout_s=remaining)
+        finally:
+            self._scheduler.release()
+        future.add_done_callback(self._show_over)
+        if future.done() and future.result().status in ("busy", "closed", "start_failed", "containment_error"):
+            raise OSError(future.result().status)
+        return future
+
+    def _show_over(self, _future: Future) -> None:
+        """Its place is free by now: what waited for that goes on."""
+        with self._scheduler:
+            self._scheduler.notify_all()
+        self.wake.set()
+
+    def _found_in(self, result: WorkerResult, source: MediaSource, seen: Bundle) -> dict[str, Any]:
+        """The answer to exactly what was asked, about exactly this file, empty if there is none. Whether it succeeded is in its `status`."""
+        answer = result.payload or {}
+        [found] = answer.get("results") or [{}]
+        return found if (result.ok and answer.get("status") == "ok" and answer.get("custody") == self._show_custody(seen)
+                         and tuple(found.get(k) for k in ("source_id", "occurrence_id", "raw_sha256")) == source[:3]) else {}
+
+    def remember_secrets(self, source: MediaSource, moments: Iterable[int], digests: Iterable[str] = ()) -> None:
+        """From now on no picture of these milliseconds, and no such tile, of exactly this file is given to anybody."""
+        with self.fence:
+            self.secret_moments.setdefault(source[:3], set()).update(moments)
+            self.secret_tiles.update((*source[:3], digest) for digest in digests)
+
+    def is_secret(self, source: MediaSource, span: tuple[int, int], digests: Iterable[str] = ()) -> bool:
+        """Whether a secret was seen in a part of a video, or in one of these tiles, since the start. What was seen before that, or by what
+        reads keyframes, is in the published observations. An answer holds only as long as the caller holds the fence."""
+        with self.fence:
+            return (any((*source[:3], digest) in self.secret_tiles for digest in digests)
+                    or any(media_obs.secret_touches(ms, span) for ms in self.secret_moments.get(source[:3], ())))
+
+    def show_video(self, seen: Bundle, source: MediaSource, start_ms: int, end_ms: int, *, inspection: str | None,
+                   allow_uninspected_visual: bool) -> tuple[Any, dict[str, Any], tuple[str, ...]]:
+        """`(VisualRender, {"layout", "frame_ms"}, digests of its tiles)` of a part of a video, for a caller that holds a `visual_slot` and asks
+        `is_secret` again before it lets go of them. What was found in each tile is remembered: a secret at once and for good."""
+        import base64
+        from . import visual_open
+
+        refuse = visual_open.VisualOpenError
+        visual_open._check_source(source.source_id)
+        if inspection == "secret" or self.is_secret(source, (start_ms, end_ms)):
+            raise refuse("secret_refused", "text recognized in this part of the video looks like a credential")
+        with self._show_lock:
+            known = {digest: text for (at, digest), text in self.clean_tiles.items() if at == source}
+        try:
+            result = self._read_video(seen, source, sheet=[start_ms, end_ms], known_tiles=known,
+                                      allow_uninspected_visual=allow_uninspected_visual).result(SHOW_WAIT_S + 15)
+        except (OSError, TimeoutError):
+            raise refuse("visual_busy", "retry shortly") from None
+        found = self._found_in(result, source, seen)
+        tiles = found.get("tiles", ())
+        if secrets := {at: digest for at, digest, verdict in tiles if verdict == "secret"}:
+            self.remember_secrets(source, secrets, secrets.values())
+            with contextlib.suppress(Exception):  # the writer is busy, or the disk is full: it is refused all the same, and written down later
+                self._ask(self._keep_secrets).result(OPENED_WAIT_S)
+        with self._show_lock:
+            for digest, text in found.get("tile_texts", {}).items():
+                self.clean_tiles[source, digest] = text
+                self.clean_tiles.move_to_end((source, digest))
+            while len(self.clean_tiles) > MAX_CLEAN_TILES:
+                self.clean_tiles.popitem(last=False)
+        status, sheet = found.get("status", result.status), found.get("sheet")
+        if secrets or status == "secret_refused":
+            raise refuse("secret_refused", "text recognized in a picture of this part looks like a credential")
+        if status != "ok" or not sheet:
+            print(f"atlas: a part of a video could not be shown: {status}", file=sys.stderr)
+            raise refuse({**dict.fromkeys(("deferred", "unreadable", "timeout", "cancelled", "closed"), "visual_busy"), "unavailable": "visual_unavailable",
+                          "memory_budget_exceeded": "visual_input_too_large", "input_too_large": "visual_input_too_large"}.get(
+                status, status if status.startswith(("visual_", "stale_")) else "visual_input_malformed"))
+        png = base64.b64decode(sheet["png_b64"], validate=True)
+        times = [at for at, *_ in tiles]  # nothing is shown of which it was not said when it is from and what was found in it
+        if (hashlib.sha256(png).hexdigest() != sheet["png_sha256"] or len(png) > visual_open.MAX_PNG_BYTES or not times
+                or times != sheet["frame_ms"] or not all(start_ms <= at < end_ms for at in times)):
+            raise refuse("visual_input_malformed")
+        if (sheet["pixels"] != "inspected" or any(verdict != "clean" for *_, verdict in tiles)) and allow_uninspected_visual is not True:
+            raise refuse("visual_uninspected_pixels")
+        return visual_open.VisualRender(png, sheet["png_sha256"], sheet["width"], sheet["height"], None, sheet["quantized"], sheet["pixels"]), {
+            "layout": sheet["layout"], "frame_ms": sheet["frame_ms"]}, tuple(digest for _, digest, _ in tiles)
+
+    def _keep_secrets(self) -> None:
+        """Write down the secrets that were seen in the current videos and are not yet known there. The writer does this when one is found, and
+        in quiet time until it succeeds."""
+        with self.fence:
+            moments = {key: {video_at(ms) for ms in found} for key, found in self.secret_moments.items()}
+        if not moments or self.read_only or (seen := self.bundle) is None:
+            return
+        store, more = _own_copy(seen.media_obs), False
+        for key, places in moments.items():
+            if seen.media_census.is_active(*key):
+                if new := {place for place in places if store.pixel_inspection(seen.media_census, key[0], place) != "secret"}:
+                    store.note_secret_pixels(seen.media_census, seen.media_census.sources[key[0]], sorted(new))
+                    more = True
+        if more:
+            self._publish_media(seen, seen.media_census, store)
+
+    def look_closer(self, seen: Bundle, parts: Sequence[tuple[MediaSource, int, int]], deadline: float,
+                    region: Sequence[int] | None = None) -> tuple[dict[Any, dict[str, Any]], str]:
+        """What a closer look finds in up to three short parts of videos, or in a region of their pictures, by part, and what became of those
+        that are not there: `pending` if another one is under way, `unavailable` if this computer has something else to do or no memory, or
+        if it saw too little or was not over by `deadline`, when it is ended. What it finds is remembered while the measurements that led
+        to it are the current ones."""
+        from .media_worker import MAX_REFINED, MAX_REFINED_MS
+        from .temporal import is_enough, temporal_spec
+
+        spec, region = temporal_spec(), tuple(region) if region else None
+        keys = {part: (*part, spec, tuple(shards), region) for part in parts if (shards := seen.media_obs.span_shards(part[0], part[1:], spec))}
+
+        def known() -> dict[Any, dict[str, Any]]:
+            with self._show_lock:
+                return {part: found for part, key in keys.items() if (found := self.closer.get(key)) is not None}
+
+        done, wanted, room = known(), [], MAX_REFINED_MS
+        for part in [part for part in parts if part in keys][:MAX_REFINED]:
+            if (size := part[2] - part[1]) <= room:
+                wanted, room = [*wanted, part], room - size
+        for source in dict.fromkeys(part[0] for part in wanted):
+            due = [part for part in wanted if part[0] == source and part not in done]
+            if not due:
+                continue
+            if (self.media_job is not None or self.job is not None or self._bg_worker_reserved or self._worker_sup.is_slot_occupied()
+                    or (left := deadline - time.monotonic()) <= 0):
+                return known(), "unavailable"
+            if self._showing():
+                return known(), "pending"
+            try:  # it stops by itself in time to tell what it has, and is ended if it does not
+                result = self._read_video(seen, source, refine=[[a, b] for _, a, b in due], region=[*region] if region else None, deadline=deadline,
+                                          refine_until_ms=int((time.time() + left - min(0.3, left / 4)) * 1000)).result(max(0.0, deadline - time.monotonic()))
+            except (OSError, TimeoutError):
+                return known(), "unavailable"
+            found = self._found_in(result, source, seen)
+            with self._show_lock:
+                if time.monotonic() > deadline:  # it came too late, and is not kept either
+                    break
+                for one in found.get("refined", ()) if found.get("status") == "ok" else ():
+                    if (part := (source, one["start_ms"], one["end_ms"])) in due and is_enough(one):
+                        self.closer[keys[part]] = one
+                while len(self.closer) > MAX_CLOSER:
+                    self.closer.popitem(last=False)
+        return known(), "unavailable"
+
     def _open_index(self) -> None:
         from . import __main__ as cli
         saved, manifest = self.index / "living.v1.json", self.index / "manifest.json"
@@ -1286,7 +1514,7 @@ class Daemon:
     def _warm_up(self) -> None:
         """Once an index that was opened again is served: load its search model on a thread of its own, so that the first
         question need not wait for it. Whatever keeps it from that, the first question loads the model as before."""
-        if (not self.warm_due or self.job or self.media_job or self.encoding or self._bg_unreaped
+        if (not self.warm_due or self.job or self.media_job or self.encoding or self._bg_unreaped or self._showing()
                 or self._bg_worker_reserved or self._worker_sup.is_slot_occupied()
                 or self._worker_sup.active_worker_pid() is not None):
             return
@@ -1297,10 +1525,10 @@ class Daemon:
         def load() -> None:
             try:
                 if not self.stopping.is_set():
-                    atlas.ram_guard.admit_host_ram_allocation(WARM_ROOM, "loading the search model")
-                    pid = self._worker_sup.active_worker_pid()
-                    atlas.ram_guard.admit_process_tree_rss(WARM_ROOM, "loading the search model",
-                                                           extra_pids=(pid,) if pid is not None else ())
+                    with self._scheduler:
+                        room = WARM_ROOM + (VIDEO_ROOM if self._showing() else 0)  # one that began meanwhile may not hold it yet
+                        atlas.ram_guard.admit_host_ram_allocation(room, "loading the search model")
+                        atlas.ram_guard.admit_process_tree_rss(room, "loading the search model", extra_pids=self._worker_pids())
                     encoder.encode_queries(["ready"])
             except Exception as exc:  # noqa: BLE001 - nothing depends on it
                 print(f"atlas: the search model was not loaded ahead: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1712,7 +1940,8 @@ class Daemon:
         followed = store.video_temporal_progress
         with atlas.ram_guard.timing_stage("sidecar_reconcile"):
             media, store = self._moved_media(media, store, generation, census, stats, self.retry)
-        self.shards_due = self.shards_due or store.video_temporal_progress != followed  # files may have lost their last reference
+        if store.video_temporal_progress != followed:  # files may have lost their last reference
+            self._look_after_shards()
         coverage = self._coverage(census, stats, store)
         details: list[dict[str, Any]] = []
         for was, now in itertools.pairwise(self.steps):
@@ -1872,7 +2101,7 @@ class Daemon:
             self._fade()
         self.asked = len(self.retry)
         for step in (self._merge_scores, self._merge_media, self._judge_again, self._backfill, self._refill_code, self._reconcile,
-                     self._list_media, self._sweep_shards, self._start_worker):
+                     self._list_media, self._keep_secrets, self._sweep_shards, self._start_worker):
             try:
                 step()
             except InterruptedError:
@@ -1984,7 +2213,8 @@ class Daemon:
         return {s: [e["occurrence_id"], e["content_sha256"]] for s in sorted(sources) if (e := pin.source_obs.get(s))}
 
     def _release_worker(self, result: WorkerResult | None = None, *, keep_turn: bool = True) -> bool:
-        """Release a finished worker's heavy slot, unless its process may still be alive."""
+        """Release a finished worker's heavy slot, unless its process may still be alive. That a video is read for somebody meanwhile says
+        nothing of this worker, whose result counts; but the next one then asks for its turn anew once that is over."""
         active = self._worker_sup.is_slot_occupied() or self._worker_sup.active_worker_pid() is not None
         with self._scheduler:
             if active:
@@ -1993,7 +2223,7 @@ class Daemon:
                 return False
             live = self.encoding is not None and not self.encoding.over.is_set() and not self.encoding.cancelled.is_set()
             self._bg_unreaped = self._bg_worker_reserved = False
-            self._bg_worker_wanted = keep_turn and live
+            self._bg_worker_wanted = keep_turn and live and not self._showing()
             self._bg_worker_woke = False
             self._scheduler.notify_all()
             return True
@@ -2033,7 +2263,7 @@ class Daemon:
         with self._scheduler:
             running = self.encoding is not None and not self.encoding.over.is_set()
             live = running and not self.encoding.cancelled.is_set()
-            if self._foreground_busy() or self._bg_worker_reserved or self._bg_unreaped:
+            if self._foreground_busy() or self._bg_worker_reserved or self._bg_unreaped or self._showing():
                 return
             if live and self._encode_turn_seq <= self._last_worker_encode_seq:
                 self._bg_worker_wanted = True  # encoding owes one turn before another worker may be reserved
@@ -2135,8 +2365,7 @@ class Daemon:
                    "endpoint_shas": self._endpoints(seen.pin, {e["source_id"] for _, ends in batch.values() for e, _ in ends})}
         pairs = [{"edge_id": i, "premise": a[1], "hypothesis": b[1]} for i, (_, (a, b)) in batch.items()]
         try:
-            pid = self._worker_sup.active_worker_pid()
-            atlas.ram_guard.admit_process_tree_rss(SCORE_ROOM, "scoring worker", extra_pids=(pid,) if pid is not None else ())
+            atlas.ram_guard.admit_process_tree_rss(SCORE_ROOM, "scoring worker", extra_pids=self._worker_pids())
             future = self._worker_sup.try_start(NLI_MODULE, {"custody": custody, "pairs": pairs, "max_pairs": BATCH_PAIRS,
                                                              "clauses": True})  # whole passages, compared by their statements
             if self._refused(future):
@@ -2338,7 +2567,8 @@ class Daemon:
                 self.bundle = bundle
                 traceback.print_exc()
             self.bundle = bundle
-            self.shards_due = self.shards_due or store.video_temporal_progress != now.media_obs.video_temporal_progress
+            if store.video_temporal_progress != now.media_obs.video_temporal_progress:
+                self._look_after_shards()
             return True
 
     @property
@@ -2346,6 +2576,12 @@ class Daemon:
         from .temporal import FOLDER
 
         return self.index / FOLDER
+
+    def _look_after_shards(self, *bad: str) -> None:
+        """Have `_sweep_shards` look again, also at these videos, of which a file is not what it should be."""
+        with self._shards_lock:
+            self.shards_bad.update(bad)
+            self.shards_due = True
 
     def _sweep_shards(self) -> None:
         """Delete the files of measurements that nothing published refers to, such as those of a video that was edited or of a job
@@ -2356,26 +2592,32 @@ class Daemon:
             return
         from .temporal import TEMPORAL_ROW_V1, delete_shards, shard_files, shard_path, temporal_spec
 
+        with self._shards_lock:  # what is found from here on is for the next time
+            bad, self.shards_bad, self.shards_due = self.shards_bad, set(), False
         folder, seen = self.shard_folder, self.bundle
         try:
             there = shard_files(folder)
         except (OSError, ValueError):
+            self._look_after_shards(*bad)
             return
-        used, broken = set(), set()
+        used, broken = set(), {sid for sid in bad if sid in seen.media_obs.video_temporal_progress}
         for sid, identity, spec, shard in seen.media_obs.video_shards():
             name = shard_path(folder, identity, spec, shard["start_ms"], shard["end_ms"]).name
             used.add(name)
             if there.get(name, 0) <= shard["rows"] * TEMPORAL_ROW_V1.itemsize:
                 broken.add(sid)
         try:
-            self.shards_due = not delete_shards(folder, there.keys() - used)
+            if not delete_shards(folder, there.keys() - used):
+                self._look_after_shards()
         except (OSError, ValueError):  # the folder was replaced meanwhile
+            self._look_after_shards(*bad)
             return
         if broken:
             store = _own_copy(seen.media_obs)
             for sid in broken:
                 store.restart_video_temporal(sid, temporal_spec())
-            self.shards_due |= not self._publish_media(seen, seen.media_census, store)
+            if not self._publish_media(seen, seen.media_census, store):
+                self._look_after_shards(*broken)
 
     def _cancel_media(self) -> None:
         if self.media_job is not None:
@@ -2524,9 +2766,8 @@ class Daemon:
             about |= {"corpus_root": str(self.root), "index_dir": str(self.index)}
         kind = {"pdf": "pdf_pages", "image": "images", "audio": "audio_wavs", "video": "videos"}[source.modality]
         try:
-            pid = self._worker_sup.active_worker_pid()
             room = VIDEO_ROOM if source.modality == "video" else MEDIA_ROOM
-            atlas.ram_guard.admit_process_tree_rss(room, "media worker", extra_pids=(pid,) if pid is not None else ())
+            atlas.ram_guard.admit_process_tree_rss(room, "media worker", extra_pids=self._worker_pids())
         except RuntimeError as exc:
             print(f"atlas: reading media waits for memory: {exc}", file=sys.stderr)
             return False
@@ -2541,7 +2782,8 @@ class Daemon:
             self.spoke_video = source.modality == "video"
         else:
             self.sliced = isinstance(page, Slice)
-        self.shards_due = self.shards_due or isinstance(page, Slice)  # it leaves a file, whether or not its answer is of use
+        if isinstance(page, Slice):  # it leaves a file, whether or not its answer is of use
+            self._look_after_shards()
         future.add_done_callback(self._wake_when_done)
         return True
 
@@ -2609,6 +2851,9 @@ class Daemon:
         if source.modality == "pdf" and page is None:
             self.page_sigs[source] = found["page_sigs"]
             return
+        if source.modality == "video":  # known from now on, whether or not it can be written down
+            self.remember_secrets(source, [ms for o in found["observations"] if o["metadata"].get("secret_hits")
+                                           and (ms := video_moment(o["locator"])) is not None])
         store = _own_copy(store)
         for observation in found["observations"]:
             try:
@@ -2726,7 +2971,8 @@ class Daemon:
                     self._scheduler.notify_all()
                     raise InterruptedError("what it was made from has changed")
                 foreground = self._foreground_busy()
-                occupied = self._bg_worker_reserved or self._bg_unreaped or self.job is not None or self.media_job is not None
+                occupied = (self._bg_worker_reserved or self._bg_unreaped or self.job is not None or self.media_job is not None
+                            or self._showing())
                 worker_turn = self._bg_worker_wanted and self._encode_turn_seq > self._last_worker_encode_seq
                 if not cooperative or not foreground and not occupied and not worker_turn:
                     if cooperative:
@@ -2742,9 +2988,8 @@ class Daemon:
                 grace = self._last_fg_done + self.FG_GRACE_S - time.monotonic()
                 only_grace = foreground and self._fg_active == 0 and not occupied and not worker_turn
                 self._scheduler.wait(max(0.0, grace) if only_grace else None)
-        atlas.ram_guard.admit_host_ram_allocation(ENCODE_ROOM, "encoding passages")
-        pid = self._worker_sup.active_worker_pid()
-        atlas.ram_guard.admit_process_tree_rss(ENCODE_ROOM, "encoding passages", extra_pids=(pid,) if pid is not None else ())
+            atlas.ram_guard.admit_host_ram_allocation(ENCODE_ROOM, "encoding passages")
+            atlas.ram_guard.admit_process_tree_rss(ENCODE_ROOM, "encoding passages", extra_pids=self._worker_pids())
 
     def _encode(self, job: _Encoding) -> None:
         """The thread of `job`: build the index from the files of its generation, and nothing else. It publishes nothing."""
@@ -2871,7 +3116,7 @@ class Daemon:
         if self.target is None or time.monotonic() < self.encode_after:
             return
         with self._scheduler:
-            if (self._foreground_busy() or self._bg_unreaped or self._bg_worker_reserved
+            if (self._foreground_busy() or self._bg_unreaped or self._bg_worker_reserved or self._showing()
                     or self._worker_sup.is_slot_occupied() or self._worker_sup.active_worker_pid() is not None):
                 return
         snap, promise = self.atlas.snapshot, self.chosen.get("provisional_onnx_target", {})
@@ -3080,8 +3325,9 @@ class Daemon:
                 # In this order. If a step raises, the lock stays held until the process ends, and its threads with it.
                 self.stop()
                 self.gate.close()  # no new request
-                while not self._worker_sup.cancel_and_reap(close=True):  # its process is gone before the lock is
-                    pass
+                for supervisor in (self._show_sup, self._worker_sup):
+                    while not supervisor.cancel_and_reap(close=True):  # its process is gone before the lock is
+                        pass
                 if len(threads) == 2 and threads[1].ident is not None:
                     server.shutdown()  # no new connection
                 while not self.gate.drained(DRAIN_S):  # every request under way is answered

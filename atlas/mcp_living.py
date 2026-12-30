@@ -12,12 +12,12 @@ import argparse, base64, contextlib, copy, functools, hashlib, itertools, json, 
 from collections import Counter
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import atlas  # its submodules load on first use: the proxy never touches them
 from . import _scope_open
 from ._mcp_wire import AUTH_TIMEOUT_S, PROTOCOLS, RpcError, _encode_frame, _read_line, pump_stdio
-from .traces import _MEDIA_PTR, MAX_EVENT_UNITS, MediaRef, UnitRef, endpoint_key, make_ptr_id
+from .traces import _MEDIA_PTR, MAX_EVENT_UNITS, MediaRef, UnitRef, endpoint_key, make_ptr_id, video_moment, video_span
 
 READY_TIMEOUT_S, PDF_WAIT_S = 15.0, 30.0
 XLSX_TURN_S = 60.0  # for a thread that reads workbooks to be free; `PDF_WAIT_S` counts from then on
@@ -38,6 +38,10 @@ MAX_EXTRA, MAX_WIDER = 256, 3  # a search looks at so many more passages, in so 
 MAX_LINED_FILES, LEADING_FILES = 10, 2  # files of a search told with their length; those that may show a second passage
 MAX_BRIDGE_UNITS, KEPT_BRIDGES = 20_000, 3  # passages in an index whose bridges are looked for; bridges given up last
 MAX_MEDIA_FOUND, MEDIA_CHARS = 3, 200  # pictures, sounds and pages told beside the hits, and characters of each
+MAX_MOMENTS, MIN_MOMENT = 2, 0.15  # parts of videos told in a search of everything, and how well they must answer it
+NEAR_BEST = 0.4  # of the best score: a part of a video that answers worse is not one of those in which it was measured
+REFINE_WAIT_S, MAX_SEARCHED_ROWS = 4.0, 100_000  # for a closer look at the best of them; seconds of videos ranked for one search
+MAX_SUBWINDOWS = 20  # parts of a longer part of a video that are named, each short enough to be shown
 MAX_GAPS = 8  # parts of a recording without a transcript that are named
 MEDIA_LOOKS = 3  # at the list of media for one search, while it keeps changing
 MODALITIES = ("all", "text", "code", "config", "pdf", "image", "audio", "video")
@@ -283,13 +287,18 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "visual_busy": "other pictures are being made; retry shortly",
     "visual_uninspected_pixels": "nothing has checked all of this picture for credentials yet. Retry later, or pass "
                                  "allow_uninspected_visual=true to see it anyway",
-    "visual_unsupported_type": "render=true shows only PNG, JPEG and WebP images and PDF pages",
+    "visual_unsupported_type": "render=true shows only PNG, JPEG and WebP images, PDF pages and parts of videos (mptr:...#video:t=<start>..<end>)",
+    "visual_interval_too_long": "at most 15 seconds of a video are shown at once: open one of `subwindow_ptr_ids` with render=true",
+    "visual_decode_limit": "too much of the video before this part would have to be decoded to show it; open the same ptr_id without render",
+    "visual_no_frames": "no picture of the video begins in this part; use a longer one from atlas_map",
+    "visual_unavailable": "video decoding is not installed here; docs/MCP_SETUP.md says how to add it. Open the same ptr_id without render",
     "semantic_unsupported_type": "verify_semantic=true reads the notes and links of a PDF page",
     "semantic_not_read": "the notes and links of this page were not read yet, or are not kept any more, so there may be some; retry "
                          "later, or look at the page with render=true",
 }
 TRACE_HINTS = {  # the same for `atlas_trace` alone, which takes only exact ids
     "media": "Without a verified media observation or open, only text pointers can be recorded. Open the media with atlas_open first.",
+    "shard": "nothing was recorded: what was measured of this part of the video cannot be verified now and is measured again. Retry later",
     "place": "nothing was recorded: nothing current was read at this place of the file, and opening it does not change that. Retry later; "
              "until then only text pointers can be recorded for it",
     "page": "nothing was recorded: name one page of a PDF: mptr:...#pdf:page=0",
@@ -1213,7 +1222,8 @@ def _media_ptr(source: Any, locator: str) -> str:
 def _spoken_at(record: Mapping[str, Any]) -> str:
     """When what a transcript tells was said, such as `[00:25.000\u201300:49.120]`."""
     clock = lambda ms: f"{ms // 60000:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}"
-    return f"[{clock(record['metadata']['start_ms'])}\u2013{clock(record['metadata']['end_ms'])}]"
+    start, end = video_span(record["locator"]) or (record["metadata"]["start_ms"], record["metadata"]["end_ms"])
+    return f"[{clock(start)}\u2013{clock(end)}]"
 
 
 def _transcription(daemon: Any, store: Any, source: Any) -> dict[str, Any]:
@@ -1249,16 +1259,90 @@ def _media_text(record: Mapping[str, Any]) -> str:
     if sounds := record["acoustic_occurrences"]:
         text = "sound at " + ", ".join(f"{o['start_s']:.1f}-{o['end_s']:.1f} s" for o in sounds[:4])
     text = _safe(" ".join(text.split()), record["source_id"])
-    if record["modality"] == "audio_transcript":
+    if record["modality"] in ("audio_transcript", "video_transcript"):
         text = f"{_spoken_at(record)} {text}"
     return text if len(text) <= MEDIA_CHARS else text[:MEDIA_CHARS - 1] + "\u2026"
 
 
-def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False) -> dict[str, Any] | None:
+def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float) -> tuple[list[dict[str, Any]], bool, str]:
+    """`(parts of videos, whether they go before words that match, a note)`. They are those in which what the query asks for was measured
+    most, such as movement, color, cuts or pauses; if it asks for nothing of the kind, some with any activity from all over a video,
+    but only if videos were asked for. The best are looked at more closely if the question is about movement and this computer has
+    nothing else to do; what is not done by `deadline` is told as it is."""
+    from . import temporal
+    from .media_worker import MAX_REFINED, MAX_REFINED_MS, stt_spec
+
+    census, store, kind, text = bundle.media_census, bundle.media_obs, args["modality"], args["query"].strip()
+    if census is None or store is None or kind not in ("all", "video") or not text:
+        return [], False, ""
+    query = temporal.parse_temporal_query(text)
+    named = [c for c in query.concepts if c not in ("sequence", "region")]
+    if kind == "all" and not named:
+        return [], False, ""
+    most = MAX_MOMENTS if kind == "all" else args["k"] if query.concepts else min(args["k"], MAX_MEDIA_FOUND)
+    said: dict[str, list[tuple[int, int, float]]] = {}
+    for r in store.search(text, census, k=50, admits=lambda s: s.modality == "video" and not _is_secret_path(s.source_id), stt_spec=stt_spec()):
+        if at := video_span(r["locator"]) or (ms := video_moment(r["locator"])) is not None and (ms, ms + 1000):
+            said.setdefault(r["source_id"], []).append((*at, r["score"]))
+    top = max((weight for some in said.values() for *_, weight in some), default=1.0) or 1.0
+    found, room, skipped, spec = [], MAX_SEARCHED_ROWS, 0, temporal.temporal_spec()
+    for sid in sorted((s for s in store.video_temporal_progress if s in census.sources), key=lambda s: (s not in said, s)):
+        source, size = census.sources[sid], sum(shard["rows"] for shard in store.video_temporal_progress[sid][2]["shards"])
+        if _is_secret_path(sid) or not size:
+            continue
+        if size > room:
+            skipped += 1
+            continue
+        if (rows := daemon.video_rows(store, source)) is None:
+            continue
+        room -= size
+        found += [(source, w) for w in temporal.rank_windows(rows, query, most, near=[(a, b, weight / top) for a, b, weight in said.get(sid, ())])
+                  if (kind != "all" or w.score >= MIN_MOMENT) and store.span_shards(source, (w.start_ms, w.end_ms), spec)]
+    if query.concepts and found:
+        best_score = max(w.score for _, w in found)
+        found = [(source, w) for source, w in found if w.score >= min(best_score, NEAR_BEST * best_score)]
+    if query.ordered or not query.concepts:  # those of one video stay in the order of their time
+        best: dict[str, float] = {}
+        for source, w in found:
+            best[source.source_id] = max(w.score, best.get(source.source_id, w.score))
+        found.sort(key=lambda one: (-best[one[0].source_id], one[0].source_id, one[1].start_ms))
+    else:
+        found.sort(key=lambda one: (-one[1].score, one[0].source_id, one[1].start_ms))
+    found = found[:most]
+    closer, state, tried = {}, "coarse", []
+    if kind == "video" and query.concepts and any(name in temporal.MOVING for name in query.weights):
+        left = MAX_REFINED_MS
+        for source, w in found[:MAX_REFINED]:
+            if w.end_ms - w.start_ms <= left:
+                tried.append((source, w.start_ms, w.end_ms))
+                left -= w.end_ms - w.start_ms
+        closer, state = daemon.look_closer(bundle, tried, deadline, query.region)
+    told = []
+    for source, w in found:
+        part, locator = (source, w.start_ms, w.end_ms), f"video:t={w.start_ms}..{w.end_ms}"
+        seen = closer.get(part)
+        more = temporal.dense_signal(seen, query.where) if seen else None
+        signals = [*([more] if more else ()), *w.signals][:temporal.MAX_SIGNALS]
+        hidden = store.pixel_inspection(census, source.source_id, locator) == "secret" or daemon.is_secret(source, (w.start_ms, w.end_ms))
+        told.append((bool("jitter" in query.concepts and more and more.startswith("rapid")), {
+            "source_id": source.source_id, "ptr_id": _media_ptr(source, locator), "modality": "video", "start_ms": w.start_ms, "end_ms": w.end_ms,
+            "signals": signals, "baseline_ms": [*(w.baseline_ms or ())], "refinement": "complete" if seen else state if part in tried else "coarse",
+            "coverage": w.coverage, "trust_tier": "derived_untrusted", **({"pixels": "withheld"} if hidden else {"open_hint": "render=true"})}))
+    if not query.ordered:  # what was asked for and was seen to be there goes first
+        told.sort(key=lambda one: not one[0])
+    notes = ["Measured movement, color and sound only: they do not show what anybody felt or meant."] if {"shift", "jitter"} & {*query.concepts} and told else []
+    if skipped:
+        notes.append(f"Not all measurements were searched: {skipped} video{'s' * (skipped > 1)} did not fit into one search.")
+    return [item for _, item in told], kind == "video" and bool(query.concepts), " ".join(notes)
+
+
+def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False,
+           moments: tuple[Sequence[dict[str, Any]], bool, str] = ((), False, "")) -> dict[str, Any] | None:
     """What was recognized in images, sound, video and PDF pages that matches the query, then such files whose name does: with
     two of its words when a search of everything found text with any of them. The files themselves without a query. None when
-    there is nothing to tell."""
+    there is nothing to tell. Parts of videos from `_moments` take turns with what was recognized, or come after it."""
     from .chunk import tokenize_generic
+    from .media_worker import stt_spec
 
     census, store, kind = bundle.media_census, bundle.media_obs, args["modality"]
     if census is None or store is None or kind in ("text", "code", "config"):
@@ -1269,17 +1353,33 @@ def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False
     files = Counter(s.modality for s in sources if s.modality != "pdf")
     found: dict[tuple[str, str], dict[str, Any]] = {}
 
-    def tell(source: Any, locator: str, text: str = "", what: str = "") -> None:
+    def tell(source: Any, locator: str, text: str = "", what: str = "", **more: Any) -> None:
         if len(found) < most and (key := (source.source_id, locator)) not in found:
             pixels = None if source.modality == "audio" else store.pixel_inspection(census, source.source_id, locator)
             found[key] = {"ptr_id": _media_ptr(source, locator), "source_id": source.source_id, "locator": locator, "modality": source.modality,
                           **({"kind": what, "text": text} if text else {}), **({"pixels": {"clean": "inspected", "secret": "withheld"}.get(
-                              pixels, "uninspected")} if source.modality != "audio" else {})}
+                              pixels, "uninspected")} if source.modality != "audio" else {}), **more}
 
     place = lambda s: "pdf:page=0" if s.modality == "pdf" else "audio" if s.modality == "audio" else "image" if s.modality == "image" else "video"
     if query:
-        for r in store.search(query, census, k=50, admits=asked):
-            tell(census.sources[r["source_id"]], r["locator"], _media_text(r), r["modality"])
+        parts, lead, _ = moments
+        waiting = iter(parts)
+
+        def show(some: Iterable[dict[str, Any]]) -> None:
+            for item in some:
+                if len(found) < most:
+                    found.setdefault((item["source_id"], item["ptr_id"].partition("#")[2]), item)
+
+        for r in store.search(query, census, k=50, admits=asked, stt_spec=stt_spec()):
+            if lead:
+                show(itertools.islice(waiting, 1))
+            at, more = r["locator"], {}
+            if r["modality"] == "video_transcript":  # a part that can be shown, not always all in which it was said
+                at = r["ptr_id"].partition("#")[2] or "video"
+                more = {**({"subwindow_ptr_ids": r["subwindow_ptr_ids"]} if "subwindow_ptr_ids" in r else {}),
+                        **({"open_hint": "render=true"} if video_span(at) else {})}
+            tell(census.sources[r["source_id"]], at, _media_text(r), r["modality"], **more)
+        show(waiting)
         terms, need = list(dict.fromkeys(tokenize_generic(query))), 2 if kind == "all" and matched_text_hits else 1
         named = [s for s in sources if s.modality != "pdf" and sum(t in s.source_id.lower() for t in terms) >= need]
     else:
@@ -1288,9 +1388,10 @@ def _media(bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False
     for source in named:
         if source.source_id not in told:
             tell(source, place(source))
-    if not found and (query or not files) and kind == "all":
+    if not found and (query or not files) and kind == "all" and not moments[2]:
         return None
-    return {"media_rev": census.media_rev, "files": dict(files), "trust_tier": "derived_untrusted", "found": list(found.values())}
+    return {"media_rev": census.media_rev, "files": dict(files), "trust_tier": "derived_untrusted",
+            **({"note": moments[2]} if moments[2] else {}), "found": list(found.values())}
 
 
 def _make_room(payload: dict[str, Any], rid: Any) -> None:
@@ -1301,11 +1402,17 @@ def _make_room(payload: dict[str, Any], rid: Any) -> None:
             return
 
 
-def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any, matched_text_hits: bool) -> bool:
+def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], rid: Any, matched_text_hits: bool,
+               moments: Callable[[], tuple[Sequence[dict[str, Any]], bool, str]] = lambda: ((), False, "")) -> bool:
     """Tell of media with the room that is left. The rest of the reply is final by then: nothing but the counts of
     near-duplicates makes way for media, only, if need be, for `media_omitted`, which counts what was found and does not fit."""
     try:
-        told = _media(bundle, args, matched_text_hits=matched_text_hits)
+        try:
+            parts = moments()
+        except Exception as exc:  # noqa: BLE001 - what was recognized is told either way
+            print(f"atlas: parts of videos could not be ranked: {type(exc).__name__}: {exc}", file=sys.stderr)
+            parts = (), False, ""
+        told = _media(bundle, args, matched_text_hits=matched_text_hits, moments=parts)
     except Exception as exc:  # noqa: BLE001 - what is found in text is answered either way
         print(f"atlas: media could not be told: {type(exc).__name__}", file=sys.stderr)
         return True
@@ -1342,11 +1449,12 @@ def _add_media(payload: dict[str, Any], bundle: Any, args: Mapping[str, Any], ri
         if kinds <= {"image", "pdf"}:
             recovery = "look at it with atlas_open(ptr_id=..., render=true)."
         elif kinds == {"video"}:
-            recovery = "open it with atlas_open(ptr_id=...) for indexed keyframe observations; video rendering is unavailable."
+            recovery = ("open it with atlas_open(ptr_id=...) for what was read, said and measured there. render=true shows the pictures of a "
+                        "pointer that names a part, video:t=<start>..<end>.")
         elif kinds == {"audio"}:
             recovery = "open it with atlas_open(ptr_id=...) for available transcript and sound activity."
         else:
-            recovery = "open these with atlas_open(ptr_id=...); use render=true only for images and PDF pages."
+            recovery = "open these with atlas_open(ptr_id=...); use render=true only for images, PDF pages and video:t=<start>..<end>."
         payload["hint"] = "No text matched, but `media` did. It is recognized, not verified: " + recovery
         if _excess(payload, MAP_BUDGET, rid) > 0:
             payload["hint"] = hint
@@ -1500,10 +1608,10 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         for _ in _shed(payload):
             if _excess(payload, MAP_BUDGET, rid) <= 0:
                 break
-    parsed = {}, {}
+    parsed, deadline = ({}, {}), time.monotonic() + REFINE_WAIT_S
     for _ in range(MEDIA_LOOKS if view == "search" else 0):
         answer = copy.deepcopy(payload)
-        media_failed = _add_media(answer, bundle, args, rid, text_matched)
+        media_failed = _add_media(answer, bundle, args, rid, text_matched, functools.partial(_moments, daemon, bundle, args, deadline))
         if asked and view == "search" and args["modality"] == "pdf" and not answer.get("hits") and not media_failed \
                 and not answer.get("media", {}).get("found") and not answer.get("media_omitted") and _pdf_text_match(bundle, args["query"]):
             recovery = "No PDF pages matched. Matching extracted `.pdf.txt` files exist. Repeat this query with modality=\"text\"."
@@ -1712,8 +1820,10 @@ def _no_pages(why: str) -> ToolError:
 
 
 def _render_retry(kind: str) -> str:
-    what = "indexed keyframe observations" if kind == "video" else "available transcript and sound activity"
-    return f"{kind.capitalize()} rendering is unavailable. Open the same ptr_id without render for {what}."
+    if kind == "video":
+        return ("Video rendering is unavailable for a whole file or a single moment. Open the same ptr_id without render for what was read of it, or "
+                "a part that atlas_map(modality=\"video\") names (video:t=<start>..<end>) with render=true.")
+    return f"{kind.capitalize()} rendering is unavailable. Open the same ptr_id without render for available transcript and sound activity."
 
 
 def _refusal(exc: Exception, sid: str, *, passage: Any = None, kind: str = "") -> ToolError:
@@ -1728,7 +1838,7 @@ def _refusal(exc: Exception, sid: str, *, passage: Any = None, kind: str = "") -
         elif kind == "pdf":
             hint = ("Pixels have not been checked for credentials. Open the same ptr_id without render for available observations, or "
                     "call atlas_map for a text pointer. " + consent)
-        elif kind == "image":
+        elif kind in ("image", "video"):
             hint = ("Pixels have not been checked for credentials. Retry after inspection completes, or open the same ptr_id without "
                     "render for available recognized observations. " + consent)
     return ToolError(reason, source_id=sid, **({"detail": detail} if detail else {}), **({"hint": hint} if hint else {}))
@@ -1747,7 +1857,7 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     """An image, a sound, a video or a page of a PDF: its picture, its notes and links as they are in the file now, or what was
     recognized or said in it. Every answer is about exactly the bytes that the index or the list of media files names."""
     from . import visual_open
-    from .media_obs import current_specs, resolve_endpoint
+    from .media_obs import _touches, current_specs, resolve_endpoint
 
     census, store, passage, page, read_by, stats = bundle.media_census, bundle.media_obs, None, None, current_specs(), daemon.stats
     if args["ptr_id"].startswith("mptr:"):
@@ -1777,7 +1887,11 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
         source = source if source and source.raw_sha256 == sha256 else None
     if atlas.snapshot.is_withheld_path(sid) or _is_secret_path(sid):
         raise ToolError("secret_refused", reason="the file name looks like a credential")
-    if args["render"] and kind not in ("image", "pdf"):
+    span = video_span(locator) if kind == "video" else None
+    shards = store.span_shards(source, span, read_by[2]) if span else None
+    if kind == "video" and ".." in locator and not shards:  # it may have been measured by something else, or never
+        raise ToolError("invalid_pointer", source_id=sid, reason="there is no current measurement of all of this part of the video")
+    if args["render"] and kind not in ("image", "pdf") and not span:
         raise ToolError("visual_unsupported_type", source_id=sid, hint=_render_retry(kind))
     if args["verify_semantic"] and kind != "pdf":
         raise ToolError("semantic_unsupported_type", source_id=sid)
@@ -1802,9 +1916,12 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
                 pdf_job = job
             raise ToolError("busy", hint="the index is being updated; retry shortly") from None
 
-    parts, current = {"video": "video_keyframe", "audio": "audio_transcript"}, lambda r: (
-        r["modality"] != "audio_transcript" or r["extractor_spec"] == read_by[1])
-    at = lambda r: (r["locator"] == locator or r["modality"] == parts.get(locator)) and current(r)
+    parts = {"video": ("video_keyframe", "video_transcript"), "audio": ("audio_transcript",)}
+    spoken_by = {"audio_transcript": read_by[1], "video_transcript": store.spoken_spec(source, read_by[1]) if source and kind == "video" else None}
+    at = lambda r: r["extractor_spec"] == spoken_by.get(r["modality"], r["extractor_spec"]) and (
+        r["modality"] in parts["video"] and _touches(r["locator"], span) if span else r["locator"] == locator or r["modality"] in parts.get(locator, ()))
+    if span and args["render"] and span[1] - span[0] > visual_open.MAX_VIDEO_RENDER_MS:
+        raise ToolError("visual_interval_too_long", source_id=sid, **_subwindows(store, source, span, read_by[2]))
     when = lambda r: r["metadata"].get("time_s", r["metadata"].get("start_ms", 0) / 1000)
     here = lambda held: sorted((r for i in held.source_index.get(sid, ()) if at(r := held.observations[i])),
                                key=lambda r: (when(r), r["modality"])) if source else []
@@ -1812,7 +1929,8 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     if locator.startswith("audio:") and not records:  # a range nobody transcribed, or whose transcript was withdrawn
         raise ToolError("stale_media_pointer", source_id=sid, reason="there is no current transcript of this range")
     objects = [o for r in records if r["modality"] == "pdf_annot_link" for o in r["semantic_objects"]]
-    picture = count = None
+    picture = count = sheet = None
+    tiles: tuple[str, ...] = ()
 
     def read_whole(stream: Any) -> None:
         """Everything but the picture of an image. The bytes are read only once there is a place among the few files held in
@@ -1855,6 +1973,10 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
         with daemon.media_file(sid) as (stream, size):
             if args["render"] and kind == "image":
                 picture = visual_open.render_image(sid, stream, size, raw_sha256=sha256, **allowed)
+            elif args["render"] and span:  # the process that decodes it checks for itself that it has this very file
+                with visual_open.visual_slot():
+                    picture, sheet, tiles = daemon.show_video(bundle, source, *span, inspection=allowed["inspection"],
+                                                              allow_uninspected_visual=args["allow_uninspected_visual"])
             elif size > visual_open.MAX_INPUT_BYTES:
                 raise visual_open.VisualOpenError("visual_input_too_large", "file is over 64 MiB")
             else:
@@ -1876,8 +1998,11 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     about = {"gen_cursor": bundle.cursor, "ptr_id": args["ptr_id"], "source_id": sid, "locator": f"{sid}#{locator}", "modality": kind,
              "file_sha256": sha256, "raw_sha256": sha256, "verified": True, "trust_tier": "derived_untrusted",
              **({"occurrence_id": source.occurrence_id, "media_rev": census.media_rev} if source else {})}
+    if span:
+        about |= _measured(daemon, store, source, span)
     if picture is not None:
-        about["render"] = {k: getattr(picture, k) for k in ("effective_dpi", "width", "height", "png_sha256", "quantized", "pixels")}
+        about["render"] = {**(sheet or {"effective_dpi": picture.effective_dpi}),
+                           **{k: getattr(picture, k) for k in ("width", "height", "png_sha256", "quantized", "pixels")}}
         if kind == "pdf":
             about["page_nav"] = _page_nav(bundle, passage, count) if passage else _nav(
                 page, count, lambda n: _media_ptr(source, f"pdf:page={n}"))
@@ -1890,6 +2015,19 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
             about |= _heard(daemon, store, source, about["observations"])
             if rest := records[len(about["observations"]):]:
                 about["next_ptr_id"] = _media_ptr(source, rest[0]["locator"])
+        elif kind == "video":
+            about |= _said_in(store.video_entry(source), spoken_by["video_transcript"])
+            if rest := records[len(about["observations"]):]:
+                start = max((video_span(rest[0]["locator"]) or (0, 0))[0], span[0] if span else 0)
+                ends = [min(b, span[1]) if span else b for a, b in store.video_spans(source) if a <= start < b]
+                about |= {"next_ptr_id": _media_ptr(source, f"video:t={start}..{ends[0]}")} if ends and store.span_shards(
+                    source, (start, ends[0]), read_by[2]) else {}
+            if span:
+                long = span[1] - span[0] > visual_open.MAX_VIDEO_RENDER_MS
+                about |= _subwindows(store, source, span, read_by[2]) if long else {}
+                about["hint"] = ("Measured, recognized and transcribed, not verified. Look at " + (
+                    "one of `subwindow_ptr_ids`" if long else "the same ptr_id") + " with render=true before you rely on it.")
+                about["open_hint"] = "render=true on one of `subwindow_ptr_ids`" if long else "render=true"
     answer = about if picture is None else Pictured(about, picture.png)
     if picture is not None:
         try:
@@ -1899,13 +2037,15 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
 
     def released() -> None:
         """The last look: what this answer was made from, and by, is still what is served, and no secret was found in it
-        meanwhile."""
+        meanwhile. All pictures of a part of a video are in `span`, so that asking about it asks about each of their times."""
         now = _require_current(daemon, bundle, media=True, stats=stats, cited=(sid,))
         policy = lambda b: b.media_obs and b.media_obs.policy_digest
-        if picture is not None and verdict(now) == "secret":
+        if picture is not None and (verdict(now) == "secret" or span and daemon.is_secret(source, span, tiles)):
             raise ToolError("secret_refused", source_id=sid)
         if (policy(now), current_specs()) != (policy(bundle), read_by) or source and not now.media_census.is_active(*source[:3]) or (
                 now.media_obs is not store and any(r not in told(now.media_obs) for r in told(store))):  # replaced; more is no harm
+            raise ToolError("media_changed", source_id=sid)
+        if span and now.media_obs.span_shards(source, span, read_by[2]) != shards:
             raise ToolError("media_changed", source_id=sid)
         if passage and "page_nav" in about:
             _recheck_pictures(now, [(passage, about["page_nav"])])
@@ -1920,11 +2060,37 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     return answer
 
 
+def _subwindows(store: Any, source: Any, span: tuple[int, int], temporal_spec: str) -> dict[str, Any]:
+    """Pointers to parts of a measured part of a video that are short enough to be shown, each of which can be opened."""
+    from .temporal import subwindows
+
+    parts = [part for part in subwindows(*span, [span]) if store.span_shards(source, part, temporal_spec)]
+    return {"subwindow_ptr_ids": [_media_ptr(source, f"video:t={a}..{b}") for a, b in parts[:MAX_SUBWINDOWS]],
+            **({"subwindows_omitted": len(parts) - MAX_SUBWINDOWS} if len(parts) > MAX_SUBWINDOWS else {})}
+
+
+def _measured(daemon: Any, store: Any, source: Any, span: tuple[int, int]) -> dict[str, Any]:
+    """What was measured in a part of a video, beside the seconds around it."""
+    from . import temporal
+
+    about: dict[str, Any] = {"start_ms": span[0], "end_ms": span[1]}
+    around = temporal.BASELINE_ROWS * temporal.ROW_MS
+    if (rows := daemon.video_rows(store, source, max(0, span[0] - around), span[1] + around)) is None:
+        raise ToolError("media_changed", source_id=source.source_id)
+    ends = rows["start_ms"].astype("i8") + rows["duration_ms"]
+    i, j = int((ends <= span[0]).sum()), int((rows["start_ms"] < span[1]).sum())
+    if not temporal.is_observed(rows[i:j]):
+        raise ToolError("invalid_pointer", source_id=source.source_id, reason="nothing could be seen or heard in this part of the video")
+    signals, base = temporal.describe(rows, i, j)
+    return {**about, "signals": [*signals], "baseline_ms": [*(base or ())],
+            "coverage": round(float((rows["flags"][i:j] & temporal.FLAG_GAP == 0).mean()), 3)}
+
+
 def _recognized(records: Sequence[Mapping[str, Any]], room: int, sid: str, kind: str) -> dict[str, Any]:
     """What was recognized at one place, in up to `room` characters."""
     out, cut = [], False
     for r in records:
-        spoken = r["modality"] == "audio_transcript"
+        spoken = r["modality"] in ("audio_transcript", "video_transcript")
         if spoken and room <= 0:
             cut = True
             break
@@ -1933,9 +2099,10 @@ def _recognized(records: Sequence[Mapping[str, Any]], room: int, sid: str, kind:
         out.append({"kind": r["modality"], **({"locator": r["locator"], "time": _spoken_at(r)} if spoken else {}), "text": text,
                     **({"acoustic_occurrences": r["acoustic_occurrences"]} if r["modality"] == "audio_activity" else {}),
                     **{k: r["metadata"][k] for k in ("ocr_status", "duration_s", "ambiguous_occurrences", "transcript_text", "abstention",
-                                               "stt_status") if k in r["metadata"]}})
+                                               "stt_status", *(("time_s",) if r["modality"] == "video_keyframe" else ())) if k in r["metadata"]}})
     if kind == "video":
-        hint = ("Recognized, not verified text from indexed video keyframes. Video rendering is unavailable; use these observations."
+        hint = ("Recognized, not verified text from indexed video keyframes, and what was said by a small speech model. atlas_map(modality=\"video\") "
+                "names parts of a video whose pictures can be shown."
                 if out else "Nothing was read of this video yet; retry later. Open the same ptr_id without render for keyframe observations.")
     elif kind == "audio":
         hint = "Recognized, not verified audio. Open the same ptr_id without render for available transcript and sound activity."
@@ -1943,6 +2110,15 @@ def _recognized(records: Sequence[Mapping[str, Any]], room: int, sid: str, kind:
         hint = ("Recognized, not verified text: look at the picture with render=true before you rely on it." if out else
                 "Nothing was read of this yet; retry later, or look at a picture with render=true.")
     return {"observations": out, "truncated": cut, "hint": hint}
+
+
+def _said_in(entry: Mapping[str, Any] | None, spec: str | None) -> dict[str, Any]:
+    """How much of what is said in a whole video was transcribed by `spec`, which is what does it now: what another one did counts for
+    nothing. It is complete only if nothing is left to do and nothing was left out."""
+    entry = entry if entry and entry["stt_spec"] == spec else {"stt_complete": False, "stt_gaps": []}
+    gaps, count = entry["stt_gaps"], len(entry["stt_gaps"]) + entry.get("stt_gaps_omitted", 0)
+    return {"transcript_verified": False, "transcript_complete": bool(entry["stt_complete"] and entry["audio_stream"] is not None and not count),
+            **({"transcript_gaps": gaps[:MAX_GAPS], "transcript_gap_count": count} if count else {})}
 
 
 def _heard(daemon: Any, store: Any, source: Any, told: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -2230,6 +2406,7 @@ def _endpoints(daemon: Any, bundle: Any, pointers: Sequence[str]) -> tuple[list[
     read once. Nobody is credited with an opening, and nothing is written."""
     from ._open_guard import project_intervals
     from .media_obs import resolve_endpoint
+    from .temporal import is_observed
 
     refs, unread, files = [], set(), {}
     for pointer in pointers:
@@ -2242,6 +2419,10 @@ def _endpoints(daemon: Any, bundle: Any, pointers: Sequence[str]) -> tuple[list[
         except ValueError as exc:
             hint = TRACE_HINTS.get(str(exc).partition(": ")[2])
             raise ToolError(exc.reason, **({"hint": hint} if hint else {})) from None
+        if media and (span := video_span(ref.locator)):  # it stands on files of measurements: these too are checked, to the last byte
+            rows = daemon.video_rows(bundle.media_obs, bundle.media_census.sources[ref.source_id], *span)
+            if rows is None or not is_observed(rows):
+                raise ToolError("stale_media_pointer", source_id=ref.source_id, hint=TRACE_HINTS["shard"])
         refs.append(ref)
         unread |= set() if seen else {ref}
         files.setdefault(ref.source_id, []).append((ref, p))

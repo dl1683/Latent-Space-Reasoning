@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import threading
 import types
 import wave
 
@@ -497,7 +498,7 @@ def test_transcripts_and_measurements_of_a_video_are_retired_apart_and_both_with
     assert store.transcript_state(source) is None and store.video_stt_state(source)["samples"] == 80_000
     said = store.add(census, source, modality="video_transcript", locator="video:t=0..2500", extractor_spec=STT, text_excerpt="the revenue rose",
                      metadata={"start_ms": 0, "end_ms": 2500, "secret_hits": 1})
-    assert not store.pixel_verdicts and store.search("revenue", census) == []  # there is no way to open a span of a video yet
+    assert not store.pixel_verdicts and store.search("revenue", census) == []  # nothing that is installed now says so
     for bad in ("video:t=5..5", "video:t=0-9", "video"):
         refused("invalid_observation", store.add, census, source, modality="video_transcript", locator=bad, extractor_spec=STT)
     store.advance_video_stt(census, source, STT, next_sample=40_000, context_sample=0, gaps=[[1000, 2000, "no_audio"]])
@@ -548,6 +549,93 @@ def test_a_summary_of_measurements_is_bound_to_how_and_to_the_files_they_are_in(
     assert say(temporal_spec=SPEC, shard_sha256=["a" * 64]) == first
     for about in ({}, {"temporal_spec": SPEC}, {"temporal_spec": SPEC, "shard_sha256": ["x"]}):
         refused("invalid_observation", say, **about)
+
+
+def test_the_place_of_a_secret_is_known_to_the_millisecond_and_one_that_was_rounded_counts_at_the_edge(tour):
+    census, store = tour
+    source = census.sources["tour.mp4"]
+    for ms in range(0, 70_000, 7):  # 1.001 * 1000 is 1000.9999999999999
+        assert traces.video_moment(traces.video_at(ms)) == ms and mo._touches(traces.video_at(ms), (ms, ms + 1))
+        assert not mo._touches(traces.video_at(ms), (ms + 1, ms + 9)) and not mo._touches(traces.video_at(ms), (0, ms))
+    store.note_secret_pixels(census, source, ["video:t=1.001"])
+    verdict = lambda a, b: store.pixel_inspection(census, "tour.mp4", f"video:t={a}..{b}")
+    assert verdict(1001, 1100) == verdict(0, 5000) == verdict(1002, 1100) == verdict(900, 1001) == "secret"
+    assert verdict(1003, 1100) is verdict(900, 1000) is None
+
+
+def test_a_part_of_which_nothing_could_be_seen_or_heard_is_no_place(tour):
+    census, store = tour
+    source, spec = census.sources["tour.mp4"], temporal.temporal_spec()
+    part = lambda a, b: f"{source.pointer}#video:t={a}..{b}"
+    measured(store, census, 0, 5000, spec=spec, complete=True, gaps=[[0, 3000, "no_video"], [1000, 4000, "no_audio"]])
+    assert store.span_shards(source, (1000, 3000), spec) is store.span_shards(source, (1500, 2000), spec) is None
+    with pytest.raises(TraceError, match="invalid_pointer"):
+        mo.resolve_endpoint(census, store, part(1000, 3000))
+    for span in ((0, 3000), (1000, 3001), (0, 5000)):  # some of it was heard, or seen
+        assert store.span_shards(source, span, spec) and mo.resolve_endpoint(census, store, part(*span))[1]
+    silent = MediaObservationStore(GEN)
+    measured(silent, census, 0, 5000, spec=spec, complete=True, gaps=[[0, 3000, "no_video"]], audio_stream=None, stt_samples=0)
+    assert silent.span_shards(source, (0, 3000), spec) is None and silent.span_shards(source, (2000, 4000), spec)
+
+
+def test_what_is_known_of_a_part_of_a_video_ends_with_what_is_said_in_it_and_all_agree_on_which_words_count(tour):
+    census, store = tour
+    source, spec, base = census.sources["tour.mp4"], temporal.temporal_spec(), media_worker.stt_spec()
+    made = media_worker.video_stt_spec(1, -23)
+    measured(store, census, 0, 5000, spec=spec, complete=True, stt_spec=made)
+    pointer = f"{source.pointer}#video:t=1000..2000"
+    before, _ = mo.resolve_endpoint(census, store, pointer)
+    add = lambda text, at="0..2500", by=made: store.add(census, source, modality="video_transcript", locator=f"video:t={at}", extractor_spec=by, text_excerpt=text,
+                                                        metadata={"start_ms": 0, "end_ms": 2500})
+    add("nothing to do with it", "3000..5000")
+    assert mo.resolve_endpoint(census, store, pointer)[0] == before
+    said = add("the revenue rose")
+    heard, _ = mo.resolve_endpoint(census, store, pointer)
+    assert heard != before and mo.media_alive(census, store)(heard) and not mo.media_alive(census, store)(before)
+    found = lambda: [r["obs_id"] for r in store.search("revenue", census, stt_spec=base)]
+    assert found() == [said]
+
+    store.restart_video_temporal("tour.mp4", spec)  # until it is known again which sound that was, nobody tells of it
+    assert found() == [] == store.search("revenue", census) and not mo.media_alive(census, store)(heard)
+    assert store.spoken_spec(source, base) is store.spoken_spec(source) is None and said in store.observations
+    measured(store, census, 0, 5000, spec=spec, complete=True, stt_spec=made)
+    assert found() == [said] and mo.resolve_endpoint(census, store, pointer)[0] == heard
+    foreign = add("the revenue fell", by="moonshine.v1:old")  # as made by another model
+    assert foreign not in found() and mo.resolve_endpoint(census, store, pointer)[0] == heard
+    store._drop([said])
+    assert not mo.media_alive(census, store)(heard) and mo.resolve_endpoint(census, store, pointer)[0] == before
+
+
+def test_what_was_said_is_found_with_pointers_only_to_parts_that_can_be_opened(tour):
+    census, store = tour
+    source, spec, made = census.sources["tour.mp4"], temporal.temporal_spec(), media_worker.video_stt_spec(1, -23)
+    lost = [[a, b, why] for a, b in ((0, 15_000), (45_000, 60_000)) for why in ("no_audio", "no_video")]
+    measured(store, census, 0, 60_000, spec=spec, duration_ms=60_000, complete=True, stt_spec=made, gaps=lost)
+    part = lambda a, b: f"{source.pointer}#video:t={a}..{b}"
+
+    def found(locator, text="revenue rose"):
+        store.add(census, source, modality="video_transcript", locator=locator, extractor_spec=made, text_excerpt=text)
+        [hit] = store.search("revenue", census)
+        store._drop([hit["obs_id"]])
+        assert all(p == source.pointer or mo.resolve_endpoint(census, store, p)[1] for p in [hit["ptr_id"], *hit.get("subwindow_ptr_ids", ())])
+        return hit["ptr_id"], hit.get("subwindow_ptr_ids")
+    assert found("video:t=0..15000") == found("video:t=2000..9000") == (source.pointer, None)  # nothing could be seen or heard there
+    assert found("video:t=0..30000") == (part(15_000, 30_000), None)
+    middle = [part(15_000, 30_000), part(30_000, 45_000)]
+    assert found("video:t=0..60000") == (middle[0], middle) and found("video:t=0..60000", "so it was said: revenue") == (middle[1], middle)
+    assert found("video:t=5000..20000") == (part(5000, 20_000), None)  # some of it was seen
+
+
+def test_a_search_leaves_out_what_was_said_by_another_way_to_transcribe_unasked(tour, monkeypatch):
+    census, store = tour
+    source, made = census.sources["tour.mp4"], media_worker.video_stt_spec(1, -23)
+    measured(store, census, 0, 5000, spec=temporal.temporal_spec(), complete=True, stt_spec=made)
+    said = store.add(census, source, modality="video_transcript", locator="video:t=0..2500", extractor_spec=made, text_excerpt="the revenue rose")
+    assert [r["obs_id"] for r in store.search("revenue", census)] == [said] and store.spoken_spec(source) == made
+    before = media_worker.stt_spec()
+    monkeypatch.setattr(media_worker, "stt_spec", lambda: "moonshine.v9:other")
+    assert store.search("revenue", census) == [] and store.spoken_spec(source) != made == store.video_entry(source)["stt_spec"]
+    assert [r["obs_id"] for r in store.search("revenue", census, stt_spec=before)] == [said]
 
 
 def test_only_so_many_videos_are_followed_as_fit(tmp_path):
@@ -645,6 +733,7 @@ def test_files_of_measurements_are_only_touched_in_the_index_itself_and_only_tho
     before = {p.name for p in kept.iterdir()}
     daemon = daemon_module.Daemon.__new__(daemon_module.Daemon)
     daemon.index, daemon.shards_due, daemon.media_job, daemon._bg_unreaped, daemon.read_only = index, True, None, False, False
+    daemon.shards_bad, daemon._shards_lock = set(), threading.Lock()
     daemon.bundle = types.SimpleNamespace(media_obs=MediaObservationStore(GEN), media_census=None)
     for act in (lambda: temporal.save_temporal_shard(folder, identity, SPEC, rows, 0, 2000), lambda: temporal.shard_files(folder),
                 lambda: temporal.load_reference(folder, identity, SPEC, {"start_ms": 0, "end_ms": 2000, "rows": 2, "sha256": "0" * 64}),
@@ -863,7 +952,8 @@ def test_a_shard_that_changed_is_never_built_upon_and_speech_in_a_video_is_trans
         [said] = [r for r in store.observations.values() if r["modality"] == "video_transcript"]
         assert said["text_excerpt"] == "welcome to the harbour" and said["locator"].startswith("video:t=0..") and said["metadata"]["audio_stream"] == 1
         assert said["extractor_spec"] == media_worker.video_stt_spec(1, store.video_entry(source)["origin_us"]) and sum("start_sample" in t for t in asked) == 1
-        assert "media" not in ask(daemon, "atlas_map", query="harbour")  # no pointer is given that could not be opened
+        [found] = ask(daemon, "atlas_map", query="harbour")["media"]["found"]
+        assert found["kind"] == "video_transcript" and "harbour" in found["text"] and ask(daemon, "atlas_open", ptr_id=found["ptr_id"])["verified"]
 
 
 def test_link_destinations_are_canonical():
