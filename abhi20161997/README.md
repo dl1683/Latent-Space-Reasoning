@@ -8,7 +8,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
-| `ad9c5e1` | Claude Code | 2 bug fixes, 10 questions | 11 / 12 of 12 | 10 of 12 | - | 7.5 / 7 | 5.5 / 2.5 | $0.25 / $0.18 |
+| `ad9c5e1` | Claude Code | 2 bug fixes, 14 questions | 15 / 16 of 16 | 13 of 16 | - | 7 / 7 | 5 / 3 | $0.24 / $0.19 |
 | `acf8e1b` | Claude Code | 1 bug fixes, 11 questions | 11 / 12 of 12 | 10 of 12 | - | 7.5 / 7.5 | 4.5 / 3 | $0.26 / $0.24 |
 | `44dbe25` | Claude Code | 1 bug fixes, 3 questions | 2 / 4 of 4 | 3 of 4 | - | 11 / 9 | 7 / 3 | $0.57 / $0.39 |
 | `8a48b9c` | Claude Code | 2 bug fixes, 18 questions | 18 / 20 of 20 | 14 of 20 | - | 6.5 / 5 | 5 / 2 | $0.33 / $0.16 |
@@ -38,6 +38,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 30 Dec 18:01 | `ad9c5e1` | Claude Code, claude-opus-5-6 | Q374, E07, D157, D116 | [log](ad9c5e1/20261230-1801-claude.md) |
 | 30 Dec 17:32 | `ad9c5e1` | Claude Code, claude-opus-5-6 | T11, M03, D072, D167 | [log](ad9c5e1/20261230-1732-claude.md) |
 | 30 Dec 17:01 | `ad9c5e1` | Claude Code, claude-opus-5-6 | Q360, E08, D171, D029 | [log](ad9c5e1/20261230-1701-claude.md) |
 | 30 Dec 16:25 | `ad9c5e1` | Claude Code, claude-opus-5-6 | T25, M19, D101, D150 | [log](ad9c5e1/20261230-1625-claude.md) |
