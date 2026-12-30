@@ -1339,7 +1339,7 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
         told.append((bool("jitter" in query.concepts and more and more.startswith("rapid")), {
             "source_id": source.source_id, "ptr_id": _media_ptr(source, locator), "modality": "video", "start_ms": w.start_ms, "end_ms": w.end_ms,
             "signals": signals, "baseline_ms": [*(w.baseline_ms or ())], "refinement": "complete" if seen else state if part in tried else "coarse",
-            "coverage": w.coverage, "trust_tier": "derived_untrusted", **({"pixels": "withheld"} if hidden else {"open_hint": "render=true"})}))
+            "coverage": w.row_coverage, "query_coverage": w.coverage, "trust_tier": "derived_untrusted", **({"pixels": "withheld"} if hidden else {"open_hint": "render=true"})}))
     if not query.ordered:  # what was asked for and was seen to be there goes first
         told.sort(key=lambda one: not one[0])
     notes = ["Measured movement, color and sound only: they do not show what anybody felt or meant."] if {"shift", "jitter"} & {*query.concepts} and told else []

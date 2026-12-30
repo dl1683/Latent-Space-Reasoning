@@ -401,12 +401,16 @@ def test_both_recognizer_packages_are_loaded_bounded_and_answer_alike(monkeypatc
     monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace(setNumThreads=lambda n: None))
     specs = {media_worker.extractor_spec()}
     for name, (lines, nothing) in answers.items():
-        runtime, made = types.SimpleNamespace(SessionOptions=Options), []
+        runtime, made, broken = types.SimpleNamespace(SessionOptions=Options), [], []
 
         class RapidOCR:
             def __init__(self, params=None):
                 self.text_score = (params or {}).get("Global.text_score", 0.5)
-                made.append((self, runtime.SessionOptions()))
+                own = sys.modules[name.replace("-", "_")]
+                own.SessionOptions = getattr(own, "SessionOptions", runtime.SessionOptions)  # the real ones take it by name, and once
+                made.append((self, own.SessionOptions()))
+                if broken:
+                    raise ValueError("a damaged model file")
 
             def __call__(self, pixels):
                 return lines if pixels.any() else nothing
@@ -423,6 +427,17 @@ def test_both_recognizer_packages_are_loaded_bounded_and_answer_alike(monkeypatc
         assert engine.text_score == 0.0  # it hands over what it is unsure of
         assert options.enable_cpu_mem_arena is options.enable_mem_pattern is False
         assert options.intra_op_num_threads == options.inter_op_num_threads == 1
+        own, more = sys.modules[name.replace("-", "_")], lambda sheet: media_worker.Recognizer(float("inf"), sheet=sheet)
+        for sheet in (True, False):  # what one is given is not left behind for the next
+            assert more(sheet).ready() and made[-1][1].enable_cpu_mem_arena is made[-1][1].enable_mem_pattern is sheet
+            assert made[-1][1].intra_op_num_threads == made[-1][1].inter_op_num_threads == 1 and runtime.SessionOptions is own.SessionOptions is Options
+        broken.append(True)
+        failed = more(True)
+        assert not failed.ready() and failed.missing == "failed" and runtime.SessionOptions is own.SessionOptions is Options
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, name.replace("-", "_"), None)
+            absent = more(True)
+            assert not absent.ready() and absent.missing == "unavailable" and runtime.SessionOptions is Options
         assert media_worker.ocr_records(lines) == expected and media_worker.ocr_records(nothing) == []
         observation = media_worker._observation("image_ocr", "image")
         recognizer.add(observation, Image.new("RGB", (50, 40), "white"))
@@ -444,6 +459,49 @@ def test_both_recognizer_packages_are_loaded_bounded_and_answer_alike(monkeypatc
     about = out["observations"][0]["metadata"]
     assert media_obs.ocr_backend() is None and about["ocr_status"] == "unavailable"
     assert about["pixels_inspected"] is about["full_page_inspected"] is False and "secret_hits" not in about
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_a_module_that_cannot_be_imported_leaves_no_settings_behind(monkeypatch, when):
+    class Options:
+        def add_session_config_entry(self, *entry):
+            pass
+
+    names = "onnxruntime", "rapidocr", "rapidocr.lazy", "rapidocr.infer"
+    runtime, package, lazy, sibling = modules = [types.ModuleType(name) for name in names]
+    made, broken = [], [True]
+
+    def missing(name):
+        raise ImportError(f"no {name}")
+
+    def appear(*which):
+        for module in which:
+            monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def engine(params):
+        appear(lazy, sibling)
+        vars(sibling).setdefault("SessionOptions", runtime.SessionOptions)  # taken by name, and once
+        made.append(sibling.SessionOptions())
+        if broken:
+            missing("engine")
+
+    lazy.__getattr__, runtime.SessionOptions, package.RapidOCR = missing, Options, engine
+    monkeypatch.setattr(media_worker, "ocr_backend", lambda: ("rapidocr", "9.9"))
+    monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace(setNumThreads=lambda n: None))
+    for name in [at for at in sys.modules if at.partition(".")[0] == "rapidocr"]:
+        monkeypatch.delitem(sys.modules, name)
+    if when == "before":
+        sibling.SessionOptions = Options
+    appear(*modules if when == "before" else modules[:2])
+    failed = media_worker.Recognizer(float("inf"), sheet=True)
+    assert not failed.ready() and failed.missing == "unavailable"
+    assert runtime.SessionOptions is sibling.SessionOptions is Options
+    assert made[-1].enable_cpu_mem_arena is made[-1].enable_mem_pattern is True  # it did get as far as the engine
+    broken.clear()
+    default = media_worker.Recognizer(float("inf"))
+    default._load()
+    assert made[-1].enable_cpu_mem_arena is made[-1].enable_mem_pattern is False
+    assert runtime.SessionOptions is sibling.SessionOptions is Options
 
 
 @needs_ocr
@@ -776,6 +834,31 @@ def test_half_of_a_new_scene_is_not_taken_for_a_camera_that_stands_still():
     assert rows["flags"][0] & temporal.FLAG_SHOT_BOUNDARY and not rows["flags"][0] & temporal.FLAG_COMP_VALID
 
 
+def test_a_new_slide_in_the_same_colors_is_a_cut_and_what_only_moves_or_brightens_is_none():
+    def cut(a, b):
+        track, rows = temporal.VisualTrack(0), temporal.empty_rows(0, 1000)
+        for at, shown in ((0, a), (250, b)):
+            track.add(at, shown, None)
+        track.fill(rows)
+        assert visual(rows, "shot_change")[0] < temporal.CUT_MIN  # the colors alone do not tell
+        return bool(rows["flags"][0] & temporal.FLAG_SHOT_BOUNDARY)
+
+    whole = np.kron(np.random.default_rng(1).integers(40, 216, (24, 60, 3), np.uint8), np.ones((4, 4, 1), np.uint8))
+    a = whole[:, :128]
+    assert cut(a, a[::-1, ::-1])
+    slide = np.full((*temporal.TINY, 3), 16, np.uint8)  # dark, with something in 30% of it
+    text = np.kron(np.random.default_rng(2).integers(0, 2, (12, 20), np.uint8), np.ones((4, 4), np.uint8))[..., None] * 200 + 20
+    slide[24:72, 24:104] = text
+    turned, nudged, lit = slide.copy(), slide.copy(), np.full_like(slide, 80)
+    turned[24:72, 24:104] = text[::-1, ::-1]
+    nudged[24:40, 24:48] = text[8:24, 8:32]  # a small part of it changes
+    assert cut(slide, turned)
+
+    pan, both = whole[:, 5:133], whole[:, 5:133].copy()
+    both[50:60, 30:40] = 215
+    assert not any(cut(before, after) for before, after in ((a, pan), (a, both), (slide, nudged), (lit, lit + 40)))
+
+
 def test_changes_are_measured_within_a_shot_only_and_nothing_missing_is_called_still():
     rows = temporal.empty_rows(0, 40_000)
     assert not rows["flags"].any() and np.isnan(rows["visual_features"]).all()
@@ -823,11 +906,11 @@ def test_a_lag_is_told_only_if_enough_seconds_speak_for_every_lag_and_agree_well
     unrelated = [together(21, seed=seed)[20] for seed in range(100)]
     assert sum(lag != temporal.LAG_UNDEFINED for lag in unrelated) <= 5
     specs = {temporal.temporal_spec()}
-    for name, other in (("LAG_MIN_PAIRS", 14), ("LAG_MIN_R", 0.6)):
+    for name, other in (("LAG_MIN_PAIRS", 14), ("LAG_MIN_R", 0.6), ("STRUCTURAL_CUT_MIN", 35.0), ("STRUCTURAL_CUT_WIDE", 0.5)):
         with monkeypatch.context() as patch:
             patch.setattr(temporal, name, other)
             specs.add(temporal.temporal_spec())
-    assert len(specs) == 3  # what was measured by other limits is measured again
+    assert len(specs) == 5  # what was measured by other limits is measured again
 
 
 @pytest.mark.parametrize("feature,usual,here,told", [("cadence", 1.0, 0.25, "time between onsets of sound became shorter"),
@@ -888,6 +971,66 @@ def test_text_is_looked_for_in_exactly_the_tiles_that_are_shown(tmp_path, monkey
 
     again = read(monkeypatch, path, sheet=[0, 4000], known_tiles=result["tile_texts"])
     assert len(given) == 4 and again["tiles"] == result["tiles"] and again["sheet"]["png_sha256"] == result["sheet"]["png_sha256"]  # none is read twice
+
+
+def test_only_the_small_tiles_of_a_sheet_are_read_the_fast_way(tmp_path, monkeypatch):
+    path = movie(tmp_path / "clip.mp4", shades(20, 80, size=(720, 1280)), rate=1)
+    given = reads(monkeypatch, lambda shade: "Agenda")
+    engine, used = media_worker.Recognizer._load(), []
+    monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: used.append(self.sheet) or engine)
+    read(monkeypatch, path)
+    assert used == [False] and max(given) > (180, 320, 3)
+    read(monkeypatch, path, sheet=[0, 2000])
+    assert used == [False, True]
+    given.clear()
+    for size, count in (((321, 180), 1), ((320, 181), 1), ((320, 180), media_worker.MAX_TILES + 1)):
+        monkeypatch.setattr(media_worker, "render_video_contact_sheet",
+                            lambda sid, frames, start, end, inspect, **_: inspect(["0" * 64] * count, [Image.new("RGB", size)] * count))
+        with pytest.raises(media_worker.Refused, match="visual_input_too_large"):
+            read(monkeypatch, path, sheet=[0, 2000])
+    assert not given
+
+
+@pytest.mark.parametrize("how", ["named", "absent", "anything", "TypeError", "ValueError"])
+def test_a_video_is_opened_by_versions_of_the_library_that_take_the_option_and_by_those_that_do_not(tmp_path, monkeypatch, how):
+    av = pytest.importorskip("av")
+    path, real, asked, looked = movie(tmp_path / "clip.mp4", [TEXTURE[:48, :64]] * 2, rate=1), av.open, [], []
+
+    def named(file, mode=None, format=None, *, metadata_errors="strict"):
+        asked.append((format, metadata_errors))
+        return real(file, format=format)
+
+    def absent(file, mode=None, format=None):
+        asked.append((format, None))
+        return real(file, format=format)
+
+    def anything(file, format=None, **more):
+        asked.append((format, more.get("metadata_errors")))
+        return real(file, format=format)
+
+    def look(opener, read=media_worker.signature):
+        looked.append(opener)
+        if how.endswith("Error"):
+            raise {"TypeError": TypeError, "ValueError": ValueError}[how]("it does not say what it takes")
+        return read(opener)
+
+    def fails(file, format=None):
+        asked.append(format)
+        raise TypeError("a real failure")
+
+    monkeypatch.setattr(media_worker, "signature", look)
+    monkeypatch.setattr(av, "open", {"absent": absent, "anything": anything}.get(how, named))
+    with open(path, "rb") as stream:
+        video = media_worker.Video(stream, path.name)
+        video.rewind()
+        video.rewind()
+        video.close()
+        assert asked == [("mp4", {"named": "ignore", "absent": None, "anything": None}.get(how, "strict"))] * 3 and len(looked) == 1
+        asked.clear()
+        monkeypatch.setattr(av, "open", fails)
+        with pytest.raises(TypeError, match="a real failure"):
+            media_worker.Video(stream, path.name)
+        assert asked == ["mp4"]  # it is not tried again
 
 
 def test_a_secret_is_found_over_tiles_of_which_some_were_read_before(tmp_path, monkeypatch):

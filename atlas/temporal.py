@@ -57,6 +57,8 @@ MAX_SHIFT = TINY[0] // 4, TINY[1] // 4
 TILES, TEXTURE_MIN, TILES_MIN, SPREAD_MIN, STILL_MAX, SUPPORT_MIN = (4, 4), 3.0, 4, 3, 2.5, 0.6
 AGREE_MIN = 0.65  # the share of the textured tiles that must agree on what the camera did: half of a new picture is no agreement
 GRID_GAIN, ACTIVE_LEVEL, WIDE_LEVEL, CUT_MIN = 4.0, 6.0, 12.0, 0.2  # of 255 levels, but for the last
+# A new slide may keep its colors and its margins: it is a cut too if so much is left in so much of the picture, brightness taken out.
+STRUCTURAL_CUT_MIN, STRUCTURAL_CUT_WIDE = 30.0, 0.25
 # Sound.
 RATE, FRAME, HOP, PER_ROW = 16_000, 512, 160, 100
 CONTEXT_ROWS, AHEAD = 9, 30  # seconds before a row, and frames after it, that its loudness and pauses are judged by
@@ -92,7 +94,8 @@ def temporal_spec() -> str:
     layout = [SCHEMA, [[name, str(kind[0])] for name, kind in TEMPORAL_ROW_V1.fields.items()], VISUAL_FEATURES,
               ACOUSTIC_FEATURES, CROSS_MODAL_FEATURES, SAMPLE_COUNTS, ROW_MS]
     pictures = [LOOK_MS, LOOK_EDGE, MOTION_MS, TINY, MAX_PAIR_MS, MAX_SHIFT, TILES, TEXTURE_MIN, TILES_MIN, SPREAD_MIN,
-                STILL_MAX, SUPPORT_MIN, AGREE_MIN, GRID_GAIN, ACTIVE_LEVEL, WIDE_LEVEL, CUT_MIN, "explicit_presentation_v1"]
+                STILL_MAX, SUPPORT_MIN, AGREE_MIN, GRID_GAIN, ACTIVE_LEVEL, WIDE_LEVEL, CUT_MIN, STRUCTURAL_CUT_MIN,
+                STRUCTURAL_CUT_WIDE, "explicit_presentation_v1", "structural_cut_v1"]
     sound = [RATE, FRAME, HOP, CONTEXT_ROWS, AHEAD, BELOW_LOUD, QUIETEST, LOUDEST, PAUSE, FLICKER, ONSET_ROWS, PITCH_HZ,
              VOICED_MIN, VOICED_FRAMES, RESAMPLING, JITTER_S, EDGE_S, UNDEFINED]
     both = ["joint", BASE_MIN, BASE_MAX, Z_MAX, MOTION_FLOOR, SOUND_FLOOR, LAG_MAX, LAG_UNDEFINED,
@@ -229,7 +232,10 @@ class VisualTrack:
             pair = compare(self.tiny[1], light)
             wide = float((pair.raw >= WIDE_LEVEL).mean())
             score = _apart(self.tiny[2], colors) * wide
-            self.pairs.setdefault(row, []).append((pair, score, score >= CUT_MIN and wide >= 0.5 and not pair.sure))
+            structural = (wide >= STRUCTURAL_CUT_WIDE and float((pair.left >= WIDE_LEVEL).mean()) >= STRUCTURAL_CUT_WIDE
+                          and float(pair.left.mean()) >= STRUCTURAL_CUT_MIN)
+            cut = not pair.sure and ((wide >= 0.5 and score >= CUT_MIN) or structural)
+            self.pairs.setdefault(row, []).append((pair, score, cut))
         self.cell, self.tiny = t_ms // MOTION_MS, (t_ms, light, colors)
         if look is None:
             return
@@ -666,13 +672,14 @@ def parse_temporal_query(query: str) -> TemporalQuery:
 
 class Window(NamedTuple):
     """A part of a video as it answers a question. `coverage` is the share of its seconds of which nothing is
-    missing, times the share of what was asked that is known there."""
+    missing, times the share of what was asked that is known there; `row_coverage` is the share of them without a gap."""
     start_ms: int
     end_ms: int
     score: float
     signals: tuple[str, ...]
     baseline_ms: tuple[int, int] | None
     coverage: float
+    row_coverage: float
 
 
 def _strongest(grid: np.ndarray, region: tuple[int, int, int, int] | None) -> tuple[np.ndarray, np.ndarray]:
@@ -810,7 +817,8 @@ def rank_windows(rows: np.ndarray, query: TemporalQuery, k: int, *, near: Sequen
     out = []
     for start, end, score, coverage, i, j in (table[at] for at in chosen):
         signals, base = describe(rows, int(i), int(j), query)
-        out.append(Window(int(start), int(end), round(float(score), 4), signals, base, round(float(coverage), 3)))
+        row_coverage = round(float((rows["flags"][int(i):int(j)] & FLAG_GAP == 0).mean()), 3)
+        out.append(Window(int(start), int(end), round(float(score), 4), signals, base, round(float(coverage), 3), row_coverage))
     return out
 
 

@@ -45,7 +45,9 @@ import time
 import unicodedata
 from collections import deque
 from fractions import Fraction
+from functools import lru_cache
 from importlib import import_module, metadata
+from inspect import signature
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, NamedTuple, Protocol
 
@@ -57,7 +59,7 @@ from .media_obs import (MAX_EXCERPT_CHARS, MAX_ITEMS, MIN_LINE_SCORE, OCR_PACKAG
                         canonicalize_pdf_link, ocr_backend)
 from .traces import _hex, video_at
 from .visual_open import (MAX_DPI, MAX_EDGE, MAX_INPUT_BYTES, MAX_INPUT_PIXELS, MAX_PIXELS, MAX_TILES, MAX_VIDEO_RENDER_MS,
-                          VisualOpenError, fit_page_scale, image_header_size, load_bounded_image, pdf_semantic_objects,
+                          TILE_SIZES, VisualOpenError, fit_page_scale, image_header_size, load_bounded_image, pdf_semantic_objects,
                           redact_visual_text, render_video_contact_sheet, secret_spans)
 
 MAX_BYTES, MAX_CUSTODY_BYTES, MAX_UNITS, THREADS = 4 * 1024 * 1024, 64 * 1024, 32, 1
@@ -191,10 +193,10 @@ def ocr_records(output: Any) -> list[tuple[list[list[float]], str, float]]:
 
 class Recognizer:
     """Collects rasters while the cheap work runs, then reads them until the deadline. Identical rasters, such as a
-    logo repeated on every page, are read once."""
+    logo repeated on every page, are read once. One for a `sheet` is faster and holds more memory: it is only for its few small tiles."""
 
-    def __init__(self, deadline: float):
-        self.deadline, self.engine, self.missing = deadline, None, None
+    def __init__(self, deadline: float, *, sheet: bool = False):
+        self.deadline, self.sheet, self.engine, self.missing = deadline, sheet, None, None
         self.waiting: list[tuple[dict[str, Any], bytes]] = []
         self.held, self.slowest, self.texts = 0, RASTER_S, {}
 
@@ -208,30 +210,41 @@ class Recognizer:
                 self.missing = "failed"
         return self.engine is not None
 
-    @staticmethod
-    def _load() -> Any:
+    def _load(self) -> Any:
         """The installed package's engine, set to return also the lines it is unsure of, which it would drop silently."""
         if (backend := ocr_backend()) is None:
             raise ImportError("no text recognition is installed")
         import onnxruntime as ort
-        plain = ort.SessionOptions
+        plain, name = ort.SessionOptions, backend[0].replace("-", "_")
 
         def lean() -> Any:  # RapidOCR builds its own sessions, and not every version lets a caller set threads
             options = plain()
-            options.enable_cpu_mem_arena = options.enable_mem_pattern = False
+            options.enable_cpu_mem_arena = options.enable_mem_pattern = self.sheet
             options.intra_op_num_threads = options.inter_op_num_threads = 1
             options.add_session_config_entry("session.intra_op.allow_spinning", "0")
             return options
 
-        ort.SessionOptions = lean
-        package = import_module(backend[0].replace("-", "_"))
-        import cv2
-        cv2.setNumThreads(THREADS)
-        if backend[0] == "rapidocr":
-            return package.RapidOCR(params={"Global.text_score": 0.0})
-        engine = package.RapidOCR()
-        engine.text_score = 0.0
-        return engine
+        def put(old: Any, new: Any) -> None:  # also where the package has taken it by its name, which it does once per process
+            for module in (ort, *(module for at, module in [*sys.modules.items()] if at.partition(".")[0] == name)):
+                try:  # only what it holds already: a lazy module may import on any other access, and that may fail
+                    held = object.__getattribute__(module, "__dict__")
+                except AttributeError:  # `None`, which stands for a module that may not be imported
+                    continue
+                if held.get("SessionOptions") is old:
+                    held["SessionOptions"] = new
+
+        try:
+            put(plain, lean)
+            package = import_module(name)
+            import cv2
+            cv2.setNumThreads(THREADS)
+            if name == "rapidocr":
+                return package.RapidOCR(params={"Global.text_score": 0.0})
+            engine = package.RapidOCR()
+            engine.text_score = 0.0
+            return engine
+        finally:
+            put(lean, plain)
 
     def add(self, observation: dict[str, Any], image: Any) -> None:
         """Queue the bounded RGB image of a whole page, picture or frame. `render_png_sha256` identifies exactly
@@ -617,6 +630,16 @@ class Work:
             raise Refused("visual_decode_limit")
 
 
+@lru_cache(maxsize=4)
+def _forgives_metadata(opener: Callable[..., Any]) -> bool:
+    """Whether this version of `av.open` can be told to pass over labels that are no valid text. Not every one can."""
+    try:
+        option = signature(opener).parameters.get("metadata_errors")
+    except (TypeError, ValueError):  # it does not say what it takes
+        return False
+    return option is not None and option.kind in (option.POSITIONAL_OR_KEYWORD, option.KEYWORD_ONLY)
+
+
 class Video:
     """A video being decoded from an open handle, with one thread. All times are in milliseconds from the first moment of its
     first video or audio stream, so that a stream that begins later keeps its distance."""
@@ -649,7 +672,8 @@ class Video:
         import av
         self.close()
         self.handle.seek(0)
-        self.container = av.open(self.handle, format=self.format, metadata_errors="ignore")
+        forgiving = {"metadata_errors": "ignore"} if _forgives_metadata(av.open) else {}
+        self.container = av.open(self.handle, format=self.format, **forgiving)
         if not self.container.streams.video:
             raise Refused("no_video_stream")
         self.picture = self.container.streams.video[0]
@@ -848,9 +872,10 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
     from PIL import Image
 
     (start, end), known = task["sheet"], dict(task.get("known_tiles") or {})
-    ocr.deadline, ocr.slowest = min(ocr.deadline, time.monotonic() + SHEET_S), TILE_S
-    video.work = Work(ocr.deadline)
-    ready = ocr.ready()
+    sheet_ocr = Recognizer(min(ocr.deadline, time.monotonic() + SHEET_S), sheet=True)
+    sheet_ocr.slowest = TILE_S
+    video.work = Work(sheet_ocr.deadline)
+    ready = sheet_ocr.ready()
     video.envelope.check()
     chosen: dict[int, tuple[float, int, Any]] = {}  # which ninth -> (how much it differs, when, the picture)
     anchors: dict[int, tuple[float, int, Any]] = {}  # the same of the first, the middle and the last picture
@@ -908,16 +933,18 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
     result["tiles"], result["tile_texts"] = [], {}
 
     def inspect(tiles: list[str], shown: list[Any]) -> list[str | None]:
-        first, looked = len(ocr.waiting), []
+        if len(shown) > MAX_TILES or any(tile.width > TILE_SIZES[0][0] or tile.height > TILE_SIZES[0][1] for tile in shown):
+            raise Refused("visual_input_too_large", "these are no tiles of a sheet")
+        looked = []
         for (at, _), digest, tile in zip(frames, tiles, shown):
             looked.append(seen := _observation("video_tile", video_at(at)))
             if digest in known:
                 seen["text_excerpt"], seen["metadata"]["ocr_status"] = known[digest], "ok"
             elif ready:
-                ocr.add(seen, tile)
+                sheet_ocr.add(seen, tile)
             else:
-                seen["metadata"]["ocr_status"] = ocr.missing
-        ocr.run(first, video.envelope.check)
+                seen["metadata"]["ocr_status"] = sheet_ocr.missing
+        sheet_ocr.run(check=video.envelope.check)
         _finish_text(looked)
         verdicts = ["secret" if o["metadata"].get("secret_hits") else "clean" if o["metadata"]["pixels_inspected"] else None for o in looked]
         result["tiles"] = [[at, digest, verdict] for (at, _), digest, verdict in zip(frames, tiles, verdicts)]

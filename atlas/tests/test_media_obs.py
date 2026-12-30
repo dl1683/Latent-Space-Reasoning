@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from atlas import _moonshine, daemon as daemon_module, embed, media_obs as mo, media_worker, nli_worker, temporal, traces, visual_open as vo
+from atlas import _moonshine, daemon as daemon_module, embed, mcp_living, media_obs as mo, media_worker, nli_worker, temporal, traces, visual_open as vo
 from atlas.embed import HashingEncoder
 from atlas.engine import Atlas
 from atlas.media_obs import MediaCensus, MediaObservationStore
@@ -596,6 +596,22 @@ def test_a_part_that_shows_all_that_was_asked_comes_before_one_that_shows_a_litt
     monkeypatch.setattr(temporal, "round", lambda x, digits: x, raising=False)
     [alone] = temporal.rank_windows(rows[15:], temporal.TemporalQuery({"contrast": 2.0}, ("one",)), 1)
     assert abs(alone.score - (2 * 0.7 * 0.5 / (1e-6 + 2) + 0.01 * 2 + 0.02)) <= 1e-12 and abs(alone.coverage - 1) <= 1e-12  # as it was
+
+
+@pytest.mark.parametrize("seconds,gaps,told,answered", [(10, (), 1.0, 0.1), (5, (2,), 0.8, 0.06)])  # how much moves is not known of the first second
+def test_coverage_is_the_share_of_seconds_without_a_gap_wherever_it_is_told(tour, seconds, gaps, told, answered):
+    census, store = tour
+    source, rows = census.sources["tour.mp4"], temporal.empty_rows(0, seconds * 1000)
+    measured(store, census, 0, seconds * 1000, spec=temporal.temporal_spec(), duration_ms=seconds * 1000, complete=True)
+    rows["flags"] = temporal.FLAG_APPEARANCE_VALID | temporal.FLAG_MOTION_VALID  # pictures only, of which a shift is mostly not known
+    rows["visual_features"], rows["motion_grid"][7:] = 0.1, 200
+    rows["flags"][[*gaps]] |= temporal.FLAG_GAP
+    daemon = types.SimpleNamespace(video_rows=lambda *_: rows, is_secret=lambda *_: False, look_closer=lambda *_: ({}, "unavailable"))
+    bundle = types.SimpleNamespace(media_census=census, media_obs=store)
+    [part], *_ = mcp_living._moments(daemon, bundle, {"modality": "video", "query": "does he get defensive", "k": 1}, 0.0)
+    assert (part["coverage"], part["query_coverage"]) == (told, answered)
+    opened = mcp_living._measured(daemon, store, source, (part["start_ms"], part["end_ms"]))
+    assert opened["coverage"] == told and "query_coverage" not in opened
 
 
 def test_what_is_known_of_a_part_of_a_video_ends_with_what_is_said_in_it_and_all_agree_on_which_words_count(tour):
