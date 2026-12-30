@@ -8,6 +8,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
+| `044c051` | Claude Code | 1 bug fixes, 0 questions | - | 0 of 1 | - | 9 / 8 | 4 / 4 | $0.22 / $0.27 |
 | `4f0159a` | Claude Code | 1 bug fixes, 8 questions | 8 / 8 of 9 | 6 of 9 | - | 11 / 8 | 6 / 4 | $0.46 / $0.32 |
 | `2692ae0` | Claude Code | 1 bug fixes, 7 questions | 6 / 7 of 8 | 7 of 8 | - | 10 / 6 | 6 / 3 | $0.28 / $0.27 |
 | `ccaa693` | Claude Code | 2 bug fixes, 10 questions | 9 / 10 of 12 | 8 of 12 | - | 8 / 5 | 4.5 / 2 | $0.23 / $0.21 |
@@ -43,6 +44,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 31 Dec 02:36 | `044c051` | Claude Code, claude-opus-5-6 | T24 | [log](044c051/20261231-0236-claude.md) |
 | 31 Dec 02:06 | `4f0159a` | Claude Code, claude-opus-5-6 | Q012, E09, D080, D112 | [log](4f0159a/20261231-0206-claude.md) |
 | 31 Dec 01:17 | `4f0159a` | Claude Code, claude-opus-5-6 | T20 | [log](4f0159a/20261231-0117-claude.md) |
 | 31 Dec 00:36 | `4f0159a` | Claude Code, claude-opus-5-6 | Q075, E04, D050, D138 | [log](4f0159a/20261231-0036-claude.md) |
