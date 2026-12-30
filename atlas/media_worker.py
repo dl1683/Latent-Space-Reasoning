@@ -85,6 +85,9 @@ SHEET_S, TILE_S, REFINE_S, MAX_REFINED, MAX_REFINED_MS, MAX_KNOWN_TILES, MAX_TIL
 # All that one such request may decode, the pictures before the parts it asks for included, and how much time these may be of. Parts within
 # `ONE_PASS_MS` are read in one go, for what lies between them would mostly be decoded for each of them anyway.
 MAX_DECODED_FRAMES, MAX_PREROLL_MS, ONE_PASS_MS = 9_000, 300_000, 15_000
+MAX_SAMPLE = 32  # how many pictures of a part, 64x48 and gray, tell what it usually looks like
+HOLD_PREROLL_MS = 8_000  # what is decoded before a slice, to find a picture that is still shown when it begins
+MAX_PENDING = 256  # packets whose pictures did not come out of the decoder yet, of which it is remembered how long they are shown
 SEEK_BACK_MS = 0, 2_000, 10_000, 60_000  # how much further back to look for a place from which decoding can begin
 # Sound: how much is kept to be read again, how far ahead is decoded rather than jumped to, what is decoded before a place so that
 # the codec has settled, and how much the last frame of a codec may reach beyond the end of a part that is the last one.
@@ -625,6 +628,7 @@ class Video:
             raise Refused("unsupported_video")
         self.handle, self.container, self.envelope, self.admitted = handle, None, envelope or Envelope(), None
         self.work: Work | None = None  # counts the pictures that are decoded, if there is a limit to them
+        self.lasting: int | None = None  # how long the file says the picture that `frames` gave last is shown, in its time base
         self.sound_read: Fraction | None = None  # up to which second the file was seen to hold sound, whether or not it can be decoded
         self.rewind()
         streams = [s for s in (self.picture, self.sound) if s is not None]
@@ -699,20 +703,32 @@ class Video:
         index = (self.sound if sound else self.picture).index
 
         def decoded() -> Iterator[tuple[Fraction, Any]]:
+            # By the time of a packet that is not shown yet, for not every version of the library tells it of the picture. None if two
+            # packets claim the same time: nobody knows whose picture it is.
+            lasting: dict[int, int | None] = {}
             for packet in self.container.demux(self.container.streams[index]):
                 if sound and packet.pts is not None:
                     end = (packet.pts + (packet.duration or 0)) * packet.time_base - self.origin
                     self.sound_read = end if self.sound_read is None else max(self.sound_read, end)
                 try:
-                    found = packet.decode()
+                    found, damaged = packet.decode(), False
                 except av.FFmpegError:
-                    found = []
+                    found, damaged = [], True
+                if not sound and packet.pts is not None:
+                    if packet.pts in lasting:
+                        lasting[packet.pts] = None
+                    elif not damaged:
+                        lasting[packet.pts] = packet.duration
+                        if len(lasting) > MAX_PENDING:
+                            del lasting[next(iter(lasting))]
                 if self.work is not None and not sound:
                     self.work.take(frames=max(1, len(found)))  # a packet without a picture is work too
                 self.envelope.check(now=False)
                 for frame in found:
                     if not sound:
                         self.admit(frame.width, frame.height, frame.format)
+                        self.lasting = frame.duration if hasattr(frame, "duration") else lasting.get(frame.pts)
+                        lasting.pop(frame.pts, None)
                     if frame.pts is not None and not frame.is_corrupt:
                         yield frame.pts * frame.time_base - self.origin, frame
 
@@ -826,7 +842,8 @@ def _shown_in(video: Video, start: int, end: int) -> Iterator[tuple[int, Any]]:
 
 def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: Recognizer) -> None:
     """The first and the last picture of a part, the one in its middle, and between them, one from each ninth of it, those that differ
-    most from the one before. Text is looked for in every tile exactly as it would be served, so that what was found is of nothing
+    most from the one before. Where one of the three differs from the one before far more than is usual in this part, the first that does is
+    shown instead. Text is looked for in every tile exactly as it would be served, so that what was found is of nothing
     else, and all tiles are searched for secrets together, those that were read earlier by the text that was found in them then."""
     from PIL import Image
 
@@ -836,6 +853,10 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
     ready = ocr.ready()
     video.envelope.check()
     chosen: dict[int, tuple[float, int, Any]] = {}  # which ninth -> (how much it differs, when, the picture)
+    anchors: dict[int, tuple[float, int, Any]] = {}  # the same of the first, the middle and the last picture
+    changes: list[float] = []
+    sample, step = [], 1  # every `step`th picture of the part, made small
+    opening = turn = turned = None  # the first picture, and the one chosen from the first ninth: which one it is, and what it looks like
     final: tuple[int, Any] | None = None
     before, middle = None, MAX_TILES // 2
 
@@ -847,17 +868,42 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
     for at, frame in _shown_in(video, start, end):
         part = (at - start) * MAX_TILES // (end - start)
         tiny = frame.reformat(width=64, height=48, format="gray", interpolation="AREA").to_ndarray().astype(np.int16)
-        differs = 0.0 if before is None else float(np.abs(tiny - before).mean())
+        if before is None:
+            differs, opening = 0.0, tiny
+        else:
+            changes.append(differs := float(np.abs(tiny - before).mean()))
         before = tiny
-        if part not in chosen or part not in (0, middle) and differs > chosen[part][0] + 1.0:
+        if len(changes) % step == 0:
+            if len(sample) == MAX_SAMPLE:
+                sample, step = sample[::2], 2 * step
+            sample.append(tiny.astype(np.uint8))
+        if (fresh := part not in chosen) or differs > chosen[part][0] + 1.0:
             chosen[part] = differs, at, picture(frame)
+            if part == 0:
+                turn, turned = len(changes), tiny
+            if fresh and part in (0, middle):
+                anchors[part] = chosen[part]
         if part == MAX_TILES - 1:
             final = at, frame
         video.envelope.check(now=False)
     if final is not None:
-        chosen[MAX_TILES - 1] = 0.0, final[0], picture(final[1])
+        anchors[MAX_TILES - 1] = 0.0, final[0], picture(final[1])
+    usual = float(np.median(changes)) if changes else 0.0
+    limit = usual + max(1.0, 6 * 1.4826 * float(np.median(np.abs(np.array(changes) - usual)))) if changes else math.inf
+
+    def only_ends_a_flash() -> bool:
+        """Whether the first picture is the unusual one, and the one chosen instead only looks as the part usually does. It does not if
+        it is unusual too and is gone sooner than it took to come: then it is a flash between two scenes."""
+        stays = 1 + next((i for i, change in enumerate(changes[turn:]) if change > limit), len(changes) - turn)
+        usually = np.median(sample, axis=0)
+        first, then = (float(np.abs(tiny - usually).mean()) for tiny in (opening, turned))
+        return first > limit and then <= first / 2 and (then <= limit or stays >= turn)
+
+    for part, anchor in anchors.items():
+        if chosen[part][0] <= limit or part == 0 and only_ends_a_flash():
+            chosen[part] = anchor
     frames = [(at, image) for _, (_, at, image) in sorted(chosen.items())]
-    final = frame = before = None
+    final = frame = before = opening = turned = sample = None
     video.close()  # what the decoder holds is not needed to read them
     result["tiles"], result["tile_texts"] = [], {}
 
@@ -924,7 +970,8 @@ def _missing(rows: np.ndarray, missing: np.ndarray, reason: str) -> list[list[An
 
 def read_slice(video: Video, task: dict[str, Any], result: dict[str, Any], deadline: float) -> None:
     """Measure the seconds from `task_start_ms` on. The end of the video is where nothing more could be decoded, whatever its
-    header says; what the header promises beyond that is a gap. If time runs out, only whole seconds that were seen count."""
+    header says; what the header promises beyond that is a gap. A second in which no picture begins is no gap if the file says that the
+    one before is shown for all of it, but nothing is measured there. If time runs out, only whole seconds that were seen count."""
     from av.video.reformatter import VideoReformatter
 
     start, spec = task["task_start_ms"], temporal.temporal_spec()
@@ -941,7 +988,13 @@ def read_slice(video: Video, task: dict[str, Any], result: dict[str, Any], deadl
     # The pictures. Those a little before the first second are only what its first one is compared with.
     track, scale, stop = temporal.VisualTrack(start), VideoReformatter(), begun + VISUAL_SHARE * (deadline - begun)
     last, shown, late, over = None, 40, False, True
-    for seconds, frame in video.frames(False, max(0, start - temporal.MAX_PAIR_MS)):
+    until, holds = None, []  # when the last picture ends by its own account; `(from, to)` of those shown beyond the second they begin in
+
+    def held(to: int) -> None:
+        if until is not None and (to := min(until, to)) // 1000 > last // 1000:
+            holds.append((last, to))
+
+    for seconds, frame in video.frames(False, max(0, start - HOLD_PREROLL_MS)):
         at = max(0, round(seconds * 1000))
         if time.monotonic() >= stop:
             end, late = min(end, at // 1000 * 1000), True
@@ -952,14 +1005,20 @@ def read_slice(video: Video, task: dict[str, Any], result: dict[str, Any], deadl
             break
         if last is not None and at <= last:
             continue  # its time runs backwards: there is no place for it
+        held(at)
+        lasting = video.lasting or 0
+        until = min(MAX_VIDEO_MS, round(1000 * (seconds + lasting * video.picture.time_base)))
+        until = until if lasting > 0 and until > at else None
         last, shown = at, shown if last is None else min(1000, at - last)
         if at >= start - temporal.MAX_PAIR_MS and any(wanted := track.wants(at)):
             size = lambda *edges: scale.reformat(frame, *edges, format="rgb24", interpolation="AREA").to_ndarray()
             ratio = min(1.0, temporal.LOOK_EDGE / max(frame.width, frame.height))
             look = size(*(max(1, round(edge * ratio)) for edge in (frame.width, frame.height))) if wanted[1] else None
             track.add(at, size(*temporal.TINY[::-1]), look)
-    promised = video.span_ms(video.picture)[1] or 0  # how long the last picture is shown is only known from the header
-    pictures_end = 0 if last is None else min(end, promised if last < promised <= last + 1000 else last + shown)
+    held(end)
+    over = over and (until or 0) <= end  # what is still shown at the end of this slice goes on in the next one
+    promised = video.span_ms(video.picture)[1] or 0  # if the last picture does not say how long it is shown, the header may
+    pictures_end = 0 if last is None else min(end, until or (promised if last < promised <= last + 1000 else last + shown))
 
     # The sound of the same seconds, and as much around them as it takes to judge the first and the last of them.
     pcm, sound_end, edge = None, 0, end * 16
@@ -982,7 +1041,10 @@ def read_slice(video: Video, task: dict[str, Any], result: dict[str, Any], deadl
         ends = starts + rows["duration_ms"]
         begins, stops = video.span_ms(video.picture)
         stops = stops or (pictures_end if over else end)
-        gaps += _missing(rows, (rows["sample_counts"][:, 0] == 0) & (starts >= begins) & (ends <= stops), "no_video")
+        unseen = (rows["sample_counts"][:, 0] == 0) & (starts >= begins) & (ends <= stops)
+        for a, b in holds:
+            unseen &= (starts < a) | (ends > b)
+        gaps += _missing(rows, unseen, "no_video")
         if pcm is not None:
             temporal.fill_acoustic(rows, sound, covered, first)
             absent = np.concatenate([[0], np.cumsum(pcm.missing(first, covered))])

@@ -578,6 +578,26 @@ def test_a_part_of_which_nothing_could_be_seen_or_heard_is_no_place(tour):
     assert silent.span_shards(source, (0, 3000), spec) is None and silent.span_shards(source, (2000, 4000), spec)
 
 
+def test_a_part_that_shows_all_that_was_asked_comes_before_one_that_shows_a_little_of_it(monkeypatch):
+    assert temporal.temporal_spec() != "temporal.v1:8c09c78b92e2a4a4" and temporal.TEMPORAL_ROW_V1.itemsize == 264  # measured again, in the same layout
+    rows = temporal.empty_rows(0, 40_000)
+    rows["flags"] = temporal.FLAG_APPEARANCE_VALID
+    rows["visual_features"][:, temporal.V["saturation"]] = 0.6
+    rows["flags"][20:] |= temporal.FLAG_ACOUSTIC_VALID
+    rows["visual_features"][20:, temporal.V["saturation"]], rows["acoustic_features"][20:, temporal.A["log_rms"]] = 0.3, -30
+    rows = np.delete(rows, slice(15, 25))  # two parts of 15 s
+    both = temporal.TemporalQuery({"saturation": 0.3, "loud": 2.7}, ("both",))
+    joint, partial = temporal.rank_windows(rows, both, 2)
+    assert (joint.start_ms, joint.coverage, partial.start_ms, partial.coverage) == (25_000, 1.0, 0, 0.1) and joint.score > partial.score + 0.2
+    assert [w.coverage for w in temporal.rank_windows(rows[:15], both, 1)] == [0.1]  # without any sound it is still an answer
+    assert temporal.rank_windows(rows, temporal.TemporalQuery({"loud": 0.0}), 2) == []
+
+    rows["visual_features"][:, temporal.V["contrast"]] = 0.125  # a level of a half
+    monkeypatch.setattr(temporal, "round", lambda x, digits: x, raising=False)
+    [alone] = temporal.rank_windows(rows[15:], temporal.TemporalQuery({"contrast": 2.0}, ("one",)), 1)
+    assert abs(alone.score - (2 * 0.7 * 0.5 / (1e-6 + 2) + 0.01 * 2 + 0.02)) <= 1e-12 and abs(alone.coverage - 1) <= 1e-12  # as it was
+
+
 def test_what_is_known_of_a_part_of_a_video_ends_with_what_is_said_in_it_and_all_agree_on_which_words_count(tour):
     census, store = tour
     source, spec, base = census.sources["tour.mp4"], temporal.temporal_spec(), media_worker.stt_spec()

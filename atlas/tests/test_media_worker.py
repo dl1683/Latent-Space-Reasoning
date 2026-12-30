@@ -614,9 +614,10 @@ def test_video_keyframes(tmp_path):
 TEXTURE = np.kron(np.random.default_rng(1).integers(40, 216, (24, 60, 3), np.uint8), np.ones((8, 8, 1), np.uint8))
 
 
-def movie(path, pictures, rate=20, sound=None, sound_at=0.0, begin=0.0, times=None):
+def movie(path, pictures, rate=20, sound=None, sound_at=0.0, begin=0.0, times=None, last_ms=None):
     """A video with a single keyframe, and mono sound at `RATE` that begins `sound_at` seconds after its pictures. These follow one
-    another at a constant `rate`, or are shown at `times` in milliseconds."""
+    another at a constant `rate`, or are shown at `times` in milliseconds, and the last one
+    for `last_ms`."""
     av = pytest.importorskip("av")
     with av.open(str(path), "w") as out:
         rate = rate if times is None else 1000
@@ -627,7 +628,10 @@ def movie(path, pictures, rate=20, sound=None, sound_at=0.0, begin=0.0, times=No
         for i, picture_ in enumerate(pictures):
             frame = av.VideoFrame.from_ndarray(picture_, format="rgb24")
             frame.pts, frame.time_base = (i if times is None else times[i]) + round(begin * rate), Fraction(1, rate)
-            out.mux(shown.encode(frame))
+            for packet in shown.encode(frame):
+                if last_ms is not None and i == len(pictures) - 1:
+                    packet.duration = round(last_ms / 1000 / packet.time_base)
+                out.mux(packet)
         out.mux(shown.encode())
         for at in range(0, 0 if sound is None else sound.size - 1023, 1024):
             frame = av.AudioFrame.from_ndarray(sound[None, at:at + 1024].astype(np.float32), format="fltp", layout="mono")
@@ -1275,6 +1279,135 @@ def test_sound_that_cannot_be_decoded_is_a_gap_and_not_silence(tmp_path, monkeyp
     media_worker.read_video(task(path, start_sample=0, samples=result["stt_samples"]), spoken, media_worker.Recognizer(float("inf")))
     [[a, b, reason]] = spoken["gaps"]
     assert (a, reason, spoken["observations"], spoken["complete"]) == (0, "audio_gap", [], True) and b >= 19_900
+
+
+HELD = [TEXTURE[:96, :128], TEXTURE[:96, 128:256]]
+
+
+@pytest.mark.parametrize("hold", [2000, 4000, 8000])
+def test_a_picture_that_is_still_shown_is_no_gap_however_time_cuts_it(tmp_path, monkeypatch, hold):
+    """One is held in the middle and one at the end, which is not at a whole second."""
+    times = [0, 300, 600, 600 + hold, 900 + hold]
+    path, end = movie(tmp_path / "held.mp4", [HELD[i % 2] for i in range(5)], times=times, last_ms=hold + 550), 1450 + 2 * hold
+    whole = read(monkeypatch, path, task_start_ms=0)
+    rows = rows_of(whole)
+    assert (whole["complete"], whole["duration_ms"], whole["complete_until_ms"], whole["gaps"]) == (True, end, end, [])
+    still = np.array([not any(at <= t < at + 1000 for t in times) for at in rows["start_ms"]])
+    assert still.sum() >= 2 * (hold // 1000) - 1 and rows["duration_ms"][-1] == end % 1000 and still[-1]
+    assert not rows["flags"][still].any() and not rows["sample_counts"][still].any() and np.isnan(rows["visual_features"][still]).all()
+    for size in (1000, 3000):
+        parts = [read(monkeypatch, path, task_start_ms=0, slice_ms=size)]
+        while not parts[-1]["complete"]:
+            assert parts[-1]["complete_until_ms"] == size * len(parts)  # also where nothing more can be decoded
+            parts.append(read(monkeypatch, path, task_start_ms=size * len(parts), slice_ms=size))
+        assert np.concatenate([rows_of(p) for p in parts]).tobytes() == rows.tobytes()
+        assert sum((p["gaps"] for p in parts), []) == [] and parts[-1]["duration_ms"] == end
+
+
+@pytest.mark.parametrize("told,gaps", [({1000: None}, [[2000, 5000, "no_video"]]), ({1000: 0}, [[2000, 5000, "no_video"]]),
+                                       ({1000: -4000}, [[2000, 5000, "no_video"]]), ({1000: 2500}, [[3000, 5000, "no_video"]]),
+                                       ({500: 10**9, 1000: None}, [[2000, 5000, "no_video"]]), ({1000: 4000}, [])])
+def test_only_what_a_picture_says_itself_and_only_until_the_next_one_counts_as_shown(tmp_path, monkeypatch, told, gaps):
+    path = movie(tmp_path / "held.mp4", [HELD[i % 2] for i in range(4)], times=[0, 500, 1000, 5000], last_ms=1000, sound=np.tile(ONCE, 3)[:6 * RATE])
+    whole, torn = media_worker.Video.frames, False
+
+    def frames(self, sound, from_ms):
+        for seconds, frame in whole(self, sound, from_ms):
+            if not sound and (at := round(seconds * 1000)) in told:
+                self.lasting = told[at] and round(told[at] / 1000 / self.picture.time_base)
+            if not (sound and torn and 2.2 <= seconds < 2.8):
+                yield seconds, frame
+
+    monkeypatch.setattr(media_worker.Video, "frames", frames)
+    result = read(monkeypatch, path, task_start_ms=0)
+    assert result["complete"] and result["gaps"] == gaps
+    assert [bool(f & temporal.FLAG_GAP) for f in rows_of(result)["flags"]][:6] == [any(a <= at < b for a, b, _ in gaps) for at in range(0, 6000, 1000)]
+    torn = True  # sound that is lost is lost, whatever is shown
+    result = read(monkeypatch, path, task_start_ms=0)
+    assert result["gaps"] == sorted([*gaps, [2000, 3000, "no_audio"]]) and rows_of(result)["flags"][2] & temporal.FLAG_GAP
+
+
+@pytest.mark.parametrize("packets,gaps", [
+    ([(0, 1000, 0), (5000, 1000, 2)], [[1000, 5000, "no_video"]]), ([(0, 5000, 0), (5000, 1000, 2)], []),
+    ([(0, 1000, 0), (0, 5000, None), (5000, 1000, 2)], [[1000, 5000, "no_video"]]),  # damaged, and claims the time of one that waits
+    ([(0, 5000, 0), (0, 5000, None), (5000, 1000, 2)], [[1000, 5000, "no_video"]]),
+    ([(0, 5000, None), (0, 1000, 0), (5000, 1000, 2)], [[1000, 5000, "no_video"]]),
+    ([(0, 5000, None), (5000, 1000, 2)], [[1000, 5000, "no_video"]]),
+    ([(0, 1000, 0), (0, 5000, 0), (5000, 1000, 2)], [[1000, 5000, "no_video"]]),  # not damaged, but nobody knows whose picture it is
+    ([(0, 1000, 0), (0, 5000, 0), (0, 5000, 0), (5000, 1000, 2)], [[1000, 5000, "no_video"]]),
+    ([(0, 5000, 0), *((at, 1, 0) for at in range(6000, 6400)), (5000, 1000, 2)], [[1000, 5000, "no_video"]])])  # too many wait
+def test_how_long_a_picture_is_shown_is_told_only_by_the_one_packet_it_came_from(tmp_path, monkeypatch, packets, gaps):
+    """Packets are `(ms, how long, how many of the two pictures come out)`, and None if it cannot be decoded."""
+    av = pytest.importorskip("av")
+    path = movie(tmp_path / "held.mp4", HELD, times=[0, 5000], last_ms=1000)
+
+    def frames(video):
+        base = video.picture.time_base
+        ticks = lambda ms: round(Fraction(ms, 1000) / base)
+        for at, lasts, comes in packets:
+            def decode():
+                if comes is None:
+                    raise av.error.InvalidDataError(1, "damaged")
+                out = [av.VideoFrame.from_ndarray(look, format="rgb24") for look in HELD[:comes]]
+                for frame, ms in zip(out, (0, 5000)):
+                    frame.pts, frame.time_base = ticks(ms), base
+                    if hasattr(frame, "duration"):  # what the decoder would know, if this version tells it
+                        frame.duration = 0 if gaps else ticks(5000 - 4 * ms // 5)
+                return out
+            yield types.SimpleNamespace(pts=ticks(at), duration=ticks(lasts), time_base=base, decode=decode)
+
+    whole = media_worker.Video.frames
+
+    def fed(self, sound, from_ms):
+        real = self.container
+        self.container = types.SimpleNamespace(streams=real.streams, demux=lambda stream: frames(self), close=real.close)
+        self.rewind = lambda: None
+        return whole(self, sound, from_ms)
+
+    monkeypatch.setattr(media_worker.Video, "frames", fed)
+    assert read(monkeypatch, path, task_start_ms=0)["gaps"] == gaps
+
+
+def test_a_sheet_keeps_its_first_middle_and_last_picture_unless_something_flashes_there(tmp_path, monkeypatch):
+    reads(monkeypatch, lambda shade: "")
+    look = TEXTURE[:96, :256]
+
+    def sheet(name, pictures):
+        """When each tile is, and which of them are white. The pictures are 50 ms apart, and a ninth of them is in each ninth."""
+        shown = read(monkeypatch, movie(tmp_path / name, pictures), sheet=[0, 50 * len(pictures)])["sheet"]
+        image = np.asarray(Image.open(io.BytesIO(base64.b64decode(shown["png_b64"]))).convert("L"))
+        (down, across), n = shown["layout"], len(shown["frame_ms"])
+        high, wide = image.shape[0] // down, image.shape[1] // across
+        middles = [image[i // across * high + high // 2, i % across * wide + wide // 2 - 8:][:16].mean() for i in range(n)]
+        return list(shown["frame_ms"]), [at for at, light in zip(shown["frame_ms"], middles) if light > 240]
+
+    assert sheet("still.mp4", [look] * 90) == ([*range(0, 4500, 500)][:8] + [4450], [])
+    times, _ = sheet("moving.mp4", [np.roll(look, 2 * i, 1) for i in range(90)])
+    assert [times[i] for i in (0, 4, 8)] == [0, 2000, 4450] and times == sorted(times)
+    for first, size in ((0, 1), (0, 3), (1, 1), (5, 3), (9, 1), (9, 3), (39, 1), (39, 3), (40, 1), (45, 3), (49, 1), (79, 1), (80, 1), (85, 3), (89, 1)):
+        times, white = sheet(f"{first}-{size}.mp4", [np.full_like(look, 255) if first <= i < first + size else look for i in range(90)])
+        assert 50 * first in white and set(white) <= {50 * i for i in range(first, first + size)}, (first, size, times)
+        assert len(times) == 9 and times == sorted(times)
+
+    dark, white = np.full_like(look, 20), np.full_like(look, 255)
+    for count, first, size in ((45, 1, 3), (45, 2, 3), (90, 3, 6)):  # a flash that takes up most of the first ninth
+        times, shows = sheet(f"most-{count}-{first}.mp4", [white if first <= i < first + size else dark for i in range(count)])
+        assert times[0] == 50 * first and shows == [50 * first], (count, first, size, times, shows)
+    for then in (20, 90, 128, 200):  # a flash after which it is as before, or another scene begins
+        for size in (1, 2):
+            pictures = [dark] * 4 + [white] * size + [np.full_like(look, then)] * (86 - size)
+            times, _ = sheet(f"dark-{then}-{size}.mp4", pictures)
+            assert times[0] == 200, (then, size, times)
+    for later in (2, 4, 9, 15, 42, 60, 88):  # it begins with a flash, and there is another in the same ninth or in a later one
+        for size in (1, 2):
+            pictures = [white] * size + [dark] * (90 - size)
+            pictures[max(later, size + 1)] = white
+            times, _ = sheet(f"twice-{later}-{size}.mp4", pictures)
+            assert times[0] == 0, (later, size, times)
+    for then in (20, 40):  # it begins with a flash, and what follows ends with a scene much like it, or does not
+        for size in (1, 3):
+            times, _ = sheet(f"cut-{then}-{size}.mp4", [white] * size + [dark] * (36 - size) + [np.full_like(look, then)] * 54)
+            assert times[0] == 0, (then, size, times)
 
 
 def test_a_video_is_read_only_from_the_exact_local_file_and_in_whole_seconds(tmp_path):

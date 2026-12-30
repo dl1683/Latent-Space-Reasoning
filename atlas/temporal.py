@@ -92,7 +92,7 @@ def temporal_spec() -> str:
     layout = [SCHEMA, [[name, str(kind[0])] for name, kind in TEMPORAL_ROW_V1.fields.items()], VISUAL_FEATURES,
               ACOUSTIC_FEATURES, CROSS_MODAL_FEATURES, SAMPLE_COUNTS, ROW_MS]
     pictures = [LOOK_MS, LOOK_EDGE, MOTION_MS, TINY, MAX_PAIR_MS, MAX_SHIFT, TILES, TEXTURE_MIN, TILES_MIN, SPREAD_MIN,
-                STILL_MAX, SUPPORT_MIN, AGREE_MIN, GRID_GAIN, ACTIVE_LEVEL, WIDE_LEVEL, CUT_MIN]
+                STILL_MAX, SUPPORT_MIN, AGREE_MIN, GRID_GAIN, ACTIVE_LEVEL, WIDE_LEVEL, CUT_MIN, "explicit_presentation_v1"]
     sound = [RATE, FRAME, HOP, CONTEXT_ROWS, AHEAD, BELOW_LOUD, QUIETEST, LOUDEST, PAUSE, FLICKER, ONSET_ROWS, PITCH_HZ,
              VOICED_MIN, VOICED_FRAMES, RESAMPLING, JITTER_S, EDGE_S, UNDEFINED]
     both = ["joint", BASE_MIN, BASE_MAX, Z_MAX, MOTION_FLOOR, SOUND_FLOOR, LAG_MAX, LAG_UNDEFINED,
@@ -665,7 +665,8 @@ def parse_temporal_query(query: str) -> TemporalQuery:
 
 
 class Window(NamedTuple):
-    """A part of a video as it answers a question. `coverage` is the share of its seconds of which nothing is missing."""
+    """A part of a video as it answers a question. `coverage` is the share of its seconds of which nothing is
+    missing, times the share of what was asked that is known there."""
     start_ms: int
     end_ms: int
     score: float
@@ -734,7 +735,7 @@ def _measures(rows: np.ndarray, region: tuple[int, int, int, int] | None) -> dic
 def rank_windows(rows: np.ndarray, query: TemporalQuery, k: int, *, near: Sequence[tuple[int, int, float]] = ()) -> list[Window]:
     """Up to `k` parts of 5, 10 or 15 seconds that do not overlap, best first; of a shorter video there is one of
     its own length. What is asked for counts by its level and by how far that is above what is usual in this video, over all that is
-    known there; missing seconds and movement that may be the camera's count against it. `near` lists `(start_ms, end_ms, weight)` of
+    asked, known there or not; missing seconds and movement that may be the camera's count against it. `near` lists `(start_ms, end_ms, weight)` of
     words that match, which make what is beside them count more. A question about order gets the best of `k` equal parts of the video, in
     the order of their time, and so does one of which nothing can be measured. Equal ones go by their time."""
     if not len(rows) or k < 1:
@@ -743,6 +744,8 @@ def rank_windows(rows: np.ndarray, query: TemporalQuery, k: int, *, near: Sequen
     sums = {name: (np.concatenate([[0.0], np.cumsum(np.where(known, x, 0.0))]), np.concatenate([[0], np.cumsum(known)]))
             for name, (x, known) in measures.items()}
     asked = {name: a for name, a in query.weights.items() if a > 0}
+    if not asked:
+        return []
     total = sum(asked.values())
     whole = rows["flags"] & FLAG_GAP == 0
     any_known = np.logical_or.reduce([measures["silence" if name == "pauses" else name][1] for name in asked])
@@ -781,11 +784,12 @@ def rank_windows(rows: np.ndarray, query: TemporalQuery, k: int, *, near: Sequen
                 s = 0.7 * s + 0.3 * np.where(s > 0.02, np.clip((s - usual) / spread, 0, 1), 0)
             top += np.where(usable, a * s, 0.0)
             bottom += np.where(usable, a, 0.0)
-        coverage = (good[j] - good[i]) / n
-        against = (1 - coverage) + 0.5 * moving * (unsure[j] - unsure[i]) / n
+        row_cov = (good[j] - good[i]) / n
+        coverage = row_cov * (bottom / total)
+        against = (1 - row_cov) + 0.5 * moving * (unsure[j] - unsure[i]) / n
         held = mass[j] - mass[i]
         middle = np.where(held > 1e-6, 1 - np.abs((turn[j] - turn[i]) / np.maximum(held, 1e-6) - (i + j) / 2) / (n / 2), 0.0)
-        score = top / (1e-6 + bottom) - PENALTY * against + 0.01 * step + 0.02 * middle  # the last two only decide between equals
+        score = top / (1e-6 + total) - PENALTY * against + 0.01 * step + 0.02 * middle  # the last two only decide between equals
         for a, b, weight in near:
             score = score + 0.2 * weight * np.clip(np.minimum(ends[j - 1], b) - np.maximum(begins[i], a), 0, None) / (ends[j - 1] - begins[i])
         found.append(np.stack([begins[i], ends[j - 1], score, coverage, i, j], axis=1)[bottom > 0])
