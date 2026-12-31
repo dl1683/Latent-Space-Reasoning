@@ -397,10 +397,13 @@ def reopened(tmp_path, monkeypatch):
 
 def test_the_model_of_a_reopened_index_is_loaded_once_and_holds_up_nobody(reopened, monkeypatch):
     root, _, asked, go = reopened
-    started = []
-    for name in ("_start_scoring", "_start_media"):  # of this daemon: the one of the other tests is still running
-        monkeypatch.setattr(Daemon, name, lambda self: self.root == root and started.append(len(warming())) or False)
-    with running(root) as daemon:
+    started, kinds, media_task = [], {"_start_scoring", "_start_media"}, Daemon._media_task
+    for name in kinds:  # of this daemon: the one of the other tests is still running
+        monkeypatch.setattr(Daemon, name, lambda self, _name=name: self.root == root and started.append((_name, len(warming()))) or False)
+    # Both have work all the time, so that only the model that is being loaded can hold them back.
+    monkeypatch.setattr(Daemon, "_media_task", lambda self, seen: object() if self.root == root else media_task(self, seen))
+    monkeypatch.setattr(nli_worker, "find_model", lambda: root)
+    with running(root, "--nli") as daemon:
         until(lambda: asked, "the model is being loaded")
         assert daemon.ready.is_set() and daemon.bundle.encoder_mode == "onnx" and len(warming()) == 1
         began = time.monotonic()
@@ -408,10 +411,11 @@ def test_the_model_of_a_reopened_index_is_loaded_once_and_holds_up_nobody(reopen
         assert time.monotonic() - began < 1.5
         looks = daemon.last_tick
         until(lambda: daemon.last_quiet and daemon.last_tick > looks + 0.5, "quiet time has come and gone")
+        assert daemon._media_task(daemon.bundle) and not daemon.bundle.tensions.needs_reconcile  # there is work of both kinds
         assert not started  # no job of another process beside it
         go.set()
-        until(lambda: started, "other work goes on")
-        assert not any(started) and asked == [(["ready"], "atlas-warm")]
+        until(lambda: {name for name, _ in started} == kinds, "other work goes on")
+        assert not any(loading for _, loading in started) and asked == [(["ready"], "atlas-warm")]
         put(root, {"more.md": "# More\n"})
         until(lambda: "more.md" in daemon.bundle.scopes, "an edit is served")
         assert call(daemon, "atlas_map", query="refund")[0]["hits"]
@@ -491,7 +495,7 @@ def test_media_that_do_not_fit_are_counted_within_the_limit(monkeypatch, word, r
         for left in [*range(0, 60, 7), *range(60, 2600, 37)]:
             before = payload(room - left)
             answer = copy.deepcopy(before)
-            mcp_living._add_media(answer, None, {"modality": "all"}, rid, True)
+            mcp_living._add_media(answer, None, None, {"modality": "all"}, rid, True)
             assert mcp_living._excess(answer, MAP_BUDGET, rid) <= 0
             shown = len(answer.get("media", {"found": ()})["found"])
             assert answer.get("media_omitted", 0) == found - shown and ("media_omitted" in answer) == (shown < found) == ("truncated" in answer)
@@ -512,7 +516,7 @@ def test_media_that_exactly_fits_is_complete(monkeypatch):
                               "pad": "x" * filler, "hint": "Read."}
     room = -mcp_living._excess({**payload(0), "media": told | {"found": []}}, MAP_BUDGET, LONGEST_ID)
     answer = payload(room - mcp_living._wire_bytes(item))
-    mcp_living._add_media(answer, None, {"modality": "all"}, LONGEST_ID, True)
+    mcp_living._add_media(answer, None, None, {"modality": "all"}, LONGEST_ID, True)
     assert mcp_living._excess(answer, MAP_BUDGET, LONGEST_ID) == 0
     assert answer["media"]["found"] == [item] and "media_omitted" not in answer and "truncated" not in answer
 

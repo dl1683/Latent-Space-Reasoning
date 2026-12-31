@@ -485,17 +485,23 @@ def test_a_picture_is_released_only_if_all_it_was_made_from_is_still_served(root
             daemon.bundle = served
 
 
-def test_a_map_rechecks_an_empty_media_result_when_media_appears(root, monkeypatch):
+def test_a_map_rechecks_an_empty_media_result_when_media_appears(root, monkeypatch, capsys):
     with running(root) as daemon:
         first, find, looked = read_all(daemon), mcp_living._media, []
         assert not first.media_census.sources
 
-        def meanwhile(bundle, args, **more):
-            found = find(bundle, args, **more)
+        def meanwhile(daemon, bundle, args, **more):
+            found = find(daemon, bundle, args, **more)
             looked.append(found)
             if len(looked) == 1:
                 assert found is None or not found["found"]
                 put(root, {"chart.png": picture()})
+                until(lambda: "chart.png" in daemon.bundle.media_census.sources, "the new media is listed")
+                def add(census, store):  # what the process that reads media would find: it does not begin while somebody waits
+                    store.add(census, census.sources["chart.png"], modality="image_ocr", locator="image",
+                              text_excerpt="Quarterly revenue chart by region", extractor_spec=media_worker.extractor_spec(),
+                              metadata={"ocr_status": "ok", "time_s": 0.0})
+                publish_media(daemon, add)
                 until(lambda: any(r["source_id"] == "chart.png" and "Quarterly revenue" in r["text_excerpt"]
                                   for r in daemon.bundle.media_obs.observations.values()), "the new media is listed and read")
             return found
@@ -503,14 +509,16 @@ def test_a_map_rechecks_an_empty_media_result_when_media_appears(root, monkeypat
         with monkeypatch.context() as patch:
             patch.setattr(mcp_living, "_media", meanwhile)
             answer = ask(daemon, "atlas_map", query="quarterly revenue chart")
+        assert "media could not be told" not in capsys.readouterr().err  # where a failure of `meanwhile` would end up
         assert len(looked) == 2
         assert {(f["source_id"], f["locator"]) for f in looked[1]["found"]} == {("chart.png", "image")}
         assert answer["error"] == "stale_cursor" and "chart.png" not in json.dumps(answer)
+        assert "chart.png" in read_all(daemon).media_census.sources  # now it is read for real
         answer = ask(daemon, "atlas_map", query="quarterly revenue chart")
         assert {(f["source_id"], f["locator"]) for f in answer["media"]["found"]} == {("chart.png", "image")}
 
 
-def test_a_map_uses_ocr_published_while_it_is_running(root, monkeypatch):
+def test_a_map_uses_ocr_published_while_it_is_running(root, monkeypatch, capsys):
     monkeypatch.setattr(Daemon, "_start_media", lambda self: False)
     put(root, {"chart.png": picture()})
     with running(root) as daemon:
@@ -518,8 +526,8 @@ def test_a_map_uses_ocr_published_while_it_is_running(root, monkeypatch):
         first, find, looked = daemon.bundle, mcp_living._media, []
         stat = daemon.stats["chart.png"]
 
-        def meanwhile(bundle, args, **more):
-            found = find(bundle, args, **more)
+        def meanwhile(daemon, bundle, args, **more):
+            found = find(daemon, bundle, args, **more)
             looked.append(found)
             if len(looked) == 1:
                 assert found is None
@@ -533,17 +541,19 @@ def test_a_map_uses_ocr_published_while_it_is_running(root, monkeypatch):
 
         monkeypatch.setattr(mcp_living, "_media", meanwhile)
         answer = ask(daemon, "atlas_map", query="quarterly revenue")
+        assert "media could not be told" not in capsys.readouterr().err
+        assert daemon.stats["chart.png"] == stat
         assert len(looked) == 2 and daemon.bundle.generation == first.generation
         assert {(f["source_id"], f["locator"]) for f in answer["media"]["found"]} == {("chart.png", "image")}
 
 
-def test_a_map_never_tells_of_media_that_changed_while_it_was_made(root, monkeypatch):
+def test_a_map_never_tells_of_media_that_changed_while_it_was_made(root, monkeypatch, capsys):
     put(root, {"chart.png": picture()})
     with running(root) as daemon:
         first, find, told = read_all(daemon), mcp_living._media, []
 
-        def meanwhile(bundle, args, **more):
-            told.append(find(bundle, args, **more))
+        def meanwhile(daemon, bundle, args, **more):
+            told.append(find(daemon, bundle, args, **more))
             if len(told) == 1:
                 put(root, {"chart.png": picture("white")})
                 until(lambda: daemon.bundle.media_census.media_rev > bundle.media_census.media_rev, "the edit is listed")
@@ -552,30 +562,32 @@ def test_a_map_never_tells_of_media_that_changed_while_it_was_made(root, monkeyp
         with monkeypatch.context() as patch:
             patch.setattr(mcp_living, "_media", meanwhile)
             answer = ask(daemon, "atlas_map", query="quarterly revenue chart refund")
+        assert "media could not be told" not in capsys.readouterr().err
         assert "Quarterly revenue" in json.dumps(told[0]) and "Quarterly revenue" not in json.dumps(answer) and len(told) == 1
         assert answer["error"] == "stale_cursor" and daemon.bundle.generation == first.generation
 
-        def always(bundle, args, **more):
+        def always(daemon, bundle, args, **more):
             census = copy.copy(bundle.media_census)
             census.media_rev += 1
             daemon.bundle = daemon.bundle._replace(media_census=census)
-            return find(bundle, args, **more)
+            return find(daemon, bundle, args, **more)
 
         read_all(daemon)
         monkeypatch.setattr(mcp_living, "_media", always)
         answer = ask(daemon, "atlas_map", query="quarterly revenue chart refund")
+        assert "media could not be told" not in capsys.readouterr().err
         assert answer["error"] == "media_changed" and answer["hint"] and "media" not in answer
 
 
-def test_a_map_evicts_media_replaced_at_the_same_stat(root, monkeypatch):
+def test_a_map_evicts_media_replaced_at_the_same_stat(root, monkeypatch, capsys):
     put(root, {"chart.png": picture()})
     with running(root) as daemon:
         first, find, told = read_all(daemon), mcp_living._media, []
         monkeypatch.setattr(Daemon, "_start_media", lambda self: False)
         stat = daemon.stats["chart.png"]
 
-        def meanwhile(bundle, args, **more):
-            told.append(find(bundle, args, **more))
+        def meanwhile(daemon, bundle, args, **more):
+            told.append(find(daemon, bundle, args, **more))
             if len(told) == 1:
                 assert "Quarterly revenue" in json.dumps(told[0])
                 def replace(census, store):
@@ -588,6 +600,8 @@ def test_a_map_evicts_media_replaced_at_the_same_stat(root, monkeypatch):
 
         monkeypatch.setattr(mcp_living, "_media", meanwhile)
         answer = ask(daemon, "atlas_map", query="quarterly revenue chart refund")
+        assert "media could not be told" not in capsys.readouterr().err
+        assert daemon.stats["chart.png"] == stat
         assert len(told) == 2 and "Quarterly revenue" not in json.dumps(answer)
         assert not answer.get("media", {}).get("found") and {h["source_id"] for h in answer["hits"]} == set(SHOP)
         assert daemon.bundle.generation == first.generation

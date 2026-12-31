@@ -3374,9 +3374,10 @@ def test_guarded_numeric_and_code_passages_recover_without_credit(shop, monkeypa
 
     from atlas.tests.test_xlsx import book as workbook
     book = lambda rows: workbook({"Sheet": rows})
+    key = ("VFWHJ6X", "ZXYG4", "QT7")  # divided between a cell, the one beside it and those below it
     protected = {"pdf": ("4111/11.11.111/1111-13", "4111 1111/1111 1111"),
                  "ledger": ("4111", "1111"),
-                 "budget": ("COLLSRC1", "APPRCPT", "FF")}
+                 "budget": key}
     if case == "pdf":
         sid = "mixed.pdf"
         raw = pdf("4111/11.11.111/1111-13\n4111 1111/1111 1111\nGeneral Expenses 1,200.00\nFee 2,999.96",
@@ -3392,8 +3393,8 @@ def test_guarded_numeric_and_code_passages_recover_without_credit(shop, monkeypa
             useful = ("Ledger narration 108", "108.50", "Public balance")
         else:
             rows = [["Rank", "Branch", "Year", "Code", "Application", "Collection", "Receipt", "Status"],
-                    [0, "Public branch", 2026, "PUBLIC", "COLLSRC1", "APPRCPT", "ordinary receipt", "open"],
-                    *[[i, "Public branch", 2026, "PUBLIC", "FF", "ordinary application", "ordinary receipt", "open"] for i in range(1, 4)]]
+                    [0, "Public branch", 2026, "PUBLIC", key[0], key[1], "ordinary receipt", "open"],
+                    *[[i, "Public branch", 2026, "PUBLIC", key[2], "ordinary application", "ordinary receipt", "open"] for i in range(1, 4)]]
             useful = ("Public branch", "ordinary application")
         raw = book(rows)
     elif case == "credentials":
@@ -3477,7 +3478,7 @@ def test_guarded_numeric_and_code_passages_recover_without_credit(shop, monkeypa
             daemon.current_bundle = lambda timeout=0: bundle
             try:
                 put(shop, {sid: book([["Rank", "Branch", "Year", "Code", "Application", "Collection", "Receipt", "Status"],
-                                      [1, "Edited branch", 2026, "PUBLIC", "ordinary application", "COLLSRC1", "APPRCPT", "FF"]])})
+                                      [1, "Edited branch", 2026, "PUBLIC", "ordinary application", *key]])})
                 edited = call(daemon, "atlas_open", ptr_id=ptr)
                 assert edited["error"] == "stale_source" and "text_excerpt" not in edited
             finally:

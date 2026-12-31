@@ -78,6 +78,7 @@ def test_without_that_choice_no_model_is_looked_for_and_nothing_is_paired(shop, 
         monkeypatch.setattr(module, name, lambda *a, _name=name, **k: touched.append(_name))
     monkeypatch.setattr(WorkerSupervisor, "try_start", lambda self, module, request: touched.append(module) or start(self, module, request))
     media = []
+    monkeypatch.setattr(Daemon, "_media_task", lambda self, seen: object())  # there is always something to read
     monkeypatch.setattr(Daemon, "_start_media", lambda self: media.append(1) and False)
     with running(shop, "--encoder", "hash") as daemon:
         b = all_read(daemon)

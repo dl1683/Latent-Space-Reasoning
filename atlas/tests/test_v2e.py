@@ -964,7 +964,7 @@ def test_counts_go_first(monkeypatch):
     needed = mcp_living._excess({**reply(room), "media": mcp_living._media()}, MAP_BUDGET, LONGEST_ID)
     for over, kept in ((needed, True), (needed - 100, False)):
         payload = reply(room - over)
-        mcp_living._add_media(payload, None, {"modality": "all"}, LONGEST_ID, True)
+        mcp_living._add_media(payload, None, None, {"modality": "all"}, LONGEST_ID, True)
         assert payload["media"]["found"] == [item] and "media_omitted" not in payload and without(payload) == without(reply())
         assert mcp_living._excess(payload, MAP_BUDGET, LONGEST_ID) <= 0 and (None not in counts(payload)) == kept != ("truncated" in payload)
 

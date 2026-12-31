@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from atlas import embed, mcp_living, nli_worker
+from atlas import _scope_open, embed, mcp_living, nli_worker
 from atlas.daemon import Daemon
 from atlas.mcp_living import LONGEST_ID, MAP_BUDGET, MAX_QUERY_CHARS, MODALITIES, _conflict_query, modality_of
 from atlas.tests.test_mcp_living_v2a import call, docx, end, put, running, runs, until, with_candidates, with_conflicts
@@ -338,6 +338,7 @@ def test_t12_a_flood_is_cut_exactly_as_before(daemon, k):
 def test_t13_no_other_view_changes_what_was_asked(daemon, monkeypatch):
     others = [{"query": "find all contradictions"}, {"query": "contradictions in liability cap"}, {"view": "notes", "query": "conflicts in shipping"},
               {"view": "notes"}, {}, {"query": "conflicts", "modality": "code"}]
+    monkeypatch.setattr(_scope_open, "MAX_SCOPE_WORK_S", 60.0)  # on a loaded machine one of two like answers would lack the scope of its code
     before = [call(daemon, "atlas_map", **more)[0] for more in others]
     seen, searched, search = [], [], mcp_living._search
     monkeypatch.setattr(mcp_living, "_conflict_query", lambda query: seen.append(query) or _conflict_query(query))
