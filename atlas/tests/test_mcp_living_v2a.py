@@ -32,6 +32,8 @@ from atlas.worker_sup import WorkerResult
 PATIENCE_S = 40.0  # a loaded machine is slow, not wrong
 TIGHT = 3500  # bytes: with this little room, what a small folder has to say must already be trimmed
 LONG_ID = "\u00e9" * 16 + "x" * 4  # 100 bytes once escaped, before its quotes
+SAME_CURSOR = "Retry atlas_changes with the same `since` cursor. The folder check has not completed."
+WARMING = "Index is warming in the background; retry atlas_changes in a moment."
 VERIFIED_KINDS = {"supersedes", "superseded_by", "references", "track_changes", "deprecated_call"}
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -501,10 +503,18 @@ def test_a_cold_folder_answers_at_once_that_it_is_being_indexed(tmp_path, monkey
                 assert time.monotonic() - began < 1.5 and size <= MAP_BUDGET
                 assert (found["status"], found["ready"], found["encoder_mode"]) == ("indexing", False, "hash")
                 assert found["progress"] and "retry atlas_map" in found["hint"]
+            for since, limit, hint in (("0" * 32 + ":1:1:" + "0" * 16, 3.0, SAME_CURSOR), ("", 1.5, WARMING)):
+                began = time.monotonic()
+                found = call(daemon, "atlas_changes", since=since)[0]
+                assert time.monotonic() - began < limit and "transitions" not in found
+                assert (found["error"], found["status"], found["hint"]) == ("index_not_ready", "indexing", hint)
             go.set()  # and it fails, each time it is tried
             monkeypatch.setattr(mcp_living, "FIRST_INDEX_WAIT_S", 0.0)
             found = until(lambda: (f := call(daemon, "atlas_map")[0])["status"] == "failed" and f, "it says so")
             assert found["progress"] == "not enough free memory" and "failed" in found["hint"] and not found["ready"]
+            for since in ("", "0" * 32 + ":1:1:" + "0" * 16):
+                told = until(lambda: (f := call(daemon, "atlas_changes", since=since)[0])["status"] == "failed" and f, "changes say so too")
+                assert (told["error"], told["progress"], told["hint"]) == ("index_not_ready", found["progress"], found["hint"])
         finally:
             go.set()
 
@@ -513,13 +523,14 @@ def test_a_cold_folder_answers_at_once_that_it_is_being_indexed(tmp_path, monkey
 def test_no_error_is_ever_longer_than_a_map(daemon, monkeypatch, text):
     long, rid = text * 3000, "x" * 126  # 128 bytes with its quotes
     monkeypatch.setattr(daemon, "current_bundle", lambda wait: None)
-    for state in ("failed", "indexing"):
+    for state in ("failed", "indexing", "syncing"):
         monkeypatch.setattr(daemon, "readiness_status", lambda: {
             "ready": False, "status": state, "indexing": True, "progress": long, "encoder_mode": "hash", "encoder_reason": long})
         for tool, more in (("atlas_map", {}), ("atlas_changes", {}), ("atlas_open", {"ptr_id": "p_000000000000_0"})):
             found, size = call(daemon, tool, rid=rid, **more)
             assert size <= MAP_BUDGET and (found["error"], found["status"]) == ("index_not_ready", state) and found["progress"]
-            assert ("Read the files directly" if state == "failed" else "retry atlas_map") in found["hint"]
+            assert ("Read the files directly" if state == "failed" else WARMING if tool == "atlas_changes" else
+                    "retry atlas_map") in found["hint"]
     monkeypatch.undo()
 
     def refuse(*_args):
@@ -1046,6 +1057,99 @@ def test_conflicts_that_the_query_is_not_about_are_left_out_of_every_list(daemon
     shipping = call(daemon, "atlas_map", view="conflicts", query="shipping")[0]
     assert [len(shipping[name]) for name in lists] == [0, 1, 0] and shipping["totals"] == {"verified": 0, "conflicts": 1, "candidates": 0}
     assert "Open both sides" in shipping["hint"]
+
+
+LEGAL = {
+    "lease.md": "# Office lease\n\nThe tenant pays rent monthly. The governing law is that of Ontario.\n",
+    "supply.md": "# Supply agreement\n\nThe supplier delivers steel within ten days. Liability is capped at one million.\n",
+    "board.md": "# Board minutes\n\nThe directors approved the annual budget and the dividend.\n",
+}
+NONE_AT_ALL = ("No verified conflicts, recorded conflict traces or candidate leads are currently available. This does not establish "
+               "agreement.")
+NONE_MATCHES = "No known conflict matches these filters. Other conflicts may exist."
+OPEN_BOTH = "Open both sides with atlas_open(ptr_id=...) before you report a conflict."
+LOST_TERMS = " `terms_found_nowhere` lists missing lexical terms. Other terms or semantic similarity can still produce hits."
+
+
+@pytest.fixture(scope="module")
+def legal(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as patch:
+        for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+            patch.setenv(name, str(tmp_path_factory.mktemp("no-model") / "none"))
+        root = tmp_path_factory.mktemp("legal")
+        put(root, LEGAL)
+        with running(root) as daemon:
+            until(lambda: daemon.bundle and not daemon.bundle.tensions.needs_reconcile, "its relationships are known")
+            yield daemon
+
+
+def test_no_conflicts_are_told_as_what_they_are(legal, monkeypatch):
+    b = legal.bundle
+    units = [int(u) for u in b.pin.active_ids][:2]
+    ask = lambda **more: call(legal, "atlas_map", view="conflicts", **more)[0]
+    pending = copy.deepcopy(b.tensions)
+    pending.needs_reconcile = True
+    unread, off = " Not every file has been searched for relationships yet.", " NLI scoring is disabled."
+    lead = with_candidates(b, [(end(b, "lease.md"), end(b, "supply.md"))])
+    try:
+        for nli in (True, False):
+            for store, scan in ((b.tensions, ""), (pending, unread)):
+                legal.bundle = b._replace(nli_enabled=nli, tensions=store)
+                for more, hint in (({}, NONE_AT_ALL), ({"query": "conflicts"}, NONE_AT_ALL), ({"query": "governing law"}, NONE_MATCHES),
+                                   ({"modality": "pdf"}, NONE_MATCHES)):
+                    found = ask(**more)
+                    assert found["hint"] == hint + scan + ("" if nli else off) and set(found["totals"].values()) == {0}
+                    assert found.get("scan_pending", False) == bool(scan)
+        for some in (lead, with_conflicts(b, ("The caps differ", units)), with_conflicts(b, ("The caps differ", units))._replace(nli_enabled=False)):
+            legal.bundle = some
+            assert ask()["hint"] == OPEN_BOTH and sum(ask()["totals"].values()) == 1
+            assert ask(query="photosynthesis")["hint"].startswith(NONE_MATCHES)
+        legal.bundle = lead._replace(nli_enabled=False)  # leads that are kept, but not told now
+        assert ask()["hint"] == NONE_AT_ALL + off
+        full, size = call(legal, "atlas_map", view="conflicts")
+        monkeypatch.setattr(mcp_living, "MAP_BUDGET", size - 1)  # the longer hint never makes a reply too large
+        tight, size = call(legal, "atlas_map", view="conflicts")
+        assert size <= mcp_living.MAP_BUDGET and tight["hint"] == full["hint"] and tight["totals"] == full["totals"]
+    finally:
+        legal.bundle = b
+
+
+def test_words_found_nowhere_are_explained_beside_hits(legal, monkeypatch):
+    ask = lambda query: call(legal, "atlas_map", query=query)
+    found, size = ask("governing law usufruct")
+    assert found["hits"][0]["source_id"] == "lease.md" and found["terms_found_nowhere"] == ["usufruct"] and size <= MAP_BUDGET
+    assert found["hint"].endswith(LOST_TERMS) and "text_matched" not in found
+    assert LOST_TERMS not in ask("governing law")[0]["hint"]
+    search = mcp_living._search
+    monkeypatch.setattr(mcp_living, "_search", lambda *a: {**search(*a), "hits": []})
+    assert LOST_TERMS not in ask("governing law usufruct")[0]["hint"]
+
+
+def test_a_crowded_reply_still_explains_the_words_found_nowhere(tmp_path, monkeypatch):
+    put(tmp_path, {f"agreements/{n:02}-supplier.md": f"# Agreement {n}\n\nThe supplier delivers {n} tons of steel within ten days.\n"
+                   for n in range(24)})
+    search, pad = mcp_living._search, 0
+
+    def padded(*args):
+        found = search(*args)
+        found["hits"][0]["spans"][0]["preview"] += "x" * pad  # the last thing to be cut
+        return found
+
+    monkeypatch.setattr(mcp_living, "_search", padded)
+    with running(tmp_path) as daemon:
+        until(lambda: daemon.bundle and not daemon.bundle.tensions.needs_reconcile, "its relationships are known")
+        ask = lambda: call(daemon, "atlas_map", query="supplier steel usufruct", k=20)
+        whole, size = ask()
+        plain = size - len(LOST_TERMS)
+        assert plain < 9_800 and "truncated" not in whole and len(whole["hits"]) == 20
+        for wanted in (9_880, MAP_BUDGET - len(LOST_TERMS), MAP_BUDGET - len(LOST_TERMS) + 1, 9_973, MAP_BUDGET, MAP_BUDGET + 500):
+            pad = wanted - plain  # how long the reply would be without the explanation
+            found, size = ask()
+            assert LOST_TERMS in found["hint"] and found["terms_found_nowhere"] == ["usufruct"] and 9_700 < size <= MAP_BUDGET
+            assert len(found["hits"]) == 20 and found.get("truncated", False) == (wanted > MAP_BUDGET - len(LOST_TERMS))
+        for _ in mcp_living._shed(found):  # a word that is not told any more is not explained either, and no hit is lost to that
+            assert (LOST_TERMS in found["hint"]) == ("terms_found_nowhere" in found) and (found["hits"] or "terms_found_nowhere" not in found)
+        assert LOST_TERMS not in found["hint"] and not found["hits"]
 
 
 def test_a_conflict_that_shares_only_a_year_with_the_query_is_left_out(daemon):

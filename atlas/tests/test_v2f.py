@@ -30,6 +30,7 @@ SHOP = {
     "handbook.md": "# Refund handbook\n\nCustomers never receive a full refund within thirty days of purchase.\n",
     "notes.md": "# Notes\n\nThis document supersedes policy.md.\n",
 }
+SAME_CURSOR = "Retry atlas_changes with the same `since` cursor. The folder check has not completed."
 STILL = ("--encoder", "hash", "--poll-s", "60")  # nothing but a request makes the daemon look at the folder again
 
 
@@ -272,17 +273,63 @@ def test_a_check_that_is_not_over_in_time_is_never_no_change(shop, held, monkeyp
         held.go.clear()
         put(shop, {"new.md": "# New\n"})
         got, size = call(daemon, "atlas_changes", rid=LONGEST_ID, since=first.cursor)
-        assert (got["error"], got["reason"]) == ("refresh_incomplete", "timeout") and "git diff" in got["hint"] and "retry" in got["hint"]
+        assert (got["error"], got["reason"]) == ("refresh_incomplete", "timeout") and got["hint"] == SAME_CURSOR
         assert first.cursor not in json.dumps(got) and got.keys() == {"error", "reason", "hint"} and size <= MAP_BUDGET
         assert not daemon.pending
         held.go.set()  # it goes on all the same
         until(lambda: daemon.bundle.generation != first.generation, "the change is served")
 
 
+def test_changes_wait_for_one_check_while_the_index_is_not_ready_and_keep_the_cursor(shop, held, monkeypatch):
+    """Another process replaced the index, or it could not be opened again: there is a bundle, but it must not be answered from."""
+    waits, checks, refresh, current = [], [], Daemon.refresh_now, Daemon.current_bundle
+    with running(shop, *STILL) as daemon:
+        first = all_read(daemon)
+        monkeypatch.setattr(Daemon, "current_bundle", lambda self, wait_s: waits.append(wait_s) or current(self, wait_s))
+        monkeypatch.setattr(Daemon, "refresh_now", lambda self, *a: checks.append(a) or refresh(self, *a))
+        held.go.clear()
+        put(shop, {"policy.md": "# Refund policy\n\nA refund within sixty days.\n", "travel.md": "# Travel policy\n"})
+        (shop / "handbook.md").unlink()
+        daemon.ready.clear()
+        daemon.state = "syncing"
+        for _ in range(2):  # as often as it is asked
+            began = time.monotonic()
+            got = call(daemon, "atlas_changes", since=first.cursor)[0]
+            assert got == {"error": "refresh_incomplete", "reason": "timeout", "hint": SAME_CURSOR}
+            assert 1.9 < time.monotonic() - began < 3.0  # the check's two seconds, without another wait before them
+        assert checks == [(), ()] and waits == [] and daemon.bundle is first
+        pointer = pointers_of(daemon, "policy.md")[0]
+        media = "mptr:" + "0" * 32
+        for wrong, what in ((pointer, "a ptr_id"), (media, "a ptr_id"), (media + "#pdf:page=0", "a ptr_id"), ("nonsense", "not a gen_cursor"),
+                            (first.cursor[:-1], "not a gen_cursor"), ("0" * 32 + f":{'9' * 5000}:1:" + "0" * 16, "not a gen_cursor")):
+            got = call(daemon, "atlas_changes", since=wrong)[0]
+            assert (got["error"], got["argument"]) == ("invalid_arguments", "since")
+            assert f"that is {what}; pass the `gen_cursor`" in got["hint"] and len(checks) == 2  # refused before any check
+        other = call(daemon, "atlas_map", query="refund")[0]  # the other tools wait as before, and name the state as it is
+        assert (other["error"], other["status"]) == ("index_not_ready", "syncing") and "retry atlas_map" in other["hint"]
+        assert waits == [mcp_living.FIRST_INDEX_WAIT_S] and len(checks) == 2
+        with monkeypatch.context() as patch:
+            patch.setattr(daemon, "read_only", True)
+            got = call(daemon, "atlas_changes", since=first.cursor)[0]
+            assert (got["error"], got["reason"]) == ("refresh_incomplete", "read_only") and "read-only" in got["hint"]
+        monkeypatch.setattr(Daemon, "refresh_now", lambda self: checks.append(()) or refresh(self, 40.0))
+        held.go.set()
+        told = call(daemon, "atlas_changes", since=first.cursor)[0]
+        assert told["history_status"] == "ok" and told["to_cursor"] == daemon.bundle.cursor != first.cursor
+        assert (told["summary"]["added"], [m["source_id"] for m in told["summary"]["modified"]], told["summary"]["removed"]) == (
+            ["travel.md"], ["policy.md"], ["handbook.md"])
+        daemon.ready.clear()  # and when the check is over in time, the call that asked for it is answered
+        again = call(daemon, "atlas_changes", since=told["to_cursor"])[0]
+        assert again["transitions"] == [] and again["to_cursor"] == told["to_cursor"] and daemon.ready.is_set()
+        asked = len(checks)  # a cursor that could be one is looked up after a check, and is then found to be unknown
+        assert call(daemon, "atlas_changes", since="0" * 32 + ":1:1:" + "0" * 16)[0]["history_status"] == "history_unavailable"
+        assert len(checks) == asked + 1
+
+
 def test_a_check_that_fails_or_leaves_a_file_out_says_so(shop, patient, monkeypatch):
     with running(shop, *STILL) as daemon:
         first = all_read(daemon)
-        reason = lambda: call(daemon, "atlas_changes", since=first.cursor)[0].get("reason")
+        reason = lambda: (got := call(daemon, "atlas_changes", since=first.cursor)[0]).get("hint") == SAME_CURSOR and got["reason"]
         put(shop, {"policy.md": "# Refund policy\n\nWithin sixty days.\n"})
         with monkeypatch.context() as patch:
             patch.setattr(Daemon, "_sync", lambda *a: (_ for _ in ()).throw(RuntimeError("disk full")))

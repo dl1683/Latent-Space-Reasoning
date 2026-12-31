@@ -34,7 +34,7 @@ from . import _moonshine, _scope_open, media_obs, nli_worker
 from ._mcp_wire import LoopbackServer, read_hello, serve_frames
 from .media_obs import MediaCensus, MediaObservationStore, MediaSource
 from .mcp_living import (LOCK_HELD_EXIT, MAX_TEXT_BYTES, LivingSession, Place, absolute_model_paths, connect_daemon,
-                         daemon_options, ensure_daemon, modality_of, parse_place, read_descriptor)
+                         daemon_options, ensure_daemon, modality_of, parse_place, read_descriptor, require_model)
 from .mcp_orient import AtlasBackend, _NoEncoder
 from .traces import (MAX_BUFFERED_SESSIONS, MAX_LOCATORS, MAX_VERIFIED_OPENS, ChangeJournal, Generation, MediaRef, TraceStore, _require,
                      _Sidecar, endpoint_key, make_ptr_id, video_at, video_moment)
@@ -3529,6 +3529,7 @@ def _show(place: Place, status: Mapping[str, Any]) -> int:
 
 def cmd_start(argv: list[str]) -> int:
     place, args = parse_place("start", argv, options=True)
+    require_model("start", args)
     options = daemon_options(args)
     if connect_daemon(place, "status"):
         print("Already running. To change its options, run `atlas stop` first.")

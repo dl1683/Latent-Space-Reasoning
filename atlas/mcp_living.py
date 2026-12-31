@@ -17,7 +17,8 @@ from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Named
 import atlas  # its submodules load on first use: the proxy never touches them
 from . import _scope_open
 from ._mcp_wire import AUTH_TIMEOUT_S, PROTOCOLS, RpcError, _encode_frame, _read_line, pump_stdio
-from .traces import _MEDIA_PTR, MAX_EVENT_UNITS, MediaRef, UnitRef, endpoint_key, make_ptr_id, video_moment, video_span
+from .traces import (_MEDIA_PTR, MAX_EVENT_UNITS, MediaRef, UnitRef, endpoint_key, make_ptr_id, parse_gen_cursor, video_moment,
+                     video_span)
 
 READY_TIMEOUT_S, PDF_WAIT_S = 15.0, 30.0
 XLSX_TURN_S = 60.0  # for a thread that reads workbooks to be free; `PDF_WAIT_S` counts from then on
@@ -127,7 +128,8 @@ def parse_place(prog: str, argv: Sequence[str], *, options: bool = False) -> tup
     if options:
         parser.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
                             help="index PDF, Word and Excel files (default: yes for a new index)")
-        parser.add_argument("--encoder", choices=("hash", "onnx"), help="default: hash, which needs no model file")
+        parser.add_argument("--encoder", choices=("hash", "onnx", "bge"),
+                            help="default: hash, which needs no model file; bge is another name for onnx")
         parser.add_argument("--onnx-model", metavar="PATH", type=_model_path, help="local BGE ONNX model, for search by meaning")
         parser.add_argument("--nli", action=argparse.BooleanOptionalAction, default=None,
                             help="score similar passages with a local NLI model, for leads on contradictions (default: only if "
@@ -142,10 +144,10 @@ def parse_place(prog: str, argv: Sequence[str], *, options: bool = False) -> tup
     if root.is_relative_to(index):
         parser.error("--index must not be the folder itself or contain it")
     if options:
-        if args.onnx_model and args.encoder is None:
+        if args.encoder == "bge" or args.onnx_model and args.encoder is None:
             args.encoder = "onnx"  # naming the model is asking for it
         if (args.encoder == "onnx") != bool(args.onnx_model):
-            parser.error("--encoder onnx and --onnx-model PATH go together")
+            parser.error("--encoder onnx (or bge) and --onnx-model PATH go together")
         if not args.poll_s > 0 or args.reconcile_every < 1:
             parser.error("--poll-s and --reconcile-every must be positive")
     return Place(root, index), args
@@ -213,6 +215,16 @@ def _model_path(path: str) -> str:
     return path
 
 
+def require_model(prog: str, args: argparse.Namespace) -> None:
+    """End the command if there is no file at --onnx-model, before anything is started or written down for later starts."""
+    from ._moonshine import _local_path
+
+    if args.onnx_model and not _local_path(args.onnx_model).is_file():
+        print(f"atlas {prog}: error: --onnx-model: ONNX model not found: {args.onnx_model}. Pass the path of a BGE .onnx file, or "
+              "leave out --onnx-model and --encoder.", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def daemon_options(args: argparse.Namespace) -> list[str]:
     """What was read by `parse_place(options=True)`, as arguments for the background process."""
     options = [f"--{k.replace('_', '-')}={v}" for k in ("poll_s", "reconcile_every", "encoder", "onnx_model")
@@ -260,6 +272,7 @@ def cmd_mcp(argv: list[str]) -> int:
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     place, args = parse_place("mcp", argv, options=True)
+    require_model("mcp", args)
     chosen = any(v is not None for v in (args.encoder, args.containers, args.nli))
     try:
         if chosen and connect_daemon(place, "status"):
@@ -273,6 +286,7 @@ def cmd_mcp(argv: list[str]) -> int:
 
 
 # ---------------------------------------------------------------------- tools: run inside the daemon
+LOST_TERMS = " `terms_found_nowhere` lists missing lexical terms. Other terms or semantic similarity can still produce hits."
 HINTS = {  # what to do next, where that is not to correct the arguments and the error does not say so itself
     "stale_source": "the file changed after it was indexed; retry atlas_map in a few seconds",
     "secret_refused": "this is withheld on purpose; do not retry",
@@ -282,8 +296,7 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "stale_generation": "call atlas_map again",
     "invalid_pointer": "Call atlas_map again. Copy the complete ptr_id from hits[].spans[] or media.found[]. Do not construct it from a "
                        "file path, locator, line range or shortened ID.",
-    "refresh_incomplete": "the folder could not be checked to the end just now, so nobody knows what changed: this is not an empty list. "
-                          "Keep the same `since` and retry shortly, or compare the files yourself, such as with git diff",
+    "refresh_incomplete": "Retry atlas_changes with the same `since` cursor. The folder check has not completed.",
     "stale_cursor": "the index changed while this was being read, so nothing was returned; call atlas_map again",
     "invalid_unit_count": "pass 1 to 20 different ptr_ids in `pointers`, and at least 2 for kind=\"conflict\"",
     "invalid_summary": "kind=\"note\" needs a `summary` of up to 300 characters",
@@ -1243,7 +1256,10 @@ def _shed(payload: dict[str, Any]) -> Iterator[None]:
         yield from drop(name, keep)
     yield from strip(hits, "relations", "scope")
     yield from strip(spans[:1], "preview", "cue")
-    yield from strip([payload], "terms_found_nowhere")
+    if payload.pop("terms_found_nowhere", None):  # and what is said of it
+        if "hint" in payload:
+            payload["hint"] = payload["hint"].replace(LOST_TERMS, "")
+        yield
     for name in ("hits", "notes"):
         yield from drop(name, 0)
     yield from strip([payload], "encoder_reason", "coverage_gaps", "watch_state")
@@ -1626,8 +1642,14 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         show = functools.partial(_dispute, bundle)
         _pack(payload, {"verified": (_disputes(bundle, "VERIFIED", args), show), "conflicts": (_recorded(bundle, args), dict),
                         "candidates": (_disputes(bundle, "CANDIDATE", args), show)}, args["k"], rid)
-        if asked and not any(payload["totals"].values()):
-            payload["hint"] = "No known conflict matches this query. Try other words, or leave out the query to list all of them."
+        if not any(payload["totals"].values()):
+            payload["hint"] = "No known conflict matches these filters. Other conflicts may exist." if asked or args["modality"] != "all" else (
+                "No verified conflicts, recorded conflict traces or candidate leads are currently available. This does not establish agreement.")
+            if payload.get("scan_pending"):
+                payload["hint"] += " Not every file has been searched for relationships yet."
+            if not bundle.nli_enabled:
+                payload["hint"] += " NLI scoring is disabled."
+            _make_room(payload, rid)
         _require_current(daemon, bundle, records=True)
         return payload
     mask = pin._pos_safe_mask
@@ -1651,6 +1673,8 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
                 "hint": "Notes are what agents wrote, not evidence; open their pointers with atlas_open(ptr_id=...)."}
     text_matched = body.pop("text_matched", False)
     payload = {**header, **body}
+    if payload.get("hits") and payload.get("terms_found_nowhere"):  # before anything is cut, so that a full reply says it too
+        payload["hint"] += LOST_TERMS
     if _excess(payload, MAP_BUDGET, rid) > 0:
         payload["truncated"] = True
         for _ in _shed(payload):
@@ -2398,13 +2422,20 @@ def _is_current(bundle: Any, item: Mapping[str, Any]) -> bool:
 
 
 def atlas_changes(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid: Any = LONGEST_ID) -> dict[str, Any]:
+    """What changed. With `since`, `bundle` is not looked at and may be None: the folder is checked first."""
     since = args["since"].strip()
-    if _PTR.fullmatch(since):
-        raise ToolError("invalid_arguments", argument="since",
-                        hint="that is a ptr_id; pass the `gen_cursor` of an earlier atlas_map reply, or \"\" for all kept history")
-    if since:  # what the last check of the folder found may be a minute old, and "nothing changed" must be true now
+    if since:  # one that cannot be a cursor is refused before the folder is checked; whether it is still known is found after that
+        try:
+            parse_gen_cursor(since)
+        except ValueError:
+            what = "a ptr_id" if since.startswith(("p_", "mptr:")) else "not a gen_cursor"
+            raise ToolError("invalid_arguments", argument="since", hint=f"that is {what}; pass the `gen_cursor` of an earlier atlas_map "
+                            "reply, or \"\" for all kept history") from None
+        # What the last check of the folder found may be a minute old, and "nothing changed" must be true now
         if (bundle := daemon.refresh_now()) is None:
             reason = getattr(daemon.refusal, "reason", "unavailable")
+            if daemon.bundle is None and reason != "read_only":  # there is no index at all yet
+                raise ToolError(**_not_ready(daemon, "atlas_changes", since))
             raise ToolError("refresh_incomplete", reason=reason, **({"hint": "this index is read-only and is not brought up to date: "
                             "compare the files yourself, such as with git diff"} if reason == "read_only" else {}))
     payload = bundle.journal.query_since(since, args["paths"])
@@ -2535,15 +2566,16 @@ def atlas_trace(daemon: Any, bundle: Any, args: dict[str, Any], session: str, ri
 HANDLERS = {"atlas_map": atlas_map, "atlas_open": atlas_open, "atlas_changes": atlas_changes, "atlas_trace": atlas_trace}
 
 
-def _not_ready(daemon: Any) -> dict[str, Any]:
-    """The answer while there is no index to ask: what is happening, and when to come back."""
+def _not_ready(daemon: Any, tool: str, since: str = "") -> dict[str, Any]:
+    """The answer to a call of `tool` while there is no index to ask: what is happening, and when to come back."""
     now = daemon.readiness_status()
     failed = now["status"] == "failed"
-    return {"error": "index_not_ready", "status": "failed" if failed else "indexing", "ready": False,
+    return {"error": "index_not_ready", "status": now["status"] if now["status"] in ("failed", "syncing") else "indexing", "ready": False,
             "progress": now["progress"][:200] or now["status"], "encoder_mode": now["encoder_mode"],
             "encoder_reason": now["encoder_reason"][:MAX_REASON_CHARS],
             "hint": "Indexing failed and is tried again; `progress` says why. Read the files directly meanwhile." if failed else
-                    "Index is warming in the background; retry atlas_map in a moment."}
+                    HINTS["refresh_incomplete"] if since else "Index is warming in the background; retry "
+                    f"{'atlas_changes' if tool == 'atlas_changes' else 'atlas_map'} in a moment."}
 
 
 class LivingSession:
@@ -2582,8 +2614,10 @@ class LivingSession:
         with self.daemon.foreground_request():
             try:
                 args = _args(params.get("arguments") or {}, name)
-                if (bundle := self.daemon.current_bundle(FIRST_INDEX_WAIT_S)) is None:
-                    error = _not_ready(self.daemon)
+                # Changes since a cursor are told after a check of the folder, which has a time limit of its own and makes the index ready.
+                checks = name == "atlas_changes" and bool(args["since"].strip())
+                if (bundle := None if checks else self.daemon.current_bundle(FIRST_INDEX_WAIT_S)) is None and not checks:
+                    error = _not_ready(self.daemon, name)
                 else:
                     answer = HANDLERS[name](self.daemon, bundle, args, self.session, rid)
                     if name == "atlas_map" and bool(str(args.get("query") or "").strip()) and args.get("view", "search") == "search":

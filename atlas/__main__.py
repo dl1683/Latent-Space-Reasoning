@@ -1,7 +1,7 @@
 """CLI entrypoint for the Latent Atlas — usable directly by any agent harness.
 
 Commands:
-  python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|qwen|harrier|auto]
+  python -m atlas build    <corpus_dir> --out <atlas_dir> [--encoder hash|nomic|bge|onnx|qwen|harrier|auto]
       [--[no-]containers] [--exclude <pattern>...] [--no-gitignore] [--include-secrets]
   python -m atlas orient   <atlas_dir>  "<question>"      [--k 12] [--json] [--sig-2hop]
       [--evidence-set [--fusion-mode tail_lift] [--hybrid-bm25 | --bm25-only] [--dedup-revisions] [--max-per-source N]]
@@ -203,6 +203,8 @@ def _onnx_encoder(onnx_model: Path, dim: int, enc_id: str | None) -> Encoder:
         )
     try:
         enc: Encoder = make_bge_onnx_encoder(onnx_model, dim=dim)
+    except OSError as exc:  # the model or its tokenizer.json is missing, or on another computer
+        raise SystemExit(f"--onnx-model: {exc} (pass a local BGE .onnx file with its tokenizer.json beside it)") from exc
     except ValueError as exc:
         if "BGE dim" not in str(exc):
             raise
@@ -728,9 +730,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_build = sub.add_parser("build", help="Build a fresh Latent Atlas from any directory")
     p_build.add_argument("corpus_dir", type=Path)
-    p_build.add_argument("--out", type=Path, required=True)
-    p_build.add_argument("--encoder", choices=("hash", "nomic", "bge", "qwen", "harrier", "auto"), default=None,
-                         help="default: hash (bge when --onnx-model is given)")
+    p_build.add_argument("--out", type=Path, help="folder of the index (required)")
+    p_build.add_argument("--index", type=Path, help="another name for --out")
+    p_build.add_argument("--encoder", choices=("hash", "nomic", "bge", "onnx", "qwen", "harrier", "auto"), default=None,
+                         help="default: hash (bge when --onnx-model is given); onnx needs --onnx-model")
     p_build.add_argument("--dim", type=int, default=None,
                          help="routing width (default: the existing index's; new: 384 for bge/--onnx-model, else 256)")
     p_build.add_argument("--dense-storage", choices=DENSE_STORAGE_MODES, default=None,
@@ -783,6 +786,14 @@ def main(argv: list[str] | None = None) -> int:
     p_info.add_argument("atlas_dir", type=Path)
 
     args = parser.parse_args(argv)
+    if args.cmd == "build":
+        if args.out is None and args.index is None:
+            p_build.error("the following arguments are required: --out")
+        if args.out is not None and args.index is not None and args.out.resolve() != args.index.resolve():
+            p_build.error(f"--out {args.out} and --index {args.index} name different folders; pass only one of them")
+        args.out = args.index if args.out is None else args.out
+        if args.encoder == "onnx" and args.onnx_model is None:
+            p_build.error("--encoder onnx needs --onnx-model PATH")
     if args.cmd == "orient":
         if args.bm25_only and args.onnx_model is not None:
             parser.error("--bm25-only cannot be combined with --onnx-model (dense lane is disabled)")
@@ -837,7 +848,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         # CPU pin (orient/MCP parity): the CLI never auto-launches an unguarded CUDA encode.
         if args.onnx_model is not None:
-            if args.encoder not in (None, "auto", "bge"):
+            if args.encoder not in (None, "auto", "bge", "onnx"):
                 raise SystemExit(f"--onnx-model serves BGE only; cannot combine with --encoder {args.encoder}.")
             enc = _onnx_encoder(args.onnx_model, build_dim("onnx"), None)
         elif args.encoder == "auto" or (args.encoder is None and pinned_meta is not None):

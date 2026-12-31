@@ -15,7 +15,7 @@ usage: atlas <command> [options]
 
 Living index (stays up to date in the background):
   atlas .                       same as `atlas start .`; any existing folder works
-  atlas start [DIR] [--containers | --no-containers] [--encoder hash|onnx] [--onnx-model PATH]
+  atlas start [DIR] [--containers | --no-containers] [--encoder hash|onnx|bge] [--onnx-model PATH]
                                 index a folder and keep the index current
   atlas status [DIR]            show the state of the folder's index
   atlas stop [DIR] [--expected-pid PID]

@@ -153,7 +153,7 @@ def test_t04_a_subject_that_matches_nothing_never_lists_everything(daemon, query
         assert found["totals"] == {"verified": 0, "conflicts": 1, "candidates": 1} and summaries(found) == {SUMMARIES[2]}
         return
     assert [found[name] for name in LISTS] == [[], [], []] and set(found["totals"].values()) == {0}
-    assert "No known conflict matches this query" in found["hint"] and not found.keys() & {"omitted", "truncated"}
+    assert "No known conflict matches these filters" in found["hint"] and not found.keys() & {"omitted", "truncated"}
 
 
 # --- T05, T06, T07: which words count -----------------------------------------------------------------
@@ -370,4 +370,4 @@ def test_t15_without_any_conflict_there_is_nothing_to_tell(daemon):
     for query in ONLY_OPERATORS:
         assert ask(daemon, query) == nothing
     assert [nothing[name] for name in LISTS] == [[], [], []] and set(nothing["totals"].values()) == {0}
-    assert "Open both sides" in nothing["hint"] and "No known conflict" in ask(daemon, "conflicts in shipping")["hint"]
+    assert "does not establish agreement" in nothing["hint"] and "No known conflict" in ask(daemon, "conflicts in shipping")["hint"]

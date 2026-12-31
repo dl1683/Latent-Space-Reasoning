@@ -14,7 +14,7 @@ import pytest
 import atlas
 from atlas import connect, entrypoint
 from atlas._filelock import FileLockTimeout, exclusive_file_lock
-from atlas.mcp_living import parse_place
+from atlas.mcp_living import daemon_options, parse_place
 
 REPO = Path(__file__).resolve().parents[2]
 HEAVY = ("numpy", "scipy", "torch", "onnxruntime", "atlas.engine")
@@ -104,6 +104,99 @@ def test_standard_commands_work_through_the_new_entrypoint(tmp_path, capsys):
     assert "billing.md" in capsys.readouterr().out
     assert entrypoint.main(["info", str(index)]) == 0
     assert json.loads(capsys.readouterr().out)["total_unit_records"] == 2
+
+
+@pytest.fixture
+def corpus(tmp_path):
+    (tmp_path / "corpus").mkdir()
+    (tmp_path / "corpus/tokens.md").write_text("Refresh tokens rotate every hour.\n", encoding="utf-8")
+    return tmp_path / "corpus"
+
+
+def refused(capsys, *argv) -> str:
+    with pytest.raises(SystemExit) as stop:
+        entrypoint.main([*map(str, argv)])
+    assert stop.value.code == 2
+    return capsys.readouterr().err
+
+
+def test_build_takes_index_for_out_but_not_two_different_folders(corpus, tmp_path, capsys):
+    one, two = tmp_path / "one", tmp_path / "two"
+    assert entrypoint.main(["build", str(corpus), "--index", str(one)]) == 0
+    assert entrypoint.main(["build", str(corpus), "--out", str(two)]) == 0
+    ids = [json.loads((index / "manifest.json").read_bytes())["encoder_id"] for index in (one, two)]
+    assert ids[0] == ids[1]
+    assert entrypoint.main(["build", str(corpus), "--out", str(one), "--index", str(two / ".." / "one")]) == 0  # the same folder
+    before = {index: files(index) for index in (one, two)}
+    said = refused(capsys, "build", corpus, "--out", one, "--index", tmp_path / "three")
+    assert "--out" in said and "--index" in said and "different folders" in said
+    assert "required: --out" in refused(capsys, "build", corpus)
+    assert {index: files(index) for index in (one, two)} == before and not (tmp_path / "three").exists()
+
+
+def test_build_with_onnx_is_the_build_with_bge_and_a_model(corpus, tmp_path, capsys, monkeypatch):
+    import atlas.__main__ as standard
+
+    made, local = [], []
+    encoder = lambda dim: standard.HashingEncoder(dim=dim, version=2)
+    monkeypatch.setattr(standard, "make_bge_onnx_encoder", lambda model, dim: made.append((model, dim)) or encoder(dim))
+    monkeypatch.setattr(standard, "_make_encoder", lambda name, dim=256, **_: local.append((name, dim)) or encoder(dim))
+    model = tmp_path / "model.onnx"
+    for n, named in enumerate((["--encoder", "onnx"], ["--encoder", "bge"], [])):
+        assert entrypoint.main(["build", str(corpus), "--index", str(tmp_path / f"i{n}"), *named, "--onnx-model", str(model)]) == 0
+    assert made == [(model, 384)] * 3 and local == []
+    assert entrypoint.main(["build", str(corpus), "--out", str(tmp_path / "local"), "--encoder", "bge"]) == 0
+    assert local == [("bge", 384)] and len(made) == 3  # without a model file it is the local transformer, as before
+    assert "--onnx-model PATH" in refused(capsys, "build", corpus, "--out", tmp_path / "none", "--encoder", "onnx")
+    assert len(made) == 3 and len(local) == 1 and not (tmp_path / "none").exists()
+    with pytest.raises(SystemExit, match="cannot combine with --encoder hash"):
+        entrypoint.main(["build", str(corpus), "--out", str(tmp_path / "none"), "--encoder", "hash", "--onnx-model", str(model)])
+
+
+@pytest.mark.parametrize("command", ["start", "mcp", "daemon"])
+def test_a_living_index_takes_bge_for_onnx_and_needs_its_model(corpus, tmp_path, capsys, command):
+    model = str(tmp_path / "model.onnx")
+    said = [parse_place(command, [str(corpus), *named, "--onnx-model", model], options=True)[1]
+            for named in (["--encoder", "bge"], ["--encoder", "onnx"], [])]
+    assert [args.encoder for args in said] == ["onnx"] * 3
+    assert len({tuple(daemon_options(args)) for args in said}) == 1 and "--encoder=onnx" in daemon_options(said[0])
+    for name in ("bge", "onnx"):
+        with pytest.raises(SystemExit) as stop:
+            parse_place(command, [str(corpus), "--encoder", name], options=True)
+        err = capsys.readouterr().err
+        assert stop.value.code == 2 and f"atlas {command}: error" in err and "--onnx-model PATH go together" in err
+    assert not (corpus / ".atlas").exists()
+
+
+@pytest.mark.parametrize("command", ["start", "mcp"])
+def test_bge_without_a_model_is_refused_by_the_command_itself(corpus, command):
+    done = subprocess.run([sys.executable, "-m", "atlas.entrypoint", command, str(corpus), "--encoder", "bge"], cwd=REPO,
+                          capture_output=True, text=True, timeout=120)
+    assert (done.returncode, done.stdout) == (2, "") and "--onnx-model PATH" in done.stderr and not (corpus / ".atlas").exists()
+
+
+@pytest.mark.parametrize("command, more", [
+    ("build", ["--encoder", "onnx"]), ("build", ["--encoder", "bge"]), ("start", ["--encoder", "bge"]), ("start", []),
+    ("mcp", ["--encoder", "bge"]), ("mcp", ["--encoder", "onnx"])])
+def test_a_model_that_is_not_there_is_refused_before_anything_is_written(corpus, tmp_path, command, more):
+    index = tmp_path / "index"
+    (tmp_path / "folder.onnx").mkdir()
+    for model in (tmp_path / "missing" / "model.onnx", tmp_path / "folder.onnx"):
+        done = subprocess.run([sys.executable, "-m", "atlas.entrypoint", command, str(corpus), "--index", str(index), *more,
+                               "--onnx-model", str(model)], cwd=REPO, capture_output=True, text=True, timeout=120)
+        assert done.returncode != 0 and done.stdout == "" and "Traceback" not in done.stderr
+        assert "--onnx-model: ONNX model not found" in done.stderr and str(model) in done.stderr and ".onnx file" in done.stderr
+        assert not index.exists() and not (corpus / ".atlas").exists()  # neither settings, nor a background process
+
+
+def test_build_says_so_if_the_model_has_no_tokenizer(corpus, tmp_path, monkeypatch):
+    from atlas import embed
+
+    monkeypatch.setattr(embed, "discover_default_bge_snapshot", lambda: None)
+    (tmp_path / "model.onnx").write_bytes(b"\x08")
+    with pytest.raises(SystemExit, match="tokenizer.json not found"):
+        entrypoint.main(["build", str(corpus), "--out", str(tmp_path / "index"), "--onnx-model", str(tmp_path / "model.onnx")])
+    assert not (tmp_path / "index").exists()
 
 
 # --- atlas connect ---------------------------------------------------------------------------
