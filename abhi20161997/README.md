@@ -8,6 +8,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
+| `39ad6d2` | OpenCode | 0 bug fixes, 2 questions | 0 / 0 of 2 | 1 of 2 | - | 37 / 30.5 | 26 / 14 | 748,776 / 699,913 |
 | `39ad6d2` | Claude Code | 1 bug fixes, 11 questions | 11 / 11 of 12 | 10 of 12 | - | 10 / 6 | 5.5 / 2.5 | $0.44 / $0.23 |
 | `044c051` | Claude Code | 1 bug fixes, 0 questions | 1 / 1 of 1 | 0 of 1 | - | 9 / 8 | 4 / 4 | $0.22 / $0.27 |
 | `4f0159a` | Claude Code | 1 bug fixes, 8 questions | 8 / 8 of 9 | 6 of 9 | - | 11 / 8 | 6 / 4 | $0.46 / $0.32 |
@@ -45,6 +46,7 @@ Cells read without / with, or without / with / told where every round on that ve
 
 | when (IST) | Atlas | agent and model | tasks finished | log |
 |---|---|---|---|---|
+| 31 Dec 13:42 | `39ad6d2` | OpenCode, nemotron-3.5-lightning-free | Q110, D085 | [log](39ad6d2/20261231-1342-opencode.md) |
 | 31 Dec 13:22 | `39ad6d2` | Claude Code, claude-opus-5-6 | Q011, E06, D066, D135 | [log](39ad6d2/20261231-1322-claude.md) |
 | 31 Dec 12:43 | `39ad6d2` | Claude Code, claude-opus-5-6 | T33, M23, D059, D025 | [log](39ad6d2/20261231-1243-claude.md) |
 | 31 Dec 12:12 | `39ad6d2` | Claude Code, claude-opus-5-6 | Q161, E01, D139, D123 | [log](39ad6d2/20261231-1212-claude.md) |
