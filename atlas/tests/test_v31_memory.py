@@ -4,7 +4,9 @@ import contextlib
 import copy
 import dataclasses
 import hashlib
+import io
 import json
+import math
 import threading
 from types import SimpleNamespace
 
@@ -1137,7 +1139,7 @@ def test_no_pointer_is_given_to_an_interval_in_which_nothing_could_be_seen_or_he
         assert found("harbour")["ptr_id"] == part(15_000, 30_000) and "subwindow_ptr_ids" not in found("harbour")
         assert found("sailor")["ptr_id"] == whole
         about, refused = opened(daemon, part(0, 40_000)), opened(daemon, part(0, 40_000), render=True)
-        assert about["subwindow_ptr_ids"] == refused["subwindow_ptr_ids"] == [part(13_333, 26_666), part(26_666, 40_000)]
+        assert about["subwindow_ptr_ids"] == [part(13_333, 26_666), part(26_666, 40_000)] and refused["subwindow_ptr_ids"] == []
         assert refused["error"] == "visual_interval_too_long" and all(opened(daemon, p)["verified"] for p in about["subwindow_ptr_ids"])
         cut = opened(daemon, part(0, 40_000), max_chars=5)
         assert cut["truncated"] and len(cut["observations"]) == 1 and "next_ptr_id" not in cut  # only what cannot be opened is left
@@ -1214,3 +1216,390 @@ def test_a_pointer_to_a_part_of_a_video_names_only_what_was_measured_and_a_note_
         edit(daemon, shop, {"tour.mp4": b"\1" * 900})
         until(lambda: daemon.bundle.media_census.sources["tour.mp4"].pointer != whole, "the edit is seen")
         assert notes(daemon) == [] and trace(daemon, [part(0, 5000)])["error"] in ("stale_media_pointer", "invalid_pointer")
+
+
+# --- videos that are large, and videos that are asked for by their name -----------------------------
+MIB = 1024 * 1024
+
+
+def sized(path, size):
+    with open(path, "ab") as f:
+        f.truncate(size)
+
+
+class Parts(io.FileIO):
+    """A file as it is below any buffer, that notes `(where, how much)` of everything asked of it, and does `meanwhile` once at the first."""
+
+    def __init__(self, stream, asked, meanwhile=None):
+        super().__init__(stream.fileno(), closefd=False)
+        self.asked, self.meanwhile = asked, meanwhile
+
+    def _note(self, size):
+        self.asked.append((self.tell(), size))
+        if meanwhile := self.meanwhile:
+            self.meanwhile = None
+            meanwhile()
+
+    def read(self, size=-1):
+        self._note(size)
+        return super().read(size)
+
+    def readinto(self, buffer):
+        self._note(len(buffer))
+        return super().readinto(buffer)
+
+    def readall(self):
+        self._note(math.inf)
+        return super().readall()
+
+
+def test_a_large_video_is_listed_in_quiet_time_and_opened_without_ever_being_held_whole(shop, monkeypatch):
+    listed, now = [], threading.local()
+    digested, listing, media_file = Daemon._digested, Daemon._list_media, Daemon.media_file
+
+    def list_media(self, room=0):
+        now.room = room
+        return listing(self, room)
+    monkeypatch.setattr(Daemon, "_list_media", list_media)
+    monkeypatch.setattr(Daemon, "_digested", lambda self, sid: listed.append((sid, now.room)) or digested(self, sid))
+    for name in ("a.png", "a.wav"):
+        sized(shop / name, 64 * MIB + 1)
+    sized(shop / "a-large.mp4", 64 * MIB + 1), sized(shop / "b-largest.mp4", 512 * MIB), sized(shop / "c-larger.mp4", 512 * MIB + 1)
+    with running(shop, *STILL) as daemon:
+        until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed")  # a check that finds no change is followed by quiet time
+        until(lambda: daemon.wake.set() or {"a-large.mp4", "b-largest.mp4"} <= daemon.bundle.media_census.sources.keys(), "they are listed")
+        census = daemon.bundle.media_census
+        assert census.sources.keys() == {"terms.pdf", "chart.png", "talk.wav", "tour.mp4", "a-large.mp4", "b-largest.mp4"}
+        assert [census.sources[s].byte_len for s in ("a-large.mp4", "b-largest.mp4")] == [64 * MIB + 1, 512 * MIB]
+        inline = [sid for sid, room in listed if room]
+        assert {"chart.png", "talk.wav", "tour.mp4"} <= {*inline} and not {"a-large.mp4", "b-largest.mp4"} & {*inline}  # the small ones did not wait
+        assert {sid for sid, room in listed if not room} >= {"a-large.mp4", "b-largest.mp4"} and not {"a.png", "a.wav", "c-larger.mp4"} & {s for s, _ in listed}
+
+        asked = []
+
+        @contextlib.contextmanager
+        def noted(self, sid):
+            with media_file(self, sid) as (stream, size):
+                yield io.BufferedReader(Parts(stream, asked)), size
+        pointers = {sid: source.pointer for sid, source in census.sources.items()}
+        with monkeypatch.context() as patch:
+            patch.setattr(Daemon, "media_file", noted)
+            patch.setattr(visual_open, "visual_slot", lambda: pytest.fail("it was read whole"))  # as everything is that is held whole
+            for sid in ("tour.mp4", "a-large.mp4", "b-largest.mp4"):
+                asked.clear()
+                assert opened(daemon, pointers[sid])["verified"] is True
+                assert max(much for _, much in asked) <= MIB and sum(much for _, much in asked) == census.sources[sid].byte_len
+        credited = []
+        monkeypatch.setattr(Daemon, "credit_open", lambda self, *args: credited.append(args))
+        monkeypatch.setattr(Daemon, "suspect", lambda self, sid: None)
+        for sid, change, error in (("a-large.mp4", lambda f: f.write(b"\1"), "stale_source"), ("a-large.mp4", lambda f: f.truncate(64 * MIB + 2), "stale_source"),
+                                   ("a-large.mp4", lambda f: f.truncate(64 * MIB), "stale_source"), ("b-largest.mp4", lambda f: f.truncate(512 * MIB + 1), "visual_video_too_large")):
+            with open(shop / sid, "r+b") as f:
+                change(f)
+            refused = opened(daemon, pointers[sid])
+            assert refused["error"] == error and not {"verified", "observations"} & refused.keys() and not credited, refused
+        assert "512 MiB" in refused["hint"] and "cannot help" in refused["hint"] and "detail" not in refused
+    [path.unlink() for path in shop.iterdir() if path.is_file() and path.stat().st_size > 60 * MIB]  # pytest would keep them
+
+
+@pytest.mark.parametrize("change", [lambda f: f.write(b"\0"), lambda f: f.truncate(400)])
+def test_a_video_that_changes_while_it_is_checked_is_never_verified(shop, monkeypatch, change):
+    with serving(shop) as daemon:
+        media_file, pointer = Daemon.media_file, mptr(daemon, "tour.mp4")
+
+        @contextlib.contextmanager
+        def changing(self, sid):
+            with media_file(self, sid) as (stream, size):
+                with open(shop / sid, "ab") as f:
+                    change(f)
+                yield stream, size
+        monkeypatch.setattr(Daemon, "media_file", changing)
+        assert opened(daemon, pointer)["error"] == "stale_source"
+
+
+def replaced(path, data):
+    """Another file of the same size in its place, though it is open."""
+    path.rename(path.with_name("aside.bin"))
+    path.write_bytes(data)
+
+
+@pytest.mark.parametrize("change, error", [(None, None), (lambda path, data: sized(path, len(data) + MIB), "stale_source"),
+                                           (lambda path, data: sized(path, len(data) - 1), "stale_source"), (replaced, "stale_source")])
+def test_nothing_beyond_what_was_admitted_is_read_below_the_buffer_of_a_file(tmp_path, change, error):
+    path, data = tmp_path / "clip.mp4", bytes(range(251)) * ((MIB + 12_345) // 251 + 1)
+    path.write_bytes(data := data[:MIB + 12_345])
+    asked, meanwhile = [], change and (lambda: change(path, data))
+    with daemon_module._open_without_blocking(path) as stream:
+        opened_as = io.BufferedReader(Parts(stream, asked, meanwhile))
+        if error:
+            with pytest.raises(visual_open.VisualOpenError, match=error):
+                visual_open.stream_digest(opened_as, len(data), path)
+        else:
+            assert visual_open.stream_digest(opened_as, len(data), path) == hashlib.sha256(data).hexdigest()
+    assert asked[:2] == [(0, MIB), (MIB, 12_345)] and all(at + much <= len(data) for at, much in asked)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+def test_a_video_that_is_replaced_by_the_same_bytes_while_it_is_checked_is_never_verified_nor_listed(shop, monkeypatch, listing):
+    with serving(shop) as daemon:
+        media_file, pointer, data = Daemon.media_file, mptr(daemon, "tour.mp4"), (shop / "tour.mp4").read_bytes()
+
+        @contextlib.contextmanager
+        def swapped(self, sid):
+            with media_file(self, sid) as (stream, size):
+                yield io.BufferedReader(Parts(stream, [], lambda: replaced(shop / sid, data))), size
+        monkeypatch.setattr(Daemon, "suspect", lambda self, sid: None)
+        monkeypatch.setattr(Daemon, "media_file", swapped)
+        if listing:
+            with pytest.raises(visual_open.VisualOpenError, match="stale_source"):
+                daemon._digested("tour.mp4")
+        else:
+            assert opened(daemon, pointer)["error"] == "stale_source"
+
+
+def measured_as(daemon, sids, *, moving=True, seconds=40):
+    """As if `seconds` of each of these videos had been measured, in which something moves, or of which only the look is known."""
+    def change(census, store, _):
+        spec = temporal.temporal_spec()
+        for sid in sids:
+            source, rows = census.sources[sid], temporal.empty_rows(0, seconds * 1000)
+            rows["flags"], rows["visual_features"][:, :6] = temporal.FLAG_APPEARANCE_VALID, 0.5
+            if moving:
+                rows["flags"] |= temporal.FLAG_MOTION_VALID
+                rows["visual_features"][:, 6:9] = 0.1
+            store.advance_video_temporal(census, source, temporal_spec=spec, task_start_ms=0, complete_until_ms=seconds * 1000, duration_ms=seconds * 1000,
+                                         origin_us=0, video_stream=0, audio_stream=None, complete=True, gaps=[], stt_spec="speech.v1:x", stt_rate=16_000,
+                                         stt_samples=0, shard=temporal.save_temporal_shard(daemon.shard_folder, source[:3], spec, rows, 0, seconds * 1000))
+    replace_media(daemon, change)
+
+
+def recognized_in(daemon, sids, text, count=12):
+    def add(census, store, _):
+        for sid in sids:
+            for n in range(count):
+                store.add(census, census.sources[sid], modality="video_keyframe", locator=f"video:t={n}.500", text_excerpt=f"{text} {n}",
+                          extractor_spec=media_worker.extractor_spec(), metadata={"ocr_status": "ok", "time_s": n + 0.5})
+    replace_media(daemon, add)
+
+
+found_by = lambda daemon, query, modality="video", **more: call(daemon, "atlas_map", query=query, modality=modality, **more)["media"]["found"]
+timed = lambda item: traces.video_span(item["ptr_id"].partition("#")[2])
+
+
+@pytest.fixture
+def reel(shop, monkeypatch):
+    """Nine videos called almost alike, all measured, and all of them showing the names of all of them again and again."""
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    names = [f"takes/clip-{n}.mp4" for n in range(9)]
+    put(shop, {name: name.encode() * 50 for name in names})
+    with serving(shop) as daemon:
+        measured_as(daemon, names)
+        recognized_in(daemon, names, " ".join(name.rpartition("/")[2] for name in names))
+        yield daemon, names
+
+
+def test_a_video_that_is_asked_for_by_its_name_always_leads_to_a_part_of_it_that_can_be_opened(reel, monkeypatch):
+    daemon, names = reel
+    monkeypatch.setattr(mcp_living, "MAX_SEARCHED_ROWS", 40)  # seconds: one of them is all that fits into a search
+    ways = {"by its file name": lambda sid: sid.rpartition("/")[2], "by its id": lambda sid: f"  {sid} "}
+
+    def leads(sid, query, k):
+        first = found_by(daemon, query, k=k)[0]
+        return first["source_id"] == sid and timed(first) is not None and first.get("open_hint") == "render=true"
+    for asked in ways.values():
+        kept = 0
+        for sid in names:  # the first of them all, the second, ..., the last
+            for k in (1, 2, 4, 8):
+                answer = call(daemon, "atlas_map", query=asked(sid), modality="video", k=k)
+                found = answer["media"]["found"]
+                assert leads(sid, asked(sid), k) and {m["source_id"] for m in found} == {sid} and len(found) == k and answer["media"]["files"] == {"video": 10}
+                assert len({m["ptr_id"] for m in found}) == k and "Not all" not in answer["media"].get("note", "")
+                about = opened(daemon, found[0]["ptr_id"])
+                kept += about["verified"] is True and about["source_id"] == sid and (about["start_ms"], about["end_ms"]) == timed(found[0])
+        assert kept == 36
+    monkeypatch.setattr(mcp_living, "_named_video", lambda *a: None)  # it is the name that does it
+    assert sum(leads(sid, ways["by its file name"](sid), k) for sid in names for k in (1, 2, 4, 8)) < 36
+
+
+def test_only_the_exact_name_of_one_video_narrows_a_search(reel, shop, monkeypatch):
+    daemon, names = reel
+    edit(daemon, shop, {"other/clip-3.mp4": b"another" * 9, "clip-4.mp4": b"at the top" * 9})
+    named = lambda query, modality="video": mcp_living._named_video(daemon.bundle.media_census, {"query": query, "modality": modality})
+    assert named("clip-5.mp4") == named(" takes/clip-5.mp4\n") == "takes/clip-5.mp4"
+    assert named("clip-4.mp4") == "clip-4.mp4" and named("takes/clip-4.mp4") == "takes/clip-4.mp4"  # an id goes before a file name
+    others = [("clip-3.mp4", "video"), ("Clip-5.mp4", "video"), ("elsewhere/clip-5.mp4", "video"), ("lip-5.mp4", "video"), ("clip-5", "video"), ("akes/clip-5.mp4", "video"),
+              ("what happens in clip-5.mp4", "video"), (r"takes\clip-5.mp4", "video"), ("./takes/clip-5.mp4", "video"), ("", "video"), ("clip-5.mp4", "all"),
+              ("chart.png", "video"), ("chart.png", "image"), ("talk.wav", "audio")]
+    answers = lambda: [call(daemon, "atlas_map", query=query, modality=modality, k=4) for query, modality in others]
+    assert not any(named(*other) for other in others)
+    before = answers()
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_living, "_named_video", lambda *a: None)
+        assert answers() == before
+
+
+def test_words_in_the_name_of_a_video_ask_for_nothing_to_be_measured(shop, monkeypatch):
+    put(shop, {"rapid-motion left.mp4": b"rapid" * 50})
+    with serving(shop) as daemon:
+        measured_as(daemon, ["rapid-motion left.mp4"])
+        looked = []
+        monkeypatch.setattr(Daemon, "look_closer", lambda self, *args: looked.append(args) or ({}, "unavailable"))
+        found = found_by(daemon, "rapid-motion left.mp4")
+        assert timed(found[0]) and {m["refinement"] for m in found if "refinement" in m} == {"coarse"} and not looked
+        assert found_by(daemon, "rapid motion on the left")[0]["refinement"] == "unavailable" and looked
+
+
+@pytest.mark.parametrize("k", [1, 2, 8])
+def test_a_named_video_of_which_nothing_was_measured_is_told_as_a_whole_and_no_time_is_made_up(shop, monkeypatch, k):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    with serving(shop) as daemon:
+        whole = mptr(daemon, "tour.mp4")
+        assert [m["ptr_id"] for m in found_by(daemon, "tour.mp4", k=k)] == [whole]
+        recognized_in(daemon, ["tour.mp4"], "tour.mp4")
+        found = found_by(daemon, "tour.mp4", k=k)
+        assert found[0]["ptr_id"] == whole and len(found) == k and not any(map(timed, found)) and opened(daemon, whole)["verified"]
+        measured_as(daemon, ["tour.mp4"], moving=False)  # nothing is known but how it looks: that is no reason to name no part of it
+        first = found_by(daemon, "tour.mp4", k=k)[0]
+        assert timed(first) and opened(daemon, first["ptr_id"])["verified"] is True
+        monkeypatch.setattr(temporal, "temporal_spec", lambda: "temporal.v1:other")  # these are other measurements
+        found = found_by(daemon, "tour.mp4", k=k)
+        assert found[0]["ptr_id"] == whole and not any(map(timed, found)) and opened(daemon, first["ptr_id"])["error"] == "invalid_pointer"
+
+
+def test_a_named_video_never_leads_to_measurements_or_bytes_that_are_not_current(shop, monkeypatch):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    with serving(shop) as daemon:
+        measured_as(daemon, ["tour.mp4"])
+        old = found_by(daemon, "tour.mp4", k=1)[0]["ptr_id"]
+        [file] = daemon.shard_folder.iterdir()
+        good = file.read_bytes()
+        file.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
+        assert found_by(daemon, "tour.mp4", k=1)[0]["ptr_id"] == mptr(daemon, "tour.mp4")  # as a whole, for its measurements are damaged
+        file.write_bytes(good)
+        assert found_by(daemon, "tour.mp4", k=1)[0]["ptr_id"] == old
+        raw = (shop / "tour.mp4").read_bytes()
+        edit(daemon, shop, {}, "tour.mp4")
+        assert not call(daemon, "atlas_map", query="tour.mp4", modality="video").get("media", {}).get("found")
+        edit(daemon, shop, {"tour.mp4": raw})  # the same bytes in another life
+        until(lambda: "tour.mp4" in daemon.bundle.media_census.sources, "it is back")
+        assert found_by(daemon, "tour.mp4", k=1)[0]["ptr_id"] == mptr(daemon, "tour.mp4") != old.partition("#")[0]
+        for render in (False, True):
+            refused = opened(daemon, old, render=render)
+            assert refused["error"] == "stale_media_pointer" and "mptr:" not in json.dumps(refused)
+
+
+def test_the_first_part_of_a_named_video_is_one_that_may_be_shown_if_there_is_any(shop, monkeypatch):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    monkeypatch.setattr(Daemon, "_keep_secrets", lambda self: None)  # what is remembered here is known in memory alone
+    monkeypatch.setattr(Daemon, "_read_video", lambda *a, **k: pytest.fail("nothing is read for it"))
+    put(shop, {".env.mp4": b"secret by name" * 9})
+    with serving(shop) as daemon:
+        assert mcp_living._named_video(daemon.bundle.media_census, {"query": ".env.mp4", "modality": "video"}) is None
+        assert ".env" not in json.dumps(call(daemon, "atlas_map", query=".env.mp4", modality="video").get("media", {}))
+        measured_as(daemon, ["tour.mp4"])
+        source = daemon.bundle.media_census.sources["tour.mp4"]
+        best = timed(found_by(daemon, "tour.mp4", k=1)[0])
+        note = lambda *moments: replace_media(daemon, lambda census, store, _: store.note_secret_pixels(
+            census, census.sources["tour.mp4"], [traces.video_at(ms) for ms in moments]))
+        for remember in (lambda ms: daemon.remember_secrets(source, [ms]), note):  # known in memory alone; written down
+            remember(best[0] + 1)
+            for k in (1, 8):
+                found = found_by(daemon, "tour.mp4", k=k)
+                assert found[0]["open_hint"] == "render=true" and not timed(found[0])[0] <= best[0] + 1 < timed(found[0])[1]
+                assert all("open_hint" not in m and m["pixels"] == "withheld" for m in found if timed(m) and timed(m)[0] <= best[0] + 1 < timed(m)[1])
+            refused = opened(daemon, f"{source.pointer}#video:t={best[0]}..{best[1]}", render=True, allow_uninspected_visual=True)
+            assert refused["error"] == "secret_refused" and "mptr:" not in json.dumps(refused)
+            daemon.secret_moments.clear()
+
+        media = mcp_living._media
+
+        def meanwhile(*args, **more):  # one is seen in it after it was chosen, and before the answer is let go
+            told = media(*args, **more)
+            assert told["found"][0]["open_hint"] == "render=true"
+            daemon.remember_secrets(source, [timed(told["found"][0])[0]])
+            return told
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_living, "_media", meanwhile)
+            [item] = found_by(daemon, "tour.mp4", k=1)
+            assert "open_hint" not in item and item["pixels"] == "withheld"
+        note(*range(500, 40_000, 1000))  # there is none
+        found = found_by(daemon, "tour.mp4", k=8)
+        assert timed(found[0]) and not any("open_hint" in m for m in found)
+        for ptr_id in (source.pointer, f"{source.pointer}#video:t=0..40000", f"{source.pointer}#video:t=0..5000", f"{source.pointer}#video:t=0.500"):
+            refused = opened(daemon, ptr_id, render=True, allow_uninspected_visual=True)
+            assert refused["error"] in ("visual_unsupported_type", "visual_interval_too_long", "secret_refused") and "mptr:" not in json.dumps(refused)
+            assert refused.get("subwindow_ptr_ids", []) == []
+
+
+def test_what_was_said_where_a_secret_is_written_down_leads_to_no_picture(shop, monkeypatch):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    with serving(shop) as daemon:
+        measured_as(daemon, ["tour.mp4"])
+        source = daemon.bundle.media_census.sources["tour.mp4"]
+        replace_media(daemon, lambda census, store, _: store.add(
+            census, source, modality="video_transcript", locator="video:t=0..25000", text_excerpt="the harbour", extractor_spec=store.spoken_spec(source),
+            metadata={"start_ms": 0, "end_ms": 25_000}))
+        said = lambda: next(m for m in found_by(daemon, "harbour") if m.get("kind") == "video_transcript")
+        before = said()
+        assert before["open_hint"] == "render=true" and before["pixels"] == "uninspected"
+        replace_media(daemon, lambda census, store, _: store.note_secret_pixels(census, source, [traces.video_at(timed(before)[0] + 500)]))
+        after = said()
+        assert not daemon.secret_moments  # it is known in no memory, only from what is written down
+        assert after["ptr_id"] == before["ptr_id"] and after["pixels"] == "withheld" and "open_hint" not in after
+
+
+@pytest.mark.parametrize("written_down", [False, True])
+def test_a_secret_at_one_moment_of_a_short_video_does_not_withhold_the_rest_of_it(shop, monkeypatch, written_down):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    monkeypatch.setattr(Daemon, "_keep_secrets", lambda self: None)
+    with serving(shop) as daemon:
+        measured_as(daemon, ["tour.mp4"], moving=False, seconds=15)
+        source = daemon.bundle.media_census.sources["tour.mp4"]
+
+        def remember(*moments):
+            if written_down:
+                replace_media(daemon, lambda census, store, _: store.note_secret_pixels(census, source, map(traces.video_at, moments)))
+            else:
+                daemon.remember_secrets(source, moments)
+
+        def first():
+            [item] = found_by(daemon, "tour.mp4", k=1)
+            if clean := item.get("open_hint") == "render=true":
+                assert opened(daemon, item["ptr_id"])["verified"] is True and item.get("pixels") != "withheld"
+            return timed(item), clean
+        assert first() == ((0, 15_000), True)
+        remember(1000)
+        assert first() == ((5000, 15_000), True)
+        remember(8000)
+        assert first() == ((10_000, 15_000), True)
+        remember(14_500)
+        assert first() == ((2000, 7000), True)  # not where the others would begin
+        remember(4500)
+        assert first() == ((9000, 14_000), True)
+        remember(11_500)
+        assert first() == ((2000, 3000), True)  # one second is still better than none
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_living, "MAX_BARRED_ROWS", 2)
+            assert first() == ((0, 15_000), False)
+        remember(*range(500, 15_000, 1000))
+        assert first() == ((0, 15_000), False)
+
+
+@pytest.mark.parametrize("budget", [3600, 15])
+def test_a_clean_part_of_a_video_is_found_however_late_the_first_measured_second_is(shop, monkeypatch, budget):
+    monkeypatch.setattr(Daemon, "_sweep_shards", lambda self: None)
+    monkeypatch.setattr(Daemon, "_keep_secrets", lambda self: None)
+    monkeypatch.setattr(mcp_living, "MAX_BARRED_ROWS", budget)  # not one second of it is spent where nothing was measured
+    with serving(shop) as daemon:
+        def measured(census, store, _):
+            source, spec, rows = census.sources["tour.mp4"], temporal.temporal_spec(), temporal.empty_rows(0, 3_615_000)
+            rows["flags"][:3600] = temporal.FLAG_GAP
+            rows["flags"][3600:], rows["visual_features"][3600:, :6] = temporal.FLAG_APPEARANCE_VALID, 0.5
+            store.advance_video_temporal(census, source, temporal_spec=spec, task_start_ms=0, complete_until_ms=3_615_000, duration_ms=3_615_000, origin_us=0,
+                                         video_stream=0, audio_stream=None, complete=True, gaps=[[0, 3_600_000, "no_video"]], stt_spec="speech.v1:x",
+                                         stt_rate=16_000, stt_samples=0, shard=temporal.save_temporal_shard(daemon.shard_folder, source[:3], spec, rows, 0, 3_615_000))
+            store.note_secret_pixels(census, source, [traces.video_at(3_601_000)])
+        replace_media(daemon, measured)
+        [item] = found_by(daemon, "tour.mp4", k=1)
+        assert timed(item) == (3_605_000, 3_615_000) and item["open_hint"] == "render=true" and "pixels" not in item
+        assert opened(daemon, item["ptr_id"])["verified"] is True

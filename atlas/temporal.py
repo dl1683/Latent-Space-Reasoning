@@ -1011,9 +1011,14 @@ def dense_signal(found: Mapping[str, Any], where: str = "") -> str | None:
     return f"steady movement{place} without rapid reversals" if found["displacement_px"] >= 0.25 and found["reversals_per_s"] < 1 else None
 
 
+def observed(rows: np.ndarray) -> np.ndarray:
+    """In which of these rows anything at all was measured."""
+    return rows["flags"] & (FLAG_APPEARANCE_VALID | FLAG_MOTION_VALID | FLAG_ACOUSTIC_VALID) != 0
+
+
 def is_observed(rows: np.ndarray) -> bool:
     """Whether anything at all was measured in any of these rows."""
-    return bool((rows["flags"] & (FLAG_APPEARANCE_VALID | FLAG_MOTION_VALID | FLAG_ACOUSTIC_VALID)).any())
+    return bool(observed(rows).any())
 
 
 # --- Parts of a video that can be named --------------------------------------------------------------------------------

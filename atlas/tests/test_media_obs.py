@@ -875,6 +875,9 @@ def test_only_an_answer_about_exactly_this_part_of_this_file_ever_moves_it_on(me
     assert where(merge(replies=[foreign, late, {}, {}], **failed)) == (5000, True, [[2000, 5000, "failed"]])
 
     assert where(merge(**failed)) == (5000, True, [[2000, 5000, "failed"]])  # what is in the file cannot be read, and it says where it ends
+    for status in (*daemon_module.UNMEASURABLE, "decoder_memory_limit"):  # pictures too large for the decoder are too large, as ever
+        assert where(merge(status=status)) == (5000, True, [[2000, 5000, "failed"]]) and where(merge(status=status, replies=[{}])) == still, status
+    assert daemon_module.UNMEASURABLE == ("failed", "memory_budget_exceeded", "visual_input_too_large")
     assert where(merge(duration=90_000, **failed)) == (32_000, False, [[2000, 32_000, "failed"]])
     assert where(merge(duration=0, **failed)) == still  # how long it is is not known: nobody said that this is the end
     assert where(merge(duration=0, **{**fine, "complete_until_ms": 2000, "duration_ms": 2000, "shard": None})) == (2000, True, [])  # now somebody did

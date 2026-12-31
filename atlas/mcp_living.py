@@ -42,6 +42,7 @@ MAX_MEDIA_FOUND, MEDIA_CHARS = 3, 200  # pictures, sounds and pages told beside 
 MAX_MOMENTS, MIN_MOMENT = 2, 0.15  # parts of videos told in a search of everything, and how well they must answer it
 NEAR_BEST = 0.4  # of the best score: a part of a video that answers worse is not one of those in which it was measured
 REFINE_WAIT_S, MAX_SEARCHED_ROWS = 4.0, 100_000  # for a closer look at the best of them; seconds of videos ranked for one search
+MAX_BARRED_ROWS = 3600  # measured seconds of a video in which every part shows a secret, searched one by one for some that do not
 MAX_SUBWINDOWS = 20  # parts of a longer part of a video that are named, each short enough to be shown
 MAX_GAPS = 8  # parts of a recording without a transcript that are named
 MEDIA_LOOKS = 3  # at the list of media for one search, while it keeps changing
@@ -308,18 +309,28 @@ HINTS = {  # what to do next, where that is not to correct the arguments and the
     "media_changed": "a picture, sound or video changed while this was being read; send the same call again",
     "visual_input_malformed": "this file cannot be shown; it may be damaged",
     "visual_input_too_large": "this file is too large to be shown",
+    "visual_video_too_large": "the video container exceeds 512 MiB. Use a smaller local video or external extraction; repeating this open cannot help",
+    "visual_memory_budget_exceeded": "the worker memory limit was reached or could not be verified. Open the same ptr_id without render; do not "
+                                     "repeat this render",
+    "visual_decoder_memory_limit": "decoded frames exceed the memory limit. Open the same ptr_id without render, or use a copy of lower resolution "
+                                   "or bit depth",
     "visual_payload_too_large": "this picture is too detailed to be sent; for a PDF page retry with a smaller dpi",
     "visual_busy": "other pictures are being made; retry shortly",
     "visual_uninspected_pixels": "nothing has checked all of this picture for credentials yet. Retry later, or pass "
                                  "allow_uninspected_visual=true to see it anyway",
     "visual_unsupported_type": "render=true shows only PNG, JPEG and WebP images, PDF pages and parts of videos (mptr:...#video:t=<start>..<end>)",
-    "visual_interval_too_long": "at most 15 seconds of a video are shown at once: open one of `subwindow_ptr_ids` with render=true",
+    "visual_interval_too_long": "at most 15 seconds of a video are shown at once: open the same ptr_id without render, which names the measured "
+                                "parts of it that can be shown",
     "visual_decode_limit": "too much of the video before this part would have to be decoded to show it; open the same ptr_id without render",
     "visual_no_frames": "no picture of the video begins in this part; use a longer one from atlas_map",
     "visual_unavailable": "video decoding is not installed here; docs/MCP_SETUP.md says how to add it. Open the same ptr_id without render",
     "semantic_unsupported_type": "verify_semantic=true reads the notes and links of a PDF page",
     "semantic_not_read": "the notes and links of this page were not read yet, or are not kept any more, so there may be some; retry "
                          "later, or look at the page with render=true",
+}
+VIDEO_HINTS = {  # the same for a video, where it differs
+    "visual_input_too_large": "the video frame exceeds the supported pixel bounds. Open the same ptr_id without render",
+    "visual_input_malformed": "sheet construction failed; the video may be damaged. Open the same ptr_id without render",
 }
 TRACE_HINTS = {  # the same for `atlas_trace` alone, which takes only exact ids
     "media": "Without a verified media observation or open, only text pointers can be recorded. Open the media with atlas_open first.",
@@ -1314,29 +1325,71 @@ def _media_text(record: Mapping[str, Any]) -> str:
     return text if len(text) <= MEDIA_CHARS else text[:MEDIA_CHARS - 1] + "\u2026"
 
 
+def _named_video(census: Any, args: Mapping[str, Any]) -> str | None:
+    """The one current video that a search of videos asks for by nothing but its exact name: its source id, else its file name if no
+    other video has that. None for any other search, which is about all of them."""
+    name = args["query"].strip()
+    if args["modality"] != "video" or not name:
+        return None
+    videos = [sid for sid, source in census.sources.items() if source.modality == "video" and sid.endswith(name)
+              and not _is_secret_path(sid) and not atlas.snapshot.is_withheld_path(sid)]
+    alike = [sid for sid in videos if sid.rpartition("/")[2] == name]
+    return name if name in videos else alike[0] if len(alike) == 1 else None
+
+
+def _measured_parts(store: Any, source: Any, rows: Any, spec: str, barred: Callable[[int, int], bool]) -> Iterator[Any]:
+    """The parts of a video that can be shown and in which anything was measured, in the order of their time. After them, for when all of
+    those are `barred`, shorter ones made of whole seconds in each of which something was measured and none is `barred`: of 10 and of 5
+    seconds, then of 5 and of 1 wherever they fit. Those are looked for in the first `MAX_BARRED_ROWS` seconds that were measured, wherever
+    in the video they are."""
+    from . import temporal
+
+    begins, ends, spans = rows["start_ms"].astype("i8"), rows["start_ms"].astype("i8") + rows["duration_ms"], store.video_spans(source)
+
+    def part(a: int, b: int, i: int, j: int) -> Iterator[Any]:
+        if temporal.is_observed(rows[i:j]) and store.span_shards(source, (a, b), spec):
+            coverage = round(float((rows["flags"][i:j] & temporal.FLAG_GAP == 0).mean()), 3)
+            yield temporal.Window(a, b, 0.0, *temporal.describe(rows, i, j), 0.0, coverage)
+
+    for a, b in temporal.subwindows(0, spans[-1][1], spans) if spans else ():
+        yield from part(a, b, int((ends <= a).sum()), int((begins < b).sum()))
+    known = temporal.observed(rows).nonzero()[0][:MAX_BARRED_ROWS].tolist()
+    clean = {i for i in known if not barred(int(begins[i]), int(ends[i]))}
+    for size, step in ((10, 5), (5, 5), (5, 1), (1, 1)) if len(clean) < len(known) else ():
+        for i in known:
+            if i % step == 0 and clean.issuperset(range(i, i + size)):
+                yield from part(int(begins[i]), int(ends[i + size - 1]), i, i + size)
+
+
 def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float) -> tuple[list[dict[str, Any]], bool, str]:
     """`(parts of videos, whether they go before words that match, a note)`. They are those in which what the query asks for was measured
     most, such as movement, color, cuts or pauses; if it asks for nothing of the kind, some with any activity from all over a video,
     but only if videos were asked for. The best are looked at more closely if the question is about movement and this computer has
-    nothing else to do; what is not done by `deadline` is told as it is."""
+    nothing else to do; what is not done by `deadline` is told as it is. If a video is asked for by its name, they are of that one alone,
+    what its name says is not taken for a question, and the first is one that may be shown, if there is any."""
     from . import temporal
     from .media_worker import MAX_REFINED, MAX_REFINED_MS, stt_spec
 
     census, store, kind, text = bundle.media_census, bundle.media_obs, args["modality"], args["query"].strip()
     if census is None or store is None or kind not in ("all", "video") or not text:
         return [], False, ""
-    query = temporal.parse_temporal_query(text)
+    scope = _named_video(census, args)
+    query = temporal.parse_temporal_query("" if scope else text)
     named = [c for c in query.concepts if c not in ("sequence", "region")]
     if kind == "all" and not named:
         return [], False, ""
     most = MAX_MOMENTS if kind == "all" else args["k"] if query.concepts else min(args["k"], MAX_MEDIA_FOUND)
     said: dict[str, list[tuple[int, int, float]]] = {}
-    for r in store.search(text, census, k=50, admits=lambda s: s.modality == "video" and not _is_secret_path(s.source_id), stt_spec=stt_spec()):
+    for r in store.search(text, census, k=50, admits=lambda s: s.modality == "video" and scope in (None, s.source_id)
+                          and not _is_secret_path(s.source_id), stt_spec=stt_spec()):
         if at := video_span(r["locator"]) or (ms := video_moment(r["locator"])) is not None and (ms, ms + 1000):
             said.setdefault(r["source_id"], []).append((*at, r["score"]))
     top = max((weight for some in said.values() for *_, weight in some), default=1.0) or 1.0
+    barred = lambda source, a, b: (store.pixel_inspection(census, source.source_id, f"video:t={a}..{b}") == "secret"
+                                   or daemon.is_secret(source, (a, b)))
+    withheld = lambda source, w: barred(source, w.start_ms, w.end_ms)
     found, room, skipped, spec = [], MAX_SEARCHED_ROWS, 0, temporal.temporal_spec()
-    for sid in sorted((s for s in store.video_temporal_progress if s in census.sources), key=lambda s: (s not in said, s)):
+    for sid in sorted((s for s in store.video_temporal_progress if s in census.sources and scope in (None, s)), key=lambda s: (s not in said, s)):
         source, size = census.sources[sid], sum(shard["rows"] for shard in store.video_temporal_progress[sid][2]["shards"])
         if _is_secret_path(sid) or not size:
             continue
@@ -1348,6 +1401,10 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
         room -= size
         found += [(source, w) for w in temporal.rank_windows(rows, query, most, near=[(a, b, weight / top) for a, b, weight in said.get(sid, ())])
                   if (kind != "all" or w.score >= MIN_MOMENT) and store.span_shards(source, (w.start_ms, w.end_ms), spec)]
+        if scope and all(withheld(*one) for one in found):  # nor if nothing in it moves or sounds
+            parts = lambda: ((source, w) for w in _measured_parts(store, source, rows, spec, functools.partial(barred, source)))
+            lead = next((one for one in parts() if not withheld(*one)), None) or (None if found else next(parts(), None))
+            found = [lead, *found] if lead else found
     if query.concepts and found:
         best_score = max(w.score for _, w in found)
         found = [(source, w) for source, w in found if w.score >= min(best_score, NEAR_BEST * best_score)]
@@ -1358,6 +1415,8 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
         found.sort(key=lambda one: (-best[one[0].source_id], one[0].source_id, one[1].start_ms))
     else:
         found.sort(key=lambda one: (-one[1].score, one[0].source_id, one[1].start_ms))
+    if scope:
+        found.sort(key=lambda one: withheld(*one))
     found = found[:most]
     closer, state, tried = {}, "coarse", []
     if kind == "video" and query.concepts and any(name in temporal.MOVING for name in query.weights):
@@ -1373,7 +1432,7 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
         seen = closer.get(part)
         more = temporal.dense_signal(seen, query.where) if seen else None
         signals = [*([more] if more else ()), *w.signals][:temporal.MAX_SIGNALS]
-        hidden = store.pixel_inspection(census, source.source_id, locator) == "secret" or daemon.is_secret(source, (w.start_ms, w.end_ms))
+        hidden = withheld(source, w)
         told.append((bool("jitter" in query.concepts and more and more.startswith("rapid")), {
             "source_id": source.source_id, "ptr_id": _media_ptr(source, locator), "modality": "video", "start_ms": w.start_ms, "end_ms": w.end_ms,
             "signals": signals, "baseline_ms": [*(w.baseline_ms or ())], "refinement": "complete" if seen else state if part in tried else "coarse",
@@ -1390,7 +1449,8 @@ def _media(daemon: Any, bundle: Any, args: Mapping[str, Any], matched_text_hits:
            moments: tuple[Sequence[dict[str, Any]], bool, str] = ((), False, "")) -> dict[str, Any] | None:
     """What was recognized in images, sound, video and PDF pages that matches the query, then such files whose name does: with
     two of its words when a search of everything found text with any of them. The files themselves without a query. None when
-    there is nothing to tell. Parts of videos from `_moments` take turns with what was recognized, or come after it."""
+    there is nothing to tell. Parts of videos from `_moments` take turns with what was recognized, or come after it. A video that is
+    asked for by its name is told alone, and first of all by a part of it that was measured, or as a whole if there is none."""
     from .chunk import tokenize_generic
     from .media_worker import extractor_spec, stt_spec
 
@@ -1401,11 +1461,15 @@ def _media(daemon: Any, bundle: Any, args: Mapping[str, Any], matched_text_hits:
     asked = lambda s: kind in ("all", s.modality) and not _is_secret_path(s.source_id)
     sources = [s for _, s in sorted(census.sources.items()) if asked(s)]
     files = Counter(s.modality for s in sources if s.modality != "pdf")
+    scope = _named_video(census, args)
+    sources = [s for s in sources if scope in (None, s.source_id)]
     found: dict[tuple[str, str], dict[str, Any]] = {}
 
     def tell(source: Any, locator: str, text: str = "", what: str = "", **more: Any) -> None:
         if len(found) < most and (key := (source.source_id, locator)) not in found:
             pixels = None if source.modality == "audio" else store.pixel_inspection(census, source.source_id, locator)
+            if pixels == "secret":  # nor what is said there leads to its pictures
+                more.pop("open_hint", None)
             found[key] = {"ptr_id": _media_ptr(source, locator), "source_id": source.source_id, "locator": locator, "modality": source.modality,
                           **({"kind": what, "text": text} if text else {}), **({"pixels": {"clean": "inspected", "secret": "withheld"}.get(
                               pixels, "uninspected")} if source.modality != "audio" else {}), **more}
@@ -1420,7 +1484,10 @@ def _media(daemon: Any, bundle: Any, args: Mapping[str, Any], matched_text_hits:
                 if len(found) < most:
                     found.setdefault((item["source_id"], item["ptr_id"].partition("#")[2]), item)
 
-        for r in store.search(query, census, k=50, admits=asked, stt_spec=stt_spec()):
+        if scope:
+            show(itertools.islice(waiting, 1))
+        measured = bool(found)
+        for r in store.search(query, census, k=50, admits=lambda s: asked(s) and scope in (None, s.source_id), stt_spec=stt_spec()):
             if lead:
                 show(itertools.islice(waiting, 1))
             at, more = r["locator"], {}
@@ -1432,6 +1499,14 @@ def _media(daemon: Any, bundle: Any, args: Mapping[str, Any], matched_text_hits:
                 more = {"open_hint": "render=true"}
             tell(census.sources[r["source_id"]], at, _media_text(r), r["modality"], **more)
         show(waiting)
+        if scope and not measured:  # however much was recognized in it
+            recognized = dict(found)
+            found.clear()
+            if whole := recognized.pop((scope, "video"), None):
+                found[scope, "video"] = whole
+            else:
+                tell(census.sources[scope], "video")
+            found.update(itertools.islice(recognized.items(), most - 1))
         terms, need = list(dict.fromkeys(tokenize_generic(query))), 2 if kind == "all" and matched_text_hits else 1
         named = [s for s in sources if s.modality != "pdf" and sum(t in s.source_id.lower() for t in terms) >= need]
     else:
@@ -1896,7 +1971,8 @@ def _no_pages(why: str) -> ToolError:
 def _render_retry(kind: str) -> str:
     if kind == "video":
         return ("Video rendering is unavailable for a whole file, or for a moment that is no completely checked keyframe. Open the same ptr_id "
-                "without render for what was read of it, or a part that atlas_map(modality=\"video\") names (video:t=<start>..<end>) with render=true.")
+                "without render, or call atlas_map(modality=\"video\", query=\"<exact source_id>\") and use a returned eligible interval "
+                "(video:t=<start>..<end>) or checked keyframe with render=true.")
     return f"{kind.capitalize()} rendering is unavailable. Open the same ptr_id without render for available transcript and sound activity."
 
 
@@ -1904,7 +1980,7 @@ def _refusal(exc: Exception, sid: str, *, passage: Any = None, kind: str = "") -
     """A refusal of the parts that read media, as a tool tells it. What they say of a file never quotes it."""
     reason = getattr(exc, "reason", "verification_failed")
     detail = str(exc).partition(": ")[2]
-    hint = None
+    hint = VIDEO_HINTS.get(reason) if kind == "video" else None
     if reason == "visual_uninspected_pixels":
         consent = "Only request unchecked pixels with allow_uninspected_visual=true if explicitly authorized."
         if kind == "pdf" and passage is not None:
@@ -2003,7 +2079,7 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     at = lambda r: r["extractor_spec"] == spoken_by.get(r["modality"], r["extractor_spec"]) and (
         r["modality"] in parts["video"] and _touches(r["locator"], span) if span else r["locator"] == locator or r["modality"] in parts.get(locator, ()))
     if span and args["render"] and span[1] - span[0] > visual_open.MAX_VIDEO_RENDER_MS:
-        raise ToolError("visual_interval_too_long", source_id=sid, **_subwindows(store, source, span, read_by[2]))
+        raise ToolError("visual_interval_too_long", source_id=sid, subwindow_ptr_ids=[])  # a refusal vouches for no other pointer
     when = lambda r: r["metadata"].get("time_s", r["metadata"].get("start_ms", 0) / 1000)
     here = lambda held: sorted((r for i in held.source_index.get(sid, ()) if at(r := held.observations[i])),
                                key=lambda r: (when(r), r["modality"])) if source else []
@@ -2062,6 +2138,11 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
             elif args["render"] and keyframe:
                 with visual_open.visual_slot():
                     picture, sheet = daemon.show_keyframe(bundle, source, keyframe)
+            elif kind == "video":  # never held whole
+                if size > visual_open.MAX_VIDEO_BYTES:
+                    raise visual_open.VisualOpenError("visual_video_too_large")
+                if visual_open.stream_digest(stream, size, daemon.root / sid) != sha256:
+                    raise visual_open.VisualOpenError("stale_source")
             elif size > visual_open.MAX_INPUT_BYTES:
                 raise visual_open.VisualOpenError("visual_input_too_large", "file is over 64 MiB")
             else:

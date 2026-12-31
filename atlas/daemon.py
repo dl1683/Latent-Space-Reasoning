@@ -55,7 +55,7 @@ REST = 10  # after re-reading every file, leave that alone for this many times a
 PREVIEW_CHARS, SCOPE_CHARS = 108, 48
 NLI_ENV = "ATLAS_ENABLE_NLI"  # "1", and nothing else, switches the scoring of similar passages on
 NLI_MODULE, MEDIA_MODULE = "atlas.nli_worker", "atlas.media_worker"
-MAX_MEDIA_BYTES = 64 * 1024 * 1024  # of one image, sound, video or PDF: larger ones can be neither read nor shown
+MAX_MEDIA_BYTES = 64 * 1024 * 1024  # of one image, sound or PDF: larger ones can be neither read nor shown. For a video see `_most_bytes`
 INLINE_MEDIA_BYTES, QUIET_MEDIA_BYTES = 64 * 1024 * 1024, 512 * 1024 * 1024  # digested before the list of them is published
 SIGN_S = 5.0  # for the drawings of a page that is shown before it was read
 MEDIA_TRIES, MAX_PDF_SCANS = 2, 32  # for a page or file that gave no result; PDFs whose search for secrets is remembered
@@ -335,6 +335,13 @@ class _Interruptible:
             rows[batch] = self._encoder.encode_texts([texts[i] for i in batch], on_batch=lambda _done, _total: self._check())
             self._encoded(len(batch))
         return rows, [rows[i:i + 1] for i in range(len(texts))]
+
+
+def _most_bytes(source_id: str) -> int:
+    """How large a media file may be to be listed. Only a video may be larger than the others, for it is never held whole."""
+    from .visual_open import MAX_VIDEO_BYTES
+
+    return MAX_VIDEO_BYTES if media_obs.media_modality(source_id) == "video" else MAX_MEDIA_BYTES
 
 
 def _open_without_blocking(path: Path) -> BinaryIO:
@@ -1449,7 +1456,8 @@ class Daemon:
         print(f"atlas: a part of a video could not be shown: {status}", file=sys.stderr)
         return visual_open.VisualOpenError({
             **dict.fromkeys(("deferred", "unreadable", "timeout", "cancelled", "closed"), "visual_busy"), "unavailable": "visual_unavailable",
-            "memory_budget_exceeded": "visual_input_too_large", "input_too_large": "visual_input_too_large"}.get(
+            "memory_budget_exceeded": "visual_memory_budget_exceeded", "decoder_memory_limit": "visual_decoder_memory_limit",
+            "input_too_large": "visual_video_too_large"}.get(
                 status, status if status.startswith(("visual_", "stale_")) else "visual_input_malformed"))
 
     def show_keyframe(self, seen: Bundle, source: MediaSource, record: Mapping[str, Any]) -> tuple[Any, dict[str, Any]]:
@@ -2600,27 +2608,28 @@ class Daemon:
 
     def _digested(self, sid: str) -> str:
         """The digest of a media file, read as a stream."""
+        from .visual_open import stream_digest
+
         with self.media_file(sid) as (stream, size):
-            if size > MAX_MEDIA_BYTES:
+            if size > _most_bytes(sid):
                 raise OSError("too large")
-            digest = hashlib.sha256()
-            while part := stream.read(1 << 20):
-                digest.update(part)
-        return digest.hexdigest()
+            return stream_digest(stream, size, self.root / sid)
 
     def _list_media(self, room: int = 0) -> None:
         """Digest the media files that are new or changed, those listed before first, then those to digest again, the longest
-        waiting first, and publish the list if it differs. After a check of the folder up to `room` bytes, but at least one file;
-        in quiet time all of them, a part at a time, and a change of the folder comes first."""
+        waiting first, and publish the list if it differs. After a check of the folder up to `room` bytes, but at least one file, and
+        no video that is larger than that; in quiet time all of them, a part at a time, and a change of the folder comes first."""
         quiet, more = not room, True
         while more:
             seen, spent, more, order = self.bundle, 0, False, {s: n for n, s in enumerate(self.media_seen)}
             same = lambda s: self.media_seen.get(s, (None,))[0] == self.stats[s]
             waiting = [s for s, st in self.stats.items() if media_obs.media_modality(s) not in (None, "pdf")
-                       and st[1] <= MAX_MEDIA_BYTES and (s in self.media_again or not same(s))]
+                       and st[1] <= _most_bytes(s) and (s in self.media_again or not same(s))]
             for sid in sorted(waiting, key=lambda s: (same(s), s not in seen.media_census.sources, order.get(s, 0), s)):
                 if quiet:
                     self._give_way()
+                if room and self.stats[sid][1] > room and media_obs.media_modality(sid) == "video":
+                    continue  # it waits for quiet time, and what is smaller does not wait for it
                 if spent and spent + self.stats[sid][1] > (room or QUIET_MEDIA_BYTES):
                     more = quiet
                     break
@@ -2637,7 +2646,7 @@ class Daemon:
                         self.media_due = True
                         self.media_waits = {s: wait for s, wait in self.media_waits.items() if s.source_id != sid}
                     self.media_again.discard(sid)
-            if not self.media_due and all(s.modality == "pdf" or self.stats.get(sid, (0, MAX_MEDIA_BYTES + 1))[1] <= MAX_MEDIA_BYTES
+            if not self.media_due and all(s.modality == "pdf" or sid in self.stats and self.stats[sid][1] <= _most_bytes(sid)
                                           for sid, s in seen.media_census.sources.items()):
                 return
             census, store = self._moved_media(seen.media_census, seen.media_obs, seen.generation, seen.pin.source_obs, self.stats,
@@ -2667,7 +2676,7 @@ class Daemon:
                     entry = sources.get(sid, {})
                     if entry.get("kind") == "derived" and len(entry["content_sha256"]) == 64 and entry["byte_len"]:
                         seen[sid] = entry["content_sha256"], entry["byte_len"]
-                elif kind and st[1] <= MAX_MEDIA_BYTES:
+                elif kind and st[1] <= _most_bytes(sid):
                     then, sha = self.media_seen.get(sid, (None, ""))
                     if then == st and sha:
                         seen[sid] = sha, st[1]
@@ -3081,7 +3090,8 @@ class Daemon:
                     temporal.load_reference(folder, source[:3], spec, found["shard"])
                 onward = {k: found[k] for k in ("complete_until_ms", "complete", "duration_ms", "origin_us", "video_stream", "audio_stream",
                                                 "shard", "gaps", "stt_rate", "stt_samples")}
-            elif (status not in UNMEASURABLE or self.media_tries[source, task] < MEDIA_TRIES or state is None or state["origin_us"] is None
+            elif (("visual_input_too_large" if status == "decoder_memory_limit" else status) not in UNMEASURABLE  # its pictures are too large
+                    or self.media_tries[source, task] < MEDIA_TRIES or state is None or state["origin_us"] is None
                     or state["duration_ms"] <= task.task_start_ms):
                 print(f"atlas: measuring a video gave no result: {result.status} {result.error or status}", file=sys.stderr)
                 return

@@ -59,8 +59,8 @@ from .extract import canonical_json
 from .media_obs import (MAX_EXCERPT_CHARS, MAX_ITEMS, MIN_LINE_SCORE, OCR_PACKAGES, TRUST_TIER, canonical_rect,
                         canonicalize_pdf_link, ocr_backend)
 from .traces import _hex, video_at
-from .visual_open import (MAX_DPI, MAX_EDGE, MAX_INPUT_BYTES, MAX_INPUT_PIXELS, MAX_PIXELS, MAX_TILES, MAX_VIDEO_RENDER_MS,
-                          MAX_PNG_BYTES, TILE_SIZES, Unread, VisualOpenError, fit_page_scale, image_header_size, load_bounded_image,
+from .visual_open import (MAX_DPI, MAX_EDGE, MAX_INPUT_BYTES, MAX_INPUT_PIXELS, MAX_PIXELS, MAX_TILES, MAX_VIDEO_BYTES, MAX_VIDEO_RENDER_MS,
+                          MAX_PNG_BYTES, TILE_SIZES, VIDEO_READ_BYTES, Unread, VisualOpenError, fit_page_scale, image_header_size, load_bounded_image,
                           pdf_semantic_objects, redact_visual_text, render_video_contact_sheet, secret_spans)
 
 MAX_BYTES, MAX_CUSTODY_BYTES, MAX_UNITS, THREADS = 4 * 1024 * 1024, 64 * 1024, 32, 1
@@ -92,6 +92,7 @@ MAX_SAMPLE = 32  # how many pictures of a part, 64x48 and gray, tell what it usu
 HOLD_PREROLL_MS = 8_000  # what is decoded before a slice, to find a picture that is still shown when it begins
 MAX_PENDING = 256  # packets whose pictures did not come out of the decoder yet, of which it is remembered how long they are shown
 SEEK_BACK_MS = 0, 2_000, 10_000, 60_000  # how much further back to look for a place from which decoding can begin
+MAX_SEEK_SHORT_MS = 30_000  # how far before that place a jump by the index of the sound may land before that of the container is tried
 # Sound: how much is kept to be read again, how far ahead is decoded rather than jumped to, what is decoded before a place so that
 # the codec has settled, and how much the last frame of a codec may reach beyond the end of a part that is the last one.
 PCM_KEEP_S, PCM_JUMP_S, PCM_SETTLE_MS, PCM_PAD_S = 30.0, 10.0, 300, 0.05
@@ -612,15 +613,30 @@ def read_image(raw: bytes, task: dict[str, Any], result: dict[str, Any], ocr: Re
 
 
 class Bounded:
-    """An open file of which nothing beyond `MAX_INPUT_BYTES` is ever read, however much it grows meanwhile."""
+    """An open video of which nothing beyond the `size` bytes that it was admitted with is ever read, and at most `VIDEO_READ_BYTES` at
+    a time, whatever is asked for. It ends there only if the file still does: one that has grown or was cut short is `stale_source`."""
 
-    def __init__(self, stream: BinaryIO):
-        self.stream, self.seek, self.tell = stream, stream.seek, stream.tell
+    def __init__(self, stream: BinaryIO, size: int):
+        # Without the buffer of the file object, which reads ahead, and gives again what it holds though the file was written to since.
+        self.stream, self.size = getattr(stream, "raw", stream), size
+        self.tell = self.stream.tell
 
-    def read(self, size: int = -1) -> bytes:
-        data = self.stream.read(min(size, MAX_INPUT_BYTES + 1) if size >= 0 else MAX_INPUT_BYTES + 1)
-        if data and self.stream.tell() > MAX_INPUT_BYTES:
-            raise Refused("input_too_large")
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        base = {os.SEEK_SET: 0, os.SEEK_CUR: self.tell(), os.SEEK_END: self.size}[whence]
+        return self.stream.seek(min(base + offset, self.size))
+
+    def check_size(self) -> None:
+        if os.fstat(self.stream.fileno()).st_size != self.size:
+            raise Refused("stale_source")
+
+    def read(self, size: int | None = -1) -> bytes:
+        left = max(0, self.size - self.tell())
+        most = min(left, VIDEO_READ_BYTES if size is None or size < 0 else size, VIDEO_READ_BYTES)
+        data = self.stream.read(most) if most else b""
+        if not data and size != 0:  # the end of what was admitted, or of a file that is shorter now
+            self.check_size()
+            if left:
+                raise Refused("stale_source")
         return data
 
 
@@ -640,23 +656,28 @@ class Envelope:
 
 @contextlib.contextmanager
 def open_source(task: dict[str, Any]) -> Iterator[Bounded]:
-    """An open handle on exactly the file and the bytes asked for, digested a part at a time and never held whole. No link leads
-    to it. Both are looked at again at the end, also after a failure, so that nothing that was read from another file, or from one
-    that was written to meanwhile, gets out, and no failure to read it is put down to this one."""
+    """An open handle on exactly the video and the bytes asked for, digested a part at a time and never held whole. No link leads
+    to it. Both are looked at again at the end, also after a failure, and its place once more after each digest, so that nothing that
+    was read from another file, or from one that was written to meanwhile, gets out, and no failure to read it is put down to this one."""
     path = Path(task["path"])
     custody = path, Path(task.get("corpus_root") or path.parent), (Path(task["index_dir"]),) if task.get("index_dir") else ()
 
-    def check() -> None:
+    def bound() -> None:
         chunk._verify_scanned_handle(chunk._canonical_handle_path(stream.fileno()), *custody)
         # Windows lets nobody put another file in the place of an open one, and may number its volumes in two ways.
         if os.name != "nt" and not os.path.samestat(os.fstat(stream.fileno()), os.stat(path, follow_symlinks=False)):
             raise Refused("stale_source")
+
+    def check() -> None:
+        bound()
+        source.check_size()
         source.seek(0)
         digest = hashlib.sha256()
-        while part := source.read(1 << 20):
+        while part := source.read():  # all of it, for it is refused if it does not end where it did
             digest.update(part)
         if digest.hexdigest() != task["raw_sha256"]:
             raise Refused("stale_source")
+        bound()  # another file may have been put in its place while this one was digested
         source.seek(0)
 
     try:
@@ -664,8 +685,8 @@ def open_source(task: dict[str, Any]) -> Iterator[Bounded]:
             raise Refused("network_path")
         stream, about, _ = chunk._open_handle_bound(path)
         with stream:
-            source = Bounded(stream)
-            if about.st_size > MAX_INPUT_BYTES:
+            source = Bounded(stream, about.st_size)
+            if about.st_size > MAX_VIDEO_BYTES:
                 raise Refused("input_too_large")
             check()
             try:
@@ -778,7 +799,7 @@ class Video:
         if shape != self.admitted:
             bits = form.padded_bits_per_pixel if form else 12  # padded: a number of more than 8 bits takes two bytes
             if width * height * bits // 8 * DECODER_PICTURES > MAX_DECODER_BYTES:
-                raise Refused("visual_input_too_large", f"{width}x{height} pixels at {bits} bits")
+                raise Refused("decoder_memory_limit", f"{width}x{height} pixels at {bits} bits")
             self.admitted = shape
 
     def frames(self, sound: bool, from_ms: int) -> Iterator[tuple[Fraction, Any]]:
@@ -818,14 +839,27 @@ class Video:
                     if frame.pts is not None and not frame.is_corrupt:
                         yield frame.pts * frame.time_base - self.origin, frame
 
+        def land(at: int, stream: Any) -> tuple[Any, Any]:
+            """The first frame after a jump to `at` by the index of `stream`, or of the container if None, and the others."""
+            base = Fraction(1, av.time_base) if stream is None else stream.time_base
+            self.container.seek(int((Fraction(at, 1000) + self.origin) / base), stream=stream)
+            return next(found := decoded(), None), found
+
+        reach = lambda first: first[0] * 1000 if first is not None and first[0] * 1000 <= from_ms else -math.inf
         for back in SEEK_BACK_MS:
             if (at := from_ms - back) <= 0:
                 break
             stream = self.container.streams[index]
             try:
-                self.container.seek(int((Fraction(at, 1000) + self.origin) / stream.time_base), stream=stream)
-                found = decoded()
-                first = next(found, None)
+                first, found = land(at, stream)
+                # Matroska often has an index of its pictures alone. Once some were read, a jump by the sound may then land at the
+                # very beginning, and an hour of sound would be decoded to get here. The index of the container knows better.
+                if sound and (near := reach(first)) < max(0, at - MAX_SEEK_SHORT_MS):
+                    first = None  # wherever a jump that fails leaves off, it is not where that frame was
+                    with contextlib.suppress(av.FFmpegError, OSError):
+                        first, found = land(at, None)
+                    if reach(first) < near:
+                        first, found = land(at, stream)
             except (av.FFmpegError, OSError):
                 break
             if first is not None and first[0] * 1000 <= from_ms:
@@ -1011,7 +1045,7 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
 
     def inspect(tiles: list[str], shown: list[Any]) -> list[str | Unread | None]:
         if len(shown) > MAX_TILES or any(tile.width > TILE_SIZES[0][0] or tile.height > TILE_SIZES[0][1] for tile in shown):
-            raise Refused("visual_input_too_large", "these are no tiles of a sheet")
+            raise Refused("visual_input_malformed", "these are no tiles of a sheet")
         looked, ready = [], sheet_ocr.ready()
         video.envelope.check()
         drawn[:] = drawn or tiles
@@ -1796,8 +1830,8 @@ def answer(raw: bytes) -> dict[str, Any]:
                 for name in ("refined", "sheet", "keyframe"):
                     result.pop(name, None)
                 if reason in ("stale_source", "unreadable"):  # what was seen was not in this file; else a secret is told of all the same
-                    for name in ("tiles", "tile_texts"):
-                        result.pop(name, None)
+                    result = {k: result[k] for k in ("source_id", "occurrence_id", "raw_sha256", "task", "status", "error", "observations")}
+                    results[-1] = result
         ocr.run()
         for result in results:
             _finish_text(result["observations"])

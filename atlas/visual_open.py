@@ -12,6 +12,7 @@ import hashlib
 import io
 import itertools
 import math
+import os
 import re
 import threading
 from typing import Any, BinaryIO, Callable, Iterator, Mapping, NamedTuple, Sequence
@@ -19,6 +20,7 @@ from typing import Any, BinaryIO, Callable, Iterator, Mapping, NamedTuple, Seque
 from . import extract
 
 MAX_INPUT_BYTES, MAX_HEADER_BYTES, MAX_INPUT_PIXELS = 64 * 1024 * 1024, 64 * 1024, 16_000_000
+MAX_VIDEO_BYTES, VIDEO_READ_BYTES = 512 * 1024 * 1024, 1024 * 1024  # of a video, which is never held whole; the most of it read at a time
 MAX_DPI, MAX_EDGE, MAX_PIXELS = 150, 2048, 3_000_000
 MAX_PNG_BYTES, MAX_FRAME_BYTES = 720 * 1024, 1024 * 1024
 MAX_CONCURRENT_VISUAL, SLOT_WAIT_S, MAX_FIELD_CHARS = 2, 5.0, 2000
@@ -38,6 +40,23 @@ class VisualOpenError(ValueError):
 def _require(ok: Any, reason: str, detail: str = "") -> None:
     if not ok:
         raise VisualOpenError(reason, detail)
+
+
+def stream_digest(stream: BinaryIO, size: int, path: str | os.PathLike[str]) -> str:
+    """The SHA-256 of the file at `path`, open as `stream`, that had `size` bytes when it was opened, read a part at a time and never beyond
+    them. Refused as `stale_source` if by the end it has more or fewer, or `path` is another file."""
+    stream = getattr(stream, "raw", stream)  # without the buffer of the file object, which reads ahead
+    stream.seek(0)
+    digest, left = hashlib.sha256(), size
+    while left:
+        part = stream.read(min(left, VIDEO_READ_BYTES))
+        _require(part, "stale_source")
+        digest.update(part)
+        left -= len(part)
+    held, named = os.fstat(stream.fileno()), os.stat(path, follow_symlinks=False)
+    _require(held.st_size == named.st_size == size and held.st_ino == named.st_ino, "stale_source")
+    _require(os.name == "nt" or held.st_dev == named.st_dev, "stale_source")  # Windows may number its volumes in two ways
+    return digest.hexdigest()
 
 
 class VisualRender(NamedTuple):

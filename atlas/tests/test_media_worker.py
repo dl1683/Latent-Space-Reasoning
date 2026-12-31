@@ -988,7 +988,7 @@ def test_only_the_small_tiles_of_a_sheet_are_read_the_fast_way(tmp_path, monkeyp
     for size, count in (((321, 180), 1), ((320, 181), 1), ((320, 180), media_worker.MAX_TILES + 1)):
         monkeypatch.setattr(media_worker, "render_video_contact_sheet",
                             lambda sid, frames, start, end, inspect, **_: inspect(["0" * 64] * count, [Image.new("RGB", size)] * count))
-        with pytest.raises(media_worker.Refused, match="visual_input_too_large"):
+        with pytest.raises(media_worker.Refused, match="visual_input_malformed"):
             read(monkeypatch, path, sheet=[0, 2000])
     assert not given
 
@@ -1596,7 +1596,7 @@ def test_a_video_may_not_take_more_memory_than_it_is_given(tmp_path, monkeypatch
                 assert caught.value.reason == "memory_budget_exceeded", way
         with monkeypatch.context() as patch:  # nor is one begun whose decoder would not fit
             patch.setattr(media_worker, "MAX_DECODER_BYTES", 1920 * 768 * 10)
-            with pytest.raises(media_worker.Refused, match="visual_input_too_large"):
+            with pytest.raises(media_worker.Refused, match="decoder_memory_limit"):
                 read(patch, path, lambda sound, deadline: "words", **request)
 
 
@@ -1606,7 +1606,7 @@ def test_the_limits_of_memory_are_decimal_and_wide_numbers_and_models_count(tmp_
     video = media_worker.Video.__new__(media_worker.Video)
     for name, fits in (("yuv420p", True), ("nv12", True), ("yuv420p10le", False), ("p010le", False), ("yuv420p12le", False), ("yuv420p16le", False)):
         video.admitted = None
-        with contextlib.nullcontext() if fits else pytest.raises(media_worker.Refused, match="visual_input_too_large"):
+        with contextlib.nullcontext() if fits else pytest.raises(media_worker.Refused, match="decoder_memory_limit"):
             video.admit(3840, 2160, av.VideoFormat(name))
     video.admit(1920, 1080, av.VideoFormat("yuv420p10le"))
 
@@ -1850,7 +1850,7 @@ def test_a_video_is_read_only_from_the_exact_local_file_and_in_whole_seconds(tmp
     (tmp_path / "clip.avi").write_bytes(path.read_bytes())
     good = task(path, task_start_ms=0)
     with open(tmp_path / "huge.mp4", "wb") as f:
-        f.truncate(64 * 1024 * 1024 + 1)
+        f.truncate(512 * 1024 * 1024 + 1)
     bad = [{**good, "raw_sha256": "0" * 64}, {**good, "path": r"\\server\share\clip.mp4" if sys.platform == "win32" else "//server/share/clip.mp4"},
            task(tmp_path / "clip.avi", task_start_ms=0), {**good, "path": str(tmp_path / "huge.mp4")}]
     assert [r["status"] for r in run(videos=bad)] == ["stale_source", "network_path", "unsupported_video", "input_too_large"]
@@ -1897,8 +1897,270 @@ def test_what_is_read_comes_from_exactly_the_file_that_was_listed(tmp_path, monk
         while source.read(10):
             pass
 
-    monkeypatch.setattr(media_worker, "MAX_INPUT_BYTES", len(data) + 10)
-    assert reason(good, grown) == "input_too_large"
+    assert reason(good, grown) == "stale_source"
+    path.write_bytes(data)
+    monkeypatch.setattr(media_worker, "MAX_VIDEO_BYTES", len(data) + 10)  # also if it is then larger than any may be
+    assert reason(good, grown) == "stale_source"
+    assert reason(task(path) | {k: good[k] for k in ("source_id", "corpus_root", "index_dir")}) == "input_too_large"
+
+
+MIB = 1024 * 1024
+
+
+def padded(path, size):
+    """The same MP4 file with nothing but a box of padding after it, so that it has `size` bytes."""
+    with open(path, "r+b") as f:
+        f.write(struct.pack(">I4s", size - f.seek(0, os.SEEK_END), b"free"))
+        f.truncate(size)
+    return path
+
+
+def about(path, **extra):
+    """As `task`, for a file that is too large to be held whole here."""
+    with open(path, "rb") as f:
+        return {"source_id": path.name, "occurrence_id": 11, "path": str(path),
+                "raw_sha256": visual_open.stream_digest(f, path.stat().st_size, path), **extra}
+
+
+def answered(**tasks):
+    """The answer about one file, made in this process."""
+    [result] = media_worker.answer(json.dumps({"custody": CUSTODY, **tasks}).encode())["results"]
+    return result
+
+
+class Watched:
+    """An open file, and `(where, how much was asked for, how much was given)` of everything that is read of it."""
+
+    def __init__(self, stream):
+        self.stream, self.reads, self.seeks = stream, [], []
+        self.fileno, self.tell = stream.fileno, stream.tell
+
+    def read(self, size=-1):
+        at, data = self.stream.tell(), self.stream.read(size)
+        self.reads.append((at, size, len(data)))
+        return data
+
+    def seek(self, offset, whence=0):
+        self.seeks.append((offset, whence))
+        return self.stream.seek(offset, whence)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stream.close()
+
+    def passes(self, size):
+        """How often all `size` bytes were read from the first to the last without a break."""
+        count, reached = 0, None
+        for at, _, given in self.reads:
+            reached = at + given if at in (0, reached) else None
+            count, reached = (count + 1, None) if reached == size else (count, reached)
+        return count
+
+
+@pytest.fixture
+def watched(monkeypatch):
+    """Every video that is opened, each as a `Watched`."""
+    opened, real = [], media_worker.chunk._open_handle_bound
+
+    def bound(path):
+        stream, status, actual = real(path)
+        opened.append(Watched(stream))
+        return opened[-1], status, actual
+    monkeypatch.setattr(media_worker.chunk, "_open_handle_bound", bound)
+    return opened
+
+
+def test_only_a_video_may_have_up_to_512_mib_and_is_never_held_whole(tmp_path, monkeypatch, watched):
+    assert (visual_open.MAX_INPUT_BYTES, visual_open.MAX_VIDEO_BYTES, daemon_module.MAX_MEDIA_BYTES) == (64 * MIB, 512 * MIB, 64 * MIB)
+    reads(monkeypatch, lambda shade: "Agenda")
+    whole = media_worker.read_source
+    monkeypatch.setattr(media_worker, "read_source", lambda task: pytest.fail("a video was held whole"))
+    for size in (64 * MIB + 1, 512 * MIB):
+        path = padded(movie(tmp_path / "clip.mp4", shades(20, 80, 140), rate=1), size)
+        result = answered(videos=[about(path, sheet=[0, 3000])])
+        assert result["status"] == "ok" and result["sheet"]["frame_ms"] == (0, 1000, 2000), (size, result)
+        assert watched[-1].passes(size) == 2  # before it is decoded and after
+        assert all(at + asked <= size and 0 < asked <= MIB for at, asked, _ in watched[-1].reads)
+    with open(path, "ab") as f:
+        f.write(b"\0")
+    count = len(watched)
+    with monkeypatch.context() as patch:
+        patch.setattr(media_worker, "Video", lambda *a: pytest.fail("it was begun"))
+        assert answered(videos=[{**about(path), "sheet": [0, 3000]}])["status"] == "input_too_large"
+    assert len(watched) == count + 1 and not watched[-1].reads  # not a byte of it
+    path.unlink()  # pytest would keep it
+
+    monkeypatch.setattr(media_worker, "read_source", whole)
+    for kind, name, more in (("images", "a.png", {}), ("pdf_pages", "a.pdf", {"pages": [0]}), ("audio_wavs", "a.wav", {})):
+        with open(tmp_path / name, "wb") as f:
+            f.truncate(64 * MIB + 1)
+        assert answered(**{kind: [about(tmp_path / name, **more)]})["status"] == "input_too_large", kind
+
+
+def test_a_video_is_read_in_small_parts_and_only_as_far_as_it_was_admitted(tmp_path, watched):
+    path, size = tmp_path / "clip.mp4", 3 * MIB + 17
+    path.write_bytes(data := np.random.default_rng(1).bytes(size))
+    with media_worker.open_source(about(path)) as source:
+        assert len(watched[0].reads) == 4 and watched[0].passes(size) == 1 and source.tell() == 0
+        watched[0].reads.clear(), watched[0].seeks.clear()
+        assert source.read(10) == data[:10] and source.read(0) == b"" and source.tell() == 10
+        for much in (-1, None, -7, 10**12):
+            assert source.seek(5) == 5 and source.read(much) == data[5:5 + MIB]
+        assert source.seek(-20, os.SEEK_END) == size - 20 and source.read(10**6) == data[-20:]
+        assert source.read() == source.read(1) == b"" and source.tell() == size  # that is the end
+        assert source.seek(-4, os.SEEK_CUR) == size - 4 and source.read(3) == data[-4:-1]
+        assert source.seek(10**12) == size and source.read(5) == b""
+        assert source.seek(MIB) == MIB and source.read(4) == data[MIB:MIB + 4]
+        assert all(0 < asked <= MIB and at + asked <= size for at, asked, _ in watched[0].reads)
+        assert all(whence == 0 and 0 <= at <= size for at, whence in watched[0].seeks)
+        watched[0].reads.clear()
+    assert watched[0].passes(size) == 1  # and all of it again at the end
+
+
+MUTATIONS = {
+    "it grows": lambda path, data: path.write_bytes(data + b"\0" * 100),
+    "it grows beyond what any may have": lambda path, data: path.write_bytes(data + b"\0" * 5000),
+    "it is cut short": lambda path, data: path.write_bytes(data[:-100]),
+    "it is emptied": lambda path, data: path.write_bytes(b""),
+    "its last byte differs": lambda path, data: path.write_bytes(data[:-1] + bytes([data[-1] ^ 1])),
+    "its first byte differs": lambda path, data: path.write_bytes(bytes([data[0] ^ 1]) + data[1:]),
+}
+FAILURES = {
+    None: None, "it cannot be decoded": lambda: ValueError("no such codec"), "it takes too much work": lambda: media_worker.Refused("visual_decode_limit"),
+    "it takes too much memory": lambda: media_worker.Refused("memory_budget_exceeded"), "its pictures are too large": lambda: media_worker.Refused("decoder_memory_limit")}
+
+
+@pytest.mark.parametrize("change", MUTATIONS)
+def test_nothing_is_told_of_a_video_that_changes_while_it_is_read_whatever_else_goes_wrong(tmp_path, monkeypatch, change):
+    path = movie(tmp_path / "clip.mp4", shades(20, 80, 140), rate=1)
+    data, admit = path.read_bytes(), media_worker.Video.admit
+    reads(monkeypatch, lambda shade: f"password: {SECRET}")  # what was found in it is not told either, for it may be of another
+    monkeypatch.setattr(media_worker, "MAX_VIDEO_BYTES", len(data) + 1000)
+    good, looks = task(path), []
+
+    def changed(self, width, height, form):
+        looks.append(1)
+        if len(looks) == 2:  # the first is at what the file says of itself, the second at its first picture
+            MUTATIONS[change](path, data)
+            if failure:
+                raise failure()
+        admit(self, width, height, form)
+
+    monkeypatch.setattr(media_worker.Video, "admit", changed)
+    for failure in FAILURES.values():
+        for request in ({}, {"sheet": [0, 3000]}, {"refine": [[0, 3000]]}, {"task_start_ms": 0}, {"keyframe": [0, "0" * 64]}):
+            path.write_bytes(data)
+            looks.clear()
+            result = answered(videos=[{**good, **request}])
+            assert result == {**{k: good[k] for k in ("source_id", "occurrence_id", "raw_sha256")}, "task": "videos", "status": "stale_source",
+                              "error": "Refused", "observations": []}, (request, result)
+            assert len(looks) >= 2
+    MUTATIONS[change](path, data)  # before it is opened
+    looks.clear()
+    assert answered(videos=[{**good, "sheet": [0, 3000]}])["status"] == ("input_too_large" if "beyond" in change else "stale_source") and not looks
+
+
+@pytest.mark.parametrize("status", ["ok", "visual_decode_limit"])
+def test_nothing_is_told_of_a_video_whose_place_another_takes_while_it_is_digested(tmp_path, monkeypatch, status):
+    path = movie(tmp_path / "clip.mp4", shades(20, 80, 140), rate=1)
+    data, good = path.read_bytes(), task(path, sheet=[0, 3000])
+    reads(monkeypatch, lambda shade: "Agenda")
+    verify, admit, render = media_worker.chunk._verify_scanned_handle, media_worker.Video.admit, media_worker.render_video_contact_sheet
+    begun, armed, done = [], [], []
+
+    class Replaced(Watched):  # before the last part of it is read
+        def read(self, size=-1):
+            if armed and not done:
+                done.append(path.rename(tmp_path / "aside.bin"))
+                path.write_bytes(bytes(len(data)))
+            return super().read(size)
+
+    def bound(path):
+        stream = Replaced(daemon_module._open_without_blocking(path))  # on Windows, any other way of opening it would keep its place
+        return stream, os.fstat(stream.fileno()), path
+
+    def verified(*args):
+        verify(*args)
+        if when == "first" or when == "final" and begun:
+            armed.append(1)
+
+    def rendered(*args, **more):
+        sheet = render(*args, **more)
+        if status != "ok":
+            raise media_worker.Refused(status)  # what was found in the tiles is known by now
+        return sheet
+
+    monkeypatch.setattr(media_worker.chunk, "_open_handle_bound", bound)
+    monkeypatch.setattr(media_worker.chunk, "_verify_scanned_handle", verified)
+    monkeypatch.setattr(media_worker.Video, "admit", lambda *args: begun.append(1) or admit(*args))
+    monkeypatch.setattr(media_worker, "render_video_contact_sheet", rendered)
+    for when in ("never", "first", "final"):
+        path.write_bytes(data)
+        begun.clear(), armed.clear(), done.clear()
+        result = answered(videos=[good])
+        assert bool(done) == (when != "never") and bool(begun) == (when != "first")
+        if when == "never":
+            assert result["status"] == status and [verdict for *_, verdict in result["tiles"]] == ["clean"] * 3
+        else:
+            assert result == {**{k: good[k] for k in ("source_id", "occurrence_id", "raw_sha256")}, "task": "videos", "status": "stale_source",
+                              "error": "Refused", "observations": []}, (when, result)
+            (tmp_path / "aside.bin").unlink()
+
+
+def test_every_limit_of_a_video_is_refused_by_a_reason_of_its_own(tmp_path, monkeypatch):
+    path = movie(tmp_path / "clip.mp4", shades(20, 80, 140), rate=1)
+    reads(monkeypatch, lambda shade: "Agenda")
+    asked = {"videos": [task(path, sheet=[0, 3000])]}
+    assert answered(**asked)["status"] == "ok"
+    size = path.stat().st_size
+    for name, value, status in (("MAX_VIDEO_BYTES", size - 1, "input_too_large"), ("MAX_CLIP_BYTES", -10**12, "memory_budget_exceeded"),
+                                ("MAX_DECODER_BYTES", 1, "decoder_memory_limit"), ("MAX_INPUT_PIXELS", 100, "visual_input_too_large"),
+                                ("MAX_DECODED_FRAMES", 1, "visual_decode_limit"), ("TILE_SIZES", ((8, 8),), "visual_input_malformed")):
+        with monkeypatch.context() as patch:
+            patch.setattr(media_worker, name, value)
+            result = answered(**asked)
+            assert result["status"] == status and not {"sheet", "keyframe", "refined"} & result.keys(), (name, result)
+
+
+class Jumps:
+    """The container of a video, in which a jump by the index of the sound lands at the very beginning, as in a Matroska file that has an
+    index of its pictures alone, and one by the index of the container `off` seconds from where it was to, or fails."""
+
+    def __init__(self, video, off):
+        self.real, self.sound, self.off, self.made = video.container, video.sound, off, []
+        self.streams, self.demux, self.close = self.real.streams, self.real.demux, self.real.close
+
+    def seek(self, offset, stream=None):
+        import av
+        self.made.append("container" if stream is None else "sound")
+        if stream is not None:
+            return self.real.seek(0, stream=self.sound)
+        if self.off is None:
+            self.real.seek(int(20 / self.sound.time_base), stream=self.sound)  # it has moved all the same
+            raise av.FFmpegError(1, "no such place")
+        self.real.seek(int((Fraction(offset, av.time_base) + self.off) / self.sound.time_base), stream=self.sound)
+
+
+@pytest.mark.parametrize("off, made, near", [(-5, ["sound", "container"], True), (5, ["sound", "container", "sound"], False),
+                                             (None, ["sound", "container", "sound"], False)])
+def test_a_jump_by_the_sound_that_lands_at_the_beginning_is_tried_again_by_the_container(tmp_path, off, made, near):
+    path = movie(tmp_path / "talk.mkv", shades(*[90] * 90), rate=1, sound=np.random.default_rng(3).uniform(-0.5, 0.5, 90 * RATE))
+    with media_worker.open_video(task(path)) as video:
+        whole = [(at, frame.to_ndarray()) for at, frame in video.frames(True, 0)]
+    with media_worker.open_video(task(path)) as video:
+        jumps = video.container = Jumps(video, off)
+        got = [(at, frame.to_ndarray()) for at, frame in video.frames(True, 70_000)]
+    assert jumps.made == made and (64 < got[0][0] <= 65.1 if near else got[0][0] < 1)  # else all of it, from the one place that is before
+    after = lambda frames: [(at, x) for at, x in frames if at >= 70]
+    assert len(after(got)) > 300 and [at for at, _ in after(got)] == [at for at, _ in after(whole)]
+    assert all(np.array_equal(x, y) for (_, x), (_, y) in zip(after(got), after(whole)))
+    with media_worker.open_video(task(path)) as video:  # one that lands where it was to is not made twice
+        jumps = video.container = Jumps(video, 0)
+        jumps.seek = lambda offset, stream=None: jumps.made.append(stream) or jumps.real.seek(offset, stream=stream)
+        first, _ = next(video.frames(True, 70_000))
+        assert 69 < first <= 70 and len(jumps.made) == 1 and jumps.made[0] is not None
 
 
 def test_without_optional_packages_everything_else_still_works(tmp_path, no_extras):

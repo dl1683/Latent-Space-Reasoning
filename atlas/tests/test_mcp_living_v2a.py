@@ -1383,7 +1383,8 @@ def test_a_part_of_a_video_opens_as_what_was_measured_and_as_a_sheet_of_its_fram
     parts = [video_span(p.partition("#")[2]) for p in long["subwindow_ptr_ids"]]
     assert parts[0][0] == 0 and parts[-1][1] == 40_000 and all(a[1] == b[0] for a, b in zip(parts, parts[1:])) and all(b - a <= 15_000 for a, b in parts)
     refused, pictures = shown("tour.mp4", 0, 40_000, render=True, allow_uninspected_visual=True)
-    assert refused["error"] == "visual_interval_too_long" and refused["subwindow_ptr_ids"] == long["subwindow_ptr_ids"] and not pictures
+    assert refused["error"] == "visual_interval_too_long" and refused["subwindow_ptr_ids"] == [] and not pictures
+    assert "without render" in refused["hint"] and "mptr:" not in json.dumps(refused)
 
     about, [png] = shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)
     told = about["render"]
@@ -1621,6 +1622,44 @@ def test_a_credential_beside_a_malformed_box_is_remembered_for_good(shown, forge
         assert films.secret_moments[source[:3]] and films.secret_tiles and films.is_secret(source, (5000, 10_000))
         monkeypatch.setattr(Daemon, "_read_video", lambda *args, **more: pytest.fail("it is not even read again"))
         assert shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=True)[0]["error"] == "secret_refused"
+
+
+@pytest.mark.parametrize("status, error, hinted", [
+    ("input_too_large", "visual_video_too_large", ("512 MiB", "smaller local video", "external extraction", "cannot help")),
+    ("memory_budget_exceeded", "visual_memory_budget_exceeded", ("memory limit", "could not be verified", "without render", "do not repeat this render")),
+    ("decoder_memory_limit", "visual_decoder_memory_limit", ("decoded frames exceed the memory limit", "without render", "lower resolution or bit depth")),
+    ("visual_input_too_large", "visual_input_too_large", ("frame exceeds the supported pixel bounds", "without render")),
+    ("visual_decode_limit", "visual_decode_limit", ("too much of the video", "without render")),
+    ("visual_input_malformed", "visual_input_malformed", ("sheet construction failed", "without render")),
+    ("deferred", "visual_busy", ("retry shortly",)), ("failed", "visual_input_malformed", ("without render",))])
+def test_each_limit_of_a_video_is_told_apart_with_what_to_do_next_and_nothing_else(shown, forgetful, monkeypatch, capfd, status, error, hinted):
+    films, asked, leak = forgetful, [], f"C:/private/tour.mp4 {SECRET} codec h264"
+    monkeypatch.setattr(Daemon, "_keep_secrets", lambda self: None)  # the secret at the end is known in memory alone
+    source = films.bundle.media_census.sources["tour.mp4"]
+    monkeypatch.setattr(Daemon, "_read_video", lambda self, seen, source, **about: asked.append(about) or at_once(told(
+        films, source, status=status, error=leak, tiles=[[5000, "0" * 64, "clean"]], tile_texts={})))
+    for consent in (False, True):
+        asked.clear()
+        refused, pictures = shown("tour.mp4", 5000, 10_000, render=True, allow_uninspected_visual=consent)
+        assert refused.keys() == {"error", "hint", "source_id"} and refused["error"] == error and not pictures
+        assert all(words in refused["hint"] for words in hinted) and len(refused["hint"]) < 250 and len(asked) == 1  # nor is it tried again
+        assert not any(word in json.dumps(refused) for word in ("mptr:", "private", SECRET, "codec"))
+    about, _ = shown("tour.mp4", 5000, 10_000)  # what every hint but the first leads to
+    assert about["verified"] is True and about["signals"]
+    monkeypatch.setattr(Daemon, "_read_video", lambda self, seen, source, **about: at_once(told(
+        films, source, status=status, tiles=[[5000, "0" * 64, "secret"]], tile_texts={})))
+    assert shown("tour.mp4", 5000, 10_000, render=True)[0]["error"] == "secret_refused" and SECRET not in capfd.readouterr().err
+
+
+def test_a_whole_video_or_a_moment_that_was_not_checked_says_how_to_find_a_part_that_can_be_shown(films, monkeypatch):
+    monkeypatch.setattr(Daemon, "_read_video", lambda *a, **k: pytest.fail("nothing is read for it"))
+    source = films.bundle.media_census.sources["tour.mp4"]
+    for place in ("", "#video:t=3.210"):
+        refused, _ = call(films, "atlas_open", ptr_id=source.pointer + place, render=True)
+        assert refused.keys() == {"error", "hint", "source_id"} and refused["error"] == "visual_unsupported_type" and "mptr:" not in json.dumps(refused)
+        assert 'atlas_map(modality="video", query="<exact source_id>")' in refused["hint"] and "without render" in refused["hint"]
+    [first] = moments(films, refused["source_id"], modality="video", k=1)[0]  # and that does lead to one
+    assert first["source_id"] == "tour.mp4" and first["open_hint"] == "render=true" and first["ptr_id"].startswith(f"{source.pointer}#video:t=")
 
 
 def test_only_a_closer_look_at_exactly_what_was_asked_that_saw_enough_is_kept(films, monkeypatch):
