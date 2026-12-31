@@ -144,6 +144,60 @@ def test_without_gaps_the_whole_result_is_as_before(seed, pan):
     assert track.result() == before
 
 
+STEADY = "steady movement without rapid reversals"
+
+
+def given(moved):
+    """A track of 24 fps for which the displacement of each part, `(pairs, parts, 2)`, is already known."""
+    track, at = temporal.DenseTrack(), times(24, 10)
+    track.moves, track.frames = list(zip(at, at[1:], moved)), len(moved) + 1
+    return track
+
+
+def test_a_part_that_moves_steadily_is_found_beside_parts_that_stay():
+    """Its displacement never changes, so no part swings at all: that must not make it the first part, which stays and is not asked for."""
+    texture = lambda x: np.round(128 + 40 * np.cos(np.pi * x / 8) + 40 * np.cos(np.pi * (ROWS - 35.5) / 12))
+    track = temporal.DenseTrack((3, 6, 4, 8))
+    assert np.flatnonzero(track.inside).tolist() == [5]
+    for k in range(25):
+        picture = texture(COLUMNS)
+        picture[24:48] = texture(COLUMNS - k)[24:48]
+        track.add(int(k * 1000 / 24), picture.astype(np.float32))
+    found = track.result()
+    assert without_gaps(track)[1]["displacement_px"] == 0.0  # the first part, as it was
+    assert found["displacement_px"] >= 0.9 and found["oscillation"] == found["reversals_per_s"] == 0.0
+    assert temporal.dense_signal(found) == STEADY
+
+
+@pytest.mark.parametrize("step, expected", [(1.0, STEADY), (0.2, None), (0.0, None)])
+def test_steady_movement_is_told_wherever_it_is(step, expected):
+    for tile in range(16):
+        moved = np.zeros((24, 16, 2))
+        moved[:, tile, 0] = step
+        found = given(moved).result()
+        assert (found["displacement_px"], found["oscillation"], found["reversals_per_s"]) == (step, 0.0, 0.0)
+        assert temporal.dense_signal(found) == expected
+
+
+def test_a_part_that_swings_goes_before_one_that_moves_further():
+    moved = np.zeros((24, 16, 2))
+    moved[:, 3, 0], moved[::2, 9, 0], moved[1::2, 9, 0] = 3, 1, -1
+    found = given(moved).result()
+    assert found["displacement_px"] == 1.0 and found["oscillation"] > 3
+    assert temporal.dense_signal(found).startswith("rapid back-and-forth movement")
+
+
+def test_where_one_part_swings_most_the_whole_result_is_as_before():
+    rng = np.random.default_rng(0)
+    for _ in range(1000):
+        moved = rng.normal(0, rng.uniform(0.05, 2, (1, 16, 1)), (int(rng.integers(3, 30)), 16, 2)) + rng.normal(0, 1, (1, 16, 2))
+        power = (moved ** 2).sum(axis=(0, 2))
+        priority = (np.diff(moved, axis=0) ** 2).sum(axis=(0, 2)) / (1.0 + power) * np.sqrt(power)
+        assert (priority == priority.max()).sum() == 1
+        track = given(moved)
+        assert track.result() == without_gaps(track)[1]
+
+
 def filmed(plan):
     """The rows of a video of four pictures a second, of which each letter of `plan` is one: in `a` a block swings to and fro before a
     background that stays, in `s` the last picture stays, in `p` the camera moves by 5 pixels from picture to picture, in `c` every

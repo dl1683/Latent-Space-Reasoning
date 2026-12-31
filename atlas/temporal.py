@@ -978,7 +978,8 @@ class DenseTrack:
         turned = ((np.diff(moved, axis=0)[joined]) ** 2).sum(axis=(0, 2))
         power = (moved ** 2).sum(axis=(0, 2))
         swing = turned / (1.0 + power)
-        at = int((swing * np.sqrt(power)).argmax())
+        priority = swing * np.sqrt(power)
+        at = int(np.where(priority == priority.max(), power, -np.inf).argmax())  # if none swings, the one that moves most
         path = moved[:, at, int((moved[:, at] ** 2).sum(axis=0).argmax())]
         previous = reversals = 0
         for i, value in enumerate(path):
