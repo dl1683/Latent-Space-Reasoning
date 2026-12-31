@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import contextlib
 import hashlib
 import importlib
@@ -410,9 +410,11 @@ class AtlasBackend:
     def orient(
         self, query: str, *, k: int, hop2_quota: int, max_per_source: int, subqueries: list[str] | None = None,
         opened: list[dict[str, Any]] | None = None, follow_id: str | int | None = None,
-        include_pointer_terms: bool = True,
+        include_pointer_terms: bool = True, source_filter: Callable[[str], bool] | None = None,
     ) -> tuple[Any, Mapping[str, Any]]:
         extra: dict[str, Any] = {}
+        if source_filter is not None:
+            extra["source_filter"] = source_filter
         if not include_pointer_terms:
             extra["include_pointer_terms"] = False  # the engine refuses it without an evidence set
         if opened is not None:

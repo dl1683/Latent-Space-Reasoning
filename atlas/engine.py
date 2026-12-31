@@ -1518,11 +1518,18 @@ class _EnginePinState:
             return {}
         return {term: float(weight / norm) for weight, term in top}
 
-    def build_exact_rows_readonly(self, target_uids: Sequence[int], *, degree: int = 16) -> dict[int, dict[int, float]]:
-        """`AtlasSnapshot.build_exact_rows_readonly` over exactly the frozen generation this pin serves."""
+    def build_exact_rows_readonly(
+        self, target_uids: Sequence[int], *, degree: int = 16, eligible_mask: np.ndarray | None = None,
+    ) -> dict[int, dict[int, float]]:
+        """`AtlasSnapshot.build_exact_rows_readonly` over exactly the frozen generation this pin serves. With
+        `eligible_mask` (by active position) only those units can be neighbours."""
         if self._generation is None:
             raise ValueError("build_exact_rows_readonly: pin has no frozen snapshot generation (fail-closed)")
-        return self._generation.build_exact_rows_readonly(target_uids, degree=degree)
+        if eligible_mask is None:
+            return self._generation.build_exact_rows_readonly(target_uids, degree=degree)
+        eligible_units = np.zeros(len(self.id_to_pos), dtype=bool)
+        eligible_units[np.asarray(self.active_ids)[eligible_mask]] = True
+        return self._generation.build_exact_rows_readonly(target_uids, degree=degree, eligible_units=eligible_units)
 
     def multivec(self, uid: int) -> np.ndarray:
         start, end = int(self.mv_off[uid]), int(self.mv_off[uid + 1])
@@ -2345,6 +2352,7 @@ class _BinaryBM25:
         score_arr: np.ndarray | None = None,
         *,
         body_only: bool = False,
+        permitted_mask: np.ndarray | None = None,
     ) -> tuple[
         dict[str, tuple[int, int]],
         dict[str, tuple[str, ...]],
@@ -2357,7 +2365,8 @@ class _BinaryBM25:
         filename hit never suppresses `uncovered`), and unshown `top_sources` are body holders outside
         the returned sources (a term held only by returned files lists no unshown source; a
         filename-only term points past the returned sources, and counts as covered when only returned
-        sources hold it); the corpus count and `unjoined` (filename-only period hits) stay on body + path."""
+        sources hold it); the corpus count and `unjoined` (filename-only period hits) stay on body + path.
+        `permitted_mask` limits which sources `unshown` and `uncovered` may name, never what is counted."""
         self._ensure_path_index(state)
         _ensure_cartography(state)
         final = np.asarray([int(p) for p in final_pos], dtype=np.int64)
@@ -2414,6 +2423,8 @@ class _BinaryBM25:
 
         def top_sources(term: str) -> tuple[str, ...]:
             positions = stats[term][2]
+            if permitted_mask is not None:
+                positions = positions[permitted_mask[positions]]
             if positions.size > 64:
                 source_idx = state._pos_src_idx[positions]
                 present = np.unique(source_idx)
@@ -3697,6 +3708,33 @@ def _independent_witnesses(
         return None
     content = _src_content_ids(state)[state._pos_src_idx[pos]]
     return pos if _joint_pair_exists(content, bm25.sha_group[pos]) else None
+
+
+def _permitted_mask(state: _EnginePinState, source_filter: Callable[[str], bool] | None) -> np.ndarray:
+    """By active position: the custody-safe units of the sources that `source_filter` accepts. Without a filter it
+    is the pin's own `_pos_safe_mask` (never to be mutated)."""
+    _ensure_cartography(state)
+    if source_filter is None:
+        return state._pos_safe_mask
+    wanted = np.fromiter((bool(source_filter(s)) for s in state._src_names), dtype=bool, count=len(state._src_names))
+    return state._pos_safe_mask & wanted[state._pos_src_idx]
+
+
+def _eligible_canonical_positions(state: _EnginePinState, bm25: "_BinaryBM25", eligible_mask: np.ndarray) -> np.ndarray:
+    """`bm25.sha_canonical_pos` with each exact-sha256 group that has an eligible copy represented by one of those: by the
+    same rule, the last source name, then the lowest unit id. The pin's own array is returned if that changes nothing
+    and is never written to."""
+    canonical = bm25.sha_canonical_pos
+    moved = np.flatnonzero(eligible_mask & ~eligible_mask[canonical])  # every eligible copy of the groups concerned
+    if not moved.size:
+        return canonical
+    groups = bm25.sha_group[moved]
+    order = np.lexsort((-np.asarray(state.active_ids)[moved], _src_lex_rank(state)[state._pos_src_idx[moved]], groups))
+    last = np.flatnonzero(np.append(np.diff(groups[order]) != 0, True))  # the best copy of each group
+    _, which = np.unique(groups, return_inverse=True)
+    canonical = canonical.copy()
+    canonical[moved] = moved[order[last]][which]
+    return canonical
 
 
 def _src_lex_rank(state: _EnginePinState) -> np.ndarray:
@@ -5325,6 +5363,7 @@ class Atlas:
         drop_warn_threshold: float,
         max_per_source: int | None = None,
         sha_index: _BinaryBM25 | None = None,
+        sha_canonical_pos: np.ndarray | None = None,
         center_multivec: bool = False,
         exclude_units: set[int] | None = None,
         rank_score_sink: dict[int, np.ndarray] | None = None,
@@ -5335,7 +5374,7 @@ class Atlas:
         lazy_sink: dict[int, _LazyQueryPass] | None = None,
     ) -> OrientationResult:
         """`eligible_mask` (optional) is the caller's shared `_ranking_eligibility` mask; it must already
-        exclude `exclude_units` and replaces the per-unit dense masking.
+        exclude `exclude_units` and replaces the per-unit dense masking. No other unit is a seed or a result.
 
         `precomputed_dense` (evidence-set only) is the caller's exact `state.z_matrix @
         state.center_vector(q_raw)` column for THIS pin; it is copied before any seed masking.
@@ -5347,6 +5386,7 @@ class Atlas:
         (`_source_capped_dense_positions`: best `max_per_source` positive positions per active source,
         over exact-sha group representatives charged to `sha_index.sha_canonical_pos` when grouped), so
         one flooding source cannot crowd every other source out of the seeds. Uncapped calls skip it.
+        `sha_canonical_pos` replaces that array when a source filter leaves out some of the copies.
 
         `center_multivec` applies the pinned epoch transform (`center_rows` / `center_vector`) to both
         sides of the frontier multivector MaxSim instead of scoring raw multivectors against the raw query.
@@ -5363,9 +5403,10 @@ class Atlas:
         ):
             raise ValueError("Invalid SHA index or index from another pin")
         sha_group = None if sha_index is None else sha_index.sha_group
-        sha_canonical_pos = (
-            sha_index.sha_canonical_pos if sha_index is not None and max_per_source is not None else None
-        )
+        if sha_index is None or max_per_source is None:
+            sha_canonical_pos = None
+        elif sha_canonical_pos is None:
+            sha_canonical_pos = sha_index.sha_canonical_pos
         steps = _resolve_steps(steps, dense_transport)  # a direct caller may forward the public default
         ledger = _EdgeLedger(edge_budget) if edge_ledger is None else edge_ledger
         spent0, denials0 = ledger.spent, ledger.denials
@@ -5405,7 +5446,8 @@ class Atlas:
         dense_scores = (
             state.score_dense(q_cent) if precomputed_dense is None else np.array(precomputed_dense, copy=True)
         )
-        dense_scores[~(state._pos_safe_mask if eligible_mask is None else eligible_mask)] = -np.inf
+        rankable = state._pos_safe_mask if eligible_mask is None else eligible_mask
+        dense_scores[~rankable] = -np.inf
         for uid in excluded if eligible_mask is None else ():
             pos = int(id_to_pos[uid])
             if pos >= 0:
@@ -5430,7 +5472,7 @@ class Atlas:
             if not plist:
                 continue
             for uid, posted_weight in plist:
-                if uid in active_set and state._pos_safe_mask[int(id_to_pos[uid])]:
+                if uid in active_set and rankable[int(id_to_pos[uid])]:
                     wu = float(posted_weight)
                     if wu > 0.0:
                         lex_hits[uid] += wq * wu
@@ -5466,7 +5508,7 @@ class Atlas:
         seed_cand: dict[int, float] = {}
         for pos in d_idx:
             uid = int(active_ids_arr[pos])
-            if uid in excluded or not state._pos_safe_mask[pos]:
+            if uid in excluded or not rankable[pos]:
                 continue
             seed_cand[uid] = max(float(dense_scores[pos]), 0.0)
         for uid, l_cal in lex_cal.items():
@@ -5546,7 +5588,7 @@ class Atlas:
         #        small open budgets (k=6..12) don't waste slots on redundant copies of hop-1.
         frontier = {
             uid: mass for uid, mass in tr.frontier
-            if uid not in excluded and state._pos_safe_mask[int(id_to_pos[uid])]
+            if uid not in excluded and rankable[int(id_to_pos[uid])]
         }
         frontier_ids = list(frontier.keys())
         tr = replace(tr, frontier=tuple(frontier.items()))
@@ -5982,6 +6024,7 @@ class Atlas:
         query: str,
         subqueries: Sequence[str] = (),
         expand_exact_raw: bool = True,
+        permitted_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, set[int], tuple[int, ...], np.ndarray]:
         """The ONE owner of verified-open ranking eligibility: `(suppressed_mask, suppressed_uids,
         follow_uids, eligible_mask)`.
@@ -5993,11 +6036,14 @@ class Atlas:
         re-ranked under another path. RANKING ONLY: `follow_uids` stays the verified occurrence and
         no receipt, witness or follow seed is created for an unread twin. Derived units neither seed
         nor receive expansion (identical pages and raw/derived digest collisions stay independent).
-        `eligible_mask` is `state._pos_safe_mask` itself (never mutated) when nothing is suppressed."""
+        `permitted_mask` (`_permitted_mask` of a source filter; default: every safe unit) also leaves out all others.
+        Those are ineligible, not suppressed: they are in neither `suppressed_mask` nor `suppressed_uids`.
+        `eligible_mask` is `state._pos_safe_mask` itself (never mutated) when nothing is left out."""
         suppressed_mask, suppressed_uids, follow_uids = _verify_opened_and_follow(state, receipts, follow_id)
-        if not suppressed_uids:
-            return suppressed_mask, suppressed_uids, follow_uids, state._pos_safe_mask
         safe = state._pos_safe_mask
+        eligible_mask = safe if permitted_mask is None else permitted_mask
+        if not suppressed_uids:
+            return suppressed_mask, suppressed_uids, follow_uids, eligible_mask
         if expand_exact_raw and not _occurrence_sensitive(query, subqueries):
             bm25 = self._bm25_for(state)
             active_ids, pointers = state.active_ids, state.pointers
@@ -6016,7 +6062,7 @@ class Atlas:
                 twin_pos = np.asarray(twins, dtype=np.int64)
                 suppressed_mask[twin_pos] = True  # a fresh per-call array, never pin-owned
                 suppressed_uids.update(int(u) for u in active_ids[twin_pos])
-        return suppressed_mask, suppressed_uids, follow_uids, safe & ~suppressed_mask
+        return suppressed_mask, suppressed_uids, follow_uids, eligible_mask & ~suppressed_mask
 
     def _non_evidence_route(
         self,
@@ -6041,17 +6087,18 @@ class Atlas:
         lazy_sink: dict[int, _LazyQueryPass] | None = None,
         lazy_degree: int = 16,
         max_bridges: int = 0,
+        source_filter: Callable[[str], bool] | None = None,
     ) -> OrientationResult:
         """Shared preparation + fusion/follow epilogue of the signature and ordinary non-evidence
         routes: ONE `_ranking_eligibility` per pin feeds the route's base ranking (`base_fn(state,
         exclude_units, eligible_mask)`), the hybrid fusion and the follow expansion. The follow expansion
         reads graph rows only on a `graph_enabled` route, from what the base ranking left in `edge_ledger`.
         With `lazy_sink`, the anchor bridges are added last, against the final direct pointers."""
-        if opened_receipts or follow_id is not None:
+        if opened_receipts or follow_id is not None or source_filter is not None:
             suppressed_mask, suppressed_uids, follow_uids, eligible_mask = self._ranking_eligibility(
                 state, opened_receipts, follow_id,
                 query=query if intent_query is None else intent_query,
-                subqueries=intent_subqueries,
+                subqueries=intent_subqueries, permitted_mask=_permitted_mask(state, source_filter),
             )
         else:
             suppressed_mask, suppressed_uids, follow_uids, eligible_mask = None, set(), (), state._pos_safe_mask
@@ -6076,6 +6123,7 @@ class Atlas:
             result = self._add_lazy_bridges(
                 state, result, lazy_sink.get(id(state)), eligible_mask, edge_ledger,
                 degree=lazy_degree, max_bridges=max_bridges, follow_uids=follow_uids,
+                filtered=source_filter is not None,
             )
         return result
 
@@ -6090,6 +6138,7 @@ class Atlas:
         degree: int,
         max_bridges: int,
         follow_uids: Sequence[int] = (),
+        filtered: bool = False,
     ) -> OrientationResult:
         """Lexical/dense agreement of the final direct pointers, plus the separate relational leads of three anchors:
         exact `degree` rows, built for this call over the pin and dropped with it. `pointers` is untouched.
@@ -6098,7 +6147,8 @@ class Atlas:
         so they only propose leads and are never one.
         Each row's worst case is reserved in `ledger` before the builder runs; an anchor that does not fit ends the
         list (weaker anchors are not tried) and makes the result partial. Leads rank by `direct + 0.20 * bridge`;
-        those already direct, ineligible (withheld or `opened`), or an exact or near copy of a listed span go."""
+        those already direct, ineligible (withheld or `opened`), or an exact or near copy of a listed span go.
+        When a source filter made `eligible_mask` (`filtered`), what it leaves out takes no place in a row either."""
         if query_pass is None:  # nothing was seeded: no lane agreed and no lead can be scored
             return replace(result, pointer_agreement=(False,) * len(result.pointers))
         t0 = time.perf_counter()
@@ -6115,7 +6165,8 @@ class Atlas:
         fit = ledger.affordable_rows(len(anchors), row_bound)
         if fit < len(anchors):
             result = replace(result, partial=True)
-        rows = state.build_exact_rows_readonly(anchors[:fit], degree=degree) if fit else {}
+        rows = state.build_exact_rows_readonly(
+            anchors[:fit], degree=degree, eligible_mask=eligible_mask if filtered else None) if fit else {}
         ledger.spent += sum(map(len, rows.values()))
 
         proposals: dict[int, list[tuple[float, int, int]]] = defaultdict(list)  # (-bridge value, anchor rank, anchor)
@@ -6161,9 +6212,11 @@ class Atlas:
             self._paths_lru, self._paths_inflight, "_paths_cache", state, _PathIndex
         )
 
-    def _with_unlisted(self, state: _EnginePinState, result: OrientationResult) -> OrientationResult:
+    def _with_unlisted(
+        self, state: _EnginePinState, result: OrientationResult, source_filter: Callable[[str], bool] | None = None,
+    ) -> OrientationResult:
         """Inside the pin: up to `_MAX_UNLISTED` active sources under the census prefixes that are NOT
-        returned pointers, round-robin across prefixes (census order), reverse-lexicographic by
+        returned pointers (only those that `source_filter` accepts), round-robin across prefixes (census order), reverse-lexicographic by
         basename within each prefix (so newer dated siblings surface next to older listed ones)."""
         if not result.path_census:
             return result
@@ -6171,7 +6224,8 @@ class Atlas:
         listed = {p.source_id for p in result.pointers}
         tv = int(state.tokenizer_version)
         queues = [
-            (s for s in by_prefix.get(prefix, ()) if s not in listed and not _is_public_secret_path(s, tv))
+            (s for s in by_prefix.get(prefix, ()) if s not in listed and not _is_public_secret_path(s, tv)
+             and (source_filter is None or source_filter(s)))
             for prefix, _ in result.path_census
         ]
         out: list[str] = []
@@ -6547,6 +6601,7 @@ class Atlas:
         facets: Sequence[str] | None = None,
         inferred_facets: Sequence[str] = (),
         eligibility: tuple[np.ndarray, set[int], tuple[int, ...], np.ndarray],
+        permitted_mask: np.ndarray,
         t0: float | None = None,
         allow_graph: bool = True,
         edge_ledger: _EdgeLedger | None = None,
@@ -6556,7 +6611,8 @@ class Atlas:
 
         Explicitly disables Cad21, rare/dense slot reserves, and all slot withholding (`main_cap = k`).
         `eligibility` is `_evidence_once`'s shared `_ranking_eligibility` tuple, applied before SHA
-        representatives and rank truncation. Only the follow expansion reads graph rows: with
+        representatives and rank truncation; copies and other sources are counted and named within
+        `permitted_mask` (`_permitted_mask`). Only the follow expansion reads graph rows: with
         `allow_graph`, charged to `edge_ledger`. Without `include_pointer_terms`, `pointer_terms` is `()`.
         """
         t0 = time.perf_counter() if t0 is None else t0
@@ -6709,7 +6765,7 @@ class Atlas:
         for p_obj, pos_u in zip(selected, final_pos):
             g = int(bm25.sha_group[pos_u])
             members = bm25.sha_members(g)
-            safe_members = members[state._pos_safe_mask[members]]
+            safe_members = members[permitted_mask[members]]
             dup_counts.append(max(0, int(safe_members.size) - 1))
             sibs = {state._src_names[s] for s in pos_src[safe_members].tolist()} - {p_obj.source_id}
             sibling_out.append(tuple(sorted(sibs, reverse=True)[:_MAX_SIBLINGS]))
@@ -6725,7 +6781,7 @@ class Atlas:
         )
         query_text = " ".join(texts)
         coverage, unshown, unjoined, uncov_terms = bm25.query_term_coverage(
-            query, final_pos, state, score_arr=total, body_only=False,
+            query, final_pos, state, score_arr=total, body_only=False, permitted_mask=permitted_mask,
         )
         zero_hit_terms, matched_terms_list = bm25.query_match_facts(
             query_text, final_pos, safe_only=True, max_matched_per_pos=None,
@@ -6811,6 +6867,7 @@ class Atlas:
         intent_subqueries: Sequence[str] | None = None,
         edge_ledger: _EdgeLedger | None = None,
         include_pointer_terms: bool = True,
+        source_filter: Callable[[str], bool] | None = None,
     ) -> OrientationResult:
         """Multi-facet evidence set over ONE pin: per-facet ranking, exact-sha collapse, facet-reserved
         selection, at most one spare orthogonal-residual slot, optional zero-overlap bridge slots,
@@ -6880,22 +6937,28 @@ class Atlas:
             raise ValueError("csr_tail is not supported in lexical_only mode")
         t0 = time.perf_counter()
         # ONE shared verified-open eligibility for every evidence route (original caller query & explicit subqueries).
+        permitted_mask = _permitted_mask(state, source_filter)
         eligibility = self._ranking_eligibility(
             state, opened_receipts, follow_id,
             query=query if intent_query is None else intent_query,
             subqueries=subqueries if intent_subqueries is None else intent_subqueries,
+            permitted_mask=permitted_mask,
         )
         if fusion_mode == "bounded_rrf":
             return self._bounded_rrf_once(
                 query, subqueries, vecs, state, k=k, folder_diversity=folder_diversity,
                 max_per_source=max_per_source, facets=facets, inferred_facets=inferred_facets,
-                eligibility=eligibility, t0=t0, allow_graph=graph_enabled, edge_ledger=edges,
+                eligibility=eligibility, permitted_mask=permitted_mask, t0=t0, allow_graph=graph_enabled, edge_ledger=edges,
                 include_pointer_terms=include_pointer_terms,
             )
         suppressed_mask, suppressed_uids, follow_uids, eligible_mask = eligibility
         pool = max(k * 4, 40)
         bm25 = self._bm25_for(state)
         _ensure_cartography(state)
+        # Under a source filter no copy is charged to a source that is left out.
+        canonical_pos = (
+            bm25.sha_canonical_pos if source_filter is None else _eligible_canonical_positions(state, bm25, eligible_mask)
+        )
         texts = list(facets) if facets else [query, *subqueries, *inferred_facets]
         requested_count = len(texts) - len(inferred_facets)
         occ_fused_total = np.zeros(state.n_active, dtype=np.float64)
@@ -6949,7 +7012,7 @@ class Atlas:
                 safe = best_safe_occ(grp(u), occ_fused_total)
                 if safe is not None:
                     return int(state.active_ids[safe])
-            pos = int(bm25.sha_canonical_pos[pos_u])
+            pos = int(canonical_pos[pos_u])
             if not eligible_mask[pos]:
                 safe = best_safe_occ(grp(u), occ_fused_total)
                 if safe is not None:
@@ -7036,7 +7099,7 @@ class Atlas:
             if dense_on:
                 bases = [
                     self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_index=bm25,
-                                      exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
+                                      sha_canonical_pos=canonical_pos, exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
                                       precomputed_dense=dense_scores(vecs[i]), edge_ledger=edges, **orient_kw)
                     for i, t in enumerate(texts[:requested_count])
                 ]
@@ -7086,7 +7149,7 @@ class Atlas:
         else:
             bases = [
                 self._orient_once(t, vecs[i], state, k=pool, max_per_source=max_per_source, sha_index=bm25,
-                                  exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
+                                  sha_canonical_pos=canonical_pos, exclude_units=suppressed_uids or None, eligible_mask=eligible_mask,
                                   precomputed_dense=dense_scores(vecs[i]), edge_ledger=edges, **orient_kw)
                 for i, t in enumerate(texts)
             ]
@@ -7218,14 +7281,14 @@ class Atlas:
                 raw_total[u] += sc_
         canon: dict[int, int] = {}  # scored unit -> its group's canonical unit
         # exact: SAFE (non-withheld) active sha256 copies - 1, not lane survivors; a copy held on a withheld
-        # path is never counted, in either fusion mode (its existence must not leak through the count).
+        # path, or in a source that `source_filter` leaves out, is never counted, in either fusion mode (its existence must not leak through the count).
         dup_counts: dict[int, int] = {}
 
         def canon_of(u: int) -> int:  # records a scored/returned unit's canonical copy and exact-dup count
             if u not in canon:
                 c = canon[u] = u if tail_lift else group_rep(u)
                 members = bm25.sha_members(grp(u))
-                safe_copies = int(np.count_nonzero(state._pos_safe_mask[members]))
+                safe_copies = int(np.count_nonzero(permitted_mask[members]))
                 if safe_copies > 1:
                     dup_counts[c] = safe_copies - 1
                     if tail_lift:
@@ -8431,14 +8494,15 @@ class Atlas:
 
         def siblings(u: int) -> tuple[str, ...]:
             """Up to 3 other sources: collapsed revisions + near-dups demoted against u (distinct-content
-            variants, listed first under tail_lift) and mirrors -- the FULL active exact-sha group (already
+            variants, listed first under tail_lift) and mirrors -- every permitted copy of the exact-sha group (already
             counted by `dup_copies`) plus every whole-file exact mirror of u's source (census SHA-256) --
             each reverse-lexicographic. A mirror is never a variant, even through a different near-dup chunk."""
             own, g_u = srcs[u], grp(u)
             if not cand_content:
                 cand_content.update((srcs[c], content_of(c)) for c in cand)
             c_u = content_of(u)
-            mirrors = {state.pointers[int(state.active_ids[p])].source_id for p in bm25.sha_members(g_u)}
+            members = bm25.sha_members(g_u)
+            mirrors = {state.pointers[int(state.active_ids[p])].source_id for p in members[permitted_mask[members]]}
             variants = set(revision_siblings.get(u, ()))
             if ledger.zc is None:
                 near = [c for c in cand if c not in chosen and token_overlap(u, c) >= 0.50]
@@ -8492,7 +8556,7 @@ class Atlas:
                 lane_score_arr[pos_u] = float(sc_f)
         coverage, unshown, unjoined, uncov_terms = bm25.query_term_coverage(
             query, final_pos, state, score_arr=occ_fused_total if tail_lift else lane_score_arr,
-            body_only=tail_lift,
+            body_only=tail_lift, permitted_mask=permitted_mask,
         )
         query_text = " ".join((query, *subqueries))
         zero_hit_terms, matched_terms_list = bm25.query_match_facts(
@@ -8591,6 +8655,7 @@ class Atlas:
         state: _EnginePinState,
         k: int,
         pretrunc_scores: np.ndarray | None = None,
+        source_filter: Callable[[str], bool] | None = None,
     ) -> OrientationResult:
         """Project factual MCP diagnostics from the accepted pin on non-evidence routes."""
         _ensure_cartography(state)
@@ -8605,7 +8670,7 @@ class Atlas:
                 pos = int(state.id_to_pos[ptr.unit_id])
                 lane_scores[pos] = max(float(lane_scores[pos]), float(score))
         coverage, unshown, unjoined, uncov_terms = bm25.query_term_coverage(
-            query, final_pos, state, score_arr=lane_scores,
+            query, final_pos, state, score_arr=lane_scores, permitted_mask=_permitted_mask(state, source_filter),
         )
         # Uncapped, like `_pointer_provenance`'s q_overlap: one match fact feeds both fields (the
         # compact MCP wire applies its own display cap).
@@ -8669,6 +8734,7 @@ class Atlas:
         lazy_anchor_degree: int = 16,
         max_bridges: int | None = None,
         include_pointer_terms: bool = True,
+        source_filter: Callable[[str], bool] | None = None,
     ) -> OrientationResult:
         """Orient any agent harness strictly over the latent snapshot (zero raw reads).
 
@@ -8726,6 +8792,11 @@ class Atlas:
 
         `include_pointer_terms=False` (evidence sets only, `lexical_only` included) leaves `pointer_terms` empty, for a
         caller that shows few of the pointers and works out the terms of those itself.
+
+        `source_filter` (default None: every source) keeps pointers and bridges to the sources whose id it accepts, and
+        no other source is named beside them or counted as a copy. It applies before one of several exact copies is
+        chosen and before any list is cut to length; scores and corpus statistics stay those of the whole corpus. With `sig_2hop` or `follow_id`, which look further on their own, it
+        raises ValueError.
 
         `lazy_anchors` (opt-in, default off; plain route only, `hybrid_bm25` / `folder_diversity` allowed) serves two
         separate lanes from one query pass. `pointers` are the direct leads of the same call at `steps=0,
@@ -8789,6 +8860,8 @@ class Atlas:
         opened_receipts = _parse_opened_receipts(opened)
         if follow_id is not None and not opened_receipts:
             raise ValueError("follow_id requires at least one verified receipt in opened")
+        if source_filter is not None and (sig_2hop or follow_id is not None):
+            raise ValueError("source_filter cannot combine with sig_2hop or follow_id")
         intent_subs = tuple(dict.fromkeys(sq for raw in (subqueries or ()) if (sq := str(raw).strip())))[:6]
         explicit_subs = bool(intent_subs)  # before normalization vs `query`
         subs: list[str] = []
@@ -8912,6 +8985,7 @@ class Atlas:
                 intent_query=query,
                 intent_subqueries=intent_subs,
                 include_pointer_terms=include_pointer_terms,
+                source_filter=source_filter,
             )
         elif sig_2hop:
             def _sig_2hop_base(st: _EnginePinState, excl: set[int] | None, _elig: np.ndarray) -> OrientationResult:
@@ -8970,6 +9044,7 @@ class Atlas:
                 intent_query=query, intent_subqueries=intent_subs,
                 graph_enabled=steps > 0 and not sig_2hop, edge_ledger=ledger,
                 lazy_sink=lazy_sink, lazy_degree=lazy_anchor_degree, max_bridges=k if max_bridges is None else max_bridges,
+                source_filter=source_filter,
             )
         attempt = callback
         extra_encode_ms = 0.0
@@ -8986,7 +9061,7 @@ class Atlas:
             route_recorded = True
             return result
 
-        callback = lambda pin: self._with_unlisted(pin.payload, routed(pin))  # noqa: E731
+        callback = lambda pin: self._with_unlisted(pin.payload, routed(pin), source_filter)  # noqa: E731
         read = self._publication.read(callback)
         if read.partial or read.value is None:
             encode_ms = initial_encode_ms + extra_encode_ms
@@ -9024,7 +9099,7 @@ class Atlas:
         if not evidence:
             result = self._with_pin_facts(
                 query, result, read.pin.payload, k,
-                pretrunc_scores=rank_score_sinks.get(id(read.pin.payload)),
+                pretrunc_scores=rank_score_sinks.get(id(read.pin.payload)), source_filter=source_filter,
             )
         if not result.active_folder_counts:
             _ensure_cartography(read.pin.payload)

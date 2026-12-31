@@ -1356,6 +1356,22 @@ def _dense_score_tolerance(dim: int) -> float:
     return 2.0 * dim * float(np.finfo(np.float32).eps)
 
 
+class _RowSubset:
+    """Rows `at` of `rows`, gathered only as they are asked for: a block of them at a time, never all."""
+
+    __slots__ = ("rows", "at")
+
+    def __init__(self, rows: Any, at: np.ndarray) -> None:
+        self.rows, self.at = rows, at
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (int(self.at.size), int(self.rows.shape[1]))
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        return self.rows[self.at[key]]
+
+
 def _topk_exact(
     Q: np.ndarray, Z: Any, k: int, col_block: int, *, _phase_stats: dict[str, Any] | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -3954,12 +3970,15 @@ class AtlasSnapshot:
         ):
             self._set_row(u, row, to_base=to_base)
 
-    def build_exact_rows_readonly(self, target_uids: Sequence[int], *, degree: int = 16) -> dict[int, dict[int, float]]:
+    def build_exact_rows_readonly(
+        self, target_uids: Sequence[int], *, degree: int = 16, eligible_units: np.ndarray | None = None,
+    ) -> dict[int, dict[int, float]]:
         """The rows `_build_edges_for_units` would store for `target_uids` at `max_degree=degree`, returned only.
 
         `{uid: {neighbour: weight}}`, neighbours best first, by the shared exact row builder, whatever graph this
         snapshot stores (a flat `max_degree=0` generation included). An inactive uid, a corpus of at most one
-        active unit and `degree <= 0` give an empty row. Nothing is stored, cached or written on the snapshot;
+        active unit and `degree <= 0` give an empty row. `eligible_units` (bool by unit id) limits which units can be
+        neighbours, before any list of candidates is cut to length. Nothing is stored, cached or written on the snapshot;
         the scoring workspace is admitted against host RAM first. Dense-free snapshots raise ValueError."""
         if isinstance(degree, bool) or not isinstance(degree, (int, np.integer)):
             raise ValueError(f"degree must be an integer (got {degree!r})")
@@ -3972,12 +3991,12 @@ class AtlasSnapshot:
                 return rows
             _admit_dense_host_bytes(
                 _graph_dense_peak_bytes(self._n_active, self.dim, n_total=self._n, topk=self.dense_candidates + 1,
-                                        q8=self._is_q8, targets=len(targets)),
+                                        q8=self._is_q8 or eligible_units is not None, targets=len(targets)),
                 "read-only graph rows",
             )
             zcache = self._zcache
             try:
-                rows.update(self._iter_exact_rows(targets, int(degree)))
+                rows.update(self._iter_exact_rows(targets, int(degree), eligible_units=eligible_units))
             finally:
                 self._zcache = zcache  # a cold snapshot stays cold
             return rows
@@ -3988,10 +4007,14 @@ class AtlasSnapshot:
         degree: int,
         *,
         use_csr: bool = False,
+        eligible_units: np.ndarray | None = None,
         _dense_phase_stats: dict[str, Any] | None = None,
     ) -> Iterator[tuple[int, dict[int, float]]]:
         """`(uid, row)` of every active target, in order: the ONE exact row builder. It reads the snapshot (and may
-        fill its `_z_views` cache) and never writes a graph, posting or unit column."""
+        fill its `_z_views` cache) and never writes a graph, posting or unit column. `eligible_units` is for the
+        posting path only (`use_csr=False`)."""
+        if use_csr and eligible_units is not None:
+            raise ValueError("eligible_units requires use_csr=False")
         _, _, active_ids_arr, Z, id_to_pos = self._z_views()
         n_act = len(active_ids_arr)
         act = self._active
@@ -4024,8 +4047,14 @@ class AtlasSnapshot:
                 _dense_phase_stats["query_block_access_decode_seconds"] = float(
                     _dense_phase_stats.get("query_block_access_decode_seconds", 0.0)
                 ) + time.perf_counter() - query_decode_started
-            k_d = min(self.dense_candidates + 1, n_act)
-            dense_top = _topk_exact(Q, Z, k_d, col_block, _phase_stats=_dense_phase_stats)
+            if eligible_units is None:
+                k_d = min(self.dense_candidates + 1, n_act)
+                dense_top = _topk_exact(Q, Z, k_d, col_block, _phase_stats=_dense_phase_stats)
+            else:
+                at = np.flatnonzero(eligible_units[active_ids_arr])
+                k_d = min(self.dense_candidates + 1, at.size)
+                dense_top = [(at[cols], sims) for cols, sims in _topk_exact(
+                    Q, _RowSubset(Z, at), k_d, min(col_block, _DECODE_CHUNK_ROWS))]
 
             lex_top: list[tuple[np.ndarray, np.ndarray]] = []
             if use_csr:
@@ -4066,7 +4095,7 @@ class AtlasSnapshot:
                             continue
                         plist = self._posting(voc[tid])
                         for v, wv in plist.items():
-                            if v == u or not act[v]:
+                            if v == u or not act[v] or (eligible_units is not None and not eligible_units[v]):
                                 continue
                             if wv > 0.0:
                                 lex_acc[v] += wu * wv
@@ -4096,7 +4125,7 @@ class AtlasSnapshot:
                             ni = s_idx + off
                             if 0 <= ni < len(src_units):
                                 v = src_units[ni]
-                                if act[v] and v != u:
+                                if act[v] and v != u and (eligible_units is None or eligible_units[v]):
                                     if v in cands:
                                         dsim, lsim, _ = cands[v]
                                         cands[v] = (dsim, lsim, True)

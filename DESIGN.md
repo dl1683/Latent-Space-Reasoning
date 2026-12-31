@@ -188,17 +188,35 @@ This separation addresses two failure modes: treating similarity as contradictio
 
 ## 10. Empirical boundaries and current evidence
 
+**Current paired evaluations.** Each compares the same agent with and without Atlas on identical bare prompts, without any instruction to use Atlas, and with independent arm-blind grading. [README.md](README.md#measured-results) summarizes the same results.
+
+At commit `537c341d`:
+
+- **Enron and multi-format suite** (`50` real tasks, Claude Opus): accuracy `43/50 (86%) -> 49/50 (98%)` (`+12 pp`), median cost `-16%`, cold-start spend `-32%` (over `42` of the `50` tasks), Grep/Glob calls `-60%`.
+- **Regulatory archive** (`745` RBI PDFs, `439 MiB`): Claude Sonnet's grounded rate rose `0% -> 66.7%` with `-30.4%` tokens and `-14.2%` cost. Claude Opus had `100%` accuracy with `-18.5%` tokens and `-14.8%` cost. Serving used `0.71 GiB` RAM.
+- **SEC and corporate filings** (`5,314` files, `562 MiB`: ServiceNow `2,726`, Datadog `1,843`, RBI `745`; five models): grounded answers `21.3% -> 28.0%` (`+6.7 pp`; Claude `+10.0 pp`). One CPU core indexed the corpora in `3.4–7.7 min`, and serving used `0.58–0.79 GiB` RAM with `0` crashes or leaks. Most answers were still not grounded in either arm.
+- **Open-weight models and diverse harnesses** (`21` model cells, multimodal and changing-corpus suite): frontier models' grounded rate rose `+27.1 pp` (`8/8` cells won), with PDFs `+50 pp` and DOCX `+35 pp`. Kimi K3.1 Pro gained `+16.7 pp` accuracy with `-61.4%` tokens and ran `44.8%` faster.
+
+At commit `17da105f`:
+
+- **Real-video temporal evaluation** (`7` videos, `6` temporal tasks): both arms passed `100%`, with `0` Atlas errors. Claude's cost fell `18.1%` and wall time `13.1%`; the worker added less than `200 MiB` RSS. Both arms were at the ceiling, so this shows lower cost, not better answers.
+- **Two-session changing-corpus evaluation** (a first session, then edits, a deletion, and a replacement, then a returning session; multi-sheet `.xlsx`, redlined `.docx`, a deleted notice, a replaced `.mp4`, and audio; Claude, two repetitions, dual blind grading): `16/16` runs were valid, `14` live agent invocations and `2` offline diagnostics; `8` of the live ones used Atlas. There were `0` stale claims in every graded arm, and agents called `atlas_changes` unprompted in all `6` second sessions with Atlas. Both sessions together took `13.2%` less wall time and cost `7.9%` less. The warm returning daemon used `~76 MB` (`~72–73 MiB`) RSS, `78.5%` below the `335–367 MB` (`319–349 MiB`) of a cold fresh one. Since the arms without Atlas made no stale claims either, this shows efficiency and adoption, not fewer stale answers.
+
+**Boundaries.** The gains are not tied to one model. They are largest on document-heavy, multimodal, and changing corpora; in small plain-text folders where a model ignores the map, cost can be neutral or higher. In the `8` Atlas invocations of the two-session panel, agents made unprompted `atlas_trace` deposits in `0/8`, `view="notes"` queries in `0/8`, and XLSX `atlas_open` calls in `0/8`. Its result therefore says nothing about manually recorded traces or the opening of adjacent XLSX blocks, and both remain unpromoted.
+
+**Earlier scoped results.**
+
 - On `13` blind-graded multi-document read-only triplets, the shipped compact default reduced modeled inference cost by `15.7%` (95% clustered CI `[-$0.117, -$0.018]`), with blind quality `99.4` versus `99.5`. Agent wall time fell `15.1%`, while combined startup and refresh added `3.3 s`. This is a scoped modeled-cost result, not a universal lifecycle win.
 - On `13` blind-graded multimodal lifecycle triplets, quality rose `68.75 -> 100.0`, modeled cost fell `5.6%`, and agent wall time fell `31.1%`; one contaminated Native triplet was excluded from the reported quality comparison. The margin belongs to this workload.
-- Earlier `89e4e75` code rounds produced individual plain-wording savings around `22%–40%` on large repositories alongside `+8.8%` median token overhead. On ★-hit tasks, agents made `0/9` verified opens because they used native `Read` on narrow lexical chunks. V3.0 stopped unnecessary exact-code-term calls; Slice A live code economics and Slice C matched two-session persistent-memory economics remain open.
+- Earlier `89e4e75` code rounds produced individual plain-wording savings around `22%–40%` on large repositories alongside `+8.8%` median token overhead. On ★-hit tasks, agents made `0/9` verified opens because they used native `Read` on narrow lexical chunks. V3.0 stopped unnecessary exact-code-term calls; Slice A live code economics remain open.
 - Static pointer-only and compact four-pointer orientation failed to prove a general economic advantage on searchable text and code. Persistent dense graph storage lost to exact lazy reconstruction, and automatic symbolic working-state invalidation lost to plain rolling citations plus file diff in their matched comparisons.
 - The December 22–23 live evaluation reported `67%` lower token use on deep-digging tasks, but answer quality was flat or worse. Token savings alone are not a product win.
 - Single-unit opening can omit control flow and downstream carve-outs. Scope-coherent opening is a correctness requirement; Slice A widens language coverage without relaxing that requirement.
 
-The detailed decisions and controls are retained in [LESSONS.md](LESSONS.md), with current receipts and evaluation status in [README.md](README.md#honest-status).
+The detailed decisions and controls are retained in [LESSONS.md](LESSONS.md), with the current results summarized in [README.md](README.md#measured-results).
 
 ## 11. Promotion gates
 
-V2b through V2f established media observations, scope-coherent opening, local speech, independent ranking, near-duplicate diversification, compact tool texts, and fresh change lists. V3.0 added resilient recovery and calibrated optional guidance; V3.1 Slice C added unified persistent memory, and Slice A added cached multi-language code structure. The matched multi-document and multimodal panels support only their stated scoped claims. Slice A live code economics and Slice C matched two-session economics are the active promotion questions. Every new claim must match instructions, models, task order, and budgets, and record grounded quality, modeled and actual cost, agent and lifecycle wall time, maintenance, adoption, and failures.
+V2b through V2f established media observations, scope-coherent opening, local speech, independent ranking, near-duplicate diversification, compact tool texts, and fresh change lists. V3.0 added resilient recovery and calibrated optional guidance; V3.1 Slice C added unified persistent memory, and Slice A added cached multi-language code structure. The paired evaluations of section 10 support document-heavy, multimodal, and changing-corpus use. Every panel supports only its stated scope. Three promotion questions stay open: Slice A live code economics; whether agents record and reuse `atlas_trace` memory unprompted, and whether it then helps; and whether opening adjacent XLSX blocks improves answers. Every new claim must match instructions, models, task order, and budgets, and record grounded quality, modeled and actual cost, agent and lifecycle wall time, maintenance, adoption, and failures.
 
 A candidate is promoted only when it preserves custody and unrelated answers, handles edits and withdrawals causally, improves grounded completion or cost against ordinary search under matched conditions, and stays within its measured consumer-CPU budget. A mechanism that fails its control is retired rather than retained as another production path.

@@ -92,6 +92,7 @@ def _judged(raw: bytes, source_id: str, _rules: str) -> tuple[tuple[int, int], .
     return found.secrets
 
 
+@functools.lru_cache(1 << 16)  # a search of one kind of file asks this of every file
 def _is_secret_path(source_id: str) -> bool:
     from ._open_guard import is_secret_path
 
@@ -955,12 +956,21 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     lockfile = lambda p: not named and _LOCKFILE.fullmatch(p.source_id) is not None
     # Lockfiles alone could be all that is found, so there is room for them beside the passages that are asked for.
     room = 0 if named else min(MAX_EXTRA, 2 * sum(_LOCKFILE.fullmatch(s) is not None for s in pin._src_names))
-    withheld = functools.lru_cache(None)(_is_secret_path)  # what no reader may open is no hint where to look
+    withheld = _is_secret_path  # what no reader may open is no hint where to look
     # Few of the passages found are shown, so the terms that tell of one without a preview are looked for only then.
     lazy = not bridged and backend.evidence_set
-    orient = lambda n: backend.orient(args["query"], k=n, hop2_quota=0, max_per_source=1 if bridged else 2,
+    # The ranking itself is of the requested kind: of exact copies in files of two kinds it keeps one, which must be of that kind.
+    # Nor may a file that is withheld in the end take a place there, of the fewer that are asked for.
+    wanted = None
+    if args["modality"] != "all":
+        import numpy as np
+
+        allowed = {sid for sid in pin._src_names if modality_of(sid) == args["modality"] and not withheld(sid)}
+        wanted = allowed.__contains__
+        mask = mask & np.fromiter(map(wanted, pin._src_names), bool, len(pin._src_names))[pin._pos_src_idx]
+    orient = lambda n: backend.orient(args["query"], k=n, hop2_quota=0, max_per_source=1 if bridged else 2, source_filter=wanted,
                                       **({"include_pointer_terms": False} if lazy else {}))[0]
-    most, complete = min(160, 8 * k) if args["modality"] != "all" else most, True
+    most, complete = min(160, 8 * k) if args["modality"] != "all" and not bridged else most, True
     if varied:  # of any kind: that a filter leaves few of them is no reason to look at more
         clean = len(bundle.clean_units)
         found, seen, complete = _window(orient, max(most, min(most + room, clean)), lambda p: p.unit_id in bundle.clean_units and not withheld(
@@ -1023,9 +1033,10 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     out["hint"] = ("Previews are cut short. Code/text: Read source_id around :Lstart-Lend, expand only if needed. PDF/DOCX, or no file "
                    "reader: atlas_open(ptr_id=...).") if groups else (
         "Nothing matched. Try other words, or call atlas_map without a query for an overview.")
-    if bridged:
-        out["bridges"] = [_entry(bundle, p, **_preview(bundle, p), near=[_entry(bundle, pin.pointers[u])["ptr_id"] for u in via])
-                          for p, via in zip(near.bridge_pointers, near.bridge_via) if kept(p) and (near is found or p.source_id not in groups)]
+    if bridged:  # one that is near withheld passages alone would tell of them
+        out["bridges"] = [_entry(bundle, p, **_preview(bundle, p), near=[_entry(bundle, a)["ptr_id"] for a in anchors])
+                          for p, via in zip(near.bridge_pointers, near.bridge_via) if kept(p) and (near is found or p.source_id not in groups)
+                          and (anchors := [pin.pointers[u] for u in via if kept(pin.pointers[u])])]
     elif skipped:
         out["bridges_skipped"] = skipped
     return out
