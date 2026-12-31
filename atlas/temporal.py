@@ -926,7 +926,8 @@ def block_shifts(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 class DenseTrack:
     """How the parts of a picture move from one picture to the next, up to `DENSE_FPS` times a second. Movement that most parts share
     is taken for the camera's and left out. With a `region`, the rows and columns of `motion_grid` as in `TemporalQuery`, only the parts in
-    it count, and what the camera did is taken out only if they mostly did it too: nothing outside can make them seem to move."""
+    it count, and what the camera did is taken out only if they mostly did it too: nothing outside can make them seem to move.
+    A picture belongs to the nearest tick since the first one, for times cut to whole milliseconds fall just short of their own."""
 
     def __init__(self, region: Sequence[int] | None = None) -> None:
         a, b, c, d = region or (0, GRID[0], 0, GRID[1])
@@ -934,13 +935,20 @@ class DenseTrack:
         self.inside = np.array([a <= y * high and (y + 1) * high <= b and c <= x * wide and (x + 1) * wide <= d
                                 for y in range(TILES[0]) for x in range(TILES[1])])
         self.last: tuple[int, np.ndarray] | None = None
+        self.origin_ms: int | None = None
+        self.last_bucket: int | None = None
         self.moves: list[tuple[int, int, np.ndarray]] = []  # (from, to, displacement of each part)
         self.frames = 0
 
+    def _bucket(self, t_ms: int) -> int:
+        return ((t_ms - self.origin_ms) * DENSE_FPS + 500) // 1000
+
     def wants(self, t_ms: int) -> bool:
-        return self.last is None or t_ms * DENSE_FPS // 1000 != self.last[0] * DENSE_FPS // 1000
+        return self.last is None or (t_ms > self.last[0] and self._bucket(t_ms) > self.last_bucket)
 
     def add(self, t_ms: int, light: np.ndarray) -> None:
+        if self.origin_ms is None:
+            self.origin_ms = t_ms
         if self.last is not None and 0 < t_ms - self.last[0] <= DENSE_GAP_MS:
             moved, textured = block_shifts(self.last[1], light)
             if textured.sum() >= TILES_MIN:
@@ -951,7 +959,7 @@ class DenseTrack:
                         and np.hypot(*(own - common)) <= 0.5 * np.hypot(*common)):
                     moved = np.where(textured[:, None], moved - common, 0.0)
             self.moves.append((self.last[0], t_ms, np.where(self.inside[:, None], moved, 0.0)))
-        self.last, self.frames = (t_ms, light), self.frames + 1
+        self.last, self.last_bucket, self.frames = (t_ms, light), self._bucket(t_ms), self.frames + 1
 
     def result(self) -> dict[str, Any]:
         """Of the part that swings most: `oscillation`, the squared changes of its displacement over the squared displacements, which is 0
