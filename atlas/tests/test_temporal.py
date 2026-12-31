@@ -77,3 +77,68 @@ def test_rapid_movement_is_measured_at_its_true_rate(fps, hz, origin):
     assert found["reversals_per_s"] == pytest.approx(2 * hz, abs=0.5)
     assert found["oscillation"] == pytest.approx(4 * np.sin(np.pi * hz / 24) ** 2, rel=0.05)
     assert temporal.dense_signal(found) == f"rapid back-and-forth movement, about {found['reversals_per_s']:.0f} reversals per second"
+
+
+def stepping(steps, gaps=(), pan=1):
+    """What is measured of a block that moves by `steps` pixels, from picture to picture, against a background that moves by `pan`.
+    `gaps` are the times in ms before some of the pictures, by index, and otherwise those of 24 fps."""
+    at = np.cumsum([0] + [dict(gaps).get(k, 42 if k % 3 else 41) for k in range(1, len(steps) + 1)]).tolist()
+    place = dict(zip(at, np.cumsum([0.0, *steps])))
+    texture = lambda x: 128 + 40 * np.sin(0.55 * x + 0.21 * ROWS) + 35 * np.sin(0.47 * ROWS - 0.33 * x)
+
+    def picture(t):
+        out = texture(COLUMNS - pan * at.index(t))
+        out[24:72, 32:96] = texture(COLUMNS - pan * at.index(t) - place[t])[24:72, 32:96]
+        return out.astype(np.float32)
+    track, kept = taken(at, picture)
+    assert kept == at
+    return track
+
+
+def turns(track):
+    found = track.result()
+    return found["reversals_per_s"] * found["covered_ms"] / 1000
+
+
+def without_gaps(track):
+    """The whole result as it was before gaps were told apart, when signs were compared across them."""
+    moved, seconds = np.array([m for *_, m in track.moves]), sum(b - a for a, b, _ in track.moves) / 1000
+    power = (moved ** 2).sum(axis=(0, 2))
+    swing = (np.diff(moved, axis=0) ** 2).sum(axis=(0, 2)) / (1.0 + power)
+    at = int((swing * np.sqrt(power)).argmax())
+    path = moved[:, at, int((moved[:, at] ** 2).sum(axis=0).argmax())]
+    signs = np.sign(path[np.abs(path) >= 0.25])
+    return path, {"frames": track.frames, "pairs": len(moved), "covered_ms": round(seconds * 1000), "oscillation": round(float(swing[at]), 3),
+                  "reversals_per_s": round(float((np.diff(signs) != 0).sum() / seconds), 2),
+                  "displacement_px": round(float(np.sqrt(power[at] / len(moved))), 3)}
+
+
+@pytest.mark.parametrize("gap, expected", [(250, 1), (251, 0), (300, 0)])
+def test_a_turn_is_not_counted_across_a_gap(gap, expected):
+    """Steady one way, then steady the other way: it was seen to turn only if the pictures on both sides were compared."""
+    track = stepping([1] * 6 + [-1] * 6, {7: gap})
+    assert len(track.moves) == 11 + expected
+    assert turns(track) == pytest.approx(expected, abs=0.01)
+    assert expected or track.result()["reversals_per_s"] == 0.0
+
+
+def test_turns_on_either_side_of_a_gap_are_counted():
+    assert turns(stepping([1] * 4 + [-1] * 4 + [1] * 4 + [-1] * 4, {9: 300})) == pytest.approx(2, abs=0.01)
+
+
+def test_a_turn_through_small_movement_is_counted():
+    track = stepping([1, 1, 1, 0.1, 0.1, -1, -1, -1])
+    small = np.abs(without_gaps(track)[0][3:5])
+    assert ((0 < small) & (small < 0.25)).all()
+    assert turns(track) == pytest.approx(1, abs=0.01)
+
+
+@pytest.mark.parametrize("pan", [0, 1])  # small movement is measured as none at all, or as a little
+@pytest.mark.parametrize("seed", range(3))
+def test_without_gaps_the_whole_result_is_as_before(seed, pan):
+    steps = np.random.default_rng(seed).choice([-1.2, -1, -0.1, 0, 0.1, 1, 1.2], 48)
+    track = stepping(steps, pan=pan)
+    path, before = without_gaps(track)
+    small = np.abs(path[np.abs(path) < 0.25])
+    assert small.size and (small > 0).any() == bool(pan) and before["reversals_per_s"] > 0
+    assert track.result() == before

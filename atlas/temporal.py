@@ -976,8 +976,15 @@ class DenseTrack:
         swing = turned / (1.0 + power)
         at = int((swing * np.sqrt(power)).argmax())
         path = moved[:, at, int((moved[:, at] ** 2).sum(axis=0).argmax())]
-        signs = np.sign(path[np.abs(path) >= 0.25])
-        out |= {"oscillation": round(float(swing[at]), 3), "reversals_per_s": round(float((np.diff(signs) != 0).sum() / seconds), 2),
+        previous = reversals = 0
+        for i, value in enumerate(path):
+            if i and not joined[i - 1]:
+                previous = 0
+            if abs(value) >= 0.25:
+                sign = int(np.sign(value))
+                reversals += int(previous != 0 and previous != sign)
+                previous = sign
+        out |= {"oscillation": round(float(swing[at]), 3), "reversals_per_s": round(float(reversals / seconds), 2),
                 "displacement_px": round(float(np.sqrt(power[at] / len(moved))), 3)}
         return out
 
