@@ -4,9 +4,9 @@
 
 Today's AI agents are trapped in **local views**. Every session starts blind: they grep one file at a time, burn tokens re-reading raw text from scratch, miss audio, video, spreadsheets, and Word redlines, and forget everything the moment a session ends.
 
-**Latent-Space Reasoning** starts from a different premise: if you represent an entire changing knowledge base in compact latent space on a consumer device, an AI can take a **global view of the whole situation** — seeing structure, tensions, silent shifts, and strategy across thousands of files at once, instead of stumbling from file to file through a keyhole.
+**Latent-Space Reasoning** starts from a different premise: if you represent an entire changing knowledge base in compact latent space on a consumer device, you can take a **global view of the whole situation** — seeing structure, tensions, silent shifts, and strategy across thousands of files at once, instead of stumbling from file to file through a keyhole. Right now we are focused on corpora and agents because that is the sharpest immediate need, while the longer-term goal is changing how **models themselves** represent, simulate, and reason over whole latent worlds.
 
-**Latent Atlas** is the first shipping instantiation of this vision: a self-maintaining, multimodal, CPU-native MCP server you can plug into **Claude Code, Codex, Cursor, OpenCode, or any MCP agent** today — while we push deeper toward quiet-time dreaming, unlabeled longitudinal discovery, and corpus-scale simulation.
+**Latent Atlas** is the first shipping instantiation of this vision: a self-maintaining, multimodal, CPU-native MCP server you can plug into **Claude Code, Codex, Cursor, OpenCode, or any MCP agent** today — while we push deeper toward quiet-time dreaming, unlabeled longitudinal discovery, corpus-scale simulation, and model-level latent reasoning.
 
 [Quick Start](#quick-start) · [Measured Results](#measured-results) · [How It Works](#what-ships-today-latent-atlas) · [Where This Is Going](#where-this-is-going) · [Technical Design](DESIGN.md) · [MCP Setup](docs/MCP_SETUP.md)
 
@@ -85,13 +85,25 @@ Latent Atlas exposes **four flat MCP tools** over a single self-maintaining loca
 
 ---
 
+## Two Complementary Layers
+
+We deliberately split the problem across two focused open-source repositories with **zero overlap**:
+
+| Layer | Repository | Focus |
+|---|---|---|
+| **Layer 1 — Global Latent Substrate & Corpus Reasoning** | **[Latent-Space Reasoning](https://github.com/dl1683/Latent-Space-Reasoning)** *(this repo)* | All corpus-level perception and latent representation: consumer-CPU multimodal indexing (PDFs, Word redlines, Excel, images, audio, video), continuous file watching, change invalidation, unlabeled cross-document discovery, corpus-scale simulation, and next-generation model-level latent reasoning. |
+| **Layer 2 — Multi-Agent Coordination & Deliverable Synthesis** | **[Stateful Swarms (`irys-stateful-swarms`)](https://github.com/dl1683/irys-stateful-swarms)** | Multi-agent execution, target-closing investigation loops, adversarial verification, convergence gating, interactive HTML audit briefings, and high-stakes deliverable synthesis (`#1` Harvey LAB `32.5%`, `#1` DELTA `78.8%`). Designed to run directly on top of Latent-Space Reasoning. |
+
+---
+
 ## Where This Is Going
 
 Latent Atlas is **Phase 1** — proving that a compact, self-maintaining local representation already beats blind local grepping on real hardware. The broader **Latent-Space Reasoning** research program builds directly on top of this foundation:
 
 1. **Quiet-Time Dreaming & Unlabeled Longitudinal Discovery (Next):** Surfacing non-obvious, comparative discoveries that nobody labeled — like Experiment #20 or Filing #14 looking normal in isolation while silently diverging numerically or structurally from #1–#19 across years — using minimal, domain-agnostic comparative primitives rather than brittle ontologies.
-2. **Global Strategy & Corpus-Scale Simulation (North Star):** Moving beyond static retrieval toward compact latent world models that let consumer devices simulate trajectories, dependencies, and counterfactuals over entire corpora — seeing the whole board before choosing where to act.
-3. **Composing With Multi-Agent Execution:** Latent-Space Reasoning provides the **living multimodal substrate & global view**; it pairs naturally with multi-agent coordination and deliverable-synthesis engines like [Stateful Swarms (`irys-stateful-swarms`)](https://github.com/dl1683/irys-stateful-swarms) so entire swarms operate over shared, continuously updated latent state instead of starting blind.
+2. **Global Strategy & Corpus-Scale Simulation:** Moving beyond static retrieval toward compact latent world models that let consumer devices simulate trajectories, dependencies, and counterfactuals over entire corpora — seeing the whole board before choosing where to act.
+3. **Model-Level Latent Reasoning (North Star):** Extending the same global latent-space paradigm from agent tooling down into **models themselves** — changing how models represent, simulate, and reason over complex knowledge tasks instead of forcing every step through local token windows.
+4. **Powering Stateful Swarms:** Wiring Latent-Space Reasoning directly underneath [Stateful Swarms (`irys-stateful-swarms`)](https://github.com/dl1683/irys-stateful-swarms) so multi-agent synthesis swarms inherit instant global multimodal perception and automatic change invalidation instead of starting blind.
 
 *(Earlier pre-reset latent-trajectory and diffusion-repair experiments remain preserved on branch `archive/pre-reset-20261201`.)*
 
