@@ -110,11 +110,20 @@ def _safe(text: str, source_id: str = "") -> str:
 Place = NamedTuple("Place", [("root", Path), ("index", Path)])
 
 
+def _process_id(text: str) -> int:
+    if not (text.isascii() and text.isdigit() and len(text) <= 10 and int(text) > 0):
+        raise argparse.ArgumentTypeError(f"not a process id (a positive whole number): {text[:40]!r}")
+    return int(text)
+
+
 def parse_place(prog: str, argv: Sequence[str], *, options: bool = False) -> tuple[Place, argparse.Namespace]:
     parser = argparse.ArgumentParser(prog=f"atlas {prog}")
     parser.add_argument("dir", nargs="?", default=".", help="folder to index (default: the current one)")
     parser.add_argument("--dir", dest="dir_option", metavar="DIR", help=argparse.SUPPRESS)
     parser.add_argument("--index", metavar="PATH", help="where the index is kept (default: DIR/.atlas)")
+    if prog == "stop":
+        parser.add_argument("--expected-pid", metavar="PID", type=_process_id,
+                            help="stop the background process only if it is process PID; otherwise change nothing and fail")
     if options:
         parser.add_argument("--containers", action=argparse.BooleanOptionalAction, default=None,
                             help="index PDF, Word and Excel files (default: yes for a new index)")
@@ -150,15 +159,17 @@ def read_descriptor(index: Path) -> dict[str, Any] | None:
         return None
 
 
-def connect_daemon(place: Place, op: str = "mcp") -> tuple[socket.socket, dict[str, Any]] | None:
-    """An authenticated connection for `op` (`mcp`, `status` or `stop`) and the daemon's hello, else None.
+def connect_daemon(place: Place, op: str = "mcp", doc: Mapping[str, Any] | None = None,
+                   **asked: Any) -> tuple[socket.socket, dict[str, Any]] | None:
+    """An authenticated connection for `op` (`mcp`, `status`, `stop` or `stop_if`) and the daemon's hello, else None.
+    `doc` is a descriptor the caller has already read, and `asked` is sent along with `op`.
 
     The process id is never consulted. The token shows the daemon who we are. The instance id it must send back is
     known only from the owner-readable descriptor, so another program on a reused port cannot pass for it."""
-    doc, sock = read_descriptor(place.index), None
+    doc, sock = doc or read_descriptor(place.index), None
     try:
         sock = socket.create_connection(("127.0.0.1", int(doc["port"])), timeout=AUTH_TIMEOUT_S)
-        sock.sendall(json.dumps({"auth": doc["bearer_token"], "op": op}).encode() + b"\n")
+        sock.sendall(json.dumps({**asked, "auth": doc["bearer_token"], "op": op}).encode() + b"\n")
         hello = json.loads(_read_line(sock, 1 << 16, time.monotonic() + AUTH_TIMEOUT_S) or b"null")
         same = lambda a, b: os.path.normcase(str(a)) == os.path.normcase(str(b))
         if hello["auth"] == "ok" and hello["instance_id"] == doc["instance_id"] and same(

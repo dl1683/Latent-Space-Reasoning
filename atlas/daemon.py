@@ -650,11 +650,16 @@ class _Handler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         daemon, conn = self.server.owner, self.request
         hello = read_hello(conn, daemon.token.encode()) or {}
+        verdict, may_stop = {}, hello.get("op") == "stop"
+        if hello.get("op") == "stop_if":  # an operation of its own: a daemon that does not know it does nothing
+            pid, instance = hello.get("expected_pid"), hello.get("expected_instance_id")
+            may_stop = type(pid) is int and pid == os.getpid() and type(instance) is str and instance == daemon.instance_id
+            verdict = {"stop_if": "accepted"} if may_stop else {"stop_if": "refused", "error": "identity_mismatch"}
         if hello:
             daemon.ready.wait(1.0 if hello.get("op") == "status" else 0.0)  # a small folder is indexed by then
             conn.sendall(json.dumps({"auth": "ok", "instance_id": daemon.instance_id, "corpus_root": str(daemon.root),
-                                     "index_dir": str(daemon.index), "status": daemon.status()}).encode() + b"\n")
-        if hello.get("op") == "stop":
+                                     "index_dir": str(daemon.index), "status": daemon.status(), **verdict}).encode() + b"\n")
+        if may_stop:
             daemon.stop()
         elif hello.get("op") == "mcp":
             conn.settimeout(None)
@@ -3542,9 +3547,30 @@ def cmd_status(argv: list[str]) -> int:
     return 1
 
 
+def _stop_if(place: Place, expected: int) -> tuple[Any, str]:
+    """Ask the daemon to stop if it is process `expected` and still the instance described now: (its connection, why not)."""
+    doc = read_descriptor(place.index) or {}
+    if type(pid := doc.get("pid")) is not int:
+        return None, f"not stopped: no background process is on record here, so none is known to be process {expected}."
+    if pid != expected:
+        return None, f"not stopped: the background process on record is {pid}, not {expected}."
+    link = connect_daemon(place, "stop_if", doc, expected_pid=expected, expected_instance_id=doc.get("instance_id"))
+    if link is None:
+        return None, f"process {expected} did not confirm that it is stopping. `atlas status` shows whether one still runs."
+    if (answer := link[1].get("stop_if")) == "accepted":
+        return link, ""
+    return None, (f"not stopped: the background process is not the expected process {expected}." if answer == "refused" else
+                  "not stopped: the background process is of an older version, which cannot check --expected-pid.")
+
+
 def cmd_stop(argv: list[str]) -> int:
-    place, _ = parse_place("stop", argv)
-    if (link := connect_daemon(place, "stop")) is None:
+    place, args = parse_place("stop", argv)
+    if args.expected_pid is not None:
+        link, why = _stop_if(place, args.expected_pid)
+        if why:
+            print(f"atlas stop: {place.root}: {why}", file=sys.stderr)
+            return 1
+    elif (link := connect_daemon(place, "stop")) is None:
         print(f"{place.root}: not running.")
         return 0
     for _ in range(600):

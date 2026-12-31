@@ -79,6 +79,10 @@ atlas start /path/to/your/folder --no-containers
 atlas start /path/to/your/folder --nli
 ```
 
+`atlas stop /path/to/your/folder --expected-pid PID` checks before it stops anything: PID must be the process ID on record for the folder, and the running daemon must confirm that it has that process ID and is the same instance as the one on record. If a check fails, the daemon is left running and the command fails.
+
+This makes it less likely that a script stops a daemon that has replaced the one it knew. It does not prove ownership: operating systems reuse process IDs, so if a newer daemon for the folder already has PID when the command reads the record, that daemon is stopped. The command also fails if the daemon's answer is lost or stopping takes over a minute; `atlas status` then shows whether it still runs.
+
 `--no-containers` excludes PDF, DOCX, and XLSX extraction. `--nli` switches on [conflict scoring by a local model](#optional-conflict-scoring). `--index PATH` keeps the index somewhere other than `.atlas/`; pass the same path to `start`, `status`, `stop`, and `connect`.
 
 ## 3. Connect your MCP client

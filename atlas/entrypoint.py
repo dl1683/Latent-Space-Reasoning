@@ -18,7 +18,8 @@ Living index (stays up to date in the background):
   atlas start [DIR] [--containers | --no-containers] [--encoder hash|onnx] [--onnx-model PATH]
                                 index a folder and keep the index current
   atlas status [DIR]            show the state of the folder's index
-  atlas stop [DIR]              stop the background process
+  atlas stop [DIR] [--expected-pid PID]
+                                stop the background process (only if it is process PID)
   atlas connect [DIR] [--harness auto|claude|codex|opencode|cursor] [--index PATH]
                                 add Atlas to your agent's settings for this folder
   atlas connect --print-guide script|opencode|generic

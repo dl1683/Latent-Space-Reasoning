@@ -14,16 +14,17 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 import fitz
 import numpy as np
 import pytest
 
-from atlas import chunk, extract, mcp_living, snapshot
+from atlas import _mcp_wire, chunk, entrypoint, extract, mcp_living, snapshot
 from atlas.daemon import Daemon
 from atlas.embed import HashingEncoder
 from atlas.engine import Atlas
-from atlas.mcp_living import parse_place, read_descriptor
+from atlas.mcp_living import connect_daemon, parse_place, read_descriptor
 from atlas.snapshot import AtlasSnapshot
 
 REPO = Path(__file__).resolve().parents[2]
@@ -147,7 +148,7 @@ def agent(shop):
 def stop_for_sure(root):
     descriptor = read_descriptor(root / ".atlas")
     atlas_cli("stop", root)
-    if descriptor and alive(descriptor["pid"]):  # only after `stop` had its chance: a test must not leak a process
+    if descriptor and descriptor["pid"] != os.getpid() and alive(descriptor["pid"]):  # `stop` had its chance; never end pytest itself
         with contextlib.suppress(OSError):
             os.kill(descriptor["pid"], signal.SIGTERM)
 
@@ -281,6 +282,202 @@ def test_another_program_on_the_old_port_is_not_trusted(shop):
         assert agent.map()["files"] == 3
         assert read_descriptor(index)["port"] != forged["port"]
         agent.close()
+
+
+# ---------------------------------------------------------------------- `atlas stop --expected-pid`: stops one known process or nothing
+
+
+@pytest.fixture
+def served(shop, monkeypatch):
+    """A daemon in this process, its descriptor, and every authenticated first line it got, without the token."""
+    lines, read = [], _mcp_wire.read_hello
+
+    def listen(conn, token):
+        if hello := read(conn, token):
+            lines.append({k: v for k, v in hello.items() if k != "auth"})
+        return hello
+
+    monkeypatch.setattr("atlas.daemon.read_hello", listen)
+    with daemon_here(shop) as daemon:
+        until(lambda: daemon.state == "watching", "it is indexed")
+        yield types.SimpleNamespace(daemon=daemon, root=shop, path=shop / ".atlas" / "daemon.json", lines=lines,
+                                    descriptor=read_descriptor(shop / ".atlas"))
+
+
+@contextlib.contextmanager
+def forged(served, **changes):
+    """The descriptor says something else for a while. A failed assertion must not leave it so: the daemon would not remove it."""
+    served.path.write_text(json.dumps({**served.descriptor, **changes}))
+    try:
+        yield
+    finally:
+        served.path.write_text(json.dumps(served.descriptor))
+
+
+def refused(served, capsys, pid, says):
+    capsys.readouterr()
+    assert entrypoint.main(["stop", str(served.root), "--expected-pid", str(pid)]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and says in err
+    still_serving(served)
+
+
+def still_serving(served):
+    assert not served.daemon.stopping.is_set()
+    served.path.write_text(json.dumps(served.descriptor))
+    assert connect_daemon(parse_place("status", [str(served.root)])[0], "status")
+
+
+@pytest.mark.parametrize("pid", ["0", "-5", "abc", "1.5", "", "99999999999"])
+def test_an_expected_pid_must_be_a_positive_whole_number(served, capsys, pid):
+    with pytest.raises(SystemExit) as end:
+        entrypoint.main(["stop", str(served.root), "--expected-pid", pid])
+    assert end.value.code == 2 and "--expected-pid" in capsys.readouterr().err
+    assert served.lines == []
+    still_serving(served)
+
+
+def test_only_stop_takes_an_expected_pid(shop):
+    for command in ("status", "start", "daemon", "mcp"):
+        with pytest.raises(SystemExit):
+            parse_place(command, [str(shop), "--expected-pid", "5"], options=command != "status")
+
+
+@pytest.mark.parametrize("recorded, expected", [(os.getpid(), os.getpid() + 1), (None, os.getpid()), (True, 1),
+                                                (str(os.getpid()), os.getpid())])
+def test_a_descriptor_without_the_expected_pid_is_refused_before_any_request(served, capsys, recorded, expected):
+    with forged(served, pid=recorded):
+        refused(served, capsys, expected, "not stopped")
+    assert [line["op"] for line in served.lines] == ["status"]
+
+
+def test_an_expected_pid_needs_a_running_daemon(shop, capsys):
+    assert entrypoint.main(["stop", str(shop), "--expected-pid", "5"]) == 1
+    assert "not stopped" in capsys.readouterr().err
+
+
+def test_a_daemon_that_is_not_the_expected_process_refuses(served, capsys):
+    with forged(served, pid=os.getpid() + 1):
+        refused(served, capsys, os.getpid() + 1, "is not the expected process")
+    assert served.lines[0]["op"] == "stop_if"
+
+
+def test_a_daemon_that_replaced_the_described_one_refuses(served, capsys):
+    with forged(served, instance_id="00000000-0000-4000-8000-000000000000"):
+        refused(served, capsys, os.getpid(), "did not confirm")
+    with forged(served, bearer_token="0" * 64):  # as a real successor: a token of its own
+        refused(served, capsys, os.getpid(), "did not confirm")
+
+
+@pytest.mark.parametrize("reused", [("port",), ("port", "bearer_token")])
+def test_a_daemon_that_takes_over_before_the_request_is_not_stopped(shop, capsys, monkeypatch, reused):
+    """Two real daemons, one after the other, with the same process id. The second answers a request meant for the first."""
+    read, heard, successors = _mcp_wire.read_hello, [], []
+    before, after = contextlib.ExitStack(), contextlib.ExitStack()
+
+    def listen(*args):
+        hello = read(*args)
+        heard.append(hello and hello["op"])
+        return hello
+
+    def take_over(place, op, doc, **asked):  # the descriptor of the first has been read, nothing has been sent
+        before.close()
+        successors.append(after.enter_context(daemon_here(shop)))
+        until(lambda: successors[0].state == "watching", "the second is ready")
+        successor = read_descriptor(place.index)
+        assert successor["pid"] == doc["pid"] and successor["instance_id"] != doc["instance_id"]
+        return connect_daemon(place, op, {**doc, **{k: successor[k] for k in reused}}, **asked)
+
+    monkeypatch.setattr("atlas.daemon.read_hello", listen)
+    monkeypatch.setattr("atlas.daemon.connect_daemon", take_over)
+    with before, after:
+        first = before.enter_context(daemon_here(shop))
+        until(lambda: first.state == "watching", "the first is ready")
+        assert entrypoint.main(["stop", str(shop), "--expected-pid", str(os.getpid())]) == 1
+        out, err = capsys.readouterr()
+        assert out == "" and "did not confirm that it is stopping" in err
+        assert until(lambda: heard, "the second was asked") == ["stop_if" if "bearer_token" in reused else None]
+        [second] = successors
+        _, hello = connect_daemon(parse_place("status", [str(shop)])[0], "status")
+        assert hello["instance_id"] == second.instance_id != first.instance_id and not second.stopping.is_set()
+
+
+def test_a_dropped_reply_is_not_taken_for_a_stop(served, capsys, monkeypatch):
+    read = sys.modules["atlas.daemon"].read_hello  # the one that keeps `served.lines`
+    monkeypatch.setattr("atlas.daemon.read_hello", lambda *a: (h := read(*a)) and (None if h["op"] == "stop_if" else h))
+    refused(served, capsys, os.getpid(), "did not confirm that it is stopping")
+    assert [line["op"] for line in served.lines] == ["stop_if", "status"]
+
+
+def test_the_descriptor_is_read_once_to_decide_and_ask(served, monkeypatch):
+    """After that, only an accepted stop reads it again, to see the process end."""
+    load, read, reads, when_asked = Path.read_bytes, _mcp_wire.read_hello, [], []
+
+    def counted(path):
+        if path.name == "daemon.json":
+            reads.append(path)
+        return load(path)
+
+    def listen(*args):
+        when_asked.append(len(reads))
+        return read(*args)
+
+    def stop(pid):
+        reads.clear()
+        return entrypoint.main(["stop", str(served.root), "--expected-pid", str(pid)])
+
+    monkeypatch.setattr(Path, "read_bytes", counted)
+    monkeypatch.setattr("atlas.daemon.read_hello", listen)
+    assert (stop(os.getpid() + 1), len(reads), when_asked) == (1, 1, [])  # refused here
+    with forged(served, pid=os.getpid() + 1):
+        assert (stop(os.getpid() + 1), len(reads), when_asked) == (1, 1, [1])  # refused by the daemon
+    assert (stop(os.getpid()), when_asked) == (0, [1, 1])  # accepted
+
+
+def test_the_daemon_itself_checks_pid_and_instance(served):
+    pid, instance = os.getpid(), served.daemon.instance_id
+    for more in ({}, {"expected_pid": pid}, {"expected_instance_id": instance},
+                 *({"expected_pid": p, "expected_instance_id": instance} for p in (pid + 1, str(pid), float(pid), True, None, [pid])),
+                 *({"expected_pid": pid, "expected_instance_id": i} for i in ("other", "", None, 0, [instance]))):
+        with socket.create_connection(("127.0.0.1", served.descriptor["port"]), timeout=10) as sock:
+            sock.sendall(json.dumps({"auth": served.descriptor["bearer_token"], "op": "stop_if", **more}).encode() + b"\n")
+            answer = json.loads(sock.makefile().readline())
+        assert (answer["stop_if"], answer["error"]) == ("refused", "identity_mismatch"), more
+        still_serving(served)
+
+
+def test_an_older_daemon_that_does_not_know_the_conditional_stop_keeps_running(served, capsys, monkeypatch):
+    read = _mcp_wire.read_hello
+    monkeypatch.setattr("atlas.daemon.read_hello", lambda *a: (h := read(*a)) and {**h, "op": h["op"].replace("stop_if", "unknown")})
+    refused(served, capsys, os.getpid(), "older version")
+
+
+def test_the_expected_process_stops_and_is_waited_for(shop):
+    assert atlas_cli("start", shop, *QUICK).returncode == 0
+    pid = read_descriptor(shop / ".atlas")["pid"]
+    other = atlas_cli("stop", shop, "--expected-pid", pid + 1)
+    assert other.returncode == 1 and f"is {pid}, not {pid + 1}" in other.stderr and alive(pid)
+    stopped = atlas_cli("stop", shop, "--expected-pid", pid)
+    assert stopped.returncode == 0 and "stopped." in stopped.stdout
+    assert not (shop / ".atlas" / "daemon.json").exists()
+    until(lambda: not alive(pid), "the process has ended")
+
+
+def test_the_expected_process_may_take_longer_than_the_wait(served, capsys, monkeypatch):
+    naps = []
+    with monkeypatch.context() as patch:  # undone even if this fails: the fixture has to stop the daemon
+        patch.setattr(served.daemon, "stop", lambda: None)
+        patch.setattr("atlas.daemon.time", types.SimpleNamespace(**{**vars(time), "sleep": naps.append}))
+        assert entrypoint.main(["stop", str(served.root), "--expected-pid", str(os.getpid())]) == 1
+        assert "still finishing" in capsys.readouterr().out and naps.count(0.1) == 600
+
+
+def test_stop_without_an_expected_pid_is_unchanged(served, capsys):
+    served.path.write_text(json.dumps({**served.descriptor, "pid": None}))  # never looked at
+    assert entrypoint.main(["stop", str(served.root)]) == 0
+    assert "stopped." in capsys.readouterr().out and served.lines == [{"op": "stop"}]
+    assert entrypoint.main(["stop", str(served.root)]) == 0
+    assert "not running" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------- changing files
