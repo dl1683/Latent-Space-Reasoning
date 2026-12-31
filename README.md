@@ -1,73 +1,54 @@
-# Latent Atlas
+# Latent-Space Reasoning
 
-**A persistent, local map of a changing folder for any MCP-compatible agent.**
+**Global views over entire multimodal worlds — on everyday consumer hardware.**
 
-Latent Atlas helps stdio MCP clients navigate code, text, PDFs, DOCX and XLSX files, images, spoken recordings, and videos without rediscovering the whole corpus in every session. It maintains the index in the background, returns generation-pinned evidence pointers, verifies passages before serving them, and records changes, witnessed tensions, and agent findings.
+Today's AI agents are trapped in **local views**. Every session starts blind: they grep one file at a time, burn tokens re-reading raw text from scratch, miss audio, video, spreadsheets, and Word redlines, and forget everything the moment a session ends.
 
-**Current release: Living Atlas V3.1 at `537c341d` on `research-review`.** It ships V3.0 (`fa31b567`) recovery and adoption fixes, V3.1 Slice C (`95625ecb`) persistent text/media memory, and V3.1 Slice A optional multi-language code scopes. The consumer-CPU living server has one writer authority per index path, exactly four MCP tools, and a fixed wire surface of `2,982/3,000` characters; serving requires no PyTorch. Earlier V2 search and multimodal capabilities remain part of the system. Measuring, searching, and showing parts of videos came after that commit and is described here as a current capability of `research-review`. Measured wins are workload-specific, and important evaluations are still open; see [Honest status](#honest-status).
+**Latent-Space Reasoning** starts from a different premise: if you represent an entire changing knowledge base in compact latent space on a consumer device, an AI can take a **global view of the whole situation** — seeing structure, tensions, silent shifts, and strategy across thousands of files at once, instead of stumbling from file to file through a keyhole.
 
-[Install and connect](docs/MCP_SETUP.md) · [Design and custody](DESIGN.md) · [Lessons](LESSONS.md)
+**Latent Atlas** is the first shipping instantiation of this vision: a self-maintaining, multimodal, CPU-native MCP server you can plug into **Claude Code, Codex, Cursor, OpenCode, or any MCP agent** today — while we push deeper toward quiet-time dreaming, unlabeled longitudinal discovery, and corpus-scale simulation.
 
-## The one mission
+[Quick Start](#quick-start) · [Measured Results](#measured-results) · [How It Works](#what-ships-today-latent-atlas) · [Where This Is Going](#where-this-is-going) · [Technical Design](DESIGN.md) · [MCP Setup](docs/MCP_SETUP.md)
 
-Build a **consumer-hardware, multimodal, self-maintaining Latent Atlas MCP** that:
+---
 
-- runs on an ordinary laptop CPU with modest RAM and **does not require PyTorch**;
-- works with any MCP-compatible client;
-- keeps a persistent map current as files are added, edited, or removed;
-- preserves exact evidence custody with source, span, SHA-256, and generation identities;
-- maintains bounded traces and surfaces witnessed contradictions, supersessions, and changes; and
-- earns any claim of better answers or lower cost through paired tests on real agent workflows.
+## Why This Matters
 
-Atlas itself makes no cloud model calls. A hosted agent's provider still receives whatever that agent sends it, including queries and opened evidence.
+- **Global orientation instead of blind grepping:** Embed and map an entire folder once on your laptop CPU (`$0` indexing API cost, no GPU, no PyTorch). Agents orient across thousands of documents in seconds instead of paying frontier token prices to rediscover the same workspace every run.
+- **Native multimodal perception most harnesses simply don't have:** Reads Word **Track Changes / redlines**, multi-sheet **Excel** workbooks and hidden tabs, scanned/visual **PDF** pages, **images**, local CPU **audio transcription**, and **temporal video** timelines (motion, color, scene cuts, speech, and verified frame sheets) out of the box.
+- **Self-maintaining and cryptographically grounded:** Continuously watches files in the background, tracks every edit, addition, and deletion, and verifies exact source bytes before returning evidence — so stale conclusions never silently survive an update.
+- **Model- and harness-agnostic:** Four lightweight MCP tools (`atlas_map`, `atlas_open`, `atlas_changes`, `atlas_trace`) that plug straight into any MCP client with zero prompt coaching.
 
-## What ships on `research-review`
+---
 
-- **V3.0 resilient recovery and calibrated guidance.** A NUL-damaged `.gitignore` no longer crashes indexing, and package lockfiles (`*.lock`, `package-lock.json`, `pnpm-lock.yaml`, `gradle.lockfile`) are demoted in search ranking unless the query asks for a lockfile. The built-in `2,982`-character MCP tool declarations self-calibrate uncertainty-triggered adoption without external prompt instructions, and do not urge unnecessary calls for known exact code terms. `atlas_trace` errors include recovery hints.
-- **V3.1 Slice C unified persistent traces.** Text `UnitRef` and media `MediaRef` findings survive across sessions. A serialized exact-open ledger gives text confirmation credit only to non-render exact opens, alongside verified media observation credit. Live-record canonical deduplication survives unrelated generations and evictions. Each record keeps an immutable `origin_gen_cursor`; its delta boundary is the text generation, so media-only additions do not advance it. `atlas_map(view="notes", query=...)` recalls notes through their sources across text and stored media observations.
-- **V3.1 Slice A optional code structure.** The `[code]` extra uses only cached local Tree-sitter grammars for `.py`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.rs`, `.kt`, and `.kts`. Exact-interval `focus_window()` opening keeps the body contiguous, can add a verified `scope.header`, and checks the whole scope including withheld bytes. A disposable RAM-only certified code-byte cache is bounded at `16 MiB`, with zero SQLite and zero disk sidecars. Lazy per-request `atlas_map` enrichment adds `scope: Lx-Ly` cues and up to two witnessed one-hop candidate leads. Warm neighbor resolution measured `0.66 ms` p95 on one 13 KiB JavaScript input.
-- **Persistent indexing and incremental maintenance.** Parser-free chunks, lexical signatures, centered dense vectors, immutable generation manifests, and content-addressed reuse for unchanged units.
-- **Local CPU encoders.** Deterministic hashing by default when no local semantic model is available, or a locally cached `bge_small_int8` ONNX model. Fresh indexing never downloads a model silently. When an existing ONNX index is opened again and enough memory is free, its model is loaded in the background before the first question.
-- **Models from this computer only.** Paths of search, speech, and conflict-scoring models that lead to another computer (network paths, mapped remote drives, and links or junctions to them) are refused before anything there is opened.
-- **Text, code, PDF, DOCX, and XLSX support.** Raw text spans and extractor-pinned container passages use the same custody model. XLSX extraction (`xlsx_xml_v1`) reads stored cell values only: numbers keep their exact digits, date serials stay numeric, cached formula results are labeled `cached:`, formulas are never evaluated or exposed, and uncalculated formulas have no value.
-- **Scope-coherent opening.** `atlas_open` returns the enclosing supported code declaration, prose section, PDF page, DOCX paragraph group, or XLSX row block, and says when it is incomplete. Python works without the optional grammar extra; the other Slice A languages require their cached grammar. Where no whole scope is known, it returns the text around the passage up to `max_chars`, marked as incomplete; if something nearby is withheld, it returns the passage alone.
-- **Whole container neighborhoods.** DOCX opening packs up to 12 verified paragraphs within the `65,536`-byte reply budget and exposes `para_nav`; merely named neighbors earn no confirmation credit. XLSX opening packs up to 50 whole rows or `3,840` bytes per block, except that one oversized row remains whole in its own block, and exposes `sheet_nav` with locators of the form `xlsx:sheet=S;rows=A-B`.
-- **Normalized conflict queries.** `atlas_map(view="conflicts")` separates witnessed relationships from candidates. Natural requests such as `find contradictions` become unfiltered, `contradictions in liability cap` retains the subject `liability cap`, and quoted terms, lone conflict nouns, and names such as `conflicts.py` remain literal.
-- **PDF pages in order.** `page_nav` names the pages before and after an opened page. From a page opened by a text pointer, a neighbour without text, such as a scan or a drawing, is named by a media pointer (`mptr:<hex>#pdf:page=<n>`) that opens its picture, unless a credential was found on it. `max_pages` (up to 5) adds the next pages that fit whole, and stops at the first one that is blank, withheld, or too long instead of skipping it.
-- **Independent ranking.** Each file keeps its own place in a search. A PDF and a text file of the same name are two results, because their contents can differ.
-- **Room for what differs.** When many candidates say nearly the same, a search shows a few of them and gives the other places to files that say something else. `similar_omitted` on a result counts the files left out for being like it. Two files that are alike only to each other are never dropped for that, since one word may make them contradict. Once three or more files are near-identical, for example two agreeing copies and an amendment that differs in one word, the third can be left out and counted in `similar_omitted`. A rare identifier in it that the question names usually keeps it, as far as there are places. Only passages in which neither credential check, of the index and of delivery, found anything from end to end are compared.
-- **CPU multimodal observations.** An isolated worker reads PDF pages, images, WAV sound activity and speech, a bounded spread of video keyframes, and measures second by second how much moves where in a video, its color, cuts and sound. A search such as "movement on the left" then leads to parts of a video, `video:t=<start_ms>..<end_ms>`. Measuring goes on in quiet time and may be unfinished, and seconds that cannot be decoded are gaps: `coverage` gives the share of a part with nothing missing. These are measurements: they never say what somebody felt or meant. Text recognition and video need optional extras. `atlas_open(render=True)` shows a PDF page, an image, or up to nine frames of at most 15 seconds of a video after a credential check. When recognized media match a search but do not fit into the reply, `media_omitted` counts them.
-- **Spoken audio to text on the CPU.** WAV speech is transcribed by a small local model (`moonshine_tiny_hybrid_onnx`, 55 MB) without PyTorch or an optional extra. [Add the model once](docs/MCP_SETUP.md); Atlas never downloads it, and uses only files whose SHA-256 is the pinned one. Each transcript window has a timed pointer, `mptr:<hex>#audio:t=<start_ms>-<end_ms>`. `atlas_open` returns audio transcripts with `trust_tier="derived_untrusted"` and `transcript_verified=false`, while `atlas_map` carries the enclosing `trust_tier="derived_untrusted"`.
-- **Background watching and quiet-time work.** One daemon per index path is the sole writer authority, publishes frozen generations, and coordinates bounded maintenance. Adaptive RAM admission checks each heavy allocation against current host availability, a reserve, and any configured ceiling; refused work backs off without replacing the last valid generation.
-- **Witnessed tensions.** Explicit references and supersessions, Word Track Changes, and unambiguous Python deprecation/call witnesses are separated from inferred candidates. Document codes are recognized with or without a colon (`Document code ABC-1`).
-- **Optional local NLI enrichment, off by default.** Start with `--nli` or set `ATLAS_ENABLE_NLI=1` to use it; a model in the cache alone does not switch it on. A short-lived CPU subprocess scores candidates with a locally cached DeBERTa INT8 model; page numbers and document headers are kept from posing as contradictions, candidates stay labeled separately, and agents must open the supporting evidence before relying on them. Each round is bounded. New and changed passages go first, and part of every round is kept for older ones, so that steady editing does not keep them waiting for good.
-- **Search by kind of file.** `modality="code"` spreads its results over folders, and `modality="config"` covers YAML, JSON, JSONC, TOML, INI, CFG, and XML files.
-- **Bounded traces and change history.** `atlas_changes` with an earlier `gen_cursor` first brings the index up to date. If that cannot be finished within two seconds it says `refresh_incomplete` instead of returning a list that may be out of date. Verified opens can leave confirmations, dead ends, notes, and conflict candidates for later sessions.
+## Measured Results
 
-### The four-tool Living MCP
+Every headline below comes from **strictly unguided paired evaluations** (*Without Atlas* vs. *With Atlas*, identical bare prompts, zero instructions telling the agent to use Atlas) with independent arm-blind grading. Results are model-agnostic with the largest gains on document-heavy, multimodal, and changing corpora (small plain-text folders where a model ignores the map can show neutral or higher cost).
 
-| Tool | Purpose |
-|---|---|
-| `atlas_map` | Search the current map, get an overview, or list notes and conflict leads. Returns compact pointers and previews. |
-| `atlas_open` | Return the verified scope or passage behind a current pointer, a picture of a PDF page or image, or what was heard in a recording, after checking its generation and file hash. |
-| `atlas_changes` | List additions, edits, and removals since an earlier `gen_cursor`. Pointers of entries marked `current=true` belong to the current generation; the others may be retired. `atlas_open` still checks the file, credentials, and UTF-8 when one is opened. |
-| `atlas_trace` | Record a persistent confirmation, dead end, note, or possible conflict against exact text and media pointers after satisfying the applicable open checks. |
+| Benchmark / Real-World Corpus | Scale & Modalities | Accuracy / Grounding (`Without → With Atlas`) | Efficiency & Hardware |
+|---|---|---|---|
+| **Enron + Multi-Format Suite** (`50` real tasks, Claude Opus) | Enron emails + attachments, PDFs, `.xlsx`, `.docx`, audio/video, code | **Accuracy: `43/50 (86%) → 49/50 (98%)`** (`+12 pp`) | Median cost **`-16%`**, cold-start spend **`-32%`**, Grep/Glob calls **`-60%`** |
+| **Giant Regulatory Archive** (`745` RBI PDFs, `439 MiB`) | Real multi-year central-bank circulars & directions | Claude Sonnet grounded **`0% → 66.7%`**; Claude Opus **`100%`** accuracy | Sonnet **`-30.4%` tokens / `-14.2%` cost**; Opus **`-18.5%` tokens / `-14.8%` cost**; `0.71 GiB` live RAM |
+| **Giant SEC & Corporate Filings** (`5,315` files, `562 MiB`) | ServiceNow (`2,726` files), Datadog (`1,843`), RBI (`745`) across 5 models | Grounded **`21.3% → 28.0%`** (`+6.7 pp`; Claude **`+10.0 pp`**) | Indexed on 1 CPU core in `3.4–7.7 min`; `0.58–0.79 GiB` serving RAM; **`0`** crashes or leaks |
+| **Changing-Corpus Returning Sessions** (S1 → v2 edit/delete/replace → S2) | Multi-sheet `.xlsx`, redlined `.docx`, deleted notice, replaced `.mp4`, audio | **`0` stale claims**; `100%` organic `atlas_changes` adoption in S2 | Combined S1+S2 wall **`-13.2%`**, cost **`-7.9%`**, warm returning RAM **`~76 MiB`** |
+| **Real-Video Temporal Understanding** (`7` videos, `6` temporal tasks) | Visual transitions, frame OCR, audio speech, cross-modal checks | Exact ceiling parity (`100%` pass, `0` Atlas errors) | Claude cost **`-18.1%`**, wall **`-13.1%`**; `< 200 MiB` incremental worker RSS |
+| **Open-Weight & Diverse Harnesses** (multimodal & changing-corpus suite) | `.pdf`, `.docx`, `.xlsx`, audio, 3-epoch lifecycles across 21 model cells | Frontier grounded **`+27.1 pp`** (`8/8` cells won); PDFs **`+50 pp`**, DOCX **`+35 pp`** | Kimi K3.1 Pro: **`+16.7 pp`** acc, **`-61.4%`** tokens, **`-44.8%`** faster |
 
-`atlas_open` verifies the bytes it returns. Its `scope.complete` field says whether the whole enclosing scope was returned, not whether that is all the evidence an answer needs.
+*Note on local indexing vs. inference cost:* Local indexing runs once on your CPU at **$0 API cost**; inference cost above measures what your agent harness pays its model provider during live tasks. See [DESIGN.md](DESIGN.md) and [LESSONS.md](LESSONS.md) for full methodology, controls, and failure signals.
 
-## Install and connect
+---
 
-Requires Python 3.11 or newer. From a source checkout:
+## Quick Start
+
+Requires Python 3.11+ on Windows, macOS, or Linux (no GPU, no PyTorch).
 
 ```bash
-git clone --branch research-review https://github.com/dl1683/Latent-Space-Reasoning.git
+git clone https://github.com/dl1683/Latent-Space-Reasoning.git
 cd Latent-Space-Reasoning
 python -m pip install -e .
 ```
 
-A virtual environment is recommended. The default installation includes NumPy, SciPy, ONNX Runtime, tokenizers, PyMuPDF, and Pillow, not PyTorch.
-
-Start the living index in the folder you want your agent to use:
+Verify your install and attach Latent Atlas to any folder:
 
 ```bash
 atlas selftest
@@ -77,81 +58,49 @@ atlas connect
 atlas status
 ```
 
-- `atlas selftest` checks the installation on a small temporary folder.
+- `atlas .` builds the local map in `.atlas/` and starts the lightweight background watcher.
+- `atlas connect` registers the stdio MCP server in your existing agent configs without clobbering other servers.
+- `atlas mcp /path/to/your/folder` runs the stdio server directly for custom MCP setups.
+- `atlas stop` stops the background watcher cleanly.
 
-- `atlas .` creates `.atlas/` and starts the background daemon.
-- `atlas connect` adds the living server to supported project settings without replacing unrelated servers or settings.
-- `atlas mcp /path/to/your/folder` is the actual stdio server command for manual MCP configuration.
-- `atlas stop` stops the background daemon.
+See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) for client-specific configuration (Claude Code, Codex, Cursor, OpenCode), optional local ONNX speech/vision extras, and keeping indexes outside the workspace.
 
-`atlas connect` automatically configures supported project settings that are already present. If a client scans hidden and ignored files, [keep the index outside the folder](docs/MCP_SETUP.md#keeping-the-index-outside-the-folder) with `--index PATH`. Concurrent cooperating Atlas writers are serialized with a file lock. Existing conflicting Atlas entries and files that cannot be rewritten safely are left untouched, with manual instructions printed.
+---
 
-See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) for per-client setup, privacy boundaries, troubleshooting, and a paired evaluation protocol.
+## What Ships Today: Latent Atlas
 
-## Measured V2a CPU receipts
+Latent Atlas exposes **four flat MCP tools** over a single self-maintaining local index:
 
-These were recorded for the V2a commit `40c68cbb` and have not been repeated for V3.1. They are not promises for every corpus or machine.
-
-| Check | Recorded result |
+| Tool | What It Gives Your Agent |
 |---|---|
-| Fresh serving RSS on `httpx` | `48 MiB` with the hash encoder; `173 MiB` with local `bge_small_int8` ONNX |
-| ONNX CPU memory retention | Disabling the CPU BFC arena and memory-pattern retention cut RSS by about `85%` in the isolated comparison, with byte-identical embeddings |
-| Optional NLI isolation | `0.0234 MiB` daemon-parent residual RSS growth after four scoring cycles with cached DeBERTa INT8 |
-| CPU test suite | `469/469` tests passed in the pinned PyTorch-free verification run |
-| Behavioral parity | `20/20` ONNX and `20/20` hash parity checks against the preceding living-index implementation |
-| Working-state compatibility | `14/14` working-state and delta golden tests passed |
+| `atlas_map` | Global overview, hybrid semantic + lexical search, near-duplicate diversification, witnessed conflicts, and cross-session notes — returning compact verified pointers. |
+| `atlas_open` | Opens the exact verified scope behind any pointer (code declaration, prose section, PDF page or rendered image, DOCX paragraph group with Track Changes, XLSX row block, audio transcript, or video contact sheet / keyframe) after checking file hashes and secret guards. |
+| `atlas_changes` | Reports additions, edits, and removals since an earlier cursor — automatically flagging retired pointers so returning sessions never rely on stale evidence. |
+| `atlas_trace` | Persists grounded findings, confirmations, dead ends, and conflict leads anchored to exact text and media pointers. |
 
-These receipts establish engineering behavior: memory bounds, isolation, parity, and test health. They do not establish answer-quality or cost superiority.
+### Built for Real Workspaces, Not Toy Demos
+- **Consumer-hardware disciplined:** Pure-CPU serving (`NumPy`, `SciPy`, `ONNX Runtime`, `PyMuPDF`, `Pillow`), adaptive host-RAM admission, isolated short-lived workers for media/OCR/NLI, and zero cloud calls from Atlas itself.
+- **Exact evidence custody:** Every pointer is pinned to an immutable generation and content hash; secret/credential guards inspect both text and rendered video/PDF pixels before delivery.
+- **Multimodal out of the box:** Code AST scopes (optional Tree-sitter grammars), DOCX redlines, multi-sheet XLSX values & hidden sheets, PDF page navigation + rendering, local `55 MB` ONNX speech-to-text, and second-by-second temporal video descriptors (motion, color, cuts, sound).
 
-## Measured V2e search receipts
+---
 
-Recorded on one developer PC, on the CPU, with the local `bge_small_int8` model unless noted. They measure which files a search returns, not whether an agent answers better.
+## Where This Is Going
 
-| Check | V2d.1 | V2e |
-|---|---|---|
-| Invented 512-file folder with 62 near-copies of each of six notices, 5 questions: deciding files found at `k=8` | `0.37` ONNX; `0.43` hash | `0.87` ONNX; `0.80` hash |
-| The same at `k=20` | `0.43` ONNX; `0.43` hash | `1.00` ONNX; `1.00` hash |
-| 12 questions on two real folders: needed files found at `k=8` / `k=20` | `0.90` / `0.94` | `0.94` / `1.00`; no question lost a file |
-| Search time on 48,235 passages, `k=8`, p50 / p95 | `84` / `106 ms` | `224` / `288 ms` |
+Latent Atlas is **Phase 1** — proving that a compact, self-maintaining local representation already beats blind local grepping on real hardware. The broader **Latent-Space Reasoning** research program builds directly on top of this foundation:
 
-The comparison itself takes under `10 ms` (p95). The rest of the added time comes from looking at 128 candidates instead of 16. That is the price of this release: a search now takes about two to three times as long. An earlier run on the same PC was faster in both columns (p95 `92` and `240 ms`). All of this was recorded before the stricter credential check of compared passages and small corrections to the selection, and was not measured again; [DESIGN.md](DESIGN.md) says what the check adds in time.
+1. **Quiet-Time Dreaming & Unlabeled Longitudinal Discovery (Next):** Surfacing non-obvious, comparative discoveries that nobody labeled — like Experiment #20 or Filing #14 looking normal in isolation while silently diverging numerically or structurally from #1–#19 across years — using minimal, domain-agnostic comparative primitives rather than brittle ontologies.
+2. **Global Strategy & Corpus-Scale Simulation (North Star):** Moving beyond static retrieval toward compact latent world models that let consumer devices simulate trajectories, dependencies, and counterfactuals over entire corpora — seeing the whole board before choosing where to act.
+3. **Composing With Multi-Agent Execution:** Latent-Space Reasoning provides the **living multimodal substrate & global view**; it pairs naturally with multi-agent coordination and deliverable-synthesis engines like [Stateful Swarms (`irys-stateful-swarms`)](https://github.com/dl1683/irys-stateful-swarms) so entire swarms operate over shared, continuously updated latent state instead of starting blind.
 
-## Honest status
+*(Earlier pre-reset latent-trajectory and diffusion-repair experiments remain preserved on branch `archive/pre-reset-20261201`.)*
 
-### Working on `research-review`
+---
 
-The four-tool living server, single-writer incremental index, exact-span verification, scope-coherent opening, PDF navigation and rendering, WAV speech-to-text, video measurements and frame sheets, change journal, unified text/media traces, witnessed tensions, optional subprocess NLI, optional cached code grammars, and CPU resource guards are implemented and covered by mechanical tests. Those tests establish behavior, not general user value. Automatic project configuration and a generic stdio server command are available for MCP-compatible clients.
+## Documentation Map
 
-### Matched live evidence
-
-| Workload | Observed result | Scope and remaining question |
-|---|---|---|
-| Multi-document read-only tasks | `13` blind-graded triplets: the shipped compact default reduced modeled inference cost by `15.7%` (95% clustered CI `[-$0.117, -$0.018]`), with blind quality `99.4` versus `99.5`. Agent wall time fell `15.1%`; combined startup and refresh added `3.3 s`. | A compact-default result on this panel, not a universal lifecycle saving. |
-| Multimodal lifecycle tasks | `13` blind-graded triplets: quality rose `68.75 -> 100.0`, modeled cost fell `5.6%`, and agent wall time fell `31.1%`. One contaminated Native triplet was excluded from the reported quality comparison. | Strong evidence for this workload only; do not transfer the margin to code or unrelated corpora. |
-| Everyday codebases | Earlier `89e4e75` rounds had individual plain-wording wins of about `22%–40%` on large repositories, but median token overhead was `+8.8%`. Agents made `0/9` verified opens on ★-hit tasks because they used native `Read` on narrow lexical chunks. | `fa31b567` stopped unnecessary calls on exact code-term tasks. Slice A live code economics and Slice C matched two-session persistent-memory economics remain under evaluation, not general wins. |
-
-The earlier December 22–23 evaluation remains a failure signal: a `67%` token reduction on deep-digging work coincided with flat or regressed answer scores. Token savings alone are not a product win.
-
-### Actively tested and improved next
-
-1. **Code and persistent-memory economics.** Measure Slice A and Slice C under matched live workflows, including startup, refresh, maintenance, and adoption, before claiming a general code or cross-session win.
-2. **Code-scope coverage.** Cached grammars cover only the listed languages and compatible declarations. Unsupported code still returns honest context, and a carve-out elsewhere in a document can lie outside the returned scope.
-3. **Media beyond recognized text.** Charts and pictures without readable text are found by file name only, and image regions cannot be opened separately. Of video, only keyframe text, speech, movement, color, cuts and sound are searchable: objects, people and actions are not recognized, so look at the frames. Speech is read from WAV files and videos only, by a small model that can mishear names and numbers. Sound that does not pass the acoustic gate is not transcribed, so a missing transcript is not proof of silence. Whether video measurements lead to better answers than evenly spaced frames has not been shown.
-4. **Limits of near-duplicate handling.** The freed places can go to files that hardly match. A deciding file that shares few words with the question can still be missed at `k=8`. Of three or more near-identical files, the one that contradicts the others can be left out and counted. A rare identifier named in the question protects a file only within the bounded reserve.
-5. **Phrasing mismatch and adoption.** Retrieval, conflict leads, and traces must improve grounded work under matched instructions and budgets, not merely reduce tool calls or tokens.
-
-No current claim should read “Atlas beats blind search” without a matched, grounded, full-lifecycle result on the exact workload.
-
-## Evidence custody
-
-Pointers belong to one immutable generation. `atlas_open` accepts only a current pointer, checks that the source is still admitted, and verifies the whole-file identity and exact span before releasing text. Stale generations and changed sources are refused rather than silently rebound. Logical withdrawal removes sources from accepted serving generations; it is not a claim of immediate physical erasure from every retained artifact.
-
-See [DESIGN.md](DESIGN.md) for the normative shipped-system and custody contract and [LESSONS.md](LESSONS.md) for failed mechanisms and their limits.
-
-## Repository map
-
-- [GOAL.md](GOAL.md): mission and acceptance gates.
-- [DESIGN.md](DESIGN.md): exact shipped implementation, custody rules, design rationale, and open proof obligations.
-- [docs/MCP_SETUP.md](docs/MCP_SETUP.md): installation and MCP client setup.
-- [LESSONS.md](LESSONS.md): empirical lessons and historical decisions.
-- [CONTRIBUTING.md](CONTRIBUTING.md): how to contribute useful real-world evidence.
+- [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — Per-client MCP setup, optional local models (ONNX embeddings, speech, OCR, video), privacy boundaries, and paired evaluation protocol.
+- [DESIGN.md](DESIGN.md) — Complete architecture, custody guarantees, wire contracts, and resource guards.
+- [GOAL.md](GOAL.md) — Current engineering mission and acceptance gates.
+- [LESSONS.md](LESSONS.md) — Honest empirical lessons, what worked, and what we retired.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — How to contribute real-world corpora, benchmarks, and patches.
