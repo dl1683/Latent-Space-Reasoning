@@ -1,0 +1,16 @@
+[
+  {
+    "folder": "/path/to/a/repo/you/know",
+    "question": "When a signed-in user's session expires mid-request, what happens to that request, and where is that decided?",
+    "files": ["src/auth/session.ts", "src/middleware/requireUser.ts"],
+    "difficulty": "medium",
+    "wording": "plain"
+  },
+  {
+    "folder": "/path/to/a/repo/you/know",
+    "question": "Which function builds the invoice PDF, and which fields does it read from the order?",
+    "files": ["src/billing/invoice.ts"],
+    "difficulty": "easy",
+    "wording": "code-terms"
+  }
+]
