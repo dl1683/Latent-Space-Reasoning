@@ -142,3 +142,79 @@ def test_without_gaps_the_whole_result_is_as_before(seed, pan):
     small = np.abs(path[np.abs(path) < 0.25])
     assert small.size and (small > 0).any() == bool(pan) and before["reversals_per_s"] > 0
     assert track.result() == before
+
+
+def filmed(plan):
+    """The rows of a video of four pictures a second, of which each letter of `plan` is one: in `a` a block swings to and fro before a
+    background that stays, in `s` the last picture stays, in `p` the camera moves by 5 pixels from picture to picture, in `c` every
+    picture is a new scene, and in `n` only the first, which then stays."""
+    texture = lambda x: 128 + 40 * np.sin(0.55 * x + 0.21 * ROWS) + 35 * np.sin(0.47 * ROWS - 0.33 * x)
+    track, chance, picture = temporal.VisualTrack(0), np.random.default_rng(0), None
+    for k in range(4 * len(plan)):
+        if (kind := plan[k // 4]) == "a":
+            light = texture(COLUMNS)
+            light[24:72, 32:96] = texture(COLUMNS - 3 * (k % 2))[24:72, 32:96]
+            picture = np.repeat(light[..., None], 3, axis=2).astype(np.uint8)
+        elif kind == "p":
+            picture = np.repeat(texture(COLUMNS - 5 * k)[..., None], 3, axis=2).astype(np.uint8)
+        elif kind == "c" or kind == "n" and k % 4 == 0:
+            picture = np.kron(chance.integers(0, 256, (12, 16, 3)), np.ones((8, 8, 1))).astype(np.uint8)
+        assert track.wants(250 * k) == (True, k % 2 == 0)
+        track.add(250 * k, picture, None if k % 2 else picture)
+    rows = temporal.empty_rows(0, 1000 * len(plan))
+    track.fill(rows)
+    # A second of nothing but cuts counts as one with movement, but how much is unknown, and its grid is empty.
+    assert (rows["flags"] & temporal.FLAG_MOTION_VALID != 0).all()
+    known = np.isfinite(rows["visual_features"][:, temporal.V["comp_motion_mean"]])
+    assert (known == [kind != "c" for kind in plan]).all() and not rows["motion_grid"][~known].any()
+    assert (rows["flags"][~known] & temporal.FLAG_SHOT_BOUNDARY != 0).all()
+    return rows
+
+
+def local(rows, i, j):
+    return [text for text in temporal.describe(rows, i, j)[0] if text.startswith("localized motion")]
+
+
+@pytest.mark.parametrize("plan, i, expected", [
+    ("aaaaaaaaaa" "ccc", 10, []),  # unknown is not less
+    ("aaaaaaaaaa" "caca", 10, ["localized motion present"]),  # as much as before, wherever it is known
+    ("cacccacccc" "aaa", 10, ["localized motion present"]),  # and not more than before
+    ("cccccccccc" "aaa", 10, ["localized motion present"]),  # nothing to compare with
+    ("aaaaaaaaaa" "sss", 10, ["localized motion decreased"]),  # known to be none
+    ("asssssssss" "aaa", 10, ["localized motion increased"]),
+])
+def test_movement_in_seconds_of_nothing_but_cuts_is_unknown_and_not_none(plan, i, expected):
+    rows = filmed(plan)
+    assert local(rows, i, len(plan)) == expected
+    if plan[i] == "s":
+        assert (rows["visual_features"][i:, temporal.V["comp_motion_mean"]] == 0).all()
+        assert not (rows["flags"][i:] & temporal.FLAG_SHOT_BOUNDARY).any()
+
+
+@pytest.mark.parametrize("query, where", [("", ""), ("fidgeting on the left", " in the left part")])
+@pytest.mark.parametrize("plan, i, j, heard, base", [
+    ("aaaaaaaaaa" "sss", 10, 13, "decreased", (0, 10_000)),
+    ("asssssssss" "aaa", 10, 13, "increased", (0, 10_000)),
+    ("aaaaaaaaaaaaa", 10, 13, "present", (0, 10_000)),
+    ("aaa" "ssssssssss", 0, 3, "higher than right after", (3000, 13_000)),
+])
+def test_without_cuts_all_that_is_told_is_as_before(plan, i, j, heard, base, query, where):
+    rows = filmed(plan)
+    assert not (rows["flags"] & temporal.FLAG_SHOT_BOUNDARY).any()
+    told = temporal.describe(rows, i, j, temporal.parse_temporal_query(query) if query else None)
+    assert told == ((f"localized motion {heard}{where}",), base)
+
+
+@pytest.mark.parametrize("plan, i, cuts, expected", [
+    ("aaaaaaaaaa" "caca", 10, 4, False),  # a second right after a cut begins with one
+    ("aaaaaaaaaa" "n", 10, 1, False),  # one cut, and then nothing moves
+    ("aaaaaaaaaa" "ns", 10, 1, False),
+    ("pppppppppp" "ppp", 10, 0, True),
+    ("aaaaaaaaaa" "nppp", 10, 2, True),  # a cut does not hide a camera that then moves
+])
+def test_a_cut_is_not_a_moving_camera(plan, i, cuts, expected):
+    rows = filmed(plan)
+    raw, left = (rows["visual_features"][i:, temporal.V[name]].astype(float) * 255 for name in ("raw_motion_mean", "comp_motion_mean"))
+    assert np.nanmean(raw) >= 6 and np.nanmean(left) <= np.nanmean(raw) / 3  # all seconds together look like one
+    assert (rows["flags"][i:] & temporal.FLAG_SHOT_BOUNDARY != 0).sum() == cuts
+    assert ("whole picture moved, as with a moving camera" in temporal.describe(rows, i, len(plan))[0]) == expected

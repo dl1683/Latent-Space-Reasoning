@@ -845,7 +845,7 @@ def describe(rows: np.ndarray, i: int, j: int, query: TemporalQuery | None = Non
     def moved(part: slice | None) -> float:
         if part is None:
             return np.nan
-        known = rows["flags"][part] & FLAG_MOTION_VALID != 0
+        known = (rows["flags"][part] & FLAG_MOTION_VALID != 0) & np.isfinite(rows["visual_features"][part, V["comp_motion_mean"]])
         return float(_strongest(rows["motion_grid"][part][known], region)[0].mean()) if known.any() else np.nan
 
     said: list[tuple[str, str]] = []  # (what is measured, what is told); a comparison with nothing, NaN, is never true
@@ -859,7 +859,11 @@ def describe(rows: np.ndarray, i: int, j: int, query: TemporalQuery | None = Non
     elif now >= ACTIVE_LEVEL:
         said.append(("local", "localized motion present" + place))
     raw = look("raw_motion_mean") * 255
-    if raw >= 6 and look("comp_motion_mean") * 255 <= raw / 3:
+    # Whether the camera moved is judged by the same seconds for both, without those with a cut, which is no movement.
+    raw_col = rows["visual_features"][i:j, V["raw_motion_mean"]].astype(np.float64)
+    comp_col = rows["visual_features"][i:j, V["comp_motion_mean"]].astype(np.float64)
+    steady = (flags & FLAG_MOTION_VALID != 0) & (flags & FLAG_SHOT_BOUNDARY == 0) & np.isfinite(raw_col) & np.isfinite(comp_col)
+    if steady.any() and (cam_raw := float(raw_col[steady].mean()) * 255) >= 6 and float(comp_col[steady].mean()) * 255 <= cam_raw / 3:
         said.append(("raw", "whole picture moved, as with a moving camera"))
     if (flags & FLAG_COMP_UNCERTAIN != 0).mean() >= 0.5 and (now >= 4 or raw >= 6):
         said.append(("raw", "camera and subject motion not separated"))
