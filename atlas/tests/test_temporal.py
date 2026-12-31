@@ -187,6 +187,35 @@ def test_a_part_that_swings_goes_before_one_that_moves_further():
     assert temporal.dense_signal(found).startswith("rapid back-and-forth movement")
 
 
+def test_a_part_that_barely_moves_does_not_hide_one_that_moves_steadily():
+    """One part moves by a pixel from picture to picture. The part beside it moves by one pixel once, which is a swing, but too little to tell."""
+    texture = lambda x: np.round(128 + 40 * np.cos(np.pi * x / 8) + 40 * np.cos(np.pi * (ROWS - 35.5) / 12))
+    track = temporal.DenseTrack((3, 6, 4, 12))
+    assert np.flatnonzero(track.inside).tolist() == [5, 6]
+    for k in range(25):
+        picture = texture(COLUMNS)
+        picture[24:48, :64], picture[24:48, 64:] = texture(COLUMNS - k)[24:48, :64], texture(COLUMNS + (k >= 12))[24:48, 64:]
+        track.add(int(k * 1000 / 24), picture.astype(np.float32))
+    before, found = without_gaps(track)[1], track.result()
+    assert before["displacement_px"] == pytest.approx(0.2, abs=0.02) and temporal.dense_signal(before) is None
+    assert found["displacement_px"] >= 0.9 and found["oscillation"] == found["reversals_per_s"] == 0.0
+    assert temporal.dense_signal(found) == STEADY
+
+
+@pytest.mark.parametrize("swings, drifts, expected", [
+    (0.001, 1.0, 1.0), (0.1, 1.0, 1.0), (0.249, 1.0, 1.0),  # too little to tell
+    (0.8, 1.0, 0.8),  # enough, so it goes first
+    (0.1, 0.2, 0.1),  # neither is enough: as before
+])
+def test_a_part_that_swings_goes_first_only_if_it_moves_enough(swings, drifts, expected):
+    moved = np.zeros((24, 16, 2))
+    moved[::2, 3, 0], moved[1::2, 3, 0], moved[:, 9, 0] = swings, -swings, drifts
+    track = given(moved)
+    found, before = track.result(), without_gaps(track)[1]
+    assert found["displacement_px"] == expected and before["displacement_px"] == swings
+    assert (found == before) == (expected == swings)
+
+
 def test_where_one_part_swings_most_the_whole_result_is_as_before():
     rng = np.random.default_rng(0)
     for _ in range(1000):

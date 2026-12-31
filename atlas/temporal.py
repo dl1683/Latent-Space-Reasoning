@@ -979,6 +979,9 @@ class DenseTrack:
         power = (moved ** 2).sum(axis=(0, 2))
         swing = turned / (1.0 + power)
         priority = swing * np.sqrt(power)
+        eligible = np.array([round(float(x), 3) >= 0.25 for x in np.sqrt(power / len(moved))])
+        if eligible.any():  # one that moves too little for `dense_signal` must not hide one that moves enough
+            priority = np.where(eligible, priority, -np.inf)
         at = int(np.where(priority == priority.max(), power, -np.inf).argmax())  # if none swings, the one that moves most
         path = moved[:, at, int((moved[:, at] ** 2).sum(axis=0).argmax())]
         previous = reversals = 0
