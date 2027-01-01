@@ -1914,3 +1914,238 @@ def test_video_frames_that_were_not_read_need_consent_and_a_change_meanwhile_sho
         assert "error" in refused and not pictures, refused
     finally:
         films.bundle = served
+
+
+@contextlib.contextmanager
+def _unserved_daemon(root):
+    place, args = parse_place("daemon", [str(root), "--poll-s", "60", "--encoder", "hash"], options=True)
+    daemon = Daemon(place, vars(args))
+    try:
+        daemon._open_index()
+        yield daemon
+    finally:
+        for sup in (daemon._worker_sup, daemon._show_sup):
+            sup.cancel_and_reap(close=True)
+        if daemon.pdf is not None:
+            daemon.pdf.close()
+
+
+def test_step_note_shares_unchanged_details_without_reusing_renumbered_units(tmp_path, monkeypatch):
+    for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+        monkeypatch.setenv(name, str(tmp_path / "no-model"))
+    root = tmp_path / "steps_share"
+    same_docx = docx("<w:p><w:r><w:t>Unchanged derived paragraph across commits and re-staging.</w:t></w:r></w:p>")
+    put(root, {
+        "00_drop.md": "# Drop first\n\nOccupies the earliest unit slot before withdrawal.\n",
+        "10_keep.md": "# Keep\n\nUnchanged raw document across commits.\n",
+        "20_keep.docx": same_docx,
+        "30_edit.md": "# Edit\n\nInitial version.\n",
+    })
+    with running(root) as live:
+        until(lambda: live.state == "watching" and live.bundle is not None, "initial index is saved")
+        assert len(live.steps) == 1 and live.steps[-1].units is None and live.steps[-1].derived_parts is None
+
+    with _unserved_daemon(root) as daemon:
+        (step0,) = daemon.steps
+        assert step0.units["10_keep.md"] and step0.derived_parts["20_keep.docx"]
+
+        (root / "00_drop.md").unlink()
+        put(root, {"30_edit.md": "# Edit\n\nSecond version.\n"})
+        daemon.atlas.maintain(
+            add_or_edit_sources=[("30_edit.md", (root / "30_edit.md").read_bytes())],
+            withdraw_sources=["00_drop.md"],
+            persist_dir=daemon.index,
+            include_containers=True,
+        )
+        daemon._committed()
+        step0, step1 = daemon.steps
+        assert step1.units["10_keep.md"] is step0.units["10_keep.md"]
+        assert step1.units["20_keep.docx"] is step0.units["20_keep.docx"]
+        assert step1.derived_parts["20_keep.docx"] is step0.derived_parts["20_keep.docx"]
+        assert step1.units["30_edit.md"] != step0.units["30_edit.md"]
+
+        # Re-staging identical derived bytes keeps content_sha256 and occurrence_id identical while assigning a new unit id;
+        # rebuilding/compacting after withdrawal also renumbers raw unit ids with identical content_sha256.
+        daemon.atlas.maintain(
+            add_or_edit_sources=[("20_keep.docx", same_docx)],
+            rotate_epoch=True,
+            persist_dir=daemon.index,
+            include_containers=True,
+        )
+        daemon._committed()
+        step0, step1, step2 = daemon.steps
+        assert step2.census["20_keep.docx"]["content_sha256"] == step1.census["20_keep.docx"]["content_sha256"]
+        assert step2.census["20_keep.docx"]["occurrence_id"] == step1.census["20_keep.docx"]["occurrence_id"]
+        assert step2.units["20_keep.docx"] != step1.units["20_keep.docx"]
+        assert step2.units["20_keep.docx"] is not step1.units["20_keep.docx"]
+        assert step2.derived_parts["20_keep.docx"] is step1.derived_parts["20_keep.docx"]
+        assert step2.units["10_keep.md"] is step1.units["10_keep.md"]
+
+        rebuilt = mcp_living.atlas.Atlas(
+            mcp_living.atlas.AtlasSnapshot.build_from_sources(
+                [(s, (root / s).read_bytes()) for s in ("10_keep.md", "20_keep.docx", "30_edit.md")],
+                daemon.encoder,
+                include_containers=True,
+                max_degree=0,
+                max_subspans=1,
+            ),
+            daemon.encoder,
+        )
+        rebuilt.save(daemon.index)
+        assert daemon.atlas.refresh(daemon.index, allow_epoch_jump=True, allow_lineage_reset=True)
+        daemon._note()
+        step3 = daemon.steps[-1]
+        assert step3.census["10_keep.md"]["content_sha256"] == step2.census["10_keep.md"]["content_sha256"]
+        assert step3.units["10_keep.md"] != step2.units["10_keep.md"]
+        assert step3.units["10_keep.md"] is not step2.units["10_keep.md"]
+        assert step3.derived_parts["20_keep.docx"] is step2.derived_parts["20_keep.docx"]
+
+        stats, _ = daemon._look()
+        assert daemon._reopen()
+        daemon._publish(stats)
+        assert len(daemon.steps) == 1 and daemon.steps[-1].units is None and daemon.steps[-1].derived_parts is None
+
+
+def test_step_details_fail_closed_on_over_cap_or_budget_truncation_while_keeping_empty_parity(tmp_path, monkeypatch):
+    for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+        monkeypatch.setenv(name, str(tmp_path / "no-model"))
+    para = lambda tag: f"<w:p><w:r><w:t>{tag} " + ("clause obligation schedule " * 60) + "</w:t></w:r></w:p>"
+    doc3_v1 = docx(para("P0") + para("P1-old") + para("P2"))
+    doc3_v2 = docx(para("P0") + para("P1-new") + para("P2"))
+    doc1 = docx("<w:p><w:r><w:t>Added single paragraph.</w:t></w:r></w:p>")
+
+    # 1. Genuinely empty raw `()` and derived `frozenset()` stay exact when within budget, alongside per-source over-cap -> None -> "unknown".
+    root_cap = tmp_path / "cap_and_empty"
+    put(root_cap, {
+        "a_empty.md": "",
+        "b_empty.docx": docx(""),
+        "c_over.docx": doc3_v1,
+    })
+    with running(root_cap) as live:
+        b0 = until(lambda: live.state == "watching" and live.bundle, "saved")
+        cursor0 = b0.cursor
+        assert len(b0.pin._generation.source_to_units["c_over.docx"]) >= 3
+
+    monkeypatch.setattr(daemon_module, "MAX_LOCATORS", 2)
+    with _unserved_daemon(root_cap) as d_cap:
+        (s0,) = d_cap.steps
+        assert s0.units["a_empty.md"] == () and s0.units["b_empty.docx"] == ()
+        assert s0.derived_parts["b_empty.docx"] == frozenset()
+        assert s0.units["c_over.docx"] is None and s0.derived_parts["c_over.docx"] is None
+
+        put(root_cap, {"a_empty.md": "Filled.\n", "b_empty.docx": doc1, "c_over.docx": doc3_v2})
+        stats, failed = d_cap._look()
+        d_cap._sync(stats, failed, set(stats), set())
+        assert d_cap._reopen()
+        d_cap._publish(stats)
+        d_cap.ready.set()
+        wire_changes, _ = call(d_cap, "atlas_changes")
+        assert wire_changes["history_status"] == "ok"
+        changes = d_cap.bundle.journal.query_since(cursor0)
+        (tr,) = [t for t in changes["transitions"] if t["modified"]]
+        retired = {i["source_id"]: i["ptr_ids"] for i in tr["retired_ptr_ids"]}
+        locs = {i["source_id"]: i["locators"] for i in tr["changed_locators"]}
+        assert retired == {"a_empty.md": [], "b_empty.docx": [], "c_over.docx": "unknown"}
+        assert locs["b_empty.docx"] == ["docx:para=0"]
+        assert locs["c_over.docx"] == "unknown"
+
+        # Reverse empty transition: 1-paragraph derived document back to genuinely empty `frozenset()`.
+        cursor_mid = d_cap.bundle.cursor
+        put(root_cap, {"b_empty.docx": docx("")})
+        stats, failed = d_cap._look()
+        d_cap._sync(stats, failed, set(stats), set())
+        assert d_cap.steps[-1].derived_parts["b_empty.docx"] == frozenset()
+        assert d_cap._reopen()
+        d_cap._publish(stats)
+        (tr_back,) = [t for t in d_cap.bundle.journal.query_since(cursor_mid)["transitions"] if t["modified"]]
+        assert {i["source_id"]: i["locators"] for i in tr_back["changed_locators"]} == {"b_empty.docx": ["docx:para=0"]}
+
+    # 2. Budget-overflow truncated step maps fail closed to "unknown" (never defaulting missing derived keys to frozenset()).
+    monkeypatch.setattr(daemon_module, "MAX_LOCATORS", 64)
+    root_budget = tmp_path / "budget"
+    two_v1 = docx(para("A0") + para("A1-before"))
+    two_v2 = docx(para("A0") + para("A1-after"))
+    put(root_budget, {
+        "01_first.md": "# First\n\nAlpha.\n",
+        "02_second.md": "# Second\n\nBeta.\n",
+        "99_doc.docx": two_v1,
+    })
+    with running(root_budget) as live:
+        b0 = until(lambda: live.state == "watching" and live.bundle, "saved")
+        cursor0 = b0.cursor
+        ptrs_first_0 = [make_ptr_id(cursor0, int(u)) for u in b0.pin._generation.source_to_units["01_first.md"]]
+
+    # Step 0 has full budget (`99_doc.docx` present in `was.derived_parts`); Step 1 overflows before `99_doc.docx` (`now.derived_parts` omits it).
+    with _unserved_daemon(root_budget) as d_asym:
+        assert "99_doc.docx" in d_asym.steps[0].derived_parts
+        monkeypatch.setattr(daemon_module, "MAX_STEP_DETAIL_ENTRIES", 2)
+        put(root_budget, {"01_first.md": "# First\n\nAlpha edited.\n", "99_doc.docx": two_v2})
+        stats, failed = d_asym._look()
+        d_asym._sync(stats, failed, set(stats), set())
+        assert "99_doc.docx" not in d_asym.steps[-1].derived_parts
+        assert "99_doc.docx" not in d_asym.steps[-1].units
+        assert d_asym._reopen()
+        d_asym._publish(stats)
+        d_asym.ready.set()
+        wire_asym, _ = call(d_asym, "atlas_changes")
+        assert wire_asym["history_status"] == "ok"
+        changes = d_asym.bundle.journal.query_since(cursor0)
+        (tr,) = [t for t in changes["transitions"] if t["modified"]]
+        locs = {i["source_id"]: i["locators"] for i in tr["changed_locators"]}
+        retired = {i["source_id"]: i["ptr_ids"] for i in tr["retired_ptr_ids"]}
+        assert locs["99_doc.docx"] == "unknown"  # never ["docx:p=0", "docx:p=1"] from XOR against frozenset()
+        assert retired["01_first.md"] == ptrs_first_0
+
+    # Reverse budget overflow: Step 0 itself truncates `99_doc.docx`, so both its `retired_ptr_ids` and `changed_locators` fail closed to "unknown".
+    cursor1 = changes["to_cursor"]
+    with _unserved_daemon(root_budget) as d_rev:
+        assert "01_first.md" in d_rev.steps[0].units and "99_doc.docx" not in d_rev.steps[0].units
+        assert "99_doc.docx" not in d_rev.steps[0].derived_parts
+        monkeypatch.setattr(daemon_module, "MAX_STEP_DETAIL_ENTRIES", 64)
+        put(root_budget, {"01_first.md": "# First\n\nAlpha third.\n", "99_doc.docx": two_v1})
+        stats, failed = d_rev._look()
+        d_rev._sync(stats, failed, set(stats), set())
+        assert "99_doc.docx" in d_rev.steps[-1].derived_parts
+        assert d_rev._reopen()
+        d_rev._publish(stats)
+        d_rev.ready.set()
+        wire_rev, _ = call(d_rev, "atlas_changes")
+        assert wire_rev["history_status"] == "ok"
+        changes2 = d_rev.bundle.journal.query_since(cursor1)
+        (tr2,) = [t for t in changes2["transitions"] if t["modified"]]
+        locs2 = {i["source_id"]: i["locators"] for i in tr2["changed_locators"]}
+        retired2 = {i["source_id"]: i["ptr_ids"] for i in tr2["retired_ptr_ids"]}
+        assert locs2["99_doc.docx"] == "unknown"
+        assert retired2["99_doc.docx"] == "unknown"
+        assert isinstance(retired2["01_first.md"], list) and retired2["01_first.md"]
+
+    # 3. Item-counted budget: a multi-unit source charges `len(u)` and `len(p)` items (not 1 per container) and fails closed on overflow.
+    root_items = tmp_path / "item_budget"
+    put(root_items, {
+        "01_multi.docx": doc3_v1,
+        "02_tail.md": "# Tail\n\nSingle unit.\n",
+    })
+    with running(root_items) as live:
+        b_items = until(lambda: live.state == "watching" and live.bundle, "saved")
+        cursor_items = b_items.cursor
+        multi_uids = [int(u) for u in b_items.pin._generation.source_to_units["01_multi.docx"]]
+        assert len(multi_uids) >= 3
+        multi_ptrs = [make_ptr_id(cursor_items, u) for u in multi_uids]
+
+    # Budget equals `len(multi_uids)` (>= 3): `units["01_multi.docx"]` consumes the full item budget, leaving 0 room for
+    # `derived_parts["01_multi.docx"]` (`len(p)` items) or `units["02_tail.md"]` (1 item).
+    monkeypatch.setattr(daemon_module, "MAX_STEP_DETAIL_ENTRIES", len(multi_uids))
+    with _unserved_daemon(root_items) as d_items:
+        (s_items,) = d_items.steps
+        assert s_items.units == {"01_multi.docx": tuple(multi_uids)}
+        assert s_items.derived_parts == {}
+        put(root_items, {"01_multi.docx": doc3_v2, "02_tail.md": "# Tail\n\nEdited single unit.\n"})
+        stats, failed = d_items._look()
+        d_items._sync(stats, failed, set(stats), set())
+        assert d_items._reopen()
+        d_items._publish(stats)
+        (tr_items,) = [t for t in d_items.bundle.journal.query_since(cursor_items)["transitions"] if t["modified"]]
+        retired_items = {i["source_id"]: i["ptr_ids"] for i in tr_items["retired_ptr_ids"]}
+        locs_items = {i["source_id"]: i["locators"] for i in tr_items["changed_locators"]}
+        assert retired_items == {"01_multi.docx": multi_ptrs, "02_tail.md": "unknown"}
+        assert locs_items["01_multi.docx"] == "unknown"

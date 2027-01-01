@@ -90,6 +90,7 @@ _MEMORY_MESSAGE = re.compile(
     r"|(?:std::)?bad[ _]alloc(?:ation)?(?![A-Za-z0-9_])|can't (?:start|allocate) (?:new thread|lock)|[Nn]ot enough memory|[Oo]ut of memory")
 _NO_ROOM_TO_TELL = "memory error"  # said of a failure when there is no memory even for its message
 MAX_SEEDS, MAX_SCORED, MIN_SIMILARITY, MIN_SCORE = 256, 64, 0.5, 0.5  # pairs looked for and scored per generation
+MAX_STEP_DETAIL_ENTRIES = 32_768  # unit ids and derived-part tuples kept across unpublished steps
 
 
 class Speech(NamedTuple):
@@ -109,7 +110,7 @@ class _Step(NamedTuple):
     census: Mapping[str, Any]
     active: Any
     units: Mapping[str, tuple[int, ...] | None] | None = None
-    derived_parts: Mapping[str, frozenset[tuple[str, int, str]]] | None = None
+    derived_parts: Mapping[str, frozenset[tuple[str, int, str]] | None] | None = None
 
 
 class Bundle(NamedTuple):
@@ -1710,16 +1711,48 @@ class Daemon:
         pin = self.atlas.head().payload
         gen = Generation.of(pin)
         prior = next((s for s in self.steps if s.generation == gen), None)
+        others = [s for s in self.steps if s.generation != gen]
         units, derived = (prior.units, prior.derived_parts) if prior is not None else (None, None)
-        if units is None and (self.bundle is None or (bool(self.steps) and self.bundle.generation != gen)):
-            raw_units, pointers = pin._generation.source_to_units, pin.pointers
-            units = {sid: tuple(int(u) for u in uids) if len(uids := raw_units.get(sid, ())) <= MAX_LOCATORS else None
-                     for sid in pin.source_obs}
-            derived = {sid: frozenset((str(p.locator), int(p.utf8_start), str(p.derived_span_sha256))
-                                      for u in raw_units.get(sid, ()) for p in (pointers[int(u)],))
-                       for sid, e in pin.source_obs.items() if e.get("kind") == "derived"}
-        step = _Step(gen, pin.source_obs, pin.active_set, units, derived)
-        self.steps = [*(s for s in self.steps if s.generation != gen), step]
+        if prior is None and (self.bundle is None or (bool(others) and self.bundle.generation != gen)):
+            prev = others[-1] if others else None
+            prev_units, prev_parts = ((prev.units or {}), (prev.derived_parts or {})) if prev is not None else ({}, {})
+            seen = {id(v): max(1, len(v)) for st in others for m in (st.units, st.derived_parts) if m is not None
+                    for v in m.values() if v is not None}
+            used = sum(seen.values())
+            slots = sum(len(m) for st in others for m in (st.units, st.derived_parts) if m is not None)
+            budget, raw_units, pointers = max(0, MAX_STEP_DETAIL_ENTRIES), pin._generation.source_to_units, pin.pointers
+            slot_cap, units, derived = budget * 8, {}, {}
+
+            def keep(target: dict[str, Any], sid: str, value: Any) -> None:
+                nonlocal slots, used
+                if slots >= slot_cap:
+                    return
+                if value is None:
+                    if used < budget and len(units) + len(derived) < budget:
+                        target[sid], slots = None, slots + 1
+                elif id(value) in seen:
+                    target[sid], slots = value, slots + 1
+                elif used + (cost := max(1, len(value))) <= budget:
+                    seen[id(value)], used = cost, used + cost
+                    target[sid], slots = value, slots + 1
+
+            for sid, e in pin.source_obs.items():
+                uids = raw_units.get(sid, ())
+                over, need, old_u = len(uids) > MAX_LOCATORS, max(1, len(uids)), prev_units.get(sid)
+                if over:
+                    keep(units, sid, None)
+                elif slots < slot_cap and (used + need <= budget or old_u is not None):
+                    u = tuple(int(i) for i in uids)
+                    keep(units, sid, old_u if old_u is not None and old_u == u else u)
+                if e.get("kind") == "derived":
+                    old_p = prev_parts.get(sid)
+                    if over:
+                        keep(derived, sid, None)
+                    elif slots < slot_cap and (used + need <= budget or old_p is not None):
+                        p = frozenset((str(ptr.locator), int(ptr.utf8_start), str(ptr.derived_span_sha256))
+                                      for i in uids for ptr in (pointers[int(i)],))
+                        keep(derived, sid, old_p if old_p is not None and old_p == p else p)
+        self.steps = [*others, _Step(gen, pin.source_obs, pin.active_set, units, derived)]
 
     def _committed(self) -> None:
         self.mapped = False
@@ -2035,8 +2068,16 @@ class Daemon:
         def ids_for(uids: Sequence[int] | None, generation: Generation) -> Any:
             return [make_ptr_id(generation.cursor, u) for u in uids] if uids is not None and len(uids) <= MAX_LOCATORS else "unknown"
 
-        def parts(source: Any, sid: str) -> frozenset[tuple[str, int, str]]:
-            return frozenset((p.locator, p.utf8_start, p.derived_span_sha256) for u in units(source, sid) for p in (source.pointers[u],))
+        def parts(source: Any, sid: str) -> frozenset[tuple[str, int, str]] | None:
+            uids = units(source, sid)
+            return (frozenset((str(p.locator), int(p.utf8_start), str(p.derived_span_sha256)) for u in uids for p in (source.pointers[u],))
+                    if len(uids) <= MAX_LOCATORS else None)
+
+        def diff_locators(prev_p: frozenset[tuple[str, int, str]] | None, curr_p: frozenset[tuple[str, int, str]] | None) -> Any:
+            if prev_p is None or curr_p is None:
+                return "unknown"
+            found = sorted({p[0] for p in prev_p ^ curr_p}, key=lambda at: atlas.extract.locator_place(at)[1])
+            return found if 0 < len(found) <= MAX_LOCATORS else "unknown"
 
         final = {s for s in changed if pin.source_obs.get(s) == after[s]}  # not changed again by a later step
         served = Generation.of(pin)
@@ -2045,14 +2086,13 @@ class Daemon:
         if was.units is not None or same_old:
             old_uids = (lambda s: was.units.get(s)) if was.units is not None else (lambda s: units(old.pin, s))
             more["retired_ptr_ids"] = {s: ids_for(old_uids(s), from_) for s in (*changed, *removed) if s in before}
-        if was.derived_parts is not None or same_old:
-            old_parts = (lambda s: was.derived_parts.get(s, frozenset())) if was.derived_parts is not None else (lambda s: parts(old.pin, s))
-            new_parts = (lambda s: now.derived_parts.get(s, frozenset())) if now.derived_parts is not None else (lambda s: parts(pin, s))
-            candidates = changed if now.derived_parts is not None else final
-            documents = [s for s in candidates if after[s].get("kind") == "derived" and before.get(s, {}).get("kind") == "derived"]
-            differ = {s: sorted({p[0] for p in old_parts(s) ^ new_parts(s)}, key=lambda at: atlas.extract.locator_place(at)[1])
-                      for s in documents}
-            more["changed_locators"] = {s: found or "unknown" for s, found in differ.items()}
+        documents = [s for s in changed if after[s].get("kind") == "derived" and before.get(s, {}).get("kind") == "derived"]
+        if documents or was.derived_parts is not None or same_old:
+            old_parts = (lambda s: was.derived_parts.get(s)) if was.derived_parts is not None else (
+                (lambda s: parts(old.pin, s)) if same_old else (lambda _s: None))
+            new_parts = (lambda s: now.derived_parts.get(s)) if now.derived_parts is not None else (
+                lambda s: parts(pin, s) if s in final else None)
+            more["changed_locators"] = {s: diff_locators(old_parts(s), new_parts(s)) for s in documents}
         return more
 
     def _publish(self, stats: Mapping[str, Any]) -> None:
