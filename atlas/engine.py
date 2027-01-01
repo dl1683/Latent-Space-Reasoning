@@ -1405,7 +1405,7 @@ class _EnginePinState:
     raw_x: np.ndarray | _DeferredRawRows | None = _LazyRawX()
     n_active_sources: int = 0  # pin-consistent distinct active source count, computed once at publish
     # Read-only view of the frozen active-only source census (entries are never mutated in place).
-    source_obs: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
+    source_obs: Mapping[str, Mapping[str, Any]] = field(default_factory=lambda: MappingProxyType({}))
     tokenizer_version: int = TOKENIZER_VERSION_V1  # the lineage's lexical tokenizer (vocab / postings / queries)
     loaded_manifest_sha256: str = ""  # bare sha256 of the manifest this pin's snapshot was loaded from
     snapshot_lineage_id: str = ""  # persisted lineage / fresh in-memory snapshot identity

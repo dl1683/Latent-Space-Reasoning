@@ -1262,7 +1262,8 @@ def _select_topk_row_tiebreak(
     _final_output: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return top-k columns, resolving cutoff ties by ascending column index."""
-    local_idx = np.argpartition(-scores, k - 1, axis=1)[:, :k].copy()
+    # Partition ascending at -k instead of negating the full score block (avoids a full matrix copy).
+    local_idx = np.argpartition(scores, -k, axis=1)[:, -k:].copy()
     selected_scores = np.take_along_axis(scores, local_idx, axis=1)
     selected_cols = np.take_along_axis(col_ids, local_idx, axis=1)
     kth_values = np.min(selected_scores, axis=1)
@@ -2185,16 +2186,51 @@ def _superseded_at(out: Path, d: str, ts: float, *, swap_mtime: float | None = N
         return eff
 
 
+def _validate_retention_policy(
+    max_retained_generations: int | None,
+    retention_grace_s: float | None,
+    pinned_generations: Iterable[str],
+) -> tuple[int | None, float, frozenset[str]]:
+    """Validate bounded-retention controls for save() and expired-generation collection."""
+    if max_retained_generations is not None:
+        if (isinstance(max_retained_generations, bool)
+                or not isinstance(max_retained_generations, int)
+                or max_retained_generations < 0):
+            raise ValueError(
+                f"max_retained_generations must be a non-negative int or None (got {max_retained_generations!r})"
+            )
+    if retention_grace_s is not None:
+        if (isinstance(retention_grace_s, bool)
+                or not isinstance(retention_grace_s, (int, float))
+                or not math.isfinite(retention_grace_s)
+                or retention_grace_s < 0):
+            raise ValueError(
+                f"retention_grace_s must be a finite non-negative number or None (got {retention_grace_s!r})"
+            )
+        grace_s = float(retention_grace_s)
+    else:
+        grace_s = _ARRAYS_GRACE_S
+    pinned = frozenset(p for p in pinned_generations if isinstance(p, str) and p)
+    return max_retained_generations, grace_s, pinned
+
+
 def _collect_expired_array_generations(
     directory: str | Path, *, expected_manifest_token: str,
+    max_retained_generations: int | None = None,
+    retention_grace_s: float | None = None,
+    pinned_generations: Iterable[str] = (),
 ) -> dict[str, int]:
     """Collect only expired, manifest-recorded array generations without rewriting the manifest.
 
     A normal save preauthorizes one exact trash basename/token per retained generation before its
-    manifest swap. This sweep consumes those tickets only after the existing reader grace period.
+    manifest swap. This sweep consumes those tickets only after the existing reader grace period
+    (or beyond the newest `max_retained_generations` unpinned superseded generations when set).
     Older manifests without a ticket remain untouched; this method never guesses ownership from a
     directory-name prefix. The caller's exact manifest token is checked under the writer lock.
     """
+    max_retained_generations, grace_s, pinned_set = _validate_retention_policy(
+        max_retained_generations, retention_grace_s, pinned_generations,
+    )
     out = Path(directory)
     if not out.is_dir() or _is_link_or_junction(out):
         raise SnapshotConflict(f"cannot collect arrays from a missing or linked Atlas directory: {out}")
@@ -2209,6 +2245,7 @@ def _collect_expired_array_generations(
         "removed_generations": 0,
         "removed_retry_trash": 0,
         "skipped_unowned_trash": 0,
+        "skipped_pinned": 0,
         "failed_moves_or_deletes": 0,
     }
     final = out / "manifest.json"
@@ -2242,11 +2279,15 @@ def _collect_expired_array_generations(
         now = time.time()
         current_key = os.path.normcase(current)
         expired: dict[str, float] = {}
+        active_window: list[tuple[float, str]] = []
         for name, stamp in retained.items():
             if os.path.normcase(name) == current_key or _V3_ARRAYS_DIR_RE.fullmatch(name) is None:
                 continue
             source = out / name
             if _is_link_or_junction(source) or not source.is_dir():
+                continue
+            if name in pinned_set:
+                stats["skipped_pinned"] += 1
                 continue
             try:
                 source_mtime = source.stat().st_mtime
@@ -2259,7 +2300,13 @@ def _collect_expired_array_generations(
             )
             if not math.isfinite(effective):
                 continue
-            if now - effective >= _ARRAYS_GRACE_S:
+            if now - effective >= grace_s:
+                expired[name] = effective
+            else:
+                active_window.append((effective, name))
+        if max_retained_generations is not None:
+            active_window.sort(reverse=True)
+            for effective, name in active_window[max_retained_generations:]:
                 expired[name] = effective
         stats["expired_generations"] = len(expired)
 
@@ -3946,10 +3993,9 @@ class AtlasSnapshot:
         Dense candidate retrieval scans every active candidate for each target in bounded
         blocks, so a full base build still performs quadratic pairwise work. Candidates are ordered by exact
         FP64 dot products (`_topk_exact`), so a row depends only on the active vectors, never on the shape of
-        the matrices they were scored in. Full base builds
-        (to_base with >= 64 targets) score rare-term candidates with an FP64 sparse matmul;
-        incremental repairs and small batches use the posting dicts. Both lexical paths produce
-        identical rows. _force_lexical_csr overrides the choice (tests).
+        the matrices they were scored in. Target batches of >= 64 units score rare-term candidates with an
+        FP64 sparse matmul (when all signature weights are positive); smaller batches use the posting dicts.
+        Both lexical paths produce identical rows. _force_lexical_csr overrides the choice (tests).
         """
         if len(target_uids) == 0 or self._n_active <= 1 or self.max_degree <= 0:
             for u in target_uids:
@@ -3959,7 +4005,7 @@ class AtlasSnapshot:
         valid_targets = [int(u) for u in target_uids if self._is_active(int(u))]
         use_csr = _force_lexical_csr
         if use_csr is None:
-            use_csr = to_base and len(valid_targets) >= 64 and self.lex_candidates >= 0
+            use_csr = len(valid_targets) >= 64 and self.lex_candidates >= 0
             if use_csr:
                 # Dict path keeps non-positive lex sums that the CSR path drops; signature
                 # weights are positive by construction, but stay exact if that ever breaks.
@@ -5474,11 +5520,241 @@ class AtlasSnapshot:
                 raise ValueError("compact_retired_dense_rows does not support derived generations")
             return self.save(directory, compact_retired_dense=True)
 
+    def compact_retired_rows(
+        self,
+        directory: str | Path,
+        *,
+        max_retained_generations: int | None = None,
+        retention_grace_s: float | None = None,
+        pinned_generations: Iterable[str] = (),
+        before_replace: Callable[[str], None] | None = None,
+    ) -> "AtlasSnapshot":
+        """Atomically publish a compacted successor generation containing active units only.
+
+        Unlike `compact_retired_dense_rows` (which packs FP32 dense rows in v6 while keeping dead
+        rows in every other column), this method rewrites all columnar arrays, postings, adjacency
+        lists, and interned source/version name tables with contiguous unit IDs `0..n_active-1`.
+        Preserves lineage_id, epoch_id, frozen mu_epoch/idf_epoch, source_census,
+        retired_occurrences, _active_line_hashes, _live_x_sum, _reuse_keys, derived metadata,
+        and exact remapped graph edges. Idempotent when no retired rows and no delta exist.
+        """
+        if self.frozen:
+            raise TypeError("compact_retired_rows: frozen AtlasSnapshot views are read-only")
+        if not self.dense_loaded:
+            raise ValueError("compact_retired_rows: reload with dense columns (fail-closed)")
+        max_retained_generations, grace_s, pinned_set = _validate_retention_policy(
+            max_retained_generations, retention_grace_s, pinned_generations,
+        )
+        out = Path(directory)
+        key = _disk_key(out)
+        if key not in self.__dict__.get("_disk_bases", {}):
+            raise ValueError("compact_retired_rows requires a loaded or last-saved index directory")
+        if not _owns_serving_digest(self, out):
+            raise ValueError("compact_retired_rows is in-place only for the owning index directory")
+
+        def _pack_csr(off: np.ndarray, data: np.ndarray, uids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            starts = off[uids]
+            ends = off[uids + 1]
+            lens = ends - starts
+            new_off = np.zeros(len(uids) + 1, dtype=np.int64)
+            np.cumsum(lens, out=new_off[1:])
+            total = int(new_off[-1])
+            if total == 0:
+                return new_off, np.zeros((0, *data.shape[1:]), dtype=data.dtype)
+            parts = [data[int(s):int(e)] for s, e in zip(starts.tolist(), ends.tolist()) if e > s]
+            return new_off, np.concatenate(parts, axis=0)
+
+        with self._lock:
+            self._ensure_raw_q8_validated()
+            n = self._n
+            if n == self._n_active and not self._delta_adj:
+                if max_retained_generations is not None or retention_grace_s is not None:
+                    self.collect_expired_generations(
+                        out,
+                        max_retained_generations=max_retained_generations,
+                        retention_grace_s=grace_s,
+                        pinned_generations=pinned_set,
+                    )
+                return self
+
+            old_uids = np.flatnonzero(self._active[:n]).astype(np.int64, copy=False)
+            n_act = int(old_uids.shape[0])
+            old_to_new = np.full(n, -1, dtype=np.int64)
+            old_to_new[old_uids] = np.arange(n_act, dtype=np.int64)
+
+            cand = AtlasSnapshot(
+                dim=self.dim,
+                encoder_id=self.encoder_id,
+                max_degree=self.max_degree,
+                sparse_top_l=self.sparse_top_l,
+                posting_source_cap=self.posting_source_cap,
+                posting_df_cap=self.posting_df_cap,
+                dense_candidates=self.dense_candidates,
+                lex_candidates=self.lex_candidates,
+                edge_scorer=self.edge_scorer,
+                include_source_context=self.include_source_context,
+                tokenizer_version=self.tokenizer_version,
+                dense_storage=self.dense_storage,
+                include_containers=self.include_containers,
+                max_subspans=self.max_subspans,
+                min_bytes=self.min_bytes,
+                max_bytes=self.max_bytes,
+                overlap_bytes=self.overlap_bytes,
+            )
+            cand._graph_order_cfg = self._graph_order_cfg
+            cand._active_dense_only_persistence = self._active_dense_only_persistence
+            cand.epoch_id = self.epoch_id
+            cand.data_version = self.data_version + 1
+            cand.epoch_unit_count = self.epoch_unit_count
+            cand.mu_epoch = np.array(self.mu_epoch, dtype=np.float32, copy=True)
+            cand.idf_epoch = dict(self.idf_epoch)
+            cand._live_x_sum = np.array(self._live_x_sum, dtype=np.float64, copy=True)
+            cand._raw_q8_validated = True
+            cand._retired_in_epoch = self._retired_in_epoch
+            cand.lineage_id = self.lineage_id
+            cand.generation_instance_id = uuid.uuid4().hex
+            cand.provenance_schema = self.provenance_schema
+            cand.next_occurrence_id = self.next_occurrence_id
+            cand.source_census = {sid: dict(e) for sid, e in self.source_census.items()}
+            cand.retired_occurrences = [list(item) for item in self.retired_occurrences]
+            cand._active_line_hashes = dict(self._active_line_hashes)
+            cand._disk_bases = dict(self.__dict__.get("_disk_bases", {}))
+            cand._loaded_dir = getattr(self, "_loaded_dir", None)
+            cand._serving_digest_dir = getattr(self, "_serving_digest_dir", None)
+            cand._diverged_disk_keys = set(getattr(self, "_diverged_disk_keys", ()))
+            cand._loaded_manifest_sha256 = ""
+
+            cand._n = n_act
+            cand._n_active = n_act
+            cand._active = np.ones(n_act, dtype=np.bool_)
+
+            if self._is_q8:
+                cand._X = np.array(self._X[old_uids], dtype=np.int8, copy=True)
+                cand._X_inv = np.array(self._X_inv[old_uids], dtype=np.float32, copy=True)
+                cand._Zb = np.array(self._Zb[old_uids], dtype=np.int8, copy=True)
+                cand._Zb_inv = np.array(self._Zb_inv[old_uids], dtype=np.float32, copy=True)
+            else:
+                cand._X = np.array(self._X[old_uids], dtype=np.float32, copy=True)
+                cand._Zb = np.array(self._Zb[old_uids], dtype=np.float32, copy=True)
+                cand._X_inv = None
+                cand._Zb_inv = None
+
+            cand._p_b0 = np.array(self._p_b0[old_uids], dtype=np.int64, copy=True)
+            cand._p_b1 = np.array(self._p_b1[old_uids], dtype=np.int64, copy=True)
+            cand._p_lstart = np.array(self._p_lstart[old_uids], dtype=np.int32, copy=True)
+            cand._p_lend = np.array(self._p_lend[old_uids], dtype=np.int32, copy=True)
+            cand._p_sha = np.array(self._p_sha[old_uids], dtype="S64", copy=True)
+            cand._p_epoch = np.array(self._p_epoch[old_uids], dtype=np.int32, copy=True)
+            cand._p_dv = np.array(self._p_dv[old_uids], dtype=np.int64, copy=True)
+
+            new_p_src = np.empty(n_act, dtype=np.int32)
+            new_p_ver = np.empty(n_act, dtype=np.int32)
+            new_src_of_uid: list[str] = []
+            for nu, ou in enumerate(old_uids.tolist()):
+                sname = self._src_names[int(self._p_src[ou])]
+                vname = self._ver_names[int(self._p_ver[ou])]
+                new_p_src[nu] = _intern(cand._src_names, cand._src_lookup, sname)
+                new_p_ver[nu] = _intern(cand._ver_names, cand._ver_lookup, vname)
+                new_src_of_uid.append(sname)
+            cand._p_src = new_p_src
+            cand._p_ver = new_p_ver
+
+            cand._mv_off, cand._mvq = _pack_csr(self._mv_off, self._mvq, old_uids)
+            _, cand._mvs = _pack_csr(self._mv_off, self._mvs, old_uids)
+            cand._sig_off, old_sig_tid = _pack_csr(self._sig_off, self._sig_tid, old_uids)
+            _, cand._sig_w = _pack_csr(self._sig_off, self._sig_w, old_uids)
+            cand._tok_off, old_tok_tid = _pack_csr(self._tok_off, self._tok_tid, old_uids)
+
+            used_tids = np.unique(
+                np.concatenate([
+                    old_sig_tid.astype(np.int64, copy=False),
+                    old_tok_tid.astype(np.int64, copy=False),
+                ])
+            )
+            tid_remap: dict[int, int] = {}
+            for ot in used_tids.tolist():
+                tid_remap[ot] = _intern(cand._vocab, cand._vocab_lookup, self._vocab[ot])
+            cand._sig_tid = (
+                np.fromiter((tid_remap[int(t)] for t in old_sig_tid), dtype=np.int32, count=old_sig_tid.size)
+                if old_sig_tid.size else np.zeros(0, dtype=np.int32)
+            )
+            cand._tok_tid = (
+                np.fromiter((tid_remap[int(t)] for t in old_tok_tid), dtype=np.int32, count=old_tok_tid.size)
+                if old_tok_tid.size else np.zeros(0, dtype=np.int32)
+            )
+
+            for sname, uids in self.source_to_units.items():
+                mapped = [int(old_to_new[u]) for u in uids if 0 <= u < n and old_to_new[u] >= 0]
+                if mapped:
+                    cand.source_to_units[sname] = mapped
+            for term, plist in self.postings.items():
+                remapped: dict[int, float] = {}
+                for ou, w in plist.items():
+                    if 0 <= ou < n:
+                        nu = int(old_to_new[ou])
+                        if nu >= 0:
+                            remapped[nu] = float(w)
+                            cand._term_source_counts[(term, new_src_of_uid[nu])] += 1
+                if remapped:
+                    cand.postings[term] = remapped
+            if self._derived:
+                cand._derived = {
+                    int(old_to_new[ou]): meta
+                    for ou, meta in self._derived.items()
+                    if 0 <= ou < n and old_to_new[ou] >= 0
+                }
+            reuse_keys = self.__dict__.get("_reuse_keys")
+            if (reuse_keys is not None and not self._is_q8
+                    and reuse_keys.shape == (n_act, _REUSE_KEY_BYTES)):
+                rk = np.array(reuse_keys, dtype=np.uint8, copy=True)
+                rk.setflags(write=False)
+                cand._reuse_keys = rk
+            else:
+                cand._reuse_keys = None
+
+            deg = self.max_degree
+            adj_dst = np.full((n_act, deg), -1, dtype=np.int32)
+            adj_w = np.zeros((n_act, deg), dtype=np.float64)
+            adj_len = np.zeros(n_act, dtype=np.int32)
+            if deg > 0:
+                delta = self._delta_adj
+                for nu, ou in enumerate(old_uids.tolist()):
+                    if ou in delta:
+                        items = delta[ou].items()
+                    else:
+                        k = int(self._adj_len[ou])
+                        items = zip(self._adj_dst[ou, :k].tolist(), self._adj_w[ou, :k].tolist())
+                    out_pos = 0
+                    for dst, wt in items:
+                        if 0 <= dst < n:
+                            nd = int(old_to_new[dst])
+                            if nd >= 0 and nd != nu and out_pos < deg:
+                                adj_dst[nu, out_pos] = nd
+                                adj_w[nu, out_pos] = float(wt)
+                                out_pos += 1
+                    adj_len[nu] = out_pos
+            cand._adj_dst = adj_dst
+            cand._adj_w = adj_w
+            cand._adj_len = adj_len
+            cand._delta_adj = {}
+
+        cand.save(
+            out,
+            before_replace=before_replace,
+            max_retained_generations=max_retained_generations,
+            retention_grace_s=grace_s,
+            pinned_generations=pinned_set,
+        )
+        return cand
+
     def save(
         self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
         compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
         expected_disk_key: str | None = None, expected_dir_identity: tuple[int, int] | None = None,
         rebind_serving_dir: bool = False, lexical_cache: bool = True,
+        max_retained_generations: int | None = None,
+        retention_grace_s: float | None = None,
+        pinned_generations: Iterable[str] = (),
     ) -> Path:
         """Persist the snapshot as versioned column .npy files; the manifest swap is the commit.
 
@@ -5523,6 +5799,9 @@ class AtlasSnapshot:
                 directory, before_replace=before_replace, compact_retired_dense=compact_retired_dense,
                 expected_manifest_token=expected_manifest_token, expected_disk_key=expected_disk_key,
                 expected_dir_identity=expected_dir_identity, rebind_serving_dir=rebind_serving_dir,
+                max_retained_generations=max_retained_generations,
+                retention_grace_s=retention_grace_s,
+                pinned_generations=pinned_generations,
             )
             if lexical_cache:
                 from .engine import cache_committed_lexicon
@@ -5543,10 +5822,16 @@ class AtlasSnapshot:
         compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
         expected_disk_key: str | None = None, expected_dir_identity: tuple[int, int] | None = None,
         rebind_serving_dir: bool = False, _swap_intent: tuple[Publication, int] | None = None,
+        max_retained_generations: int | None = None,
+        retention_grace_s: float | None = None,
+        pinned_generations: Iterable[str] = (),
     ) -> Path:
         """`save()`, plus the durable commit's own `_swap_intent` (its publication and sequence id, passed only by
         `Atlas._commit_to_disk`): the new token is recorded there as the very last step before the swap, so a commit
         that never reaches it provably never landed, and one that does may have, whatever is raised afterwards."""
+        max_retained_generations, grace_s, pinned_set = _validate_retention_policy(
+            max_retained_generations, retention_grace_s, pinned_generations,
+        )
         # Compared again after the final manifest read: exact built-in types run no caller-defined code there.
         if (any(v is not None and type(v) is not str for v in (expected_manifest_token, expected_disk_key))
                 or not is_plain_identity(expected_dir_identity)):
@@ -5923,7 +6208,7 @@ class AtlasSnapshot:
                             out, d, ts,
                             swap_mtime=(prev_mtime if d == prev_sup_dir else None),
                         )
-                        if now - eff_ts < _ARRAYS_GRACE_S:
+                        if d in pinned_set or now - eff_ts < grace_s:
                             new_retained[d] = max(new_retained.get(d, eff_ts), eff_ts)
                         else:
                             expired[d] = max(expired.get(d, eff_ts), eff_ts)
@@ -5932,6 +6217,12 @@ class AtlasSnapshot:
                     if prev_key is not None:
                         retained[prev_key] = now
                         meta["superseded_dir"] = prev_key
+                    if max_retained_generations is not None:
+                        unpinned = [(ts, d) for d, ts in retained.items() if d not in pinned_set]
+                        unpinned.sort(reverse=True)
+                        for ts, d in unpinned[max_retained_generations:]:
+                            retained.pop(d, None)
+                            expired[d] = max(expired.get(d, ts), ts)
                     for d in (arrays_dir, *retained):
                         expired.pop(d, None)
                     meta["retained_arrays"] = {**expired, **retained}
@@ -6120,8 +6411,14 @@ class AtlasSnapshot:
                         pass
             return final
 
-    def collect_expired_generations(self, directory: str | Path) -> dict[str, int]:
-        """Physically collect manifest-ticketed generations older than the reader grace period.
+    def collect_expired_generations(
+        self, directory: str | Path, *,
+        max_retained_generations: int | None = None,
+        retention_grace_s: float | None = None,
+        pinned_generations: Iterable[str] = (),
+    ) -> dict[str, int]:
+        """Physically collect manifest-ticketed generations older than the reader grace period
+        (or beyond `max_retained_generations` unpinned superseded generations when set).
 
         This sweep never edits `manifest.json`, so its exact serving/CAS pin remains unchanged.
         It succeeds only when this snapshot's loaded token still names the directory's published
@@ -6134,7 +6431,13 @@ class AtlasSnapshot:
             raise SnapshotConflict(
                 f"this snapshot has no loaded manifest token for {out}; reload before collecting"
             )
-        return _collect_expired_array_generations(out, expected_manifest_token=token)
+        return _collect_expired_array_generations(
+            out,
+            expected_manifest_token=token,
+            max_retained_generations=max_retained_generations,
+            retention_grace_s=retention_grace_s,
+            pinned_generations=pinned_generations,
+        )
 
     @classmethod
     def load(

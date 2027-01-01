@@ -1222,7 +1222,7 @@ def _describe_window(rows: np.ndarray, ref: np.ndarray, i: int, j: int,
     if i < j and (hears_all[i:j] & ((flags & (FLAG_APPEARANCE_VALID | FLAG_MOTION_VALID)) != 0)).any():
         cm = _cache if _cache and "visual_only" in _cache and "audio_only" in _cache else _measures(rows, region, ("visual_only", "audio_only"), _cache)
         if float(cm["visual_only"][0][i:j].max()) >= 0.45:
-            said.append(("visual_only", "visual change while acoustic level stayed near baseline"))
+            said.append(("visual_only", "visual change without detected acoustic rise"))
         if float(cm["audio_only"][0][i:j].max()) >= 0.45:
             said.append(("audio_only", "acoustic shift while visual motion stayed near baseline"))
     joint = here["cross_modal_features"][flags & FLAG_CROSS_MODAL_VALID != 0, CROSS_MODAL_FEATURES.index("av_coincidence")].astype(np.float64)
