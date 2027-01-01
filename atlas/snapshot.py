@@ -1710,6 +1710,19 @@ def pointer_canonical_identity(ptr: AnyPointer, *, file_sha256: str) -> bytes:
     return canonical_pointer_identity(pointer_r5_identity_dict(ptr, file_sha256=file_sha256))
 
 
+def pointer_location_identity(ptr: AnyPointer, *, file_sha256: str) -> bytes:
+    """Canonical native location identity excluding transport `unit_id` and `data_version`.
+
+    Unlike `pointer_content_sha256` (grouping-only digest), this binds exact raw byte offsets (or
+    derived `extractor_spec_sha256` + `locator` + UTF-8 offsets) together with the full 64-hex
+    `file_sha256` and `epoch_id`, so identical passages at distinct locators never alias during
+    UID-remap verification.
+    """
+    ident = pointer_r5_identity_dict(ptr, file_sha256=file_sha256)
+    ident.pop("data_version", None)
+    return json.dumps(ident, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
 CANONICAL_PIN_DIGEST_TAG = "v2-canonical"
 
 
@@ -2859,6 +2872,10 @@ class AtlasSnapshot:
         # Bare sha256 hex of the exact manifest bytes this instance was loaded from ("" = never loaded).
         self._loaded_manifest_sha256: str = ""
         self._serving_digest_dir: str | None = None
+        # Monotonic counter incremented when full-row compaction renumbers active numeric unit IDs.
+        # Persisted in manifest.json only when > 0 so pre-compaction manifests remain byte-identical.
+        self._uid_epoch: int = 0
+        self._last_compaction_trace_report: dict[str, Any] | None = None
 
         # Dense matrix cache (data_version, n, active_ids, Z, id_to_pos), swapped atomically
         # so concurrent readers of a frozen view never observe a half-built cache.
@@ -5520,6 +5537,109 @@ class AtlasSnapshot:
                 raise ValueError("compact_retired_dense_rows does not support derived generations")
             return self.save(directory, compact_retired_dense=True)
 
+    def _compaction_peak_bytes(self) -> int:
+        """Conservative incremental host-RAM peak estimate for `compact_retired_rows()`.
+
+        Accounts for every allocation created while the predecessor snapshot remains alive:
+          - active UID extraction (`old_uids`) and `old_to_new` remap tables
+          - candidate dense arrays (FP32, or INT8 codes + FP32 inverse norms; no duplicate copy)
+          - candidate pointer/provenance columns and interned source/version tables
+          - CSR offsets/data arrays (bounded by predecessor CSR lengths) and vocab remap temporaries
+          - postings, `source_to_units`, `_term_source_counts`, derived metadata, `reuse_keys`,
+            provenance dicts, and lazy line-hash materialization
+          - candidate graph adjacency arrays and `old_uids.tolist()` iteration temporary
+          - `save()` staging copies (`adj_*` merge, `sig_posted`, `term_src_counts`, overhead)
+
+        Does not allocate any large temporary arrays; reads only shapes, counts, dtypes, and
+        optional lazy sidecar file sizes.
+        """
+        n = int(self._n)
+        n_act = int(self._n_active)
+        dim = int(self.dim)
+        deg = max(0, int(self.max_degree))
+
+        # 1. Active UID extraction and old_to_new remapping (int64)
+        id_maps = (n + 3 * n_act) * 8  # flatnonzero/old_uids + arange + old_to_new
+
+        # 2. Candidate dense arrays (single allocation per matrix after removing redundant copy)
+        if self._is_q8:
+            dense = 2 * n_act * (dim + 4)  # _X/_Zb (int8) + _X_inv/_Zb_inv (float32)
+        else:
+            dense = 2 * n_act * dim * 4  # _X/_Zb (float32)
+        dense += dim * 12 + n_act  # mu_epoch (f32) + _live_x_sum (f64) + _active (bool)
+
+        # 3. Pointer columns (b0/b1/dv i64, lstart/lend/epoch/src/ver i32, sha S64) + intern tables
+        pointers = n_act * (8 * 3 + 4 * 5 + 64) + n_act * 8  # + new_src_of_uid list refs
+        intern_tables = (len(self._src_names) + len(self._ver_names)) * 160
+
+        # 4. CSR offsets/payloads (upper-bounded by predecessor lengths) + vocab remap temporaries
+        mv_len = int(self._mv_off[n]) if len(self._mv_off) > n else 0
+        sig_len = int(self._sig_off[n]) if len(self._sig_off) > n else 0
+        tok_len = int(self._tok_off[n]) if len(self._tok_off) > n else 0
+        csr = (
+            (n_act + 1) * 8 * 3  # mv_off, sig_off, tok_off
+            + mv_len * (dim + 2)  # mvq (i8) + mvs (f16)
+            + sig_len * (4 + 8)  # sig_tid (i32) + sig_w (f64)
+            + tok_len * 4  # tok_tid (i32)
+            + n_act * 128  # _pack_csr parts list + ndarray slice view headers
+        )
+        vocab_remap = 2 * (sig_len + tok_len) * 8 + len(self._vocab) * 192
+
+        # 5. Python mappings, derived metadata, reuse keys, provenance dicts, lazy line hashes
+        postings_bytes = (
+            len(self.source_to_units) * 128 + n_act * 32
+            + len(self.postings) * 96 + sig_len * (72 + 128)  # postings + _term_source_counts
+        )
+        derived_bytes = len(self._derived) * 256
+        reuse_keys = self.__dict__.get("_reuse_keys")
+        reuse_bytes = (
+            n_act * _REUSE_KEY_BYTES
+            if (reuse_keys is not None and not self._is_q8)
+            else 0
+        )
+        provenance_bytes = (
+            len(self.source_census) * _CENSUS_ENTRY_BYTES
+            + len(self.retired_occurrences) * _RETIRED_ROW_BYTES
+            + len(self.idf_epoch) * 128
+        )
+        line_hashes_bytes = 0
+        lh_dir = self.__dict__.get("_line_hashes_file")
+        if lh_dir is not None:
+            lh_names = self.__dict__.get("_line_hashes_file_names", _LINE_HASH_FILES_LEGACY)
+            for fname in lh_names:
+                with contextlib.suppress(OSError):
+                    line_hashes_bytes += (Path(lh_dir) / fname).stat().st_size
+            line_hashes_bytes += len(self.__dict__.get("_line_hashes_sources", ())) * 256
+        else:
+            line_hashes_bytes += len(self.__dict__.get("_active_line_hashes") or {}) * 256
+
+        # 6. Candidate graph adjacency arrays + old_uids.tolist() iteration temporary
+        graph = n_act * (deg * 12 + 4) + n_act * 36
+
+        # 7. save() staging, manifest JSON serialization, and lexical cache overhead
+        meta_and_json = (
+            len(self.source_census) * 1024
+            + len(self._vocab) * 96
+            + (len(self._src_names) + len(self._ver_names)) * 64
+        )
+        lex_cache_bytes = tok_len * 32 + n_act * 64 + len(self._vocab) * 64
+        save_staging = (
+            n_act * (deg * 12 + 4)  # merged adj_dst, adj_w, adj_len copies
+            + n_act  # active copy
+            + sig_len  # sig_posted bool array
+            + sig_len * 24  # term_src_counts (int64[k, 3])
+            + line_hashes_bytes  # b"".join(...) serialization buffer in save()
+            + meta_and_json
+            + lex_cache_bytes
+            + _DENSE_RELOAD_OVERHEAD_BYTES
+        )
+
+        return (
+            id_maps + dense + pointers + intern_tables + csr + vocab_remap
+            + postings_bytes + derived_bytes + reuse_bytes + provenance_bytes
+            + line_hashes_bytes + graph + save_staging
+        )
+
     def compact_retired_rows(
         self,
         directory: str | Path,
@@ -5536,7 +5656,9 @@ class AtlasSnapshot:
         lists, and interned source/version name tables with contiguous unit IDs `0..n_active-1`.
         Preserves lineage_id, epoch_id, frozen mu_epoch/idf_epoch, source_census,
         retired_occurrences, _active_line_hashes, _live_x_sum, _reuse_keys, derived metadata,
-        and exact remapped graph edges. Idempotent when no retired rows and no delta exist.
+        and exact remapped graph edges. Admits the whole candidate-construction peak before the
+        first large allocation (failing closed with MemoryError). Idempotent when no retired rows
+        and no delta exist.
         """
         if self.frozen:
             raise TypeError("compact_retired_rows: frozen AtlasSnapshot views are read-only")
@@ -5577,7 +5699,16 @@ class AtlasSnapshot:
                     )
                 return self
 
-            old_uids = np.flatnonzero(self._active[:n]).astype(np.int64, copy=False)
+            # Admit the whole candidate + staging peak BEFORE allocating old_uids, old_to_new,
+            # the candidate snapshot, dense arrays, CSR arrays, mappings, or graph matrices.
+            peak_bytes = self._compaction_peak_bytes()
+            _admit_dense_host_bytes(
+                peak_bytes,
+                f"full-row snapshot compaction ({self._n_active}/{n} active units, "
+                f"dim={self.dim}, storage={self.dense_storage}, max_degree={self.max_degree})",
+            )
+
+            old_uids = np.asarray(np.flatnonzero(self._active[:n]), dtype=np.int64)
             n_act = int(old_uids.shape[0])
             old_to_new = np.full(n, -1, dtype=np.int64)
             old_to_new[old_uids] = np.arange(n_act, dtype=np.int64)
@@ -5623,29 +5754,33 @@ class AtlasSnapshot:
             cand._serving_digest_dir = getattr(self, "_serving_digest_dir", None)
             cand._diverged_disk_keys = set(getattr(self, "_diverged_disk_keys", ()))
             cand._loaded_manifest_sha256 = ""
+            cand._uid_epoch = int(self._uid_epoch) + 1
+            cand._last_compaction_trace_report = None
 
             cand._n = n_act
             cand._n_active = n_act
             cand._active = np.ones(n_act, dtype=np.bool_)
 
+            # Integer-array advanced indexing already returns fresh, independent arrays;
+            # np.asarray avoids a redundant second full-size copy while ensuring exact dtype.
             if self._is_q8:
-                cand._X = np.array(self._X[old_uids], dtype=np.int8, copy=True)
-                cand._X_inv = np.array(self._X_inv[old_uids], dtype=np.float32, copy=True)
-                cand._Zb = np.array(self._Zb[old_uids], dtype=np.int8, copy=True)
-                cand._Zb_inv = np.array(self._Zb_inv[old_uids], dtype=np.float32, copy=True)
+                cand._X = np.asarray(self._X[old_uids], dtype=np.int8)
+                cand._X_inv = np.asarray(self._X_inv[old_uids], dtype=np.float32)
+                cand._Zb = np.asarray(self._Zb[old_uids], dtype=np.int8)
+                cand._Zb_inv = np.asarray(self._Zb_inv[old_uids], dtype=np.float32)
             else:
-                cand._X = np.array(self._X[old_uids], dtype=np.float32, copy=True)
-                cand._Zb = np.array(self._Zb[old_uids], dtype=np.float32, copy=True)
+                cand._X = np.asarray(self._X[old_uids], dtype=np.float32)
+                cand._Zb = np.asarray(self._Zb[old_uids], dtype=np.float32)
                 cand._X_inv = None
                 cand._Zb_inv = None
 
-            cand._p_b0 = np.array(self._p_b0[old_uids], dtype=np.int64, copy=True)
-            cand._p_b1 = np.array(self._p_b1[old_uids], dtype=np.int64, copy=True)
-            cand._p_lstart = np.array(self._p_lstart[old_uids], dtype=np.int32, copy=True)
-            cand._p_lend = np.array(self._p_lend[old_uids], dtype=np.int32, copy=True)
-            cand._p_sha = np.array(self._p_sha[old_uids], dtype="S64", copy=True)
-            cand._p_epoch = np.array(self._p_epoch[old_uids], dtype=np.int32, copy=True)
-            cand._p_dv = np.array(self._p_dv[old_uids], dtype=np.int64, copy=True)
+            cand._p_b0 = np.asarray(self._p_b0[old_uids], dtype=np.int64)
+            cand._p_b1 = np.asarray(self._p_b1[old_uids], dtype=np.int64)
+            cand._p_lstart = np.asarray(self._p_lstart[old_uids], dtype=np.int32)
+            cand._p_lend = np.asarray(self._p_lend[old_uids], dtype=np.int32)
+            cand._p_sha = np.asarray(self._p_sha[old_uids], dtype="S64")
+            cand._p_epoch = np.asarray(self._p_epoch[old_uids], dtype=np.int32)
+            cand._p_dv = np.asarray(self._p_dv[old_uids], dtype=np.int64)
 
             new_p_src = np.empty(n_act, dtype=np.int32)
             new_p_ver = np.empty(n_act, dtype=np.int32)
@@ -5738,6 +5873,7 @@ class AtlasSnapshot:
             cand._adj_len = adj_len
             cand._delta_adj = {}
 
+        old_gen = self._committed_generation()
         cand.save(
             out,
             before_replace=before_replace,
@@ -5745,7 +5881,132 @@ class AtlasSnapshot:
             retention_grace_s=grace_s,
             pinned_generations=pinned_set,
         )
+        cand._last_compaction_trace_report = self._migrate_sidecars_after_compaction(
+            out, cand, old_to_new, old_gen=old_gen,
+        )
         return cand
+
+    @property
+    def uid_epoch(self) -> int:
+        """Monotonic counter incremented each time `compact_retired_rows()` renumbers active unit IDs."""
+        return int(self._uid_epoch)
+
+    def _committed_generation(self) -> Any | None:
+        from .traces import Generation, TraceError
+
+        try:
+            return Generation.of(self)
+        except (TraceError, ValueError, TypeError):
+            return None
+
+    def _migrate_sidecars_after_compaction(
+        self,
+        out: Path,
+        cand: "AtlasSnapshot",
+        old_to_new: np.ndarray,
+        *,
+        old_gen: Any | None,
+    ) -> dict[str, Any] | None:
+        """Migrate generation-bound sidecars to `cand`'s committed generation after compaction.
+
+        Uses exact `old_to_new` UID mappings verified by `pointer_location_identity()` (never
+        grouping-only `pointer_content_sha256`). If any sidecar is absent, damaged, or mismatched
+        for `old_gen`, it is left untouched so reload fails closed with `generation_mismatch`
+        rather than silently rebinding old numeric UIDs to new endpoints.
+        """
+        if old_gen is None:
+            return None
+        new_gen = cand._committed_generation()
+        if new_gen is None:
+            return None
+
+        from .media_obs import MediaCensus, MediaObservationStore, media_alive
+        from .tensions import TensionStore
+        from .traces import ChangeJournal, TraceStore
+
+        # Rebind media sidecars BEFORE TraceStore so traces only vouch for saved media state.
+        m_alive: Callable[[Sequence[Any]], bool] = lambda _k: False
+        media_path = out / MediaCensus.FILENAME
+        obs_path = out / MediaObservationStore.FILENAME
+        if media_path.is_file() and obs_path.is_file():
+            media = MediaCensus.load(out, old_gen)
+            obs = MediaObservationStore.load(out, old_gen)
+            if media.load_status == "ok" and obs.load_status == "ok":
+                media.rebind(new_gen)
+                obs.on_corpus_delta(new_gen, media)
+                media.save(out)
+                obs.save(out)
+                m_alive = media_alive(media, obs)
+
+        report: dict[str, Any] | None = None
+        traces_path = out / TraceStore.FILENAME
+        if traces_path.is_file():
+            pd = TraceStore.peek_policy_digest(out, old_gen)
+            if pd is not None:
+                traces = TraceStore.load(out, old_gen, policy_digest=pd)
+                if traces.load_status == "ok":
+                    ref_uids: set[int] = set()
+                    for k in traces.units:
+                        if len(k) == 4:
+                            ref_uids.add(int(k[1]))
+                    for r in (*traces.agent_notes, *traces.conflict_trails):
+                        for u in r["units"]:
+                            if len(u) == 4:
+                                ref_uids.add(int(u[1]))
+                    n_map = int(old_to_new.shape[0])
+                    needed_remap = {
+                        ou: (int(old_to_new[ou]) if 0 <= ou < n_map else -1)
+                        for ou in ref_uids
+                    }
+
+                    def _verify_unit(old_key: Sequence[Any], new_uid: int) -> bool:
+                        sid, old_uid, occ, span_digest = old_key
+                        if not (0 <= old_uid < self._n and bool(self._active[old_uid]) and 0 <= new_uid < cand._n):
+                            return False
+                        entry = cand.source_census.get(sid)
+                        fsha = entry.get("content_sha256") if isinstance(entry, Mapping) else None
+                        if not (isinstance(fsha, str) and len(fsha) == 64 and entry.get("occurrence_id") == occ):
+                            return False
+                        try:
+                            old_ptr = self.pointers[old_uid]
+                            new_ptr = cand.pointers[new_uid]
+                            if new_ptr.source_id != sid:
+                                return False
+                            if pointer_content_sha256(new_ptr) != span_digest:
+                                return False
+                            return (
+                                pointer_location_identity(old_ptr, file_sha256=fsha)
+                                == pointer_location_identity(new_ptr, file_sha256=fsha)
+                            )
+                        except (ValueError, TypeError, LookupError):
+                            return False
+
+                    report = traces.on_corpus_delta(
+                        new_gen,
+                        cand.source_census,
+                        active_unit_ids=range(cand._n),
+                        uid_remap=needed_remap,
+                        verify_unit=_verify_unit,
+                        uid_renumbered=True,
+                        media_alive=m_alive,
+                    )
+                    traces.save(out)
+
+        journal_path = out / ChangeJournal.FILENAME
+        if journal_path.is_file():
+            journal = ChangeJournal.load(out, old_gen)
+            if journal.load_status == "ok":
+                journal.record_transition(new_gen, self.source_census, cand.source_census, report)
+                journal.save(out)
+
+        tensions_path = out / TensionStore.FILENAME
+        if tensions_path.is_file():
+            tensions = TensionStore.load(out, old_gen)
+            if tensions.load_status == "ok":
+                tensions.rebind(new_gen)
+                tensions.save(out)
+
+        return report
 
     def save(
         self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
@@ -6109,6 +6370,8 @@ class AtlasSnapshot:
                 _LINE_HASH_KEY_REDACTED: line_sources,  # never the legacy key (see _LINE_HASH_KEY_REDACTED)
                 "line_hash_version": _LINE_HASH_VERSION_REDACTED,
             }
+            if self._uid_epoch > 0:
+                meta["uid_epoch"] = int(self._uid_epoch)
             if self._graph_order_exact:
                 meta[_GRAPH_ORDER_KEY] = _GRAPH_ORDER_EXACT
                 meta[_GRAPH_ORDER_CFG_KEY] = list(self._graph_config())
@@ -6547,6 +6810,7 @@ class AtlasSnapshot:
         with ram_guard.timing_stage("snapshot_derived_validation"):
             snap._load_derived(root / meta["arrays_dir"] if fmt in _DERIVED_FORMATS else None, meta, fmt)
         snap.lineage_id = str(meta.get("lineage_id", ""))
+        snap._uid_epoch = int(meta.get("uid_epoch", 0))
         # save()/refresh()/external-reader sync CAS against the exact manifest bytes this load pinned.
         snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = _manifest_token_from_bytes(raw_meta)
         # Bare sha256 hex of the exact manifest bytes this load parsed (generation pinning).

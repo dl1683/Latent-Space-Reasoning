@@ -207,6 +207,24 @@ class _Sidecar:
         return store
 
 
+def _validate_uid_remap(uid_remap: Mapping[int, int]) -> dict[int, int]:
+    """Validate an explicit old_uid -> new_uid compaction map (strict ints, injective on active targets)."""
+    _require(isinstance(uid_remap, Mapping), "invalid_uid_remap", "uid_remap must be a mapping")
+    validated: dict[int, int] = {}
+    seen_targets: set[int] = set()
+    for old_uid, new_uid in uid_remap.items():
+        _require(
+            type(old_uid) is int and old_uid >= 0 and type(new_uid) is int and new_uid >= -1,
+            "invalid_uid_remap",
+            "uid_remap entries must be exact int old_uid>=0 -> new_uid>=-1",
+        )
+        if new_uid >= 0:
+            _require(new_uid not in seen_targets, "invalid_uid_remap", f"duplicate target uid {new_uid}")
+            seen_targets.add(new_uid)
+        validated[old_uid] = new_uid
+    return validated
+
+
 class TraceStore(_Sidecar):
     """Decaying signals over exact units. Each channel is an EWMA in [0, 1] of "this unit was hit", sampled
     once per logical tick; every accepted event is one tick and `advance()` adds idle ones. Nothing here changes
@@ -383,19 +401,49 @@ class TraceStore(_Sidecar):
         cited = (u for r in (*self.agent_notes, *self.conflict_trails) for u in r["units"])
         return [k for k in (*self.units, *cited) if len(k) == 5]
 
+    @classmethod
+    def peek_policy_digest(cls, index_dir: str | Path, generation: Generation) -> str | None:
+        """Return saved policy_digest if the sidecar is within cap, schema-matched, and bound to `generation`.
+
+        Callers must still pass the returned digest into `TraceStore.load()` for full SHA-256 and
+        structural verification before trusting any record.
+        """
+        path = Path(index_dir) / cls.FILENAME
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(MAX_SIDECAR_BYTES + 1)
+            if len(raw) > MAX_SIDECAR_BYTES:
+                return None
+            doc = json.loads(raw)["payload"]
+            if (doc.get("schema"), doc.get("generation")) != (cls.SCHEMA, list(generation)):
+                return None
+            pd = doc.get("policy_digest")
+            return pd if isinstance(pd, str) else None
+        except (OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError):
+            return None
+
     def on_corpus_delta(self, generation: Generation, census: Mapping[str, Mapping[str, Any]], *,
                         policy_digest: str | None = None, active_unit_ids: Iterable[int] | None = None,
-                        media_alive: Callable[[Sequence[Any]], bool] = lambda key: False) -> dict:
+                        media_alive: Callable[[Sequence[Any]], bool] = lambda key: False,
+                        uid_remap: Mapping[int, int] | None = None,
+                        verify_unit: Callable[[Sequence[Any], int], bool] | None = None,
+                        uid_renumbered: bool = False) -> dict:
         """Rebind to `generation`, dropping every record its source census no longer vouches for.
         A record survives only while each source it names keeps its file hash, extractor spec and occurrence and,
-        given `active_unit_ids`, while each unit is still active. For places in media only `media_alive` vouches. A new
-        lineage, an older generation or a changed scan policy clears the whole store. The report names dropped records by id, never by content, and
-        `affected_sources` maps each id to the sources whose change dropped it (after a reset, all it cited)."""
+        given `active_unit_ids`, while each unit is still active. For places in media only `media_alive` vouches.
+        When numeric unit IDs were renumbered (e.g. full-row compaction), callers must pass an exact injective
+        `uid_remap` (`old_uid -> new_uid`, with `-1` for retired) and ideally `verify_unit(old_key, new_uid)`
+        checking exact native pointer location identity; with `uid_renumbered=True` and no `uid_remap`, all
+        4-tuple passage endpoints fail closed and are reported as lost (never silently rebound by numeric UID).
+        A new lineage, an older generation or a changed scan policy clears the whole store. The report names
+        dropped records by id, never by content, and `affected_sources` maps each id to the sources whose change
+        dropped it (after a reset, all it cited)."""
         generation.cursor  # raises before anything changes
+        remap = _validate_uid_remap(uid_remap) if uid_remap is not None else None
         if active_unit_ids is not None and not isinstance(active_unit_ids, Set):
             active_unit_ids = set(map(int, active_unit_ids))  # an array or iterator is searched slowly, or only once
         old, notes, conflicts = self.generation, self.agent_notes, self.conflict_trails
-        alive = lambda k: False
+        resolve = lambda k: None
         policy = self.policy_digest if policy_digest is None else policy_digest
         reset = ("lineage" if generation.lineage != old.lineage else "policy" if policy != self.policy_digest
                  else "history" if generation[1:3] < old[1:3] else None)
@@ -407,21 +455,54 @@ class TraceStore(_Sidecar):
         else:
             live = {s for s, v in self.sources.items() if (e := census.get(s)) is not None and v == [
                 e.get("content_sha256"), e.get("extractor_spec_sha256", ""), e.get("occurrence_id")]}
-            alive = lambda k: media_alive(k) if len(k) == 5 else k[0] in live and (active_unit_ids is None or k[1] in active_unit_ids)
+
+            def resolve(k: Sequence[Any]) -> tuple[Any, ...] | None:
+                if len(k) == 5:
+                    return tuple(k) if media_alive(k) else None
+                if len(k) != 4 or k[0] not in live:
+                    return None
+                if remap is not None:
+                    new_uid = remap.get(k[1])
+                    if new_uid is None or new_uid < 0:
+                        return None
+                    if active_unit_ids is not None and new_uid not in active_unit_ids:
+                        return None
+                    if verify_unit is not None and not verify_unit(k, new_uid):
+                        return None
+                    return (k[0], new_uid, k[2], k[3])
+                if uid_renumbered:
+                    return None  # fail closed: never reuse old numeric UIDs after renumbering
+                if active_unit_ids is not None and k[1] not in active_unit_ids:
+                    return None
+                return tuple(k)
+
             for sid in sorted(self.sources.keys() - live):
                 self._hit(self.churn, sid)
             self.churn = {s: v for s, v in self.churn.items() if s in census}
             self._evict(self.churn, MAX_UNITS)
-            self.units = {k: v for k, v in self.units.items() if alive(k)}
+            new_units: dict[tuple[Any, ...], list[Any]] = {}
+            for k, v in self.units.items():
+                if (rk := resolve(k)) is not None:
+                    new_units[rk] = v
+            self.units = new_units
             self.coaccess_edges = {k: v for k, v in self.coaccess_edges.items() if live.issuperset(k.split("\0"))}
-            self.agent_notes = [r for r in notes if all(map(alive, r["units"]))]
-            self.conflict_trails = [r for r in conflicts if all(map(alive, r["units"]))]
+
+            def _rebind_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                kept_records: list[dict[str, Any]] = []
+                for r in records:
+                    mapped = [resolve(u) for u in r["units"]]
+                    if all(rk is not None for rk in mapped):
+                        kept_records.append({**r, "units": [list(rk) for rk in mapped]})
+                return kept_records
+
+            self.agent_notes = _rebind_records(notes)
+            self.conflict_trails = _rebind_records(conflicts)
             self._drop_unreferenced()
         kept = {r["id"] for r in (*self.agent_notes, *self.conflict_trails)}
         lost_notes, lost_conflicts = ([r for r in table if r["id"] not in kept] for table in (notes, conflicts))
         return {"reset": reset, "affected_notes": [r["id"] for r in lost_notes],
                 "affected_conflicts": [r["id"] for r in lost_conflicts],
-                "affected_sources": {r["id"]: sorted({u[0] for u in r["units"] if not alive(u)})
+                "affected_sources": {r["id"]: sorted({u[0] for u in r["units"] if resolve(u) is None})
                                      for r in (*lost_notes, *lost_conflicts)}}
 
     def _doc(self) -> dict[str, Any]:
