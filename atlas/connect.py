@@ -92,6 +92,7 @@ def is_ephemeral(python: str) -> bool:
 
 
 def config_path(root: Path, harness: str) -> Path:
+    """Project settings file for `harness` under `root` (`opencode.jsonc` only when it exists without `opencode.json`)."""
     if harness == "opencode":
         jsonc = root / "opencode.jsonc"
         return jsonc if jsonc.exists() and not (root / "opencode.json").exists() else root / "opencode.json"
@@ -112,6 +113,7 @@ def _entry(harness: str, command: list[str]) -> dict[str, Any]:
 
 
 def snippet(harness: str, command: list[str]) -> str:
+    """TOML (Codex) or JSON configuration snippet registering `command` as the `atlas` server for `harness`."""
     entry = _entry(harness, command)
     if harness == "codex":  # a JSON string or list of strings is also valid TOML
         return "[mcp_servers.atlas]\n" + "".join(
@@ -292,6 +294,7 @@ def can_start(root: Path, command: list[str]) -> bool:
 
 
 def cmd_connect(argv: list[str]) -> int:
+    """Entry point for `atlas connect`: parse `argv`, wire matching agent settings, and return an exit code."""
     parser = argparse.ArgumentParser(prog="atlas connect",
                                      description="Add Atlas to your agent's settings for one folder.")
     parser.add_argument("dir", nargs="?", default=".", help="project folder (default: the current one)")
