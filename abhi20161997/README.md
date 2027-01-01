@@ -9,7 +9,7 @@ Cells read without / with, or without / with / told where every round on that ve
 | Atlas | agent | tasks finished | graded right | Atlas called when not told | with the instruction | tool calls | Grep, Glob and List calls | tokens or cold-start cost |
 |---|---|---|---|---|---|---|---|---|
 | `1e072c0` | Claude Code | 5 bug fixes, 39 questions | 38 / 41 of 44 | 36 of 44 | - | 8 / 6.5 | 6 / 3 | $0.29 / $0.22 |
-| `1e072c0` | OpenCode | 4 bug fixes, 11 questions | 4 / 5 of 14 | 8 of 15 | - | 9 / 9 | 5 / 3 | 67,911 / 102,372 |
+| `1e072c0` | OpenCode | 4 bug fixes, 11 questions | 5 / 6 of 15 | 8 of 15 | - | 9 / 9 | 5 / 3 | 67,911 / 102,372 |
 | `77c6b72` | Claude Code | 1 bug fixes, 3 questions | 4 / 4 of 4 | 3 of 4 | - | 6.5 / 4.5 | 4 / 1.5 | $0.21 / $0.16 |
 | `5a025e7` | Claude Code | 1 bug fixes, 11 questions | 10 / 10 of 12 | 10 of 12 | - | 7 / 6.5 | 5 / 2.5 | $0.34 / $0.23 |
 | `c6c30b5` | Claude Code | 1 bug fixes, 3 questions | 3 / 3 of 4 | 3 of 4 | - | 8.5 / 11.5 | 5 / 3.5 | $0.30 / $0.36 |
