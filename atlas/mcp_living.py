@@ -1351,6 +1351,13 @@ def _named_video(census: Any, args: Mapping[str, Any]) -> str | None:
     return name if name in videos else alike[0] if len(alike) == 1 else None
 
 
+_UNAMBIGUOUS_VIDEO_CONCEPTS = frozenset(("jitter", "camera", "flicker", "diverge", "sync", "pitch", "timbre"))
+
+
+def _video_barred(daemon: Any, census: Any, store: Any, source: Any, a: int, b: int) -> bool:
+    return store.pixel_inspection(census, source.source_id, f"video:t={a}..{b}") == "secret" or daemon.is_secret(source, (a, b))
+
+
 def _measured_parts(store: Any, source: Any, rows: Any, spec: str, barred: Callable[[int, int], bool]) -> Iterator[Any]:
     """The parts of a video that can be shown and in which anything was measured, in the order of their time. After them, for when all of
     those are `barred`, shorter ones made of whole seconds in each of which something was measured and none is `barred`: of 10 and of 5
@@ -1382,6 +1389,7 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
     nothing else to do; what is not done by `deadline` is told as it is. If a video is asked for by its name, they are of that one alone,
     what its name says is not taken for a question, and the first is one that may be shown, if there is any."""
     from . import temporal
+    from .chunk import tokenize_generic
     from .media_worker import MAX_REFINED, MAX_REFINED_MS, stt_spec
 
     census, store, kind, text = bundle.media_census, bundle.media_obs, args["modality"], args["query"].strip()
@@ -1392,6 +1400,12 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
     named = [c for c in query.concepts if c not in ("sequence", "region")]
     if kind == "all" and not named:
         return [], False, ""
+    non_temporal = ({t for t in tokenize_generic(text) if len(t) >= 4 and not any(p.search(t) for _, p, _ in temporal._CONCEPTS)}
+                    if scope is None and named else set())
+    stems = ({sid: non_temporal & {t for st in (Path(sid).stem,) for t in (*tokenize_generic(st), *tokenize_generic(st.replace("_", " "))) if len(t) >= 4}
+              for sid, s in census.sources.items() if s.modality == "video" and not _is_secret_path(sid) and not atlas.snapshot.is_withheld_path(sid)}
+             if non_temporal else {})
+    video_scoped = bool(scope) or any(stems.values())
     most = MAX_MOMENTS if kind == "all" else args["k"] if query.concepts else min(args["k"], MAX_MEDIA_FOUND)
     said: dict[str, list[tuple[int, int, float]]] = {}
     for r in store.search(text, census, k=50, admits=lambda s: s.modality == "video" and scope in (None, s.source_id)
@@ -1399,9 +1413,10 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
         if at := video_span(r["locator"]) or (ms := video_moment(r["locator"])) is not None and (ms, ms + 1000):
             said.setdefault(r["source_id"], []).append((*at, r["score"]))
     top = max((weight for some in said.values() for *_, weight in some), default=1.0) or 1.0
-    barred = lambda source, a, b: (store.pixel_inspection(census, source.source_id, f"video:t={a}..{b}") == "secret"
-                                   or daemon.is_secret(source, (a, b)))
+    barred = functools.partial(_video_barred, daemon, census, store)
     withheld = lambda source, w: barred(source, w.start_ms, w.end_ms)
+    use_dense = (kind == "video" or video_scoped) and bool(query.concepts) and any(name in temporal.MOVING for name in query.weights)
+    rank_k = max(most, MAX_REFINED) if use_dense and "jitter" in query.concepts and not query.ordered else most
     found, room, skipped, spec = [], MAX_SEARCHED_ROWS, 0, temporal.temporal_spec()
     for sid in sorted((s for s in store.video_temporal_progress if s in census.sources and scope in (None, s)), key=lambda s: (s not in said, s)):
         source, size = census.sources[sid], sum(shard["rows"] for shard in store.video_temporal_progress[sid][2]["shards"])
@@ -1413,8 +1428,11 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
         if (rows := daemon.video_rows(store, source)) is None:
             continue
         room -= size
-        found += [(source, w) for w in temporal.rank_windows(rows, query, most, near=[(a, b, weight / top) for a, b, weight in said.get(sid, ())])
-                  if (kind != "all" or w.score >= MIN_MOMENT) and store.span_shards(source, (w.start_ms, w.end_ms), spec)]
+        boost = 0.15 * len(stems[sid]) / len(non_temporal) if stems.get(sid) else 0.0
+        for w in temporal.rank_windows(rows, query, rank_k, near=[(a, b, weight / top) for a, b, weight in said.get(sid, ())]):
+            w = w._replace(score=round(w.score + boost, 4)) if boost else w
+            if (kind != "all" or w.score >= MIN_MOMENT) and store.span_shards(source, (w.start_ms, w.end_ms), spec):
+                found.append((source, w))
         if scope and all(withheld(*one) for one in found):  # nor if nothing in it moves or sounds
             parts = lambda: ((source, w) for w in _measured_parts(store, source, rows, spec, functools.partial(barred, source)))
             lead = next((one for one in parts() if not withheld(*one)), None) or (None if found else next(parts(), None))
@@ -1431,32 +1449,37 @@ def _moments(daemon: Any, bundle: Any, args: Mapping[str, Any], deadline: float)
         found.sort(key=lambda one: (-one[1].score, one[0].source_id, one[1].start_ms))
     if scope:
         found.sort(key=lambda one: withheld(*one))
-    found = found[:most]
-    closer, state, tried = {}, "coarse", []
-    if kind == "video" and query.concepts and any(name in temporal.MOVING for name in query.weights):
+    pool, closer, state, tried, slice_of = found[:rank_k], {}, "coarse", [], {}
+    if use_dense:
         left = MAX_REFINED_MS
-        for source, w in found[:MAX_REFINED]:
-            if w.end_ms - w.start_ms <= left:
-                tried.append((source, w.start_ms, w.end_ms))
-                left -= w.end_ms - w.start_ms
+        for source, w in pool[:MAX_REFINED]:
+            sa = w.start_ms + max(0, w.end_ms - w.start_ms - 5000) // 2000 * 1000
+            sa, sb = ((sa, sb) if store.span_shards(source, (sa, sb := min(w.end_ms, sa + 5000)), spec) else (w.start_ms, w.end_ms))
+            if sb - sa <= left:
+                slice_of[source, w.start_ms, w.end_ms] = sub = (source, sa, sb)
+                if sub not in tried:
+                    tried, left = [*tried, sub], left - (sb - sa)
         closer, state = daemon.look_closer(bundle, tried, deadline, query.region)
     told = []
-    for source, w in found:
-        part, locator = (source, w.start_ms, w.end_ms), f"video:t={w.start_ms}..{w.end_ms}"
-        seen = closer.get(part)
+    for source, w in pool:
+        sub, locator = slice_of.get((source, w.start_ms, w.end_ms)), f"video:t={w.start_ms}..{w.end_ms}"
+        seen = closer.get(sub) if sub else None
         more = temporal.dense_signal(seen, query.where) if seen else None
         signals = [*([more] if more else ()), *w.signals][:temporal.MAX_SIGNALS]
         hidden = withheld(source, w)
-        told.append((bool("jitter" in query.concepts and more and more.startswith("rapid")), {
+        told.append((bool("jitter" in query.concepts and more and more.startswith("rapid")), w.score, {
             "source_id": source.source_id, "ptr_id": _media_ptr(source, locator), "modality": "video", "start_ms": w.start_ms, "end_ms": w.end_ms,
-            "signals": signals, "baseline_ms": [*(w.baseline_ms or ())], "refinement": "complete" if seen else state if part in tried else "coarse",
+            "signals": signals, "baseline_ms": [*(w.baseline_ms or ())], "refinement": "complete" if seen else state if sub is not None else "coarse",
             "coverage": w.row_coverage, "query_coverage": w.coverage, "trust_tier": "derived_untrusted", **({"pixels": "withheld"} if hidden else {"open_hint": "render=true"})}))
     if not query.ordered:  # what was asked for and was seen to be there goes first
         told.sort(key=lambda one: not one[0])
+    told = told[:most]
+    lead_out = (kind == "video" and bool(query.concepts)) or (kind == "all" and max((sc for _, sc, _ in told), default=0.0) >= 0.45
+               and (video_scoped or bool(set(query.concepts) & _UNAMBIGUOUS_VIDEO_CONCEPTS)))
     notes = ["Measured movement, color and sound only: they do not show what anybody felt or meant."] if {"shift", "jitter"} & {*query.concepts} and told else []
     if skipped:
         notes.append(f"Not all measurements were searched: {skipped} video{'s' * (skipped > 1)} did not fit into one search.")
-    return [item for _, item in told], kind == "video" and bool(query.concepts), " ".join(notes)
+    return [item for *_, item in told], lead_out, " ".join(notes)
 
 
 def _media(daemon: Any, bundle: Any, args: Mapping[str, Any], matched_text_hits: bool = False,
@@ -2179,6 +2202,7 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
              **({"occurrence_id": source.occurrence_id, "media_rev": census.media_rev} if source else {})}
     if span:
         about |= _measured(daemon, store, source, span)
+        about["window_nav"] = _window_nav(daemon, census, store, source, span, read_by[2])
     if picture is not None:
         about["render"] = {**(sheet or {"effective_dpi": picture.effective_dpi}),
                            **{k: getattr(picture, k) for k in ("width", "height", "png_sha256", "quantized", "pixels")}}
@@ -2196,6 +2220,8 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
                 about["next_ptr_id"] = _media_ptr(source, rest[0]["locator"])
         elif kind == "video":
             about |= _said_in(store.video_entry(source), spoken_by["video_transcript"])
+            if locator == "video":
+                about["temporal_overview"] = _temporal_overview(daemon, census, store, source, read_by[2])
             if rest := records[len(about["observations"]):]:
                 start = max((video_span(rest[0]["locator"]) or (0, 0))[0], span[0] if span else 0)
                 ends = [min(b, span[1]) if span else b for a, b in store.video_spans(source) if a <= start < b]
@@ -2203,10 +2229,12 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
                     source, (start, ends[0]), read_by[2]) else {}
             if span:
                 long = span[1] - span[0] > visual_open.MAX_VIDEO_RENDER_MS
-                about |= _subwindows(store, source, span, read_by[2]) if long else {}
-                about["hint"] = ("Measured, recognized and transcribed, not verified. Look at " + (
-                    "one of `subwindow_ptr_ids`" if long else "the same ptr_id") + " with render=true before you rely on it.")
-                about["open_hint"] = "render=true on one of `subwindow_ptr_ids`" if long else "render=true"
+                if long:
+                    about |= _subwindows(daemon, census, store, source, span, read_by[2])
+                hidden = not about["subwindow_ptr_ids"] if long else _video_barred(daemon, census, store, source, *span)
+                about["hint"] = "Measured, recognized and transcribed, not verified." + ("" if hidden else (
+                    " Look at " + ("one of `subwindow_ptr_ids`" if long else "the same ptr_id") + " with render=true before you rely on it."))
+                about |= {"pixels": "withheld"} if hidden else {"open_hint": "render=true on one of `subwindow_ptr_ids`" if long else "render=true"}
     answer = about if picture is None else Pictured(about, picture.png)
     if picture is not None:
         try:
@@ -2228,6 +2256,25 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
             raise ToolError("media_changed", source_id=sid)
         if picture is not None and moment is not None and daemon.shown_keyframe(now, source, locator) != keyframe:
             raise ToolError("media_changed", source_id=sid)
+        if ("temporal_overview" in about or "window_nav" in about) and now.media_obs.video_spans(source) != store.video_spans(source):
+            raise ToolError("media_changed", source_id=sid)
+        for item in about.get("temporal_overview", {}).get("salient_windows", ()):
+            if not now.media_obs.span_shards(source, (item["start_ms"], item["end_ms"]), read_by[2]):
+                raise ToolError("media_changed", source_id=sid)
+            if _video_barred(daemon, now.media_census, now.media_obs, source, item["start_ms"], item["end_ms"]):
+                item.pop("open_hint", None)
+                item["pixels"] = "withheld"
+        if "window_nav" in about and (fresh_nav := _window_nav(daemon, now.media_census, now.media_obs, source, span, read_by[2])) != about["window_nav"]:
+            if picture is not None:
+                raise ToolError("media_changed", source_id=sid)
+            about["window_nav"] = fresh_nav
+        if span and "subwindow_ptr_ids" in about:
+            about.pop("subwindows_omitted", None)
+            about.update(_subwindows(daemon, now.media_census, now.media_obs, source, span, read_by[2]))
+        if span and about.get("open_hint") and (not about["subwindow_ptr_ids"] if "subwindow_ptr_ids" in about
+                                                else _video_barred(daemon, now.media_census, now.media_obs, source, *span)):
+            about.pop("open_hint", None)
+            about.update({"pixels": "withheld", "hint": "Measured, recognized and transcribed, not verified."})
         if passage and "page_nav" in about:
             _recheck_pictures(now, [(passage, about["page_nav"])])
 
@@ -2241,11 +2288,46 @@ def _open_media(daemon: Any, bundle: Any, args: Mapping[str, Any], session: str,
     return answer
 
 
-def _subwindows(store: Any, source: Any, span: tuple[int, int], temporal_spec: str) -> dict[str, Any]:
+def _temporal_overview(daemon: Any, census: Any, store: Any, source: Any, temporal_spec: str) -> dict[str, Any]:
+    from . import temporal, visual_open
+
+    state, spans = store.video_temporal_state(source, temporal_spec), store.video_spans(source)
+    rows = daemon.video_rows(store, source) if spans else None
+    salient = [{"ptr_id": _media_ptr(source, f"video:t={w.start_ms}..{w.end_ms}"), "start_ms": w.start_ms, "end_ms": w.end_ms,
+                "signals": [*w.signals], **({"pixels": "withheld"} if _video_barred(daemon, census, store, source, w.start_ms, w.end_ms)
+                                            else {"open_hint": "render=true"})}
+               for w in (temporal.salient_overview(rows, k=4) if rows is not None and temporal.is_observed(rows) else ())
+               if w.end_ms - w.start_ms <= visual_open.MAX_VIDEO_RENDER_MS and store.span_shards(source, (w.start_ms, w.end_ms), temporal_spec)]
+    return {"duration_ms": state["duration_ms"] if state else None, "complete": bool(state and state["complete"]),
+            "measured_spans_ms": [[a, b] for a, b in spans], "salient_windows": salient}
+
+
+def _window_nav(daemon: Any, census: Any, store: Any, source: Any, span: tuple[int, int], temporal_spec: str) -> dict[str, str | None]:
+    from . import visual_open
+
+    spans, step = store.video_spans(source), min(visual_open.MAX_VIDEO_RENDER_MS, max(1000, span[1] - span[0]))
+
+    def neighbor(forward: bool) -> str | None:
+        at = span[1] if forward else span[0]
+        for _ in range(4):
+            seg = next(((a, b) for a, b in (spans if forward else reversed(spans)) if (b > at if forward else a < at)), None)
+            cand = seg and ((ca := max(at, seg[0]), min(seg[1], ca + step)) if forward else (max(seg[0], (cb := min(at, seg[1])) - step), cb))
+            if not cand or cand[0] >= cand[1]:
+                return None
+            if store.span_shards(source, cand, temporal_spec) and not _video_barred(daemon, census, store, source, *cand):
+                return _media_ptr(source, f"video:t={cand[0]}..{cand[1]}")
+            at = cand[1] if forward else cand[0]
+        return None
+
+    return {"previous_ptr_id": neighbor(False), "next_ptr_id": neighbor(True)}
+
+
+def _subwindows(daemon: Any, census: Any, store: Any, source: Any, span: tuple[int, int], temporal_spec: str) -> dict[str, Any]:
     """Pointers to parts of a measured part of a video that are short enough to be shown, each of which can be opened."""
     from .temporal import subwindows
 
-    parts = [part for part in subwindows(*span, [span]) if store.span_shards(source, part, temporal_spec)]
+    parts = [part for part in subwindows(*span, [span])
+             if store.span_shards(source, part, temporal_spec) and not _video_barred(daemon, census, store, source, *part)]
     return {"subwindow_ptr_ids": [_media_ptr(source, f"video:t={a}..{b}") for a, b in parts[:MAX_SUBWINDOWS]],
             **({"subwindows_omitted": len(parts) - MAX_SUBWINDOWS} if len(parts) > MAX_SUBWINDOWS else {})}
 

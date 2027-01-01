@@ -697,7 +697,7 @@ class MediaObservationStore(_Sidecar):
         self._check(active_census)
         terms = list(dict.fromkeys(tokenize_generic(query)))[:MAX_QUERY_TERMS]
         spoken = {sid: self.spoken_spec(active_census.sources[sid], stt_spec) for sid in self.video_temporal_progress if sid in active_census.sources}
-        texts = {i: "\n".join(("" if r["modality"] in SPOKEN else r["source_id"], r["text_excerpt"],
+        texts = {i: "\n".join(("" if r["modality"] in (*SPOKEN, "video_keyframe") else r["source_id"], r["text_excerpt"],
                                *_strings(r["semantic_objects"]))).lower()
                  for i, r in self.observations.items() if active_census.is_active(*(r[n] for n in _IDENTITY[:3]))
                  and (r["modality"] != "video_transcript" or r["extractor_spec"] == spoken.get(r["source_id"]))

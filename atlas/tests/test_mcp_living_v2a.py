@@ -2203,3 +2203,66 @@ def test_open_and_changes_report_exact_file_sha256(tmp_path, monkeypatch):
         assert cur["added.md"]["file_sha256"] == digest("added.md") and cur["note.md"]["file_sha256"] == digest("note.md")
         assert changes["summary"]["modified"][0]["file_sha256"] == digest("note.md") and "old.md" not in cur
         assert all("file_sha256" not in i for t in changes["transitions"] if t["retired_ptr_ids"] != "unknown" for i in t["retired_ptr_ids"])
+
+
+def test_whole_video_overview_and_window_nav_withhold_secrets_including_at_release(shown, forgetful, monkeypatch):
+    films, source = forgetful, forgetful.bundle.media_census.sources["tour.mp4"]
+    monkeypatch.setattr(Daemon, "_keep_secrets", lambda self: None)
+    whole, _ = call(films, "atlas_open", ptr_id=source.pointer)
+    ov = whole["temporal_overview"]
+    assert (ov["duration_ms"], ov["complete"], ov["measured_spans_ms"]) == (40_000, True, [[0, 40_000]])
+    assert 1 <= len(ov["salient_windows"]) <= 4
+    assert [w["start_ms"] for w in ov["salient_windows"]] == sorted(w["start_ms"] for w in ov["salient_windows"])
+    assert all(w["end_ms"] - w["start_ms"] <= 15_000 and w["open_hint"] == "render=true" for w in ov["salient_windows"])
+
+    mid, _ = shown("tour.mp4", 15_000, 20_000)
+    assert mid["window_nav"] == {"previous_ptr_id": f"{source.pointer}#video:t=10000..15000",
+                                 "next_ptr_id": f"{source.pointer}#video:t=20000..25000"}
+    assert shown("tour.mp4", 0, 5000)[0]["window_nav"]["previous_ptr_id"] is None
+    assert shown("tour.mp4", 35_000, 40_000)[0]["window_nav"]["next_ptr_id"] is None
+
+    films.remember_secrets(source, [6000, 11_000])
+    assert shown("tour.mp4", 15_000, 20_000)[0]["window_nav"]["previous_ptr_id"] == f"{source.pointer}#video:t=0..5000"
+    films.remember_secrets(source, [1000])
+    assert shown("tour.mp4", 15_000, 20_000)[0]["window_nav"]["previous_ptr_id"] is None
+    barred_span, _ = shown("tour.mp4", 5000, 10_000)
+    assert "open_hint" not in barred_span and barred_span["pixels"] == "withheld"
+    films.secret_moments.clear()
+
+    req = mcp_living._require_current
+    target_ms = [17_000]
+    monkeypatch.setattr(mcp_living, "_require_current",
+                        lambda d, *a, **k: (films.remember_secrets(source, target_ms), req(d, *a, **k))[1])
+    late_span, _ = shown("tour.mp4", 15_000, 20_000)
+    assert "open_hint" not in late_span and late_span["pixels"] == "withheld"
+    films.secret_moments.clear()
+    late_whole, _ = call(films, "atlas_open", ptr_id=source.pointer)
+    for w in late_whole["temporal_overview"]["salient_windows"]:
+        if w["start_ms"] <= 17_000 < w["end_ms"]:
+            assert "open_hint" not in w and w["pixels"] == "withheld"
+    films.secret_moments.clear()
+    target_ms[:] = [12_000]
+    assert shown("tour.mp4", 15_000, 20_000)[0]["window_nav"]["previous_ptr_id"] == f"{source.pointer}#video:t=5000..10000"
+    films.secret_moments.clear()
+    assert shown("tour.mp4", 15_000, 20_000, render=True, allow_uninspected_visual=True)[0]["error"] == "media_changed"
+
+
+def test_all_modality_skips_generic_dense_refinement_and_keyframe_source_names(films, monkeypatch):
+    looked = []
+    monkeypatch.setattr(Daemon, "look_closer", lambda self, bundle, tried, *a: (looked.append(tried), ({}, "unavailable"))[1])
+    for q in ("energy in the harbour", "shift in the plan", "slide transition", "jittery hands"):
+        call(films, "atlas_map", query=q, modality="all")
+    assert not looked
+    call(films, "atlas_map", query="tour jittery hands", modality="all")
+    assert len(looked) == 1 and looked[0] and all(b - a <= 5000 for _, a, b in looked[0])
+
+    b = films.bundle
+    census, store = MediaCensus(b.generation), copy.deepcopy(b.media_obs)
+    for s in b.media_census.sources.values():
+        census.sources[s.source_id] = s
+    census.update(b.generation, {**{s.source_id: (s.raw_sha256, 9) for s in b.media_census.sources.values()},
+                                 "zebra-chart.png": ("a" * 64, 9)})
+    store.add(census, census.sources["zebra-chart.png"], modality="image_ocr", locator="image",
+              extractor_spec=media_worker.extractor_spec(), text_excerpt="quarterly figure")
+    assert not [r for r in store.search("badge", census) if r["modality"] == "video_keyframe"]
+    assert [r["source_id"] for r in store.search("zebra", census)] == ["zebra-chart.png"]

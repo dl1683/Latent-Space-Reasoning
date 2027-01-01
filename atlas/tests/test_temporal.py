@@ -301,3 +301,87 @@ def test_a_cut_is_not_a_moving_camera(plan, i, cuts, expected):
     assert np.nanmean(raw) >= 6 and np.nanmean(left) <= np.nanmean(raw) / 3  # all seconds together look like one
     assert (rows["flags"][i:] & temporal.FLAG_SHOT_BOUNDARY != 0).sum() == cuts
     assert ("whole picture moved, as with a moving camera" in temporal.describe(rows, i, len(plan))[0]) == expected
+
+
+def test_cohort_measures_have_physical_floors_and_respect_sentinels_and_short_clips():
+    const = temporal.empty_rows(0, 120_000)
+    const["flags"] = (temporal.FLAG_APPEARANCE_VALID | temporal.FLAG_MOTION_VALID
+                      | temporal.FLAG_COMP_VALID | temporal.FLAG_ACOUSTIC_VALID)
+    const["visual_features"], const["visual_features"][:, 7:] = 0.2, 0.0
+    const["acoustic_features"] = 0.5
+    const["acoustic_features"][:, temporal.A["log_rms"]] = -32.0
+    const["acoustic_features"][:, temporal.A["pitch_median"]] = 130.0
+    const["acoustic_features"][:, temporal.A["pitch_disp"]] = 1.2
+    cm = temporal._measures(const, None)
+    for key in ("visual_step", "luma_jump", "color_jump", "jitter", "camera_flow",
+                "pitch_shift", "timbre_shift", "hesitation", "av_diverge"):
+        assert float(cm[key][0].max()) == 0.0, key
+    for n_sec in (2, 13):
+        short = const[:n_sec].copy()
+        short["flags"] ^= temporal.FLAG_ACOUSTIC_VALID
+        short["acoustic_features"] = np.nan
+        assert all(np.isfinite(v).all() for v, _ in temporal._measures(short, None).values())
+        assert len(temporal.rank_windows(short, temporal.parse_temporal_query("slides; pitch; defensive"), 2)) == 1
+
+    sent = const[:30].copy()
+    sent["acoustic_features"][:, temporal.A["log_rms"]] = -56.0
+    sent["acoustic_features"][:15, temporal.A["pitch_median"]] = temporal.UNDEFINED
+    sent["acoustic_features"][15:, temporal.A["pitch_median"]] = 260.0
+    sent["acoustic_features"][15:, temporal.A["voicing_conf"]] = 0.30
+    sm = temporal._measures(sent, None, ("loud", "true_silence", "pitch_shift"))
+    assert (sm["loud"][0] > 0).all() and (sm["true_silence"][0] > 0.5).all() and float(sm["pitch_shift"][0].max()) == 0.0
+
+    turns = const[:75].copy()
+    turns["acoustic_features"][:25, temporal.A["pitch_median"]] = 115.0
+    turns["acoustic_features"][25:, temporal.A["pitch_median"]] = 215.0
+    turns["acoustic_features"][58, temporal.A["pitch_median"]] = 310.0
+    ps = temporal._measures(turns, None, ("pitch_shift",))["pitch_shift"][0]
+    assert float(ps[5:20].max()) == 0.0 and float(ps[43:55].max()) == 0.0 and ps[25] > 0.4 and ps[58] > 0.4
+
+    deck, cam = const[:40].copy(), const[:40].copy()
+    for arr, bg in ((deck, 0.002), (cam, 0.05)):
+        arr["visual_features"][:, temporal.V["raw_motion_mean"]] = bg
+        arr["visual_features"][20, temporal.V["raw_motion_peak"]] = 0.12
+    assert temporal._measures(deck, None, ("visual_step",))["visual_step"][0][20] > 0.4
+    assert float(temporal._measures(cam, None, ("visual_step",))["visual_step"][0][20]) == 0.0
+    assert "localized screen update without full scene cut" in temporal.describe(deck, 18, 23)[0]
+
+
+def test_faceted_queries_overview_dense_threshold_and_physical_descriptions():
+    import re
+
+    assert temporal.parse_temporal_query("no sound at all").weights == {"true_silence": 1.0}
+    assert temporal.parse_temporal_query("flickers between bright and dark").concepts == ("flicker",)
+    multi = temporal.parse_temporal_query("pitch shift; slide changes; silence")
+    assert multi.concepts == ("pitch", "slides", "silence")
+    assert multi.weights == {"pitch_var": 1.0, "visual_step": 1.0, "true_silence": 1.0}
+    assert temporal.parse_temporal_query("multiple slide transitions").weights == {"cut_cluster": 1.0}
+    assert temporal.dense_signal({"displacement_px": 0.4, "oscillation": 1.2, "reversals_per_s": 1.4}).startswith("rapid")
+    assert temporal.dense_signal({"displacement_px": 0.4, "oscillation": 1.2, "reversals_per_s": 1.3}) is None
+
+    rows = temporal.empty_rows(0, 60_000)
+    rows["flags"] = (temporal.FLAG_APPEARANCE_VALID | temporal.FLAG_MOTION_VALID
+                     | temporal.FLAG_COMP_VALID | temporal.FLAG_ACOUSTIC_VALID)
+    rows["visual_features"], rows["visual_features"][:, 7:] = 0.15, 0.001
+    rows["acoustic_features"] = 0.3
+    rows["acoustic_features"][:, temporal.A["log_rms"]] = -30.0
+    rows["acoustic_features"][:, temporal.A["pitch_median"]] = 140.0
+    rows["acoustic_features"][:, temporal.A["pitch_disp"]] = 1.5
+    rows["visual_features"][10, temporal.V["raw_motion_peak"]] = 0.18
+    rows["acoustic_features"][30:35, temporal.A["pitch_median"]] = 240.0
+    rows["acoustic_features"][30:35, temporal.A["pitch_disp"]] = 5.0
+    rows["acoustic_features"][48:53, temporal.A["onset_rate"]] = 4.5
+    overview = temporal.salient_overview(rows, k=4)
+    assert 1 <= len(overview) <= 4 and [w.start_ms for w in overview] == sorted(w.start_ms for w in overview)
+    banned = re.compile(r"nervous|anxi|defensive|emotion|lying|angry|hesitat|stress|pauses?\s+became|speech|speaker", re.I)
+    for q in ("defensive speaker", "pitch shift", "hesitation and pauses", "slide update", "silent visual change"):
+        for w in temporal.rank_windows(rows, temporal.parse_temporal_query(q), 3):
+            assert not any(banned.search(s) for s in w.signals), (q, w.signals)
+
+    long_clip = temporal.empty_rows(0, 1_200_000)
+    long_clip["flags"], long_clip["visual_features"] = temporal.FLAG_APPEARANCE_VALID, 0.0
+    for idx in range(15):
+        long_clip["visual_features"][50 * idx:50 * idx + 15, temporal.V["brightness"]] = 1.0
+    for idx in range(5):
+        long_clip["visual_features"][800 + 50 * idx:805 + 50 * idx, temporal.V["brightness"]] = 0.05
+    assert len(temporal.rank_windows(long_clip, temporal.parse_temporal_query("bright"), k=20)) == 20

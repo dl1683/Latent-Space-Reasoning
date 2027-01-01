@@ -613,22 +613,39 @@ BASELINE_ROWS, BASELINE_MIN = 20, 3
 # What words ask to have measured, and how much each measurement of `_measures` counts. Nothing here says what anybody feels: a word
 # such as `defensive` only asks for movement and sound that change together, and that is all that is ever told of it.
 _CONCEPTS: tuple[tuple[str, str, dict[str, float]], ...] = (
-    ("jitter", r"jitter\w*|shak(?:e[sn]?|ing|y|iness)|tremors?|trembl\w+|restless\w*|fidget\w*|twitch\w*|wobbl\w+|nervous\w*|agitat\w+",
-     {"local": 1.0, "flutter": 0.5, "raw": 0.25}),
-    ("motion", r"mov(?:e[sd]?|ing|ements?)|motions?|gestur\w+|wav(?:es?|ing)|activity|energetic|energy", {"local": 1.0, "raw": 0.4}),
-    ("cadence", r"cadence\w*|rhythm\w*|tempo|pace[sd]?|pacing", {"pace_shift": 1.0, "runs_shift": 0.6, "pace": 0.4, "rhythm": 0.2}),
-    ("pauses", r"hesita\w+|paus(?:e[sd]?|ing)|falter\w*|stammer\w*|stutter\w*|halting\w*", {"pauses": 1.0, "rhythm": 0.5}),
-    ("silence", r"silen(?:ce|t)\w*", {"silence": 1.0}),
-    ("shift", r"defensiv\w*|guarded\w*|tens(?:e|ion)|uncomfortabl\w+|demeanou?r|behaviou?r\w*|shift(?:s|ed|ing)?",
-     {"together": 1.0, "motion_shift": 0.7, "sound_shift": 0.7, "flutter": 0.3, "rhythm": 0.3}),
-    ("color", r"colou?r(?:s|ful\w*|ed)?|vivid\w*|vibran\w+|saturat\w+", {"saturation": 1.0, "diversity": 0.7, "contrast": 0.3}),
+    ("jitter", r"jitter\w*|shak(?:e[sn]?|ing|y|iness)|tremors?|trembl\w+|restless\w*|fidget\w*|twitch\w*|wobbl\w*|nervous\w*|agitat\w*|back-and-forth", {"jitter": 1.0}),
+    ("camera", r"camera\w*|zoom\w*|pan(?:s|ned|ning)?|tilt\w*|dolly\w*|track(?:ing)?\s+shot\w*", {"camera_flow": 1.0}),
+    ("still", r"freez\w*|froze\w*|still(?:ness)?|motionless\w*|immobile|(?:nothing|nobody|never|no\s+one)\s+moves?", {"still": 1.0}),
+    ("motion", r"mov(?:e[sd]?|ing|ements?)|motions?|gestur\w+|wav(?:es?|ing)|activity", {"local": 1.0, "raw": 0.4}),
+    ("energy", r"energetic|energy|compelling|dynamic|engaging|visually\s+rich|dense\s+chart\w*|diagram\w*", {"visual_energy": 1.0, "sharpness": 0.4}),
+    ("cadence", r"cadence\w*|rhythm\w*|tempo|pace[sd]?|pacing|syllab\w*", {"pace_shift": 1.0, "runs_shift": 0.6, "syllable_pace": 0.6, "pace": 0.4, "rhythm": 0.2}),
+    ("pauses", r"hesita\w+|paus(?:e[sd]?|ing)|falter\w*|stammer\w*|stutter\w*|halting\w*", {"pauses": 1.0, "hesitation": 0.7, "rhythm": 0.3}),
+    ("silence", r"silen(?:ce|t)\w*|no\s+sound\w*|mute[sd]?|quietest", {"true_silence": 1.0}),
+    ("pitch", r"pitch\w*|intonation\w*|inflection\w*|fundamental\s+frequenc\w*|register\w*|f0|higher\s+voice|lower\s+voice", {"pitch_var": 1.0}),
+    ("timbre", r"spectr(?:al\w*|um)|timbr\w+|tonal\w*", {"timbre_shift": 1.0}),
+    ("diverge", r"diverg\w*|decoupl\w*|mismatch\w*|desynchron\w*|(?:out\s+of|not\s+in)\s+sync|silent\s+(?:slide|visual|change)|without\s+(?:sound|audio|visual)", {"av_diverge": 1.0}),
+    ("sync", r"synchron\w*|(?<!not\s)in\s+sync|in\s+unison|simultaneous\w*|coincid\w*", {"av_coupled": 1.0}),
+    ("shift", r"defensiv\w*|guarded\w*|tens(?:e|ion)|uncomfortabl\w*|demeanou?r|behaviou?r\w*|shift(?:s|ed|ing)?",
+     {"av_coupled": 0.9, "av_diverge": 0.6, "hesitation": 0.6, "pitch_shift": 0.3, "rhythm": 0.3, "flutter": 0.3}),
+    ("flicker", r"strobe\w*|flicker\w*|blink\w*", {"flicker": 1.0}),
+    ("flash", r"flash\w*|(?:jump\w*|spike\w*|sudden\w*|abrupt\w*)\s+(?:in\s+|of\s+)?bright\w*|bright\w*\s+(?:jump\w*|spike\w*|flash\w*)", {"luma_jump": 1.0}),
+    ("white", r"pure\s+white|turns?\s+white|white\s+screen|whiteout", {"white": 1.0}),
+    ("color_jump", r"(?:jump\w*|chang\w*|shift\w*|step\w*)\s+(?:in\s+|of\s+)?colou?r\w*|colou?r\w*\s+(?:jump\w*|chang\w*|shift\w*)", {"color_jump": 1.0}),
+    ("color", r"colou?r(?:s|ful\w*|ed)?|vivid\w*|vibran\w+|saturat\w+", {"saturation": 1.0, "diversity": 0.5, "contrast": 0.2}),
     ("bright", r"bright\w*", {"bright": 1.0}),
-    ("dark", r"dark\w*|dim", {"dark": 1.0}),
-    ("scene", r"scenes?|cuts?|transitions?|shots?|montage", {"cut": 1.0, "color_change": 0.4}),
-    ("sound", r"loud\w*|nois[ey]\w*|music\w*|sounds?|audio|voices?|speech|speaks?|speaking|talk(?:s|ing)?|shout\w*", {"loud": 1.0}),
+    ("dark", r"dark\w*|dim|black\w*", {"dark": 1.0}),
+    ("slides", r"slides?|screens?\s+(?:chang\w*|updat\w*)|something\s+new\s+appears?|new\s+(?:slide|diagram|chart|content)", {"visual_step": 1.0}),
+    ("scene", r"scenes?|cuts?|transitions?|shots?|montage", {"cut": 0.6, "visual_step": 1.0, "color_change": 0.3}),
+    ("loud", r"loud\w*|nois[ey]\w*|music\w*|shout\w*|yell\w*|volume|applause", {"loud": 1.0}),
+    ("sound", r"sounds?|audio|voices?|speech|speaks?|speaking|talk(?:s|ing)?", {"loud": 1.0}),
 )
 _CONCEPTS = tuple((name, re.compile(rf"(?<![a-z0-9_])(?:{words})(?![a-z0-9_])"), weights) for name, words, weights in _CONCEPTS)
 _ORDERED = re.compile(r"(?<![a-z0-9_])(?:sequence|first|then|order|chronolog\w+|before|after|next|finally|last)(?![a-z0-9_])")
+_MULTI_EVENT = re.compile(r"(?<![a-z0-9_])(?:several|multiple|many|succession|series|montage|repeated\s+cuts)(?![a-z0-9_])")
+_BEHAVIOR = re.compile(r"(?<![a-z0-9_])(?:defensiv\w*|guarded\w*|tens(?:e|ion)|uncomfortabl\w*|demeanou?r|behaviou?r\w*)(?![a-z0-9_])")
+_OVERRIDES = (({"still"}, {"motion"}), ({"jitter"}, {"motion"}), ({"camera"}, {"motion"}), ({"flicker"}, {"bright", "dark"}),
+              ({"flash"}, {"bright"}), ({"white"}, {"bright"}), ({"color_jump"}, {"color"}),
+              ({"silence", "pauses", "cadence", "pitch", "timbre", "loud", "diverge", "sync"}, {"sound"}))
 _SIDES = {  # rows, columns of `motion_grid`
     "left": (0, GRID[0], 0, GRID[1] // 2), "right": (0, GRID[0], GRID[1] // 2, GRID[1]),
     "upper": (0, GRID[0] // 2, 0, GRID[1]), "lower": (GRID[0] // 2, GRID[0], 0, GRID[1]),
@@ -636,7 +653,9 @@ _SIDES = {  # rows, columns of `motion_grid`
 _SIDE_WORDS = {"left": r"left", "right": r"right(?! (?:before|after|now|away|when|at|as)\b)", "upper": r"upper|top", "lower": r"lower|bottom",
                "middle": r"cent(?:er|re)|central|middle"}
 _ANYTHING = {"local": 1.0, "raw": 0.4, "loud": 0.6, "cut": 0.4}
-MOVING = frozenset(("local", "flutter", "raw", "together", "motion_shift"))
+IMPULSE = frozenset(("cut", "visual_step", "color_change", "color_jump", "luma_jump", "pitch_shift", "visual_only", "audio_only", "av_diverge"))
+ALL_SPAN = frozenset(("true_silence", "still"))
+MOVING = frozenset(("local", "jitter", "flutter", "raw", "camera_flow", "together", "motion_shift", "av_coupled"))
 
 
 class TemporalQuery(NamedTuple):
@@ -649,24 +668,33 @@ class TemporalQuery(NamedTuple):
 
 
 def parse_temporal_query(query: str) -> TemporalQuery:
-    text, weights = query.lower(), {}
-    concepts = tuple(name for name, words, _ in _CONCEPTS if words.search(text))
-    for name, _, given in _CONCEPTS:
-        if name in concepts:
-            weights = {k: max(weights.get(k, 0.0), given.get(k, 0.0)) for k in {**weights, **given}}
+    text, found_concepts, weights = query.lower(), [], {}
+    for facet in ([f.strip() for f in text.split(";") if f.strip()] or [""]):
+        hits = [name for name, words, _ in _CONCEPTS if words.search(facet)]
+        kept = set(hits)
+        for winners, losers in _OVERRIDES:
+            if kept & winners:
+                kept -= losers
+        if kept & {"pitch", "timbre", "color_jump", "cadence", "flash"} and not _BEHAVIOR.search(facet):
+            kept.discard("shift")
+        found_concepts.extend(c for c in hits if c in kept and c not in found_concepts)
+        for name, _, given in _CONCEPTS:
+            if name in kept:
+                weights = {k: max(weights.get(k, 0.0), given.get(k, 0.0)) for k in {**weights, **given}}
+    concepts = tuple(found_concepts)
     sides = [side for side, words in _SIDE_WORDS.items() if re.search(rf"(?<![a-z0-9_])(?:{words})(?![a-z0-9_])", text)]
     for pair in ({"left", "right"}, {"upper", "lower"}):  # both of them is no side
         sides = [s for s in sides if not (pair <= set(sides) and s in pair)]
-    region = None
+    region, ordered = None, _ORDERED.search(text) is not None
     if sides:
         a, b, c, d = zip(*(_SIDES[s] for s in sides))
-        region = max(a), min(b), max(c), min(d)
-        weights = {"local": 1.0, **weights}
-    ordered = _ORDERED.search(text) is not None
+        region, weights = (max(a), min(b), max(c), min(d)), {"local": 1.0, **weights}
     if ordered and not concepts:
         concepts, weights = ("sequence",), {"cut": 1.0, "change": 1.0, **weights}
     elif region and not concepts:
         concepts = ("region",)
+    if _MULTI_EVENT.search(text) and ("visual_step" in weights or "cut" in weights):
+        weights = {"cut_cluster": 1.0}
     return TemporalQuery(weights or _ANYTHING, concepts, region, " ".join(sides), ordered)
 
 
@@ -685,58 +713,247 @@ class Window(NamedTuple):
 def _strongest(grid: np.ndarray, region: tuple[int, int, int, int] | None) -> tuple[np.ndarray, np.ndarray]:
     """For each row the movement in the most active cells of a part of the picture, in levels, and that part's share of all of it."""
     a, b, c, d = region or (0, GRID[0], 0, GRID[1])
-    inside = grid[:, a:b, c:d].reshape(len(grid), -1).astype(np.float32) / GRID_GAIN
-    whole = grid.reshape(len(grid), -1).sum(axis=1, dtype=np.float64) / GRID_GAIN
-    share = np.where(whole > 0, inside.sum(axis=1) / np.maximum(whole, 1e-9), 0.0) if region else np.ones(len(grid))
-    return np.sort(inside, axis=1)[:, -CENTRE_CELLS:].mean(axis=1), share
+    inside = grid[:, a:b, c:d].reshape(len(grid), -1)
+    whole = grid.reshape(len(grid), -1).sum(axis=1, dtype=np.float64) if region else None
+    share = np.where(whole > 0, inside.sum(axis=1, dtype=np.float64) / np.maximum(whole, 1e-9), 0.0) if region else np.ones(len(grid))
+    if not (top := min(CENTRE_CELLS, inside.shape[1]) if len(grid) and inside.shape[1] else 0):
+        return np.zeros(len(grid), np.float32), share
+    mx, out, sat = inside.max(axis=1), np.zeros(len(grid), np.float32), np.zeros(len(grid), bool)
+    if (at255 := mx == 255).any():
+        sat[at255] = (inside[at255] == 255).sum(axis=1) >= top
+        out[sat] = np.float32(255.0 / GRID_GAIN)
+    if (need := (mx > 0) & (~sat)).any():
+        out[need] = np.partition(inside[need], -top, axis=1)[:, -top:].mean(axis=1, dtype=np.float32) / np.float32(GRID_GAIN)
+    return out, share
 
 
 def _follows(rows: np.ndarray) -> np.ndarray:
     """Whether each row begins where the one before it ends."""
-    ends = rows["start_ms"].astype(np.int64) + rows["duration_ms"]
-    return np.concatenate([[False], rows["start_ms"][1:] == ends[:-1]])
+    return np.concatenate([[False], rows["start_ms"][1:] == (rows["start_ms"].astype(np.int64) + rows["duration_ms"])[:-1]]) if len(rows) else np.zeros(0, bool)
 
 
-def _measures(rows: np.ndarray, region: tuple[int, int, int, int] | None) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """`(value from 0 to 1, whether it is known)` of each second, by what it measures. Movement counts both as it is seen and with
-    that of the camera taken out, so that neither hides the other."""
-    flags = rows["flags"]
+def _sustained_adj(x: np.ndarray, follows: np.ndarray) -> np.ndarray:
+    return x if len(x) <= 1 else np.minimum(x, np.maximum(
+        np.where(follows, np.concatenate([[0.0], x[:-1]]), 0.0),
+        np.where(np.concatenate([follows[1:], [False]]), np.concatenate([x[1:], [0.0]]), 0.0)))
+
+
+def _ring_slices(cs_x: np.ndarray, cs_k: np.ndarray, a: int, b: int, gb: int, ga: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    m, o = b - a, BASELINE_ROWS
+    px, pk = np.pad(cs_x[a:b + 1], (o, o + 1), mode="edge"), np.pad(cs_k[a:b + 1], (o, o + 1), mode="edge")
+    return px[o - gb:o - gb + m] - px[:m], pk[o - gb:o - gb + m] - pk[:m], px[2 * o + 1:2 * o + 1 + m] - px[o + ga:o + ga + m], pk[2 * o + 1:2 * o + 1 + m] - pk[o + ga:o + ga + m]
+
+
+def _local_ring_mean(x: np.ndarray, valid: np.ndarray, follows: np.ndarray) -> np.ndarray:
+    if not (n := len(x)) or not valid.any():
+        return np.zeros(len(x))
+    med = float(np.median(x[valid]))
+    cs_x, cs_k = np.concatenate([[0.0], np.cumsum(np.where(valid, x, 0.0))]), np.concatenate([[0], np.cumsum(valid.astype(np.int64))])
+    out, cuts = np.full(n, med), [0, *(i for i in np.flatnonzero(~follows).tolist() if i > 0), n]
+    for a, b in zip(cuts, cuts[1:]):
+        bs, bc, as_, ac = _ring_slices(cs_x, cs_k, a, b, 1, 2)
+        out[a:b] = np.where((c := bc + ac) >= BASELINE_MIN, (bs + as_) / np.maximum(c, 1), med)
+    return out
+
+
+def _cohort(x: np.ndarray, valid: np.ndarray, floor: float, follows: np.ndarray, *, z0: float = 1.0, span: float = 4.0,
+            causal: bool = False, global_only: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if not (n := len(x)):
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    x, cnt, step_ok = np.where(valid, x, 0.0).astype(np.float64), int(valid.sum()), follows & valid & np.concatenate([[False], valid[:-1]])
+    if cnt < BASELINE_MIN:
+        scale, zp, zn = floor, np.zeros(n), np.zeros(n)
+    else:
+        xv = x if cnt == n else x[valid]
+        sub = xv[::max(1, xv.size // 1024)] if xv.size > 2048 else xv
+        med = float(np.median(sub))
+        diffs = np.abs(x[step_ok] - np.concatenate([x[:1], x[:-1]])[step_ok]) if causal and int(step_ok.sum()) >= BASELINE_MIN else None
+        raw_mad = (float(np.median(diffs[::max(1, diffs.size // 1024)] if diffs.size > 2048 else diffs)) / np.sqrt(2.0)
+                   if diffs is not None else float(np.median(np.abs(sub - med))))
+        scale = max(1.4826 * raw_mad, floor)
+        zg = np.where(valid, (x - med) / scale, 0.0)
+        if global_only:
+            zp, zn = zg, -zg
+        else:
+            cs_x, cs_k = np.concatenate([[0.0], np.cumsum(x)]), np.concatenate([[0], np.cumsum(valid.astype(np.int64))])
+            zl, cuts, (gb, ga) = (np.zeros(n) if causal else zg.copy()), [0, *(i for i in np.flatnonzero(~follows).tolist() if i > 0), n], ((1, 2) if causal else (2, 3))
+            for a, b in zip(cuts, cuts[1:]):
+                bs, bc, as_, ac = _ring_slices(cs_x, cs_k, a, b, gb, ga)
+                if causal:
+                    up, ua = bc >= BASELINE_MIN, (bc < BASELINE_MIN) & (ac >= BASELINE_MIN)
+                    zl[a:b] = np.where(valid[a:b] & (up | ua), (x[a:b] - np.where(up, bs / np.maximum(bc, 1), np.where(ua, as_ / np.maximum(ac, 1), med))) / scale, 0.0)
+                else:
+                    zl[a:b] = np.where(valid[a:b] & ((c := bc + ac) >= BASELINE_MIN), (x[a:b] - (bs + as_) / np.maximum(c, 1)) / scale, zg[a:b])
+            zp, zn = (zl, -zl) if causal else (np.maximum(zg, zl), np.maximum(-zg, -zl))
+    ramp = lambda z: np.clip((z - z0) / span, 0.0, 1.0)
+    return np.where(valid, ramp(zp), 0.0), np.where(valid, ramp(zn), 0.0), ramp(np.where(step_ok, np.abs(x - np.concatenate([x[:1], x[:-1]])) / scale, 0.0))
+
+
+_ALL_MEASURES = ("local", "jitter", "flutter", "raw", "camera_flow", "still", "cut", "cut_cluster", "visual_step", "color_change",
+                 "color_jump", "change", "saturation", "diversity", "contrast", "bright", "luma_jump", "flicker", "dark", "white",
+                 "sharpness", "visual_energy", "silence", "true_silence", "hesitation", "active", "rhythm", "pace", "pace_shift",
+                 "runs_shift", "syllable_pace", "pitch_shift", "pitch_var", "timbre_shift", "loud", "visual_only", "audio_only",
+                 "av_diverge", "av_coupled", "together", "motion_shift", "sound_shift")
+
+
+def _measures(rows: np.ndarray, region: tuple[int, int, int, int] | None,
+              wanted: Iterable[str] | None = None, _cache: dict[str, Any] | None = None) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """`(value from 0 to 1, whether it is known)` of each second, evaluated lazily for `wanted` (or all measures when None)."""
+    flags, cache = rows["flags"], ({} if _cache is None else _cache)
     seen, moves, hears, both = (flags & f != 0 for f in (FLAG_APPEARANCE_VALID, FLAG_MOTION_VALID, FLAG_ACOUSTIC_VALID, FLAG_CROSS_MODAL_VALID))
-    look, sound, joint = (rows[n].astype(np.float32) for n in ("visual_features", "acoustic_features", "cross_modal_features"))
-    of = lambda table, at, known: np.where(known, np.nan_to_num(table[:, at]), 0.0)
-    soft = lambda x, half: x / (x + half)
-    apart = moves & np.isfinite(look[:, V["comp_motion_mean"]])
-    level, share = _strongest(rows["motion_grid"], region)
-    local = np.where(apart, soft(level, 12.0) * share, 0.0)
-    follows = _follows(rows)
+    vf, af, jf = "visual_features", "acoustic_features", "cross_modal_features"
+    tab = lambda k: cache[k] if k in cache else cache.setdefault(k, rows[k].astype(np.float64))
+    of = lambda k, at, known: np.where(known, np.nan_to_num(tab(k)[:, at]), 0.0)
+    defined = lambda k, at, base: (np.where(ok := base & np.isfinite(c := tab(k)[:, at]) & (c > UNDEFINED + 1e-4), c, 0.0), ok)
+    soft, follows, no_cut = lambda x, half: x / (x + half), _follows(rows), flags & FLAG_SHOT_BOUNDARY == 0
+    apart_f = lambda: cache["_ap"] if "_ap" in cache else cache.setdefault("_ap", moves & np.isfinite(tab(vf)[:, V["comp_motion_mean"]]))
+
+    def level_share() -> tuple[np.ndarray, np.ndarray]:
+        if "_ls" not in cache:
+            cache["_ls"] = _strongest(rows["motion_grid"], region)
+        return cache["_ls"]
+
+    def grid_stats() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if "_grid" not in cache:
+            g = rows["motion_grid"]
+            inn, tot = g[:, 2:10, 3:13].sum(axis=(1, 2), dtype=np.int32), g.reshape(len(g), -1).sum(axis=1, dtype=np.int32)
+            cache["_grid"] = (*level_share(), inn * (1.0 / (GRID_GAIN * 80.0)), (tot - inn) * (1.0 / (GRID_GAIN * 112.0)))
+        return cache["_grid"]
 
     def change(x: np.ndarray, known: np.ndarray, most: float) -> tuple[np.ndarray, np.ndarray]:
         usable = follows & known & np.concatenate([[False], known[:-1]])
         return np.where(usable, np.minimum(np.abs(np.diff(x, prepend=x[:1])) / most, 1.0), 0.0), usable
 
-    flutter, active = change(local, apart, 0.5), of(sound, A["activity_frac"], hears)
-    cut = np.where(moves & (flags & FLAG_SHOT_BOUNDARY != 0), 1.0, 0.0)
-    colors = np.clip(of(look, V["color_change"], seen), 0.0, 1.0)
-    shift = lambda name: (np.minimum(np.abs(of(joint, CROSS_MODAL_FEATURES.index(name), both)) / 4, 1.0), both)
-    bright = np.clip(of(look, V["brightness"], seen), 0.0, 1.0)
+    simple: dict[str, Any] = {
+        "raw": lambda: (np.where((rm := of(vf, V["raw_motion_mean"], moves) * 255.0) >= 2.5, soft(rm, 8.0), 0.0), moves),
+        "cut": lambda: (np.where(moves & (flags & FLAG_SHOT_BOUNDARY != 0), 1.0, 0.0), moves),
+        "cut_cluster": lambda: build("cut"),
+        "color_change": lambda: (np.clip(defined(vf, V["color_change"], seen)[0], 0.0, 1.0), seen),
+        "change": lambda: (np.maximum.reduce([build("visual_step")[0], build("color_jump")[0], build("flutter")[0]]), moves | seen),
+        "diversity": lambda: (of(vf, V["color_diversity"], seen), seen),
+        "contrast": lambda: (np.minimum(of(vf, V["contrast"], seen) * 4, 1.0), seen),
+        "bright": lambda: (np.clip(of(vf, V["brightness"], seen), 0.0, 1.0), seen),
+        "sharpness": lambda: (_cohort(of(vf, V["sharpness"], seen), seen, 0.003, follows, z0=1.0, span=3.5)[0], seen),
+        "visual_energy": lambda: (0.35 * build("saturation")[0] + 0.35 * np.maximum(build("local")[0], build("raw")[0])
+                                  + 0.15 * build("sharpness")[0] + 0.15 * build("color_jump")[0], seen | moves),
+        "silence": lambda: (of(af, A["pause_density"], hears), hears),
+        "active": lambda: (of(af, A["activity_frac"], hears), hears),
+        "rhythm": lambda: change(build("active")[0], hears, 0.5),
+        "loud": lambda: (np.where(hears, np.clip((of(af, A["log_rms"], hears) + 60.0) / 50.0, 0.0, 1.0), 0.0), hears),
+        "syllable_pace": lambda: (np.maximum(*_cohort(*(p := defined(af, A["acoustic_peak_rate"], hears)), 1.2, follows)[:2]), p[1]),
+    }
 
-    def strays(name: str) -> tuple[np.ndarray, np.ndarray]:
-        """How far a length of time is from what is usual in this video: 1 if it is four times or a quarter of that."""
-        x = of(sound, A[name], hears)
-        known = hears & (x > 0)  # without two onsets there is no time between them
-        return np.where(known, np.minimum(np.abs(np.log2(np.maximum(x, 1e-3) / (np.median(x[known]) if known.any() else 1.0))) / 2, 1.0), 0.0), known
+    def build(name: str) -> tuple[np.ndarray, np.ndarray]:
+        if name in cache:
+            return cache[name]
+        if name in simple:
+            res = simple[name]()
+        elif name in ("local", "flutter", "jitter", "camera_flow"):
+            apart = apart_f()
+            if name == "local":
+                level, share = level_share()
+                cpk, acf = of(vf, V["comp_motion_peak"], apart) * 255.0, of(vf, V["active_cell_frac"], apart)
+                broad = np.where(apart & no_cut & (cpk >= 6.0), soft(level, 12.0) * (0.6 + 0.4 * acf) * share, 0.0)
+                res = (_sustained_adj(broad, follows) if region is None else np.where(apart, soft(level, 12.0) * share, 0.0), apart)
+            elif name == "flutter":
+                level, share = level_share()
+                res = change(np.where(apart, soft(level, 12.0) * share, 0.0), apart, 0.5)
+            elif name == "jitter":
+                _, share, inner, border = grid_stats()
+                cpk, cmean, (cc_v, cc_ok) = of(vf, V["comp_motion_peak"], apart) * 255.0, of(vf, V["comp_motion_mean"], apart) * 255.0, defined(vf, V["color_change"], seen)
+                sat_p = _cohort(of(vf, V["saturation"], seen), seen, 0.008, follows, z0=1.0, span=3.5)[0]
+                fu = follows & apart & np.concatenate([[False], apart[:-1]])
+                bmv = fu & (cpk >= 12.0) & np.concatenate([[False], cpk[:-1] >= 12.0]) & ((~cc_ok) | (cc_v < 0.22)) & (sat_p < 0.75)
+                conc = np.clip(cpk / (cmean + 8.0) / 8.0, 0.3, 1.5) * (np.clip((inner + 4.0) / (border + 4.0), 0.3, 1.3) / 1.3)
+                jcoh = _cohort(cpk * conc * share, apart & ((~cc_ok) | (cc_v < 0.22)), 12.0, follows, z0=0.8, span=3.2)[0]
+                res = (np.where(bmv, 0.45 * soft(cpk * conc, 45.0) * share + 0.55 * _sustained_adj(jcoh, follows), 0.0), fu)
+            else:
+                _, _, inner, border = grid_stats()
+                rmean, cmean = of(vf, V["raw_motion_mean"], moves) * 255.0, of(vf, V["comp_motion_mean"], apart) * 255.0
+                pan = np.where(moves & no_cut, np.maximum(0.0, rmean - np.where(apart, cmean, 0.0)), 0.0)
+                zoom = np.where(moves & no_cut & (rmean >= 5.0) & (border >= 0.85 * inner), rmean * np.clip(border / (inner + 2.0), 0.0, 1.8), 0.0)
+                craw = _sustained_adj(np.maximum(1.5 * pan, 0.7 * zoom), follows)
+                res = (np.where(moves & (craw >= 2.5), 0.5 * soft(craw, 10.0) + 0.5 * _cohort(craw, moves, 3.0, follows, z0=0.8, span=3.5)[0], 0.0), moves)
+        elif name == "still":
+            res = (_sustained_adj((moves & (of(vf, V["raw_motion_peak"], moves) * 255.0 <= 4.0) & (of(vf, V["raw_motion_mean"], moves) * 255.0 <= 0.8)).astype(np.float64), follows), moves)
+        elif name == "visual_step":
+            cut, rpk_n, rmean_n, sc_v = build("cut")[0], of(vf, V["raw_motion_peak"], moves), of(vf, V["raw_motion_mean"], moves), of(vf, V["shot_change"], moves)
+            (cc_v, cc_ok), static_cam = defined(vf, V["color_change"], seen), _local_ring_mean(rmean_n, moves, follows) <= 0.008
+            rpk_p, cc_p, sc_p = (_cohort(v, k, f, follows, z0=1.2, span=3.5)[0] for v, k, f in ((rpk_n, moves, 0.04), (cc_v, cc_ok, 0.012), (sc_v, moves, 0.02)))
+            sstep = np.where(moves & static_cam & (rpk_n >= 0.04), np.maximum(rpk_p, 0.6 * _cohort(of(vf, V["sharpness"], seen), seen, 0.003, follows, z0=1.0, span=3.5)[2]), 0.0)
+            sc_d = sc_v - (float(np.median(sc_v[moves])) if moves.any() else 0.0)
+            res = (np.maximum.reduce([cut, np.where(sc_d >= 0.04, np.maximum(sc_p, np.clip(sc_d / 0.25, 0.0, 1.0)), 0.0), sstep,
+                                      0.7 * np.where(static_cam & (cc_v >= 0.012), cc_p, 0.0)]), moves | seen)
+        elif name == "color_jump":
+            (cc_v, cc_ok), sat = defined(vf, V["color_change"], seen), of(vf, V["saturation"], seen)
+            cc_p, _, cc_s = _cohort(cc_v, cc_ok, 0.012, follows, z0=1.2, span=3.5)
+            res = (np.maximum(np.where(cc_v >= 0.012, np.maximum(cc_p, cc_s), 0.0), np.where(sat >= 0.03, _cohort(sat, seen, 0.008, follows, z0=1.0, span=3.5)[2], 0.0)), seen)
+        elif name == "saturation":
+            sat = of(vf, V["saturation"], seen)
+            res = (np.maximum(np.minimum(sat / 0.6, 1.0), _cohort(sat, seen, 0.008, follows, z0=1.0, span=3.5)[0] * np.clip(sat / 0.04, 0.0, 1.0)), seen)
+        elif name == "luma_jump":
+            br, sat, sc_v = build("bright")[0], of(vf, V["saturation"], seen), of(vf, V["shot_change"], moves)
+            bp_coh, _, lstep = _cohort(br, seen, 0.025, follows, z0=1.0, span=3.2)
+            sok = follows & seen & np.concatenate([[False], seen[:-1]])
+            db, dsat = np.where(sok, np.diff(br, prepend=br[:1]), 0.0), np.where(sok, np.diff(sat, prepend=sat[:1]), 0.0)
+            res = (np.where((db >= 0.025) & ((bp_coh > 0.1) | ((dsat <= -0.015) & (sc_v >= 0.15))), np.maximum.reduce([lstep, bp_coh, np.clip(sc_v, 0.0, 1.0)]), 0.0), seen)
+        elif name == "flicker":
+            br, sok = build("bright")[0], follows & seen & np.concatenate([[False], seen[:-1]])
+            db = np.where(sok, np.diff(br, prepend=br[:1]), 0.0)
+            pdb = np.concatenate([[0.0], db[:-1]])
+            res = (np.where((db * pdb < 0) & ((amp := np.minimum(np.abs(db), np.abs(pdb))) >= 0.05), np.clip(amp / 0.12, 0.0, 1.0), 0.0), seen)
+        elif name == "dark":
+            br = build("bright")[0]
+            mb = float(np.median(br[seen])) if seen.any() else 0.5
+            dc = 0.18 if mb >= 0.22 else min(0.08, max(0.02, mb - 0.05))
+            res = (np.where(seen & (br < dc), np.clip((dc - br) / max(dc * 0.75, 0.03), 0.0, 1.0), 0.0), seen)
+        elif name == "white":
+            br, sat = build("bright")[0], of(vf, V["saturation"], seen)
+            res = (np.where(seen & (br > 0.78), np.clip((br - 0.78) / 0.14, 0.0, 1.0) * np.clip((0.15 - sat) / 0.10, 0.2, 1.0), 0.0), seen)
+        elif name == "true_silence":
+            rms, pau, act = of(af, A["log_rms"], hears), build("silence")[0], build("active")[0]
+            res = (np.maximum(np.where(hears, np.clip((-48.0 - rms) / 12.0, 0.0, 1.0), 0.0), np.where(hears & (pau >= 0.88) & (act <= 0.12), (pau - 0.80) / 0.20, 0.0)), hears)
+        elif name == "hesitation":
+            res = (np.where(hears, 0.65 * _cohort(build("silence")[0], hears, 0.08, follows, z0=0.8, span=3.5)[0]
+                            + 0.20 * _cohort(of(af, A["onset_rate"], hears), hears, 1.0, follows)[0]
+                            + 0.15 * _cohort(of(af, A["rms_var"], hears), hears, 2.5, follows)[0], 0.0), hears)
+        elif name in ("pitch_shift", "pitch_var"):
+            (f0, f0_ok), (pd, pd_ok), (vc, vc_ok) = defined(af, A["pitch_median"], hears), defined(af, A["pitch_disp"], hears), defined(af, A["voicing_conf"], hears)
+            voiced, loud = f0_ok & pd_ok & (f0 > 0), build("loud")[0]
+            v_clean = voiced & (~vc_ok | (vc >= 0.50))
+            fp, fn, fs = _cohort(np.where(voiced, 12.0 * np.log2(np.maximum(f0, 1.0)), 0.0), v_clean, 1.5, follows, z0=1.5, span=3.0, causal=True)
+            pshift = np.where(v_clean, np.maximum.reduce([fp, fn, 0.7 * fs]) * loud, 0.0)
+            pd_scale = max(float(np.percentile(pd[voiced], 95)) if voiced.any() else 3.0, 1.5)
+            cache["pitch_shift"] = (pshift, voiced)
+            cache["pitch_var"] = (np.where(voiced, 0.55 * np.clip(pd / pd_scale, 0.0, 1.0) * (0.4 + 0.6 * loud) + 0.45 * pshift, 0.0), voiced)
+            return cache[name]
+        elif name == "timbre_shift":
+            sf = of(af, A["spectral_flux"], hears)
+            res = (np.where(sf_ok := hears & (sf > 0), _cohort(sf, sf_ok, 0.015, follows, z0=0.8, span=3.2, global_only=True)[0], 0.0), sf_ok)
+        elif name in ("visual_only", "audio_only", "av_diverge", "av_coupled"):
+            apart, av_ok = apart_f(), (moves | seen) & hears & (flags & FLAG_GAP == 0)
+            vexc = np.maximum.reduce([build("visual_step")[0], build("luma_jump")[0], build("color_jump")[0],
+                                      _cohort(of(vf, V["comp_motion_peak"], apart) * 255.0, apart & no_cut, 10.0, follows, z0=1.0, span=3.5)[0]])
+            aexc = np.maximum.reduce([build("pitch_shift")[0], build("hesitation")[0], build("timbre_shift")[0],
+                                      _cohort(of(af, A["log_rms"], hears), hears, 3.0, follows)[0]])
+            vonly = np.where(av_ok, np.clip((vexc - 0.25) / 0.75, 0.0, 1.0) * np.clip(1.0 - 1.2 * aexc, 0.0, 1.0), 0.0)
+            aonly = np.where(av_ok, np.clip((aexc - 0.45) / 0.55, 0.0, 1.0) * np.clip(1.0 - 1.2 * vexc, 0.0, 1.0), 0.0)
+            cache.update({"visual_only": (vonly, av_ok), "audio_only": (aonly, av_ok), "av_diverge": (np.maximum(vonly, aonly), av_ok),
+                          "av_coupled": (np.where(av_ok, np.minimum(vexc, aexc), 0.0), av_ok)})
+            return cache[name]
+        elif name == "pace":
+            cadence, cad_ok = defined(af, A["cadence"], hears)
+            res = (np.where(known := cad_ok & (cadence > 0), np.minimum(0.25 / np.maximum(cadence, 1e-3), 1.0), 0.0), known)
+        elif name in ("pace_shift", "runs_shift"):
+            x = defined(af, A["cadence"], hears)[0] if name == "pace_shift" else of(af, A["active_run_mean"], hears)
+            res = (np.where(known := hears & (x > 0), np.minimum(np.abs(np.log2(np.maximum(x, 1e-3) / (np.median(x[known]) if known.any() else 1.0))) / 2, 1.0), 0.0), known)
+        else:
+            idx_cm = CROSS_MODAL_FEATURES.index({"together": "av_coincidence", "motion_shift": "motion_z", "sound_shift": "audio_z"}[name])
+            res = (np.minimum(np.abs(of(jf, idx_cm, both)) / 4, 1.0), both)
+        cache[name] = res
+        return res
 
-    cadence = of(sound, A["cadence"], hears)
-    return {"local": (local, apart), "flutter": flutter, "raw": (soft(of(look, V["raw_motion_mean"], moves) * 255, 8.0), moves),
-            "cut": (cut, moves), "color_change": (colors, seen), "change": (np.maximum.reduce([cut, colors, flutter[0]]), moves | seen),
-            "saturation": (np.minimum(of(look, V["saturation"], seen) / 0.6, 1.0), seen),
-            "diversity": (of(look, V["color_diversity"], seen), seen), "contrast": (np.minimum(of(look, V["contrast"], seen) * 4, 1.0), seen),
-            "bright": (bright, seen), "dark": (np.where(seen, 1 - bright, 0.0), seen),
-            "silence": (of(sound, A["pause_density"], hears), hears), "active": (active, hears), "rhythm": change(active, hears, 0.5),
-            "pace": (np.where(cadence > 0, np.minimum(0.25 / np.maximum(cadence, 1e-3), 1.0), 0.0), cadence > 0),
-            "pace_shift": strays("cadence"), "runs_shift": strays("active_run_mean"),
-            "loud": (np.where(hears, np.clip((of(sound, A["log_rms"], hears) + 60) / 50, 0, 1), 0.0), hears),
-            "together": shift("av_coincidence"), "motion_shift": shift("motion_z"), "sound_shift": shift("audio_z")}
+    return {name: build(name) for name in (wanted or _ALL_MEASURES)}
 
 
 def rank_windows(rows: np.ndarray, query: TemporalQuery, k: int, *, near: Sequence[tuple[int, int, float]] = ()) -> list[Window]:
@@ -747,23 +964,46 @@ def rank_windows(rows: np.ndarray, query: TemporalQuery, k: int, *, near: Sequen
     the order of their time, and so does one of which nothing can be measured. Equal ones go by their time."""
     if not len(rows) or k < 1:
         return []
-    measures = _measures(rows, query.region)
-    sums = {name: (np.concatenate([[0.0], np.cumsum(np.where(known, x, 0.0))]), np.concatenate([[0], np.cumsum(known)]))
-            for name, (x, known) in measures.items()}
     asked = {name: a for name, a in query.weights.items() if a > 0}
     if not asked:
         return []
+    need_keys = (set(asked) - {"pauses"}) | ({"silence", "active"} if "pauses" in asked else set())
+    mcache: dict[str, Any] = {}
+    measures = _measures(rows, query.region, need_keys, mcache)
+    sums = {name: (np.concatenate([[0.0], np.cumsum(np.where(known, x, 0.0))]), np.concatenate([[0], np.cumsum(known)]))
+            for name, (x, known) in measures.items()}
     total = sum(asked.values())
     whole = rows["flags"] & FLAG_GAP == 0
     any_known = np.logical_or.reduce([measures["silence" if name == "pauses" else name][1] for name in asked])
     good = np.concatenate([[0], np.cumsum(whole & any_known)])
-    unsure = np.concatenate([[0], np.cumsum(rows["flags"] & FLAG_COMP_UNCERTAIN != 0)])
+    unsure_col = (rows["flags"] & FLAG_COMP_UNCERTAIN != 0).astype(np.float64)
+    base_unsure, unsure = float(unsure_col.mean()), np.concatenate([[0.0], np.cumsum(unsure_col)])
     moving = sum(a for name, a in asked.items() if name in MOVING) / total
+    imp_share = sum(a for name, a in asked.items() if name in IMPULSE) / total
+    span_share = sum(a for name, a in asked.items() if name in ALL_SPAN) / total
     energy = sum(a * measures["silence" if name == "pauses" else name][0] for name, a in asked.items()) / total
     mass, turn = (np.concatenate([[0.0], np.cumsum(x)]) for x in (energy, energy * (np.arange(len(rows)) + 0.5)))
     begins = rows["start_ms"].astype(np.int64)
     ends = begins + rows["duration_ms"]
     spans = [*np.flatnonzero(~_follows(rows)).tolist(), len(rows)]
+    blocks5: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for name in asked:
+        if name in IMPULSE or name in ALL_SPAN:
+            is_imp = name in IMPULSE
+            val = np.where(measures[name][1], measures[name][0], 0.0)
+            if len(val) >= 5:
+                m5 = len(val) - 4
+                r1, r2 = (np.zeros if is_imp else np.ones)(m5), (np.zeros if is_imp else np.ones)(m5)
+                for d in range(5):
+                    v = val[d:d + m5]
+                    r2 = np.where(v >= r1, r1, np.maximum(r2, v)) if is_imp else np.where(v <= r1, r1, np.minimum(r2, v))
+                    r1 = np.maximum(r1, v) if is_imp else np.minimum(r1, v)
+            else:
+                r1 = r2 = np.zeros(0)
+            blocks5[name] = (val, r1, r2)
+    merge2 = lambda a1, a2, b1, b2, hi: (
+        (np.maximum(a1, b1), np.where(a1 >= b1, np.maximum(a2, b1), np.maximum(a1, b2))) if hi
+        else (np.minimum(a1, b1), np.where(a1 <= b1, np.minimum(a2, b1), np.minimum(a1, b2))))
     found: list[np.ndarray] = []
     for step, most in enumerate(WINDOW_ROWS):
         parts = [(a, min(most, b - a), b) for a, b in zip(spans, spans[1:]) if b - a >= most or step == 0]
@@ -778,32 +1018,69 @@ def rank_windows(rows: np.ndarray, query: TemporalQuery, k: int, *, near: Sequen
             count = known[j] - known[i]
             return np.where(count > 0, (x[j] - x[i]) / np.maximum(count, 1), 0.0), count >= KNOWN_MIN * n
 
+        def slide_pool(name: str, is_imp: bool) -> tuple[np.ndarray, np.ndarray]:
+            val, b1, b2 = blocks5[name]
+            count, out = sums[name][1][j] - sums[name][1][i], np.zeros(len(i))
+            mean_v = None if is_imp else (sums[name][0][j] - sums[name][0][i]) / np.maximum(n, 1)
+            for un in np.unique(n):
+                mk, wlen = n == un, int(un)
+                im = i[mk]
+                if wlen == 5:
+                    r1, r2 = b1[im], b2[im]
+                elif wlen == 10:
+                    r1, r2 = merge2(b1[im], b2[im], b1[im + 5], b2[im + 5], is_imp)
+                elif wlen == 15:
+                    t1, t2 = merge2(b1[im], b2[im], b1[im + 5], b2[im + 5], is_imp)
+                    r1, r2 = merge2(t1, t2, b1[im + 10], b2[im + 10], is_imp)
+                else:
+                    r1, r2 = (np.zeros if is_imp else np.ones)(len(im)), (np.zeros if is_imp else np.ones)(len(im))
+                    for d in range(wlen):
+                        v = val[im + d]
+                        r2 = np.where(v >= r1, r1, np.maximum(r2, v)) if is_imp else np.where(v <= r1, r1, np.minimum(r2, v))
+                        r1 = np.maximum(r1, v) if is_imp else np.minimum(r1, v)
+                out[mk] = (r1 if wlen == 1 else 0.65 * r1 + 0.175 * (r1 + r2)) if is_imp else mean_v[mk] * (r2 if wlen >= 5 else r1)
+            return np.where(count > 0, out, 0.0), count >= KNOWN_MIN * n
+
         top, bottom = np.zeros(len(i)), np.zeros(len(i))
         for name, a in asked.items():
             if name == "pauses":  # a pause is one only between sounds
                 (quiet, usable), (active, _) = level("silence"), level("active")
                 s = np.minimum(1.0, 2 * np.minimum(quiet, active))
+            elif name == "cut_cluster":
+                x, known = sums["cut_cluster"]
+                count = known[j] - known[i]
+                s, usable = np.where(count > 0, np.clip((x[j] - x[i]) / (1.5 * np.sqrt(np.maximum(count, 1))), 0.0, 1.0), 0.0), count >= KNOWN_MIN * n
+            elif name in IMPULSE or name in ALL_SPAN:
+                s, usable = slide_pool(name, name in IMPULSE)
             else:
                 s, usable = level(name)
             if usable.any():
-                usual = float(np.median(s[usable]))
-                spread = 3 * 1.4826 * float(np.median(np.abs(s[usable] - usual))) + 0.05
+                su = s[usable]
+                su = su[::max(1, su.size // 1024)] if su.size > 2048 else su
+                usual = float(np.median(su))
+                spread = 3 * 1.4826 * float(np.median(np.abs(su - usual))) + 0.05
                 s = 0.7 * s + 0.3 * np.where(s > 0.02, np.clip((s - usual) / spread, 0, 1), 0)
             top += np.where(usable, a * s, 0.0)
             bottom += np.where(usable, a, 0.0)
         row_cov = (good[j] - good[i]) / n
         coverage = row_cov * (bottom / total)
-        against = (1 - row_cov) + 0.5 * moving * (unsure[j] - unsure[i]) / n
+        against = (1 - row_cov) + 0.5 * moving * np.maximum(0.0, (unsure[j] - unsure[i]) / n - base_unsure)
         held = mass[j] - mass[i]
         middle = np.where(held > 1e-6, 1 - np.abs((turn[j] - turn[i]) / np.maximum(held, 1e-6) - (i + j) / 2) / (n / 2), 0.0)
-        score = top / (1e-6 + total) - PENALTY * against + 0.01 * step + 0.02 * middle  # the last two only decide between equals
+        raw_top = top / (1e-6 + total)
+        step_k = 0.015 * (1.0 - imp_share - span_share) + 0.045 * span_share - 0.025 * imp_share
+        tie = (0.01 * step + 0.02 * middle) if ("contrast" in asked and len(asked) == 1) else np.where(raw_top > 1e-6, step_k * step + 0.02 * middle, 0.0)
+        score = raw_top - PENALTY * against + tie
         for a, b, weight in near:
             score = score + 0.2 * weight * np.clip(np.minimum(ends[j - 1], b) - np.maximum(begins[i], a), 0, None) / (ends[j - 1] - begins[i])
         found.append(np.stack([begins[i], ends[j - 1], score, coverage, i, j], axis=1)[bottom > 0])
     table = np.concatenate(found) if found else np.zeros((0, 6))
+    apart = query.ordered or not query.concepts
+    if not apart and len(table) > (keep_n := max(512, sum(WINDOW_ROWS[-1] + w - 1 for w in WINDOW_ROWS) * k)):
+        cutoff = np.partition(-np.round(table[:, 2], 6), keep_n - 1)[keep_n - 1]
+        table = table[-np.round(table[:, 2], 6) <= cutoff]
     table = table[np.lexsort((table[:, 0] - table[:, 1], table[:, 0], -np.round(table[:, 2], 6)))]
     alive, chosen = np.ones(len(table), bool), []
-    apart = query.ordered or not query.concepts
     part = ((table[:, 0] + table[:, 1]) / 2 - begins[0]) * k // max(1, ends[-1] - begins[0])
     while len(chosen) < k and alive.any():
         best = int(alive.argmax())
@@ -816,31 +1093,57 @@ def rank_windows(rows: np.ndarray, query: TemporalQuery, k: int, *, near: Sequen
         chosen.sort(key=lambda at: table[at, 0])
     out = []
     for start, end, score, coverage, i, j in (table[at] for at in chosen):
-        signals, base = describe(rows, int(i), int(j), query)
+        signals, base = describe(rows, int(i), int(j), query, mcache)
         row_coverage = round(float((rows["flags"][int(i):int(j)] & FLAG_GAP == 0).mean()), 3)
         out.append(Window(int(start), int(end), round(float(score), 4), signals, base, round(float(coverage), 3), row_coverage))
     return out
 
 
-def describe(rows: np.ndarray, i: int, j: int, query: TemporalQuery | None = None) -> tuple[tuple[str, ...], tuple[int, int] | None]:
+_OVERVIEW_QUERY = TemporalQuery(
+    {"visual_step": 1.0, "av_diverge": 0.9, "jitter": 0.8, "pitch_var": 0.8, "saturation": 0.6, "hesitation": 0.6}, ("overview",))
+
+
+def salient_overview(rows: np.ndarray, k: int = 4) -> list[Window]:
+    return sorted(rank_windows(rows, _OVERVIEW_QUERY, k), key=lambda w: w.start_ms)
+
+
+def describe(rows: np.ndarray, i: int, j: int, query: TemporalQuery | None = None,
+             _cache: dict[str, Any] | None = None) -> tuple[tuple[str, ...], tuple[int, int] | None]:
     """What can be seen and heard in the rows from `i` to `j`, in plain words, what was asked for first, and `(start_ms, end_ms)` of what
     it is compared with: up to `BASELINE_ROWS` seconds right before, or right after if there are too few before."""
+    if len(rows) > 1024:
+        w0, w1 = max(0, i - 60), min(len(rows), j + 60)
+        sub_c = ({k: (v[0][w0:w1], v[1][w0:w1]) for k in ("visual_only", "audio_only") if (v := (_cache or {}).get(k)) is not None} or None)
+        return _describe_window(rows[w0:w1], rows[::max(1, len(rows) // 512)], i - w0, j - w0, query, sub_c)
+    return _describe_window(rows, rows, i, j, query, _cache)
+
+
+def _describe_window(rows: np.ndarray, ref: np.ndarray, i: int, j: int,
+                     query: TemporalQuery | None = None,
+                     _cache: dict[str, Any] | None = None) -> tuple[tuple[str, ...], tuple[int, int] | None]:
     asked, region, where = (query.weights, query.region, query.where) if query else ({}, None, "")
-    joins = _follows(rows)
-    low, high = i, j
+    joins, low, high = _follows(rows), i, j
     while low > max(0, i - BASELINE_ROWS) and joins[low]:
         low -= 1
     while high < min(len(rows), j + BASELINE_ROWS) and joins[high]:
         high += 1
     base = slice(low, i) if i - low >= BASELINE_MIN else slice(j, high) if high - j >= BASELINE_MIN else None
-    here, flags = rows[i:j], rows["flags"][i:j]
+    here, flags, all_flags, rflags = rows[i:j], rows["flags"][i:j], rows["flags"], ref["flags"]
 
     def mean(table: str, at: int, flag: int, part: slice | None = slice(i, j), above: float = -np.inf) -> float:
         if part is None:
             return np.nan
         known = rows[table][part, at].astype(np.float64)[rows["flags"][part] & flag != 0]
-        known = known[np.isfinite(known) & (known > above)]
-        return float(known.mean()) if known.size else np.nan
+        return float(k.mean()) if (k := known[np.isfinite(known) & (known > above)]).size else np.nan
+
+    def z_of(table: str, at: int, flag: int, floor: float, *, peak: bool = False, above: float = -np.inf) -> tuple[float, float]:
+        ch, cr = rows[table][i:j, at].astype(np.float64), ref[table][:, at].astype(np.float64)
+        vh, vr = (flags & flag != 0) & np.isfinite(ch) & (ch > above), (rflags & flag != 0) & np.isfinite(cr) & (cr > above)
+        if i >= j or not vh.any() or int(vr.sum()) < BASELINE_MIN:
+            return np.nan, np.nan
+        vals, sub = cr[vr], ch[vh]
+        med, val = float(np.median(vals)), float(sub.max() if peak else sub.mean())
+        return val, (val - med) / max(1.4826 * float(np.median(np.abs(vals - med))), floor)
 
     def moved(part: slice | None) -> float:
         if part is None:
@@ -858,21 +1161,30 @@ def describe(rows: np.ndarray, i: int, j: int, query: TemporalQuery | None = Non
         said.append(("local", "localized motion decreased" + place))
     elif now >= ACTIVE_LEVEL:
         said.append(("local", "localized motion present" + place))
-    raw = look("raw_motion_mean") * 255
-    # Whether the camera moved is judged by the same seconds for both, without those with a cut, which is no movement.
-    raw_col = rows["visual_features"][i:j, V["raw_motion_mean"]].astype(np.float64)
-    comp_col = rows["visual_features"][i:j, V["comp_motion_mean"]].astype(np.float64)
+    raw_col, comp_col = rows["visual_features"][i:j, V["raw_motion_mean"]].astype(np.float64), rows["visual_features"][i:j, V["comp_motion_mean"]].astype(np.float64)
     steady = (flags & FLAG_MOTION_VALID != 0) & (flags & FLAG_SHOT_BOUNDARY == 0) & np.isfinite(raw_col) & np.isfinite(comp_col)
     if steady.any() and (cam_raw := float(raw_col[steady].mean()) * 255) >= 6 and float(comp_col[steady].mean()) * 255 <= cam_raw / 3:
         said.append(("raw", "whole picture moved, as with a moving camera"))
-    if (flags & FLAG_COMP_UNCERTAIN != 0).mean() >= 0.5 and (now >= 4 or raw >= 6):
+    if (flags & FLAG_COMP_UNCERTAIN != 0).mean() >= 0.5 and (now >= 4 or look("raw_motion_mean") * 255 >= 6):
         said.append(("raw", "camera and subject motion not separated"))
     if cuts := int((flags & FLAG_SHOT_BOUNDARY != 0).sum()):
         said.append(("cut", "scene transition" if cuts == 1 else f"{cuts} seconds with a scene transition"))
+    rpk_here, z_rpk = z_of("visual_features", V["raw_motion_peak"], FLAG_MOTION_VALID, 0.04, peak=True)
+    if not cuts and look("raw_motion_mean") <= 0.012 and rpk_here >= 0.04 and z_rpk >= 2.5:
+        said.append(("visual_step", "localized screen update without full scene cut"))
+    sat_here, z_sat = z_of("visual_features", V["saturation"], FLAG_APPEARANCE_VALID, 0.008)
     if look("saturation") >= 0.45:
         said.append(("saturation", "high color saturation"))
     elif look("saturation") >= look("saturation", base) + 0.12:
         said.append(("saturation", "color saturation increased"))
+    elif 0.04 <= sat_here < 0.45 and z_sat >= 2.5:
+        said.append(("saturation", "color saturation above recording baseline"))
+    cc_max, z_cc = z_of("visual_features", V["color_change"], FLAG_APPEARANCE_VALID, 0.012, peak=True, above=UNDEFINED + 1e-4)
+    if not cuts and cc_max >= 0.03 and z_cc >= 3.0:
+        said.append(("color_jump", "abrupt color distribution shift"))
+    sh_here, z_sh = z_of("visual_features", V["sharpness"], FLAG_APPEARANCE_VALID, 0.003)
+    if sh_here >= 0.01 and z_sh >= 2.5:
+        said.append(("sharpness", "high spatial edge detail"))
     if look("color_diversity") >= 0.5:
         said.append(("diversity", "many different colors"))
     if abs(change := look("brightness") - look("brightness", base)) >= 0.15:
@@ -892,6 +1204,27 @@ def describe(rows: np.ndarray, i: int, j: int, query: TemporalQuery | None = Non
         lasts, usual = (mean("acoustic_features", A[feature], FLAG_ACOUSTIC_VALID, part, above=0.0) for part in (slice(i, j), base))
         if lasts >= 1.5 * usual or usual >= 1.5 * lasts:
             said.append((name, f"{what} became " + ("longer" if lasts > usual else "shorter")))
+    ac, hears_all = rows["acoustic_features"].astype(np.float64), all_flags & FLAG_ACOUSTIC_VALID != 0
+    vc_ok = hears_all & np.isfinite(ac[:, A["voicing_conf"]]) & (ac[:, A["voicing_conf"]] > UNDEFINED + 1e-4)
+    f0_clean = hears_all & np.isfinite(ac[:, A["pitch_median"]]) & (ac[:, A["pitch_median"]] > 0) & (~vc_ok | (ac[:, A["voicing_conf"]] >= 0.50))
+    if base is not None and i < j and f0_clean[i:j].any() and int(f0_clean[base].sum()) >= BASELINE_MIN:
+        hz_now, hz_base = float(np.median(ac[i:j, A["pitch_median"]][f0_clean[i:j]])), float(np.median(ac[base, A["pitch_median"]][f0_clean[base]]))
+        if abs(12.0 * np.log2(hz_now / hz_base)) >= 3.0:
+            said.append(("pitch_shift", f"voiced fundamental frequency shifted ({hz_now:.0f} Hz vs {hz_base:.0f} Hz baseline)"))
+    if (pd_z := z_of("acoustic_features", A["pitch_disp"], FLAG_ACOUSTIC_VALID, 0.6, above=UNDEFINED + 1e-4))[0] >= 3.5 and pd_z[1] >= 2.0:
+        said.append(("pitch_var", f"elevated intra-second fundamental frequency dispersion ({pd_z[0]:.1f} semitones)"))
+    if (pk_z := z_of("acoustic_features", A["acoustic_peak_rate"], FLAG_ACOUSTIC_VALID, 1.2, above=UNDEFINED + 1e-4))[1] >= 2.2:
+        said.append(("syllable_pace", f"elevated acoustic peak rate ({pk_z[0]:.1f} peaks/s)"))
+    if (ons_z := z_of("acoustic_features", A["onset_rate"], FLAG_ACOUSTIC_VALID, 1.0))[0] >= 2.5 and ons_z[1] >= 2.2:
+        said.append(("hesitation", f"frequent short acoustic onsets ({ons_z[0]:.1f}/s)"))
+    if z_of("acoustic_features", A["spectral_flux"], FLAG_ACOUSTIC_VALID, 0.015, above=0.0)[1] >= 2.2:
+        said.append(("timbre_shift", "elevated spectral flux above recording baseline"))
+    if i < j and (hears_all[i:j] & ((flags & (FLAG_APPEARANCE_VALID | FLAG_MOTION_VALID)) != 0)).any():
+        cm = _cache if _cache and "visual_only" in _cache and "audio_only" in _cache else _measures(rows, region, ("visual_only", "audio_only"), _cache)
+        if float(cm["visual_only"][0][i:j].max()) >= 0.45:
+            said.append(("visual_only", "visual change while acoustic level stayed near baseline"))
+        if float(cm["audio_only"][0][i:j].max()) >= 0.45:
+            said.append(("audio_only", "acoustic shift while visual motion stayed near baseline"))
     joint = here["cross_modal_features"][flags & FLAG_CROSS_MODAL_VALID != 0, CROSS_MODAL_FEATURES.index("av_coincidence")].astype(np.float64)
     if joint.size and abs(most := joint[np.abs(joint).argmax()]) >= 2:
         said.append(("together", "movement and sound changed " + ("together" if most > 0 else "in opposite directions")))
@@ -899,7 +1232,8 @@ def describe(rows: np.ndarray, i: int, j: int, query: TemporalQuery | None = Non
         said = [(name, re.sub(r"(increased|decreased|became \w+)", lambda m: {"increased": "higher", "decreased": "lower"}.get(
             m[1], m[1].removeprefix("became ")) + " than right after", text)) for name, text in said]
         said = [(name, text + " compared with right after" * text.endswith("d pause fraction")) for name, text in said]
-    said.sort(key=lambda one: -asked.get(one[0], 0.0))
+    alias = {"pitch_shift": "pitch_var", "visual_only": "av_diverge", "audio_only": "av_diverge", "hesitation": "pauses", "silence": "true_silence"}
+    said.sort(key=lambda one: -max(asked.get(one[0], 0.0), asked.get(alias.get(one[0], ""), 0.0)))
     times = lambda part: (int(rows["start_ms"][part.start]), int(rows["start_ms"][part.stop - 1]) + int(rows["duration_ms"][part.stop - 1]))
     return tuple(text for _, text in said[:MAX_SIGNALS]) or ("no clear change measured",), base and times(base)
 
@@ -1006,7 +1340,7 @@ def is_enough(found: Mapping[str, Any]) -> bool:
 def dense_signal(found: Mapping[str, Any], where: str = "") -> str | None:
     """What a closer look says of the movement, if anything."""
     place = f" in the {where} part" if where else ""
-    if found["displacement_px"] >= 0.25 and found["oscillation"] >= 0.8 and found["reversals_per_s"] >= 2:
+    if found["displacement_px"] >= 0.25 and found["oscillation"] >= 0.8 and found["reversals_per_s"] >= 1.35:
         return f"rapid back-and-forth movement{place}, about {found['reversals_per_s']:.0f} reversals per second"
     return f"steady movement{place} without rapid reversals" if found["displacement_px"] >= 0.25 and found["reversals_per_s"] < 1 else None
 
