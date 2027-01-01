@@ -964,12 +964,12 @@ def test_text_is_looked_for_in_exactly_the_tiles_that_are_shown(tmp_path, monkey
     path = movie(tmp_path / "clip.mp4", shades(20, 80, 140, 200, size=(720, 1280)), rate=1)
     given = reads(monkeypatch, lambda shade: "Agenda" if shade < 110 else "")
     result = read(monkeypatch, path, sheet=[0, 4000])
-    assert given == [(180, 320, 3)] * 4 and result["sheet"]["frame_ms"] == (0, 1000, 2000, 3000)
+    assert given == [(254, 480, 3)] * 4 and result["sheet"]["frame_ms"] == (0, 1000, 2000, 3000)
     assert [verdict for *_, verdict in result["tiles"]] == ["clean"] * 4 and result["sheet"]["pixels"] == "inspected"
     served = Image.open(io.BytesIO(base64.b64decode(result["sheet"]["png_b64"]))).convert("RGB")
     for n, (_, digest, _) in enumerate(result["tiles"]):
-        left, top = n % 2 * 320, n // 2 * 180
-        assert digest == hashlib.sha256(b"320x180:" + served.crop((left, top, left + 320, top + 180)).tobytes()).hexdigest()
+        left, top = n % 2 * 480, n // 2 * 270
+        assert digest == hashlib.sha256(b"480x254:" + served.crop((left, top, left + 480, top + 254)).tobytes()).hexdigest()
 
     again = read(monkeypatch, path, sheet=[0, 4000], known_tiles=result["tile_texts"])
     assert len(given) == 4 and again["tiles"] == result["tiles"] and again["sheet"]["png_sha256"] == result["sheet"]["png_sha256"]  # none is read twice
@@ -981,11 +981,11 @@ def test_only_the_small_tiles_of_a_sheet_are_read_the_fast_way(tmp_path, monkeyp
     engine, used = media_worker.Recognizer(float("inf"))._load(), []
     monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: used.append(self.sheet) or engine)
     read(monkeypatch, path)
-    assert used == [False] and max(given) > (180, 320, 3)
+    assert used == [False] and max(given) > (254, 480, 3)
     read(monkeypatch, path, sheet=[0, 2000])
     assert used == [False, True]
     given.clear()
-    for size, count in (((321, 180), 1), ((320, 181), 1), ((320, 180), media_worker.MAX_TILES + 1)):
+    for size, count in (((481, 254), 2), ((480, 255), 2), ((480, 254), 1), ((320, 164), media_worker.MAX_TILES + 1)):
         monkeypatch.setattr(media_worker, "render_video_contact_sheet",
                             lambda sid, frames, start, end, inspect, **_: inspect(["0" * 64] * count, [Image.new("RGB", size)] * count))
         with pytest.raises(media_worker.Refused, match="visual_input_malformed"):
@@ -1036,28 +1036,45 @@ def test_a_video_is_opened_by_versions_of_the_library_that_take_the_option_and_b
 
 
 def test_a_secret_is_found_over_tiles_of_which_some_were_read_before(tmp_path, monkeypatch):
-    path = movie(tmp_path / "clip.mp4", shades(20, 200), rate=1)
-    words = {True: "password:", False: SECRET}
-    given = reads(monkeypatch, lambda shade: words[shade < 110])
-    first = read(monkeypatch, path, sheet=[0, 1000])
-    assert first["tile_texts"] and [verdict for *_, verdict in first["tiles"]] == ["clean"] and len(given) == 1  # a label alone is none
+    path = movie(tmp_path / "clip.mp4", shades(20, 90, 200), rate=1)
+    words = {20: "Agenda", 90: "password:", 200: SECRET}
+    given = reads(monkeypatch, lambda shade: words[min(words, key=lambda k: abs(k - shade))])
+    first = read(monkeypatch, path, sheet=[0, 2000])
+    assert first["tile_texts"] and [verdict for *_, verdict in first["tiles"]] == ["clean", "clean"] and len(given) == 2  # a label alone is none
     for consent in (False, True):
         given.clear()
         result = {"observations": []}
         with pytest.raises((media_worker.Refused, visual_open.VisualOpenError), match="secret_refused"):
-            media_worker.read_video(task(path, sheet=[0, 2000], known_tiles=first["tile_texts"], allow_uninspected_visual=consent), result,
+            media_worker.read_video(task(path, sheet=[0, 3000], known_tiles=first["tile_texts"], allow_uninspected_visual=consent), result,
                                     media_worker.Recognizer(float("inf")))
         assert len(given) == 1 and "secret" in [verdict for *_, verdict in result["tiles"]] and "sheet" not in result
         assert SECRET not in json.dumps(result)
 
 
+def inked_shades(*of):
+    """Pictures of `(508, 960)` (`2x` a `480x254` `2x2` tile frame) with dark glyph strokes inside the mock text boxes."""
+    out = []
+    for shade in of:
+        frame = np.full((508, 960, 3), shade, np.uint8)
+        for x0, y0, x1, y1 in ((30, 26, 80, 34), (30, 66, 80, 74), (110, 66, 130, 74), (160, 66, 180, 74), (205, 66, 215, 74), (260, 66, 280, 74)):
+            frame[2 * y0:2 * y1, 2 * x0:2 * x1] = shade // 4
+        out.append(frame)
+    return out
+
+
 def unsure(monkeypatch, says):
-    """Have text recognition find `says(shade of the tile)`, a list of `(box, text, score)`, but nothing where all is black. Counts its readings."""
+    """Have text recognition find `says(shade of the tile)`, a list of `(box, text, score)`, but nothing where a box was masked flat. Counts its readings."""
     given = []
 
     def engine(pixels):
         given.append(1)
-        lit = lambda box: not all(np.isfinite(np.ravel(box))) or pixels[int(box[0][1]) + 1:int(box[-1][1]), int(box[0][0]) + 1:int(box[1][0])].any()
+
+        def lit(box):
+            if not all(np.isfinite(np.ravel(box))):
+                return True
+            patch = pixels[int(box[0][1]) + 1:int(box[-1][1]), int(box[0][0]) + 1:int(box[1][0])]
+            return bool(patch.any() and (int(np.ptp(pixels[:, 20:460])) <= 4 or int(np.ptp(patch)) > 8))
+
         return [line for line in says(int(pixels[5, 310, 0])) if lit(line[0])], None
     monkeypatch.setattr(media_worker.Recognizer, "_load", lambda self: engine)
     return given
@@ -1079,22 +1096,23 @@ def sheet_of(path, **more):
 
 def served_tiles(result):
     served = Image.open(io.BytesIO(base64.b64decode(result["sheet"]["png_b64"]))).convert("RGB")
-    return [np.asarray(served.crop((x, y, x + 320, y + 180))) for x, y in ((0, 0), (320, 0), (0, 180))]
+    return [np.asarray(served.crop((x, y, x + 480, y + 254))) for x, y in ((0, 0), (480, 0), (0, 270))]
 
 
 def test_what_could_not_be_read_in_a_tile_is_blacked_out_and_the_tile_read_again_as_it_is_served(tmp_path, monkeypatch):
-    path, sure = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1), (at(20, 20, 90, 40), "Agenda", 0.9)
+    path, sure = movie(tmp_path / "clip.mp4", inked_shades(40, 120, 200), rate=1), (at(20, 20, 90, 40), "Agenda", 0.9)
     given = unsure(monkeypatch, lambda shade: [sure, *([(at(100, 60, 140, 80), "A9enba", 0.3), (at(200, 60.5, 219.2, 80), "", 0.8)] if 80 < shade < 160 else [])])
     refusal, result = sheet_of(path)
     assert refusal is None and result["sheet"]["pixels"] == "inspected" and result["sheet"]["redacted_tiles"] == (1000,) and len(given) == 4
     assert "A9enba" not in json.dumps(result) and [verdict for *_, verdict in result["tiles"]] == ["clean"] * 3
     tiles = served_tiles(result)
     for tile, (_, digest, _) in zip(tiles, result["tiles"]):
-        assert digest == hashlib.sha256(b"320x180:" + tile.tobytes()).hexdigest() and digest in result["tile_texts"]
+        assert digest == hashlib.sha256(b"480x254:" + tile.tobytes()).hexdigest() and digest in result["tile_texts"]
     assert len(result["tile_texts"]) == 3  # the tile as it was before is not remembered as a clean one
-    dark = np.zeros((180, 320), bool)
-    dark[58:83, 98:143] = dark[58:83, 198:223] = True  # two pixels more on each side
-    assert not tiles[1][dark].any() and (tiles[1][:140][~dark[:140]] > 80).all() and (tiles[0][:140] > 20).all()
+    masked = np.zeros((254, 480), bool)
+    masked[55:86, 95:146] = masked[55:86, 195:226] = True
+    assert int(np.ptp(tiles[1][55:86, 95:146])) == 0 and int(np.ptp(tiles[1][55:86, 195:226])) == 0
+    assert (tiles[1][masked] > 105).all() and tiles[1][26:34, 30:80].min() < 50 and tiles[0][26:34, 30:80].min() < 20
 
     deeper = lambda count: lambda shade: [(at(100 + 50 * n, 60, 140 + 50 * n, 80), "", 0.1) for n in range(count) if n < rounds[0]]
     for count, refused in ((2, None), (3, "visual_uninspected_pixels")):  # each time one more is found
@@ -1105,7 +1123,9 @@ def test_what_could_not_be_read_in_a_tile_is_blacked_out_and_the_tile_read_again
         assert refusal == refused and (refused is None or "sheet" not in result and len(result["tile_texts"]) == 2)
     rounds = [0]
     refusal, result = sheet_of(path, allow_uninspected_visual=True)
-    assert refusal is None and result["sheet"]["pixels"] == "uninspected" and not served_tiles(result)[1][58:83, [*range(98, 143), *range(148, 193)]].any()  # what is black stays black
+    shown_t1 = served_tiles(result)[1]
+    assert refusal is None and result["sheet"]["pixels"] == "uninspected"
+    assert int(np.ptp(shown_t1[55:86, 95:146])) == 0 and int(np.ptp(shown_t1[55:86, 145:196])) == 0 and shown_t1[66:74, 205:215].min() < 50
 
 
 LABEL, VALUE, FAINT = "password:", SECRET + "7", 0.2
@@ -1139,7 +1159,7 @@ def test_a_credential_refuses_the_sheet_however_unsure_it_was_read(tmp_path, mon
 
 
 def test_a_credential_that_only_a_later_reading_finds_is_told_of_the_tile_as_it_was_before(tmp_path, monkeypatch):
-    path, noise = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1), (at(20, 20, 90, 40), "~", FAINT)
+    path, noise = movie(tmp_path / "clip.mp4", inked_shades(40, 120, 200), rate=1), (at(20, 20, 90, 40), "~", FAINT)
     unsure(monkeypatch, lambda shade: [])
     plain = [digest for _, digest, _ in sheet_of(path)[1]["tiles"]]
     for consent in (False, True):
@@ -1150,7 +1170,8 @@ def test_a_credential_that_only_a_later_reading_finds_is_told_of_the_tile_as_it_
         assert refusal == "secret_refused" and "sheet" not in result and [t for t in result["tiles"] if t[2] == "secret"][-1][:2] == [1000, plain[1]]
 
 
-@pytest.mark.parametrize("box", [[[float("nan")] * 2] * 4, at(-5, 20, 90, 40), at(20, 20, 330, 40), at(90, 20, 90, 40), at(20, 20, 90, 40)[:3], "failed"])
+@pytest.mark.parametrize("box", [[[float("nan")] * 2] * 4, at(-5, 20, 90, 40), at(20, 20, 500, 40), at(20, 20, 90, 260),
+                                 at(90, 20, 90, 40), at(20, 20, 90, 40)[:3], "failed"])
 def test_a_place_that_cannot_be_told_is_never_taken_for_blacked_out(tmp_path, monkeypatch, box):
     path = movie(tmp_path / "clip.mp4", shades(40, 120, 200, size=(720, 1280)), rate=1)
 
@@ -1813,16 +1834,17 @@ def test_a_sheet_keeps_its_first_middle_and_last_picture_unless_something_flashe
         image = np.asarray(Image.open(io.BytesIO(base64.b64decode(shown["png_b64"]))).convert("L"))
         (down, across), n = shown["layout"], len(shown["frame_ms"])
         high, wide = image.shape[0] // down, image.shape[1] // across
-        middles = [image[i // across * high + high // 2, i % across * wide + wide // 2 - 8:][:16].mean() for i in range(n)]
+        fh = high - visual_open.FOOTER_H
+        middles = [image[i // across * high + fh // 2, i % across * wide + wide // 2 - 8:][:16].mean() for i in range(n)]
         return list(shown["frame_ms"]), [at for at, light in zip(shown["frame_ms"], middles) if light > 240]
 
-    assert sheet("still.mp4", [look] * 90) == ([*range(0, 4500, 500)][:8] + [4450], [])
+    assert sheet("still.mp4", [look] * 90) == ([0], [])
     times, _ = sheet("moving.mp4", [np.roll(look, 2 * i, 1) for i in range(90)])
     assert [times[i] for i in (0, 4, 8)] == [0, 2000, 4450] and times == sorted(times)
     for first, size in ((0, 1), (0, 3), (1, 1), (5, 3), (9, 1), (9, 3), (39, 1), (39, 3), (40, 1), (45, 3), (49, 1), (79, 1), (80, 1), (85, 3), (89, 1)):
         times, white = sheet(f"{first}-{size}.mp4", [np.full_like(look, 255) if first <= i < first + size else look for i in range(90)])
         assert 50 * first in white and set(white) <= {50 * i for i in range(first, first + size)}, (first, size, times)
-        assert len(times) == 9 and times == sorted(times)
+        assert 1 <= len(times) <= 9 and times == sorted(times)
 
     dark, white = np.full_like(look, 20), np.full_like(look, 255)
     for count, first, size in ((45, 1, 3), (45, 2, 3), (90, 3, 6)):  # a flash that takes up most of the first ninth
@@ -2201,3 +2223,126 @@ def test_four_worker_cycles_leave_the_parent_no_larger(tmp_path, no_extras):
     before = cycle()  # one cycle first: it loads what the parent needs only once
     after = [cycle() for _ in range(4)][-1]
     assert after - before <= 2 * 1024 * 1024
+
+
+def test_contiguous_plateaus_preserve_recurrence_and_local_edits_and_deduplicate_ocr_calls(tmp_path, monkeypatch):
+    a, b = np.full((192, 256, 3), 40, np.uint8), np.full((192, 256, 3), 210, np.uint8)
+    given = reads(monkeypatch, lambda shade: "Slide A" if shade < 120 else "Slide B")
+    recurring = movie(tmp_path / "abab.mp4", [a] * 20 + [b] * 20 + [a] * 20 + [b] * 30, rate=20)
+    found = read(monkeypatch, recurring, sheet=[0, 4500])
+    assert found["sheet"]["frame_ms"] == (0, 1000, 2000, 3000) and all(type(t) is int for t in found["sheet"]["frame_ms"])
+    assert found["sheet"]["layout"] == (2, 2) and found["sheet"]["pixels"] == "inspected"
+    assert len(given) == 2  # A and B are each recognized once because footer timestamps sit outside the served frame crops
+    assert found["tiles"][0][1] == found["tiles"][2][1] and found["tiles"][1][1] == found["tiles"][3][1]
+
+    # A subtle 16x16 localized edit (global mean < 0.75 on 64x48, max 4x4 cell > 6.0) breaks the static plateau.
+    base = np.full((192, 256, 3), 40, np.uint8)
+    edited_slide = base.copy()
+    edited_slide[160:176, 200:216] = 220
+    given.clear()
+    local = movie(tmp_path / "local.mp4", [base] * 40 + [edited_slide] * 50, rate=20)
+    local_res = read(monkeypatch, local, sheet=[0, 4500])
+    assert local_res["sheet"]["frame_ms"] == (0, 2000) and local_res["sheet"]["layout"] == (1, 2)
+
+    # Periodic stroboscopic motion (89-frame period-3 and 2-frame-hold A,A,B,B,...) never collapses at restored middle/final anchors.
+    c = np.full((192, 256, 3), 125, np.uint8)
+    period3 = [([a, b, c][i % 3]) for i in range(89)]
+    hold2_a = [(a if (i // 2) % 2 == 0 else b) for i in range(90)]
+    hold2_b = [(a if ((i + 1) // 2) % 2 == 0 else b) for i in range(90)]
+    for idx, seq in enumerate((period3, hold2_a, hold2_b)):
+        end_ms = 50 * len(seq)
+        clip = movie(tmp_path / f"periodic_{idx}.mp4", seq, rate=20)
+        periodic = read(monkeypatch, clip, sheet=[0, end_ms])["sheet"]
+        assert len(periodic["frame_ms"]) == 9 and periodic["layout"] == (3, 3), (idx, periodic["frame_ms"])
+        rendered = Image.open(io.BytesIO(base64.b64decode(periodic["png_b64"]))).convert("RGB")
+        # Single-timestamp badges fit well left of x=70 on a 320px tile; range badges ("mm:ss.mmm-mm:ss.mmm") reach past x=80.
+        for n in range(9):
+            left, top = n % 3 * 320, n // 3 * 180
+            footer_right = np.asarray(rendered.crop((left + 72, top + 180 - visual_open.FOOTER_H, left + 160, top + 180)))
+            assert int(footer_right.max()) == 0, (idx, n)
+
+    # Sheet Recognizer sets rec_batch_num = 1 and updates slowest downward after its first measured tile.
+    if media_obs.ocr_backend() is not None:
+        monkeypatch.undo()
+        sheet_rec = media_worker.Recognizer(float("inf"), sheet=True)
+        plain_rec = media_worker.Recognizer(float("inf"), sheet=False)
+        assert sheet_rec.ready() and plain_rec.ready()
+        sub = getattr(sheet_rec.engine, "text_recognizer", None) or getattr(sheet_rec.engine, "text_rec", None)
+        if hasattr(sub, "rec_batch_num"):
+            plain_sub = getattr(plain_rec.engine, "text_recognizer", None) or getattr(plain_rec.engine, "text_rec", None)
+            assert sub.rec_batch_num == 1 and plain_sub.rec_batch_num >= 1
+    fast = media_worker.Recognizer(time.monotonic() + 7.0, sheet=True)
+    fast.slowest = media_worker.TILE_S
+    fast.engine = lambda pixels: ([], None)
+    obs = [media_worker._observation("video_tile", f"video:t={i}") for i in range(3)]
+    for i, item in enumerate(obs):
+        fast.add(item, Image.new("RGB", (32, 24), (10 * i, 20, 30)))
+    fast.run()
+    assert fast.measured is True and fast.slowest < 1.0 and all(o["metadata"]["ocr_status"] == "ok" for o in obs)
+
+
+@needs_ocr
+def test_dense_ruled_light_and_dark_tables_mask_unread_rows_without_clipping_neighbors(tmp_path):
+    def table_frame(dark, shift):
+        bg = (22, 24, 29) if dark else (250, 250, 252)
+        fg = (232, 236, 242) if dark else (20, 24, 30)
+        rule = (95, 100, 112) if dark else (150, 155, 165)
+        micro = (130, 136, 148) if dark else fg
+        im = Image.new("RGB", (1280, 720), bg)
+        draw = ImageDraw.Draw(im)
+        font = ImageFont.load_default(42)
+        draw.rectangle((1100, 40 + 40 * shift, 1220, 110 + 40 * shift), fill=rule)
+        for y, text in ((90, "QUARTERLY REPORT"), (205, "NET MARGIN 3105"), (300, "OPERATING 4820")):
+            draw.text((80, y), text, fill=fg, font=font)
+            draw.line((60, y + 54, 1050, y + 54), fill=rule, width=4)
+        arr = np.asarray(im).copy()
+        rng = np.random.default_rng(7)
+        for x in range(85, 480, 9):
+            h = int(rng.integers(10, 18))
+            arr[162:162 + h, x:x + 3] = micro
+            arr[166:170, x:x + 7] = micro
+        return arr
+
+    for dark in (False, True):
+        path = movie(tmp_path / f"table_{dark}.mp4", [table_frame(dark, i) for i in range(5)], rate=1)
+        result = {"observations": []}
+        media_worker.read_video(task(path, sheet=[0, 5000]), result, media_worker.Recognizer(float("inf")))
+        assert result["sheet"]["pixels"] == "inspected" and result["sheet"]["layout"] == (2, 3)
+        joined = "\n".join(result["tile_texts"].values())
+        assert "3105" in joined and "4820" in joined
+
+
+@needs_ocr
+@pytest.mark.parametrize("kind", ["10pt_footnote", "bottom_left_edge", "faint_secret", "dark_mode_10pt", "split_across_tiles"])
+def test_a_credential_in_a_slide_footnote_corner_or_split_across_tiles_refuses_the_sheet(tmp_path, kind):
+    val = SECRET + "9"
+    if kind == "10pt_footnote":
+        im = Image.new("RGB", (1920, 1080), "white")
+        ImageDraw.Draw(im).text((80, 80), "SYSTEM ARCHITECTURE OVERVIEW", fill="black", font=ImageFont.load_default(48))
+        ImageDraw.Draw(im).text((80, 1030), f"password: {val}", fill="black", font=ImageFont.load_default(14))
+        pictures = [np.asarray(im)] * 4
+    elif kind == "bottom_left_edge":
+        im = Image.new("RGB", (1920, 1080), "white")
+        ImageDraw.Draw(im).text((12, 1042), f"password: {val}", fill="black", font=ImageFont.load_default(24))
+        pictures = [np.asarray(im)] * 4
+    elif kind == "faint_secret":
+        im = Image.new("RGB", (1920, 1080), (245, 245, 245))
+        ImageDraw.Draw(im).text((80, 400), f"password: {val}", fill=(190, 190, 190), font=ImageFont.load_default(26))
+        pictures = [np.asarray(im)] * 4
+    elif kind == "dark_mode_10pt":
+        im = Image.new("RGB", (1920, 1080), (20, 22, 28))
+        ImageDraw.Draw(im).text((80, 80), "DEPLOY CONSOLE", fill=(235, 238, 245), font=ImageFont.load_default(44))
+        ImageDraw.Draw(im).text((80, 980), f"api_key: {val}", fill=(235, 238, 245), font=ImageFont.load_default(15))
+        pictures = [np.asarray(im)] * 4
+    else:
+        first, second = Image.new("RGB", (1280, 720), "white"), Image.new("RGB", (1280, 720), (235, 240, 250))
+        ImageDraw.Draw(first).text((80, 300), "password:", fill="black", font=ImageFont.load_default(40))
+        ImageDraw.Draw(second).text((80, 300), val, fill="black", font=ImageFont.load_default(40))
+        pictures = [np.asarray(first)] * 2 + [np.asarray(second)] * 2
+
+    path = movie(tmp_path / f"{kind}.mp4", pictures, rate=1)
+    for consent in (False, True):
+        result = {"observations": []}
+        with pytest.raises((media_worker.Refused, visual_open.VisualOpenError)) as caught:
+            media_worker.read_video(task(path, sheet=[0, 4000], allow_uninspected_visual=consent), result, media_worker.Recognizer(float("inf")))
+        assert caught.value.reason == "secret_refused" and "sheet" not in result and SECRET not in json.dumps(result)

@@ -59,9 +59,9 @@ from .extract import canonical_json
 from .media_obs import (MAX_EXCERPT_CHARS, MAX_ITEMS, MIN_LINE_SCORE, OCR_PACKAGES, TRUST_TIER, canonical_rect,
                         canonicalize_pdf_link, ocr_backend)
 from .traces import _hex, video_at
-from .visual_open import (MAX_DPI, MAX_EDGE, MAX_INPUT_BYTES, MAX_INPUT_PIXELS, MAX_PIXELS, MAX_TILES, MAX_VIDEO_BYTES, MAX_VIDEO_RENDER_MS,
-                          MAX_PNG_BYTES, TILE_SIZES, VIDEO_READ_BYTES, Unread, VisualOpenError, fit_page_scale, image_header_size, load_bounded_image,
-                          pdf_semantic_objects, redact_visual_text, render_video_contact_sheet, secret_spans)
+from .visual_open import (FOOTER_H, MAX_DPI, MAX_EDGE, MAX_INPUT_BYTES, MAX_INPUT_PIXELS, MAX_PIXELS, MAX_PNG_BYTES, MAX_TILES, MAX_VIDEO_BYTES,
+                          MAX_VIDEO_RENDER_MS, TILE_SIZES, VIDEO_READ_BYTES, Unread, VisualOpenError, fit_page_scale, image_header_size,
+                          load_bounded_image, pdf_semantic_objects, redact_visual_text, render_video_contact_sheet, secret_spans, tile_sizes_for)
 
 MAX_BYTES, MAX_CUSTODY_BYTES, MAX_UNITS, THREADS = 4 * 1024 * 1024, 64 * 1024, 32, 1
 # The caller ends this process at 60 s and then gets nothing, so work stops earlier. A raster is started only if it would
@@ -216,16 +216,17 @@ def ocr_texts(output: Any) -> list[str]:
 
 
 def _unread(lines: list[tuple[list[list[float]], str, float]], size: tuple[int, int]) -> Unread | None:
-    """Where in a picture of this size nothing sure was read. None if one of these places cannot be told."""
-    places = []
+    """Where in a picture of this size nothing sure was read, and where sure lines stand. None if an unsure place cannot be told."""
+    places, keep = [], []
     for box, text, score in lines:
-        if text.strip() and score >= MIN_LINE_SCORE:
-            continue
+        sure = bool(text.strip() and score >= MIN_LINE_SCORE)
         (left, right), (top, bottom) = ((min(at), max(at)) for at in zip(*box))
         if not (0 <= left < right <= size[0] and 0 <= top < bottom <= size[1]):
-            return None
-        places.append((math.floor(left), math.floor(top), math.ceil(right), math.ceil(bottom)))
-    return Unread(tuple(places)) if places else None
+            if not sure:
+                return None
+            continue
+        (keep if sure else places).append((math.floor(left), math.floor(top), math.ceil(right), math.ceil(bottom)))
+    return Unread(tuple(places), tuple(keep)) if places else None
 
 
 class Recognizer:
@@ -236,7 +237,7 @@ class Recognizer:
     def __init__(self, deadline: float, *, sheet: bool = False):
         self.deadline, self.sheet, self.engine, self.missing = deadline, sheet, None, None
         self.waiting: list[tuple[dict[str, Any], bytes]] = []
-        self.held, self.slowest, self.texts = 0, RASTER_S, {}
+        self.held, self.slowest, self.measured, self.texts = 0, RASTER_S, False, {}
         self.unsure: dict[str, tuple[str, Unread | None]] = {}
 
     def ready(self) -> bool:
@@ -279,12 +280,15 @@ class Recognizer:
             import cv2
             cv2.setNumThreads(THREADS)
             if name == "rapidocr":
-                return package.RapidOCR(params={"Global.text_score": 0.0})
-            engine = package.RapidOCR()
-            engine.text_score = 0.0
-            steps = getattr(getattr(engine, "text_detector", None), "preprocess_op", None)
-            if self.sheet and isinstance(steps, list):  # else two more copies of what it is given are held while it finds the lines
-                steps.append(lambda made: iter([np.ascontiguousarray(made[0]), *made[1:]]))
+                engine = package.RapidOCR(params={"Global.text_score": 0.0})
+            else:
+                engine = package.RapidOCR()
+                engine.text_score = 0.0
+                steps = getattr(getattr(engine, "text_detector", None), "preprocess_op", None)
+                if self.sheet and isinstance(steps, list):  # else two more copies of what it is given are held while it finds the lines
+                    steps.append(lambda made: iter([np.ascontiguousarray(made[0]), *made[1:]]))
+            if self.sheet and hasattr(rec := getattr(engine, "text_recognizer", None) or getattr(engine, "text_rec", None), "rec_batch_num"):
+                rec.rec_batch_num = 1
             return engine
         finally:
             put(lean, plain)
@@ -323,7 +327,9 @@ class Recognizer:
                                        unicodedata.normalize("NFKC", "\n".join(read)))
                 except Exception:  # noqa: BLE001 - one unreadable raster must not cost the others
                     self.texts[key] = "failed", unicodedata.normalize("NFKC", "\n".join(ocr_texts(output)))
-                self.slowest = max(self.slowest, time.monotonic() - start)
+                elapsed = time.monotonic() - start
+                self.slowest = elapsed if self.sheet and not self.measured else max(self.slowest, elapsed)
+                self.measured = True
                 check()
             observation["metadata"]["ocr_status"], observation["text_excerpt"] = self.texts[key]
 
@@ -990,12 +996,12 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
     sheet_ocr = Recognizer(min(ocr.deadline, time.monotonic() + SHEET_S), sheet=True)
     sheet_ocr.slowest = TILE_S
     video.work = Work(sheet_ocr.deadline)
-    chosen: dict[int, tuple[float, int, Any]] = {}  # which ninth -> (how much it differs, when, the picture)
-    anchors: dict[int, tuple[float, int, Any]] = {}  # the same of the first, the middle and the last picture
+    chosen: dict[int, tuple[float, int, Any, Any]] = {}  # which ninth -> (how much it differs, when, the picture, tiny)
+    anchors: dict[int, tuple[float, int, Any, Any]] = {}  # the same of the first, the middle and the last picture
     changes: list[float] = []
     sample, step = [], 1  # every `step`th picture of the part, made small
     opening = turn = turned = None  # the first picture, and the one chosen from the first ninth: which one it is, and what it looks like
-    final: tuple[int, Any] | None = None
+    final: tuple[float, int, Any, Any] | None = None
     before, middle = None, MAX_TILES // 2
 
     for at, frame in _shown_in(video, start, end):
@@ -1011,16 +1017,16 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
                 sample, step = sample[::2], 2 * step
             sample.append(tiny.astype(np.uint8))
         if (fresh := part not in chosen) or differs > chosen[part][0] + 1.0:
-            chosen[part] = differs, at, _small(frame)
+            chosen[part] = differs, at, _small(frame), tiny
             if part == 0:
                 turn, turned = len(changes), tiny
             if fresh and part in (0, middle):
                 anchors[part] = chosen[part]
         if part == MAX_TILES - 1:
-            final = at, frame
+            final = differs, at, frame, tiny
         video.envelope.check(now=False)
     if final is not None:
-        anchors[MAX_TILES - 1] = 0.0, final[0], _small(final[1])
+        anchors[MAX_TILES - 1] = final[0], final[1], _small(final[2]), final[3]
     usual = float(np.median(changes)) if changes else 0.0
     limit = usual + max(1.0, 6 * 1.4826 * float(np.median(np.abs(np.array(changes) - usual)))) if changes else math.inf
 
@@ -1034,17 +1040,29 @@ def read_sheet(video: Video, task: dict[str, Any], result: dict[str, Any], ocr: 
 
     for part, anchor in anchors.items():
         if chosen[part][0] <= limit or part == 0 and only_ends_a_flash():
-            chosen[part] = anchor
-    frames = [(at, image) for _, (_, at, image) in sorted(chosen.items())]
+            chosen[part] = max(chosen[part][0], anchor[0]), *anchor[1:]
+    same = lambda a, b: float((d := np.abs(b - a)).mean()) <= 0.75 and float(d.reshape(12, 4, 16, 4).mean(axis=(1, 3)).max()) <= 6.0
+    runs: list[list[Any]] = []
+    for _, (differs, at, image, tiny) in sorted(chosen.items()):
+        if runs and differs <= 0.75 and same(runs[-1][3], tiny):
+            runs[-1][1] = at
+        else:
+            runs.append([at, at, image, tiny])
+    frames = []
+    for first_ms, last_ms, image, _ in runs:
+        if last_ms > first_ms:
+            image.info["end_ms"] = last_ms
+        frames.append((first_ms, image))
     times = [at for at, _ in frames]
-    chosen, anchors, sample = {}, {}, []
-    final = frame = before = opening = turned = anchor = tiny = None
+    chosen, anchors, sample, runs = {}, {}, [], []
+    final = frame = before = opening = turned = anchor = tiny = image = None
     video.close()  # what the decoder holds is not needed to read them, and there is no room for both
     result["tiles"], result["tile_texts"] = [], {}
     drawn: list[str] = []  # the digests of the tiles before anything in them was blacked out
 
     def inspect(tiles: list[str], shown: list[Any]) -> list[str | Unread | None]:
-        if len(shown) > MAX_TILES or any(tile.width > TILE_SIZES[0][0] or tile.height > TILE_SIZES[0][1] for tile in shown):
+        max_w, max_h = tile_sizes_for(math.ceil(math.sqrt(len(times))), TILE_SIZES)[0]
+        if len(shown) != len(times) or len(shown) > MAX_TILES or any(tile.width > max_w or tile.height > max_h - FOOTER_H for tile in shown):
             raise Refused("visual_input_malformed", "these are no tiles of a sheet")
         looked, ready = [], sheet_ocr.ready()
         video.envelope.check()

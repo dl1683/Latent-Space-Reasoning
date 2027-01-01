@@ -343,17 +343,20 @@ def test_a_contact_sheet_shows_frames_in_order_with_their_time_and_stays_within_
     asked = []
     clean = lambda tiles, shown: asked.append(tiles) or ["clean"] * len(tiles)
     for count, layout in ((1, (1, 1)), (3, (2, 2)), (5, (2, 3)), (9, (3, 3))):
+        tw, th = vo.tile_sizes_for(layout[1])[0]
+        fh = th - vo.FOOTER_H
         sheet = vo.render_video_contact_sheet("a.mp4", frames(count, 4000), 4000, 9000, clean)
         assert sheet.layout == layout and sheet.frame_ms == tuple(range(4000, 4000 + 500 * count, 500)) and sheet.picture.pixels == "inspected"
         im = Image.open(io.BytesIO(sheet.picture.png))
-        assert im.size == (sheet.picture.width, sheet.picture.height) == (layout[1] * 320, layout[0] * 180)
+        assert im.size == (sheet.picture.width, sheet.picture.height) == (layout[1] * tw, layout[0] * th)
         assert sheet.tile_sha256 == tuple(asked.pop()) and len(set(sheet.tile_sha256)) == count
-        for n, (_, frame) in enumerate(frames(count)):  # each at its place, letterboxed, with a label that is not of the picture
-            left, top = n % layout[1] * 320, n // layout[1] * 180
-            tile = im.convert("RGB").crop((left, top, left + 320, top + 180))
+        for n, (_, frame) in enumerate(frames(count)):  # each at its place, letterboxed, with a label strictly inside its footer strip
+            left, top = n % layout[1] * tw, n // layout[1] * th
+            tile = im.convert("RGB").crop((left, top, left + tw, top + th))
             near = lambda a, b: all(abs(x - y) <= 6 for x, y in zip(a, b))
-            assert near(tile.getpixel((160, 90)), frame.getpixel((0, 0))) and tile.getpixel((300, 10)) == (0, 0, 0)
-            assert any(sum(p) > 600 for p in tile.crop((0, 145, 100, 180)).get_flattened_data())
+            assert near(tile.getpixel((tw // 2, fh // 2)), frame.getpixel((0, 0))) and tile.getpixel((tw - 20, 4)) == (0, 0, 0)
+            assert all(p == (0, 0, 0) for p in tile.crop((0, fh - 8, tw, fh)).get_flattened_data())
+            assert any(sum(p) > 600 for p in tile.crop((0, fh, min(tw, 100), th)).get_flattened_data())
     heavy = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, clean)
     again = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, clean)
     assert len(heavy.picture.png) <= vo.MAX_PNG_BYTES and heavy.picture.png_sha256 == again.picture.png_sha256 == sha(heavy.picture.png)
@@ -378,11 +381,12 @@ def test_what_is_inspected_is_every_tile_as_it_is_served_and_smaller_tiles_come_
     for picture, (tiles, shown) in zip((full, small, poor), seen, strict=True):
         served = Image.open(io.BytesIO(picture.png)).convert("RGB")
         width, height = served.width // 3, served.height // 3
+        frame_h = height - vo.FOOTER_H
         assert width <= 320 and height <= 180
         for n, (digest, tile) in enumerate(zip(tiles, shown, strict=True)):
             left, top = n % 3 * width, n // 3 * height
-            assert tile.size == (width, height) and tile.tobytes() == served.crop((left, top, left + width, top + height)).tobytes()
-            assert digest == sha(b"%dx%d:" % (width, height) + tile.tobytes())
+            assert tile.size == (width, frame_h) and tile.tobytes() == served.crop((left, top, left + width, top + frame_h)).tobytes()
+            assert digest == sha(b"%dx%d:" % (width, frame_h) + tile.tobytes())
     assert [vo.video_clock(ms) for ms in (0, 42_041, 3_599_999, 1001)] == ["0:00.000", "0:42.041", "59:59.999", "0:01.001"]
 
 
@@ -396,12 +400,88 @@ def test_a_sheet_that_was_blacked_out_is_inspected_again_exactly_as_it_is_served
             return [vo.Unread(((10, 44, 29, 53),)) if n == 1 and len(seen) == 1 else "clean" for n in range(len(tiles))]
         sheet = vo.render_video_contact_sheet("a.mp4", frames(9, noise=True), 0, 15_000, inspect)
         served, (width, height) = Image.open(io.BytesIO(sheet.picture.png)).convert("RGB"), (sheet.picture.width // 3, sheet.picture.height // 3)
+        frame_h = height - vo.FOOTER_H
         assert sheet.picture.quantized is (most == 60_000) and sheet.redacted == (500,) and sheet.picture.pixels == "inspected" and len(seen) == 2
-        tiles = [served.crop((n % 3 * width, n // 3 * height, n % 3 * width + width, n // 3 * height + height)) for n in range(9)]
-        assert seen[1] == list(sheet.tile_sha256) == [sha(b"%dx%d:" % (width, height) + tile.tobytes()) for tile in tiles] and seen[0][1] != seen[1][1]
-        assert all(a == b < 40 for a, b in tiles[1].crop((8, 42, 32, 56)).getextrema())  # one dark colour, exactly black if all colours are kept
-    refused("invalid_inspection", vo.render_video_contact_sheet, "a.mp4", frames(1), 0, 5000, lambda tiles, shown: [vo.Unread(((900, 10, 950, 19),))],
-            allow_uninspected_visual=True)
+        tiles = [served.crop((n % 3 * width, n // 3 * height, n % 3 * width + width, n // 3 * height + frame_h)) for n in range(9)]
+        assert seen[1] == list(sheet.tile_sha256) == [sha(b"%dx%d:" % (width, frame_h) + tile.tobytes()) for tile in tiles] and seen[0][1] != seen[1][1]
+        assert all(a == b for a, b in tiles[1].crop((7, 41, 33, min(frame_h, 57))).getextrema())
+    monkeypatch.undo()
+    edge_seen = []
+    edge = vo.render_video_contact_sheet("a.mp4", frames(1), 0, 5000,
+                                         lambda tiles, shown: edge_seen.append(1) or ([vo.Unread(((940, 510, 960, 524),))] if len(edge_seen) == 1 else ["clean"]))
+    assert edge.picture.pixels == "inspected" and edge.redacted == (0,)
+    for bad in ((970, 10, 990, 19), (10, 520, 50, 525), (-1, 10, 20, 19), (30, 10, 20, 19), (960, 10, 960, 19)):
+        refused("invalid_inspection", vo.render_video_contact_sheet, "a.mp4", frames(1), 0, 5000, lambda tiles, shown, b=bad: [vo.Unread((b,))],
+                allow_uninspected_visual=True)
+
+
+def test_tile_sizes_for_honors_monkeypatch_and_footer_renders_ascii_range_without_tofu(monkeypatch):
+    assert vo.tile_sizes_for(1) == ((960, 540), (768, 432), (576, 324), (384, 216))
+    assert vo.tile_sizes_for(2) == ((480, 270), (384, 216), (288, 162), (192, 108))
+    assert vo.tile_sizes_for(3) == vo.TILE_SIZES
+    monkeypatch.setattr(vo, "TILE_SIZES", ((120, 90),))
+    assert vo.tile_sizes_for(1) == ((360, 270),) and vo.tile_sizes_for(2) == ((180, 135),)
+    patched = vo.render_video_contact_sheet("a.mp4", frames(1), 0, 5000, lambda tiles, shown: ["clean"])
+    assert (patched.picture.width, patched.picture.height) == (360, 270)
+    monkeypatch.undo()
+
+    plain_frame = Image.new("RGB", (128, 56), (240, 240, 240))
+    ranged_frame = Image.new("RGB", (128, 56), (240, 240, 240))
+    ranged_frame.info["end_ms"] = 21_599_999
+    bad_end = Image.new("RGB", (128, 56), (240, 240, 240))
+    bad_end.info["end_ms"] = True
+    single = vo._draw_sheet([(21_595_000, plain_frame)], (128, 72), 1)
+    ranged = vo._draw_sheet([(21_595_000, ranged_frame)], (128, 72), 1)
+    ignored = vo._draw_sheet([(21_595_000, bad_end)], (128, 72), 1)
+    assert single.tobytes() == ignored.tobytes()
+    # Frame area [0, 56) is pure (240, 240, 240) with zero footer bleed, and both tiles inspect to the exact same frame digest.
+    assert single.crop((0, 0, 128, 56)).tobytes() == ranged.crop((0, 0, 128, 56)).tobytes()
+    assert all(p == (240, 240, 240) for p in ranged.crop((0, 0, 128, 56)).get_flattened_data())
+    footer_single = [max(ranged.getpixel((x, y))[0] for y in range(56, 72)) > 60 for x in range(128)]
+    single_cols = [max(single.getpixel((x, y))[0] for y in range(56, 72)) > 60 for x in range(128)]
+    end_single = max(x for x, lit in enumerate(single_cols) if lit)
+    end_ranged = max(x for x, lit in enumerate(footer_single) if lit)
+    assert end_single < 70 < end_ranged < 126  # fits inside the smallest 128px fallback width without clipping
+    # Between the first timestamp and the second sits an ASCII '-' (1-2 lit rows tall, never a >=5-row .notdef tofu box).
+    dash_heights = [sum(ranged.getpixel((x, y))[0] > 60 for y in range(56, 72)) for x in range(end_single + 1, end_single + 8)]
+    assert any(1 <= h <= 2 for h in dash_heights) and max(dash_heights[:4]) <= 3
+
+
+def test_clean_box_padding_clamp_masks_full_unread_box_without_clipping_adjacent_lines_on_light_and_dark_tables():
+    import numpy as np
+    from PIL import ImageDraw
+
+    for bg, ink, rule in (((250, 250, 252), (20, 22, 26), (90, 95, 105)), ((22, 24, 29), (235, 238, 245), (105, 110, 120))):
+        im = Image.new("RGB", (320, 164), bg)
+        draw = ImageDraw.Draw(im)
+        draw.line((10, 48, 310, 48), fill=rule, width=1)  # 1px horizontal table rule inside 2px perimeter ring
+        draw.rectangle((52, 33, 92, 46), fill=ink)  # readable line above (whose unclipped DBNet box reaches y=52)
+        draw.rectangle((94, 50, 222, 56), fill=ink)  # wide unread subtitle line (bw=129 > 2*bh=14)
+        draw.rectangle((90, 58, 230, 66), fill=ink)  # readable line 2px below
+        draw.rectangle((40, 50, 80, 56), fill=ink)  # readable cell to the left
+        calls = []
+
+        def inspect(tiles, shown):
+            calls.append(shown[0].copy())
+            if len(calls) == 1:
+                return [vo.Unread(places=((94, 50, 222, 56),), keep=((52, 33, 92, 52), (90, 58, 230, 66), (40, 50, 80, 56)))]
+            return ["clean"]
+
+        sheet = vo.render_video_contact_sheet("a.mp4", [(0, im)], 0, 1000, inspect)
+        assert sheet.picture.pixels == "inspected" and len(calls) == 2
+        # For 1x1, frame (320, 164) is scaled up to (960, 492); test _mask_out directly at 1:1 tile coords as well.
+        direct = im.copy()
+        vo._mask_out(direct, (0, 0), (320, 164), vo.Unread(places=((94, 50, 222, 56),),
+                                                           keep=((52, 33, 92, 52), (90, 58, 230, 66), (40, 50, 80, 56))))
+        arr = np.asarray(direct)
+        # 100% of unread box [50..56, 94..222] is masked with local background median (ignoring the 1px table rule).
+        assert np.abs(arr[50:57, 94:223].astype(int) - np.array(bg)).max() <= 3
+        # Clean lines above, below, and to the left retain 100% of their ink pixels untouched.
+        assert (arr[33:47, 52:93] == ink).all()
+        assert (arr[58:67, 90:231] == ink).all()
+        assert (arr[50:57, 40:81] == ink).all()
+        # Uncluttered right side expanded horizontally by aspect-aware px = min(24, max(4, 3*7)) = 21 -> x1 = 243.
+        assert (arr[50:57, 223:244] == arr[50, 100]).all()
 
 
 def test_one_tile_with_a_secret_refuses_the_sheet_and_one_that_was_not_read_needs_consent():

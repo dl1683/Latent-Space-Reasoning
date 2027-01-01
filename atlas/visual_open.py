@@ -25,7 +25,7 @@ MAX_DPI, MAX_EDGE, MAX_PIXELS = 150, 2048, 3_000_000
 MAX_PNG_BYTES, MAX_FRAME_BYTES = 720 * 1024, 1024 * 1024
 MAX_CONCURRENT_VISUAL, SLOT_WAIT_S, MAX_FIELD_CHARS = 2, 5.0, 2000
 MAX_VIDEO_RENDER_MS, MAX_TILES, TILE_SIZES = 15_000, 9, ((320, 180), (256, 144), (192, 108), (128, 72))  # sizes in the order they are tried
-MAX_MASKINGS, MASK_MARGIN = 2, 2  # how often what could not be read in a tile is blacked out, and by how many pixels more on each side
+MAX_MASKINGS, FOOTER_H = 2, 16  # how often what could not be read in a tile is masked out, and the height of its time strip
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT_VISUAL)
 
 
@@ -294,38 +294,69 @@ def video_clock(ms: int) -> str:
     return f"{ms // 60_000}:{ms // 1000 % 60:02d}.{ms % 1000:03d}"
 
 
+def tile_sizes_for(columns: int, base: Sequence[tuple[int, int]] | None = None) -> tuple[tuple[int, int], ...]:
+    return tuple((w * 3 // columns, h * 3 // columns) for w, h in (TILE_SIZES if base is None else base))
+
+
 def _draw_sheet(frames: Sequence[tuple[int, Any]], size: tuple[int, int], columns: int) -> Any:
     from PIL import Image, ImageDraw, ImageFont
 
     width, height = size
+    _require(width > 0 and height > FOOTER_H, "visual_input_malformed", "tile size")
+    frame_h = height - FOOTER_H
     sheet = Image.new("RGB", (columns * width, -(-len(frames) // columns) * height))
-    draw, font = ImageDraw.Draw(sheet), ImageFont.load_default(max(11, height // 9))
+    font = ImageFont.load_default(11)
     for n, (ms, frame) in enumerate(frames):
-        scale = min(width / frame.width, height / frame.height)
-        shown = frame.convert("RGB").resize([max(1, min(edge, round(of * scale))) for of, edge in zip(frame.size, size)],
+        scale = min(width / frame.width, frame_h / frame.height)
+        shown = frame.convert("RGB").resize([max(1, min(edge, round(of * scale))) for of, edge in zip(frame.size, (width, frame_h))],
                                             Image.Resampling.LANCZOS)
         left, top = n % columns * width, n // columns * height
-        sheet.paste(shown, (left + (width - shown.width) // 2, top + (height - shown.height) // 2))
-        at = left + 4, top + height - 4
-        a, b, c, d = draw.textbbox(at, video_clock(ms), font=font, anchor="ls")
-        draw.rectangle((a - 3, b - 2, c + 3, d + 2), fill="black")
-        draw.text(at, video_clock(ms), font=font, anchor="ls", fill="white")
+        sheet.paste(shown, (left + (width - shown.width) // 2, top + (frame_h - shown.height) // 2))
+        bar = Image.new("RGB", (width, FOOTER_H))
+        end_ms = frame.info.get("end_ms") if isinstance(getattr(frame, "info", None), dict) else None
+        label = f"{video_clock(ms)}-{video_clock(end_ms)}" if type(end_ms) is int and end_ms > ms else video_clock(ms)
+        ImageDraw.Draw(bar).text((4, FOOTER_H // 2), label, font=font, anchor="lm", fill="white")
+        sheet.paste(bar, (left, top + frame_h))
     return sheet
 
 
 class Unread(NamedTuple):
     """Said of a tile of which all was looked at, but in some places, `(left, top, right, bottom)` in its pixels, nothing sure was read."""
     places: tuple[tuple[int, int, int, int], ...]
+    keep: tuple[tuple[int, int, int, int], ...] = ()
 
 
-def _black_out(sheet: Any, corner: tuple[int, int], size: tuple[int, int], places: Sequence[tuple[int, int, int, int]]) -> None:
+def _mask_out(sheet: Any, corner: tuple[int, int], size: tuple[int, int], unread: Unread) -> None:
+    import numpy as np
     from PIL import ImageDraw
 
     (left, top), (width, height), draw = corner, size, ImageDraw.Draw(sheet)
-    for a, b, c, d in places:
-        a, b, c, d = max(0, a - MASK_MARGIN), max(0, b - MASK_MARGIN), min(width - 1, c + MASK_MARGIN), min(height - 1, d + MASK_MARGIN)
-        _require(a <= c and b <= d, "invalid_inspection", "a place outside its tile")
-        draw.rectangle((left + a, top + b, left + c, top + d), fill="black")
+    frame_arr = np.asarray(sheet.crop((left, top, left + width, top + height)))
+    for a, b, c, d in unread.places:
+        _require(0 <= a <= c <= width and 0 <= b <= d <= height and a < width and b < height, "invalid_inspection", "a place outside its tile")
+        a, b, c, d = math.floor(a), math.floor(b), min(width - 1, math.ceil(c)), min(height - 1, math.ceil(d))
+        bw, bh = c - a + 1, d - b + 1
+        py = min(5, max(3, math.ceil(0.20 * bh)))
+        px = min(24, max(4, 3 * bh)) if bw > 2 * bh else min(6, max(3, math.ceil(0.20 * bh)))
+        x0, y0 = max(0, a - px), max(0, b - py)
+        x1, y1 = min(width - 1, c + px), min(height - 1, d + py)
+        for ca, cb, cc, cd in unread.keep:
+            if cc >= a and ca <= c:
+                if cb < b and cd < d:
+                    y0 = max(y0, min(b, cd + 2))
+                if cd > d and cb > b:
+                    y1 = min(y1, max(d, cb - 2))
+            if cd >= b and cb <= d:
+                if ca < a and cc < c:
+                    x0 = max(x0, min(a, cc + 2))
+                if cc > c and ca > a:
+                    x1 = min(x1, max(c, ca - 2))
+        oy0, oy1, ox0, ox1 = max(0, y0 - 2), min(height, y1 + 3), max(0, x0 - 2), min(width, x1 + 3)
+        mask = np.ones((oy1 - oy0, ox1 - ox0), dtype=bool)
+        mask[y0 - oy0:y1 + 1 - oy0, x0 - ox0:x1 + 1 - ox0] = False
+        ring = frame_arr[oy0:oy1, ox0:ox1][mask]
+        fill = tuple(int(v) for v in np.median(ring, axis=0)) if ring.size else (0, 0, 0)
+        draw.rectangle((left + x0, top + y0, left + x1, top + y1), fill=fill)
 
 
 def render_video_contact_sheet(source_id: str, frames: list[tuple[int, Any]], start_ms: int, end_ms: int,
@@ -334,7 +365,7 @@ def render_video_contact_sheet(source_id: str, frames: list[tuple[int, Any]], st
     """Up to `MAX_TILES` pictures of a video, `(ms, RGB image)` in the order of their time and all of them within `[start_ms, end_ms)`, as one
     PNG on which each says when it is shown. Smaller tiles are tried before fewer colours. `inspect` is given the digest and the picture of
     every tile, both exactly as they would be served, and says of each `clean`, `secret`, `Unread` or None if not all of it was read. One secret refuses all, whatever is allowed.
-    What is `Unread` is blacked out for good and all tiles are inspected again as they are then, up to `MAX_MASKINGS` times. One tile that was not read needs
+    What is `Unread` is masked out for good and all tiles are inspected again as they are then, up to `MAX_MASKINGS` times. One tile that was not read needs
     `allow_uninspected_visual`: no other tile, nor any other picture of the video, can speak for it. `frames` is emptied once they are drawn."""
     from PIL import Image
 
@@ -345,7 +376,7 @@ def render_video_contact_sheet(source_id: str, frames: list[tuple[int, Any]], st
     _require(len(frames) <= MAX_TILES and times == sorted(set(times)) and start_ms <= times[0] and times[-1] < end_ms, "invalid_interval",
              "the pictures are not of this part")
     columns = math.ceil(math.sqrt(len(frames)))
-    for quantized, size in itertools.product((False, True), TILE_SIZES):
+    for quantized, size in itertools.product((False, True), tile_sizes_for(columns)):
         sheet = _draw_sheet(frames, size, columns)
         if (png := _png(sheet, quantized)) is not None:
             break
@@ -353,19 +384,20 @@ def render_video_contact_sheet(source_id: str, frames: list[tuple[int, Any]], st
         raise VisualOpenError("visual_payload_too_large", "the pictures do not compress to 720 KiB")
     frames.clear()  # text recognition needs the room
     width, height = size
+    frame_size = width, height - FOOTER_H
     corners, redacted = [(n % columns * width, n // columns * height) for n in range(len(times))], set()
     for left_over in range(MAX_MASKINGS, -1, -1):
         sheet = Image.open(io.BytesIO(png)).convert("RGB")  # what is served, which need not be what was drawn
-        shown = [sheet.crop((left, top, left + width, top + height)) for left, top in corners]
-        tiles = [hashlib.sha256(b"%dx%d:" % size + tile.tobytes()).hexdigest() for tile in shown]
+        shown = [sheet.crop((left, top, left + frame_size[0], top + frame_size[1])) for left, top in corners]
+        tiles = [hashlib.sha256(b"%dx%d:" % frame_size + tile.tobytes()).hexdigest() for tile in shown]
         verdicts = list(inspect(tiles, shown))
         _require(len(verdicts) == len(tiles), "invalid_inspection")
         _require("secret" not in verdicts, "secret_refused", "text recognized in the picture looks like a credential")
-        unread = {n: v.places for n, v in enumerate(verdicts) if isinstance(v, Unread)}
+        unread = {n: v for n, v in enumerate(verdicts) if isinstance(v, Unread)}
         if not unread or not left_over or None in verdicts and allow_uninspected_visual is not True:  # done, or it cannot be shown anyway
             break
-        for n, places in unread.items():
-            _black_out(sheet, corners[n], size, places)
+        for n, item in unread.items():
+            _mask_out(sheet, corners[n], frame_size, item)
         redacted |= unread.keys()
         if (png := _png(sheet, quantized)) is None:
             quantized, png = True, _png(sheet, True)
