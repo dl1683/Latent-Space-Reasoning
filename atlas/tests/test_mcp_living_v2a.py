@@ -497,6 +497,7 @@ def test_a_cold_folder_answers_at_once_that_it_is_being_indexed(tmp_path, monkey
     with running(tmp_path) as daemon:
         try:
             until(lambda: daemon.state == "indexing", "indexing began")
+            assert not daemon.has_saved_index()
             for tool, more in (("atlas_map", {}), ("atlas_open", {"ptr_id": "p_000000000000_0"})):
                 began = time.monotonic()
                 found, size = call(daemon, tool, rid=LONG_ID, **more)
@@ -517,6 +518,40 @@ def test_a_cold_folder_answers_at_once_that_it_is_being_indexed(tmp_path, monkey
                 assert (told["error"], told["progress"], told["hint"]) == ("index_not_ready", found["progress"], found["hint"])
         finally:
             go.set()
+
+
+def test_a_saved_index_waits_for_startup_sync_and_scales_with_monkeypatched_wait(tmp_path, monkeypatch):
+    for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+        monkeypatch.setenv(name, str(tmp_path / "no-model"))
+    root = tmp_path / "saved"
+    put(root, {"readme.md": "# Shop\n\nOpen daily.\n"})
+    with running(root) as daemon:
+        until(lambda: daemon.state == "watching" and daemon.bundle is not None, "initial index is saved")
+        assert daemon.has_saved_index()
+    put(root, {"readme.md": "# Shop\n\nOpen weekdays.\n"})
+    real_sync, entered, release = Daemon._sync, threading.Event(), threading.Event()
+
+    def delayed_sync(self, *args):
+        entered.set()
+        release.wait(1.8)
+        return real_sync(self, *args)
+
+    monkeypatch.setattr(Daemon, "_sync", delayed_sync)
+    with running(root) as daemon:
+        try:
+            assert entered.wait(PATIENCE_S) and daemon.bundle is None and daemon.has_saved_index()
+            with monkeypatch.context() as fast:
+                fast.setattr(mcp_living, "FIRST_INDEX_WAIT_S", 0.05)
+                began = time.monotonic()
+                warming, _ = call(daemon, "atlas_map", query="weekdays")
+                assert time.monotonic() - began < 0.7 and warming["error"] == "index_not_ready"
+            began = time.monotonic()
+            found, size = call(daemon, "atlas_map", query="weekdays")
+            assert time.monotonic() - began < 3.8 and size <= MAP_BUDGET
+            assert "error" not in found and found["hits"][0]["source_id"] == "readme.md"
+            assert "weekdays" in found["hits"][0]["spans"][0]["preview"]
+        finally:
+            release.set()
 
 
 @pytest.mark.parametrize("text", ["\u8acb\u6c42\u66f8", "\U0001f680", "\"\\\n", "plain "], ids=["cjk", "emoji", "escapes", "ascii"])
@@ -1100,10 +1135,28 @@ def test_no_conflicts_are_told_as_what_they_are(legal, monkeypatch):
                     found = ask(**more)
                     assert found["hint"] == hint + scan + ("" if nli else off) and set(found["totals"].values()) == {0}
                     assert found.get("scan_pending", False) == bool(scan)
-        for some in (lead, with_conflicts(b, ("The caps differ", units)), with_conflicts(b, ("The caps differ", units))._replace(nli_enabled=False)):
-            legal.bundle = some
-            assert ask()["hint"] == OPEN_BOTH and sum(ask()["totals"].values()) == 1
-            assert ask(query="photosynthesis")["hint"].startswith(NONE_MATCHES)
+        pending_lead = copy.deepcopy(lead.tensions)
+        pending_lead.needs_reconcile = True
+        for bundle_lead, scan in ((lead._replace(nli_enabled=True), ""), (lead._replace(nli_enabled=True, tensions=pending_lead), unread)):
+            legal.bundle = bundle_lead
+            assert ask()["hint"] == OPEN_BOTH + scan and sum(ask()["totals"].values()) == 1
+            assert ask(query="photosynthesis")["hint"] == NONE_MATCHES + scan
+        recorded = with_conflicts(b, ("The caps differ", units))
+        for nli in (True, False):
+            for store, scan in ((b.tensions, ""), (pending, unread)):
+                notes = scan + ("" if nli else off)
+                legal.bundle = recorded._replace(nli_enabled=nli, tensions=store)
+                assert ask()["hint"] == OPEN_BOTH + notes and sum(ask()["totals"].values()) == 1
+                assert ask(query="photosynthesis")["hint"] == NONE_MATCHES + notes
+        flooded_bundle = with_conflicts(
+            b, *((f"Disagreement {n}: " + "liability cap clause differs across drafts. " * 5, units) for n in range(40))
+        )._replace(nli_enabled=False, tensions=pending)
+        legal.bundle = flooded_bundle
+        for rid in (LONG_ID, "x" * 126):
+            flooded, flooded_size = call(legal, "atlas_map", rid=rid, view="conflicts", k=20)
+            assert "error" not in flooded and 9_000 < flooded_size <= MAP_BUDGET
+            assert flooded["truncated"] is True and flooded["totals"]["conflicts"] == 40 and flooded["conflicts"]
+            assert flooded["scan_pending"] is True and flooded["hint"] == OPEN_BOTH + unread + off
         legal.bundle = lead._replace(nli_enabled=False)  # leads that are kept, but not told now
         assert ask()["hint"] == NONE_AT_ALL + off
         full, size = call(legal, "atlas_map", view="conflicts")

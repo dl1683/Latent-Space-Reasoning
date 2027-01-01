@@ -810,6 +810,77 @@ def test_every_commit_of_one_publication_counts_as_new(shop, monkeypatch):
         assert daemon.bundle.changed == {"policy.md", "new.md"}  # what a search marks as changed is all of it
 
 
+def test_cross_restart_retired_pointers_and_derived_locators_match_live_edits(tmp_path, monkeypatch):
+    for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+        monkeypatch.setenv(name, str(tmp_path / "no-model"))
+    initial = {
+        "policy.md": "# Refund policy\n\nRefunds within thirty days.\n",
+        "gone.md": "# Old memo\n\nRetire this file.\n",
+        "report.pdf": pdf("Page zero stays identical.", "Page one before edit.", "Page two stays identical."),
+    }
+    updates = {
+        "policy.md": "# Refund policy\n\nRefunds within fourteen days.\n",
+        "report.pdf": pdf("Page zero stays identical.", "Page one after offline edit.", "Page two stays identical."),
+    }
+    live_root, restart_root = tmp_path / "live", tmp_path / "restart"
+    put(live_root, initial), put(restart_root, initial)
+
+    def ptrs(bundle):
+        return {sid: [make_ptr_id(bundle.cursor, int(u)) for u in bundle.pin._generation.source_to_units[sid]]
+                for sid in ("gone.md", "policy.md", "report.pdf")}
+
+    def ask_changes(daemon, since):
+        reply = mcp_living.LivingSession(daemon, "one").reply("tools/call", {"name": "atlas_changes", "arguments": {"since": since}})
+        return json.loads(reply["content"][0]["text"])
+
+    with running(restart_root, "--encoder", "hash") as restart_daemon:
+        b_restart_0 = indexed(restart_daemon)
+        assert len(restart_daemon.steps) == 1
+        assert restart_daemon.steps[-1].units is None and restart_daemon.steps[-1].derived_parts is None
+        restart_cursor_0, restart_ptrs_0 = b_restart_0.cursor, ptrs(b_restart_0)
+
+    put(restart_root, updates)
+    (restart_root / "gone.md").unlink()
+
+    writing, look = threading.Lock(), Daemon._look
+
+    def locked_look(self):
+        with writing:
+            return look(self)
+
+    monkeypatch.setattr(Daemon, "_look", locked_look)
+
+    with running(live_root, "--encoder", "hash") as live_daemon:
+        b_live_0 = indexed(live_daemon)
+        assert len(live_daemon.steps) == 1
+        assert live_daemon.steps[-1].units is None and live_daemon.steps[-1].derived_parts is None
+        live_cursor_0, live_ptrs_0 = b_live_0.cursor, ptrs(b_live_0)
+        with writing:
+            (live_root / "gone.md").unlink()
+            put(live_root, updates)
+        until(lambda: live_daemon.bundle.generation != b_live_0.generation and live_daemon.state == "watching", "the edit is served")
+        assert len(live_daemon.steps) == 1
+        assert live_daemon.steps[-1].units is None and live_daemon.steps[-1].derived_parts is None
+        live_changes = ask_changes(live_daemon, live_cursor_0)
+
+    with running(restart_root, "--encoder", "hash") as restart_daemon:
+        b_restart_1 = indexed(restart_daemon)
+        assert b_restart_1.cursor != restart_cursor_0 and len(restart_daemon.steps) == 1
+        assert restart_daemon.steps[-1].units is None and restart_daemon.steps[-1].derived_parts is None
+        restart_changes = ask_changes(restart_daemon, restart_cursor_0)
+
+    assert live_changes["history_status"] == restart_changes["history_status"] == "ok"
+    assert len(live_changes["transitions"]) == len(restart_changes["transitions"]) >= 1
+    live_step, *live_more = live_changes["transitions"]
+    restart_step, *restart_more = restart_changes["transitions"]
+    assert all(not s["modified"] and s["retired_ptr_ids"] == [] for s in (*live_more, *restart_more))
+    assert {i["source_id"]: i["ptr_ids"] for i in live_step["retired_ptr_ids"]} == live_ptrs_0
+    assert {i["source_id"]: i["ptr_ids"] for i in restart_step["retired_ptr_ids"]} == restart_ptrs_0
+    live_locs = {i["source_id"]: i["locators"] for i in live_step["changed_locators"]}
+    restart_locs = {i["source_id"]: i["locators"] for i in restart_step["changed_locators"]}
+    assert restart_locs == live_locs and restart_locs["report.pdf"] == ["pdf:page=1"]
+
+
 # --- one writer ------------------------------------------------------------------------------
 
 def test_one_thread_writes_everything_and_answers_when_it_is_on_disk(shop, monkeypatch):

@@ -103,6 +103,15 @@ class Slice(NamedTuple):
     task_start_ms: int
 
 
+class _Step(NamedTuple):
+    """One committed generation on the way to the next publication; unit details are cleared once published."""
+    generation: Generation
+    census: Mapping[str, Any]
+    active: Any
+    units: Mapping[str, tuple[int, ...] | None] | None = None
+    derived_parts: Mapping[str, frozenset[tuple[str, int, str]]] | None = None
+
+
 class Bundle(NamedTuple):
     """Everything an answer may read. Replaced whole, never changed in place."""
     pin: Any  # immutable engine state; ptr_ids index its `pointers`
@@ -707,7 +716,7 @@ class Daemon:
         # Session -> `endpoint_key` of all it opened in this generation, oldest first: what it may confirm. Changed under the fence.
         self.opens: dict[str, dict[tuple[Any, ...], None]] = {}
         self._traces_dirty = False  # are records served that could not be saved; the next publication or the end tries again
-        self.steps: list[tuple] = []  # the published generation, then every one since: (generation, census, active units)
+        self.steps: list[_Step] = []  # the published generation, then every one since
         self.mapped, self.built = True, False  # does the index serve from its files; was it first built by this process
         self.atlas = self.encoder = self.manifest_stat = self.last_quiet = None
         self.policy, self.read_only, self.notices, self.sidecars = True, False, [], {}
@@ -853,6 +862,12 @@ class Daemon:
             pid = self._worker_sup.active_worker_pid()
             promised += max(0, max(VIDEO_ROOM, MEDIA_ROOM, SCORE_ROOM) - (atlas.ram_guard.process_rss_bytes(pid) or 0 if pid else 0))
         return promised
+
+    def has_saved_index(self) -> bool:
+        """Whether an index already exists in memory or on disk, so startup only has to check it against the folder."""
+        with contextlib.suppress(OSError):
+            return self.atlas is not None or (self.index / "manifest.json").is_file()
+        return self.atlas is not None
 
     def current_bundle(self, wait_s: float) -> Bundle | None:
         """The generation to answer from. None while an index that was just opened, or that another process just
@@ -1693,8 +1708,18 @@ class Daemon:
     def _note(self) -> None:
         """Remember the current generation as a step of its own, so that two commits never become one history entry."""
         pin = self.atlas.head().payload
-        step = Generation.of(pin), pin.source_obs, pin.active_set
-        self.steps = [*(s for s in self.steps if s[0] != step[0]), step]
+        gen = Generation.of(pin)
+        prior = next((s for s in self.steps if s.generation == gen), None)
+        units, derived = (prior.units, prior.derived_parts) if prior is not None else (None, None)
+        if units is None and (self.bundle is None or (bool(self.steps) and self.bundle.generation != gen)):
+            raw_units, pointers = pin._generation.source_to_units, pin.pointers
+            units = {sid: tuple(int(u) for u in uids) if len(uids := raw_units.get(sid, ())) <= MAX_LOCATORS else None
+                     for sid in pin.source_obs}
+            derived = {sid: frozenset((str(p.locator), int(p.utf8_start), str(p.derived_span_sha256))
+                                      for u in raw_units.get(sid, ()) for p in (pointers[int(u)],))
+                       for sid, e in pin.source_obs.items() if e.get("kind") == "derived"}
+        step = _Step(gen, pin.source_obs, pin.active_set, units, derived)
+        self.steps = [*(s for s in self.steps if s.generation != gen), step]
 
     def _committed(self) -> None:
         self.mapped = False
@@ -1711,7 +1736,7 @@ class Daemon:
         self.encoder, self.mapped = encoder, True
         self.manifest_stat = stat
         self._note()
-        return self.steps[-1][0] == committed
+        return self.steps[-1].generation == committed
 
     def _stat(self, path: str | Path) -> tuple[int, int] | None:
         with contextlib.suppress(OSError):
@@ -1905,7 +1930,7 @@ class Daemon:
                 report = self.atlas.maintain(  # the first files of an empty index start its word statistics afresh
                     add_or_edit_sources=payloads, withdraw_sources=sorted(gone), empty_sources=empty, persist_dir=self.index,
                     rotate_epoch=not any(snap.source_to_units.values()), include_containers=self.policy)
-                if Generation.of(self.atlas.head().payload) != self.steps[-1][0]:
+                if Generation.of(self.atlas.head().payload) != self.steps[-1].generation:
                     self._committed()
                 if report.recommend_rotate:
                     self.atlas.maintain(rotate_epoch=True, persist_dir=self.index)
@@ -1993,13 +2018,13 @@ class Daemon:
             traceback.print_exc()
             return TensionStore(generation)
 
-    def _step_details(self, was: tuple, now: tuple, pin: Any) -> dict[str, Any]:
+    def _step_details(self, was: _Step, now: _Step, pin: Any) -> dict[str, Any]:
         """The pointer ids a step retired and made current, and the changed pages, paragraphs or rows of documents, for what can
-        still be looked up: the bundle being replaced and the generation about to be served. A pointer opens only with the
-        cursor being served, so those of an edit that a rotation followed are the ones that hold after the rotation."""
+        still be looked up: the noted step, the bundle being replaced and the generation about to be served. A pointer opens only
+        with the cursor being served, so those of an edit that a rotation followed are the ones that hold after the rotation."""
         from .tensions import MAX_INLINE_DOCS
 
-        (from_, before, _), (_, after, _), old = was, now, self.bundle
+        from_, before, after, old = was.generation, was.census, now.census, self.bundle
         changed, removed = _changed(before, after)
         if len(changed) + len(removed) > MAX_INLINE_DOCS:
             return {}
@@ -2007,19 +2032,25 @@ class Daemon:
         def units(source: Any, sid: str) -> list[int]:
             return [int(u) for u in source._generation.source_to_units.get(sid, ())]
 
-        def ids(source: Any, generation: Generation, sid: str) -> Any:
-            found = units(source, sid)
-            return [make_ptr_id(generation.cursor, u) for u in found] if len(found) <= MAX_LOCATORS else "unknown"
+        def ids_for(uids: Sequence[int] | None, generation: Generation) -> Any:
+            return [make_ptr_id(generation.cursor, u) for u in uids] if uids is not None and len(uids) <= MAX_LOCATORS else "unknown"
 
-        def parts(source: Any, sid: str) -> set[tuple[str, int, str]]:
-            return {(p.locator, p.utf8_start, p.derived_span_sha256) for u in units(source, sid) for p in [source.pointers[u]]}
+        def parts(source: Any, sid: str) -> frozenset[tuple[str, int, str]]:
+            return frozenset((p.locator, p.utf8_start, p.derived_span_sha256) for u in units(source, sid) for p in (source.pointers[u],))
 
         final = {s for s in changed if pin.source_obs.get(s) == after[s]}  # not changed again by a later step
-        more: dict[str, Any] = {"current_ptr_ids": {s: ids(pin, Generation.of(pin), s) for s in final}}
-        if old is not None and old.generation == from_:
-            more["retired_ptr_ids"] = {s: ids(old.pin, from_, s) for s in (*changed, *removed) if s in before}
-            documents = [s for s in final if after[s].get("kind") == "derived" and before.get(s, {}).get("kind") == "derived"]
-            differ = {s: sorted({p[0] for p in parts(old.pin, s) ^ parts(pin, s)}, key=lambda at: atlas.extract.locator_place(at)[1])
+        served = Generation.of(pin)
+        more: dict[str, Any] = {"current_ptr_ids": {s: ids_for(units(pin, s), served) for s in final}}
+        same_old = old is not None and old.generation == from_
+        if was.units is not None or same_old:
+            old_uids = (lambda s: was.units.get(s)) if was.units is not None else (lambda s: units(old.pin, s))
+            more["retired_ptr_ids"] = {s: ids_for(old_uids(s), from_) for s in (*changed, *removed) if s in before}
+        if was.derived_parts is not None or same_old:
+            old_parts = (lambda s: was.derived_parts.get(s, frozenset())) if was.derived_parts is not None else (lambda s: parts(old.pin, s))
+            new_parts = (lambda s: now.derived_parts.get(s, frozenset())) if now.derived_parts is not None else (lambda s: parts(pin, s))
+            candidates = changed if now.derived_parts is not None else final
+            documents = [s for s in candidates if after[s].get("kind") == "derived" and before.get(s, {}).get("kind") == "derived"]
+            differ = {s: sorted({p[0] for p in old_parts(s) ^ new_parts(s)}, key=lambda at: atlas.extract.locator_place(at)[1])
                       for s in documents}
             more["changed_locators"] = {s: found or "unknown" for s, found in differ.items()}
         return more
@@ -2038,7 +2069,7 @@ class Daemon:
             return
         self._note()
         attached = old is None and len(self.steps) == 1  # an index that was there, and nothing has changed since
-        (first, *_), generation, reader = self.steps[0], self.steps[-1][0], copy.copy(self.atlas)
+        first, generation, reader = self.steps[0].generation, self.steps[-1].generation, copy.copy(self.atlas)
         reader._publication = atlas.custody.Publication(head)  # it never sees the writer's next generation
         reader.snapshot = pin._generation  # nor keeps alive what the writer decodes in its own snapshot
         with atlas.ram_guard.timing_stage("cartography", sources=len(pin.source_obs), units=pin.n_active):
@@ -2057,7 +2088,7 @@ class Daemon:
             known = PreviewTable.load(self.index, first) if old is None else self.table
         loaded = {"tensions": tensions.load_status, "previews": known.load_status}
         with atlas.ram_guard.timing_stage("sidecar_reconcile"):
-            tensions, table = self._tensions(tensions, generation, self.steps[0][1], census), self._table(known, generation, pin)
+            tensions, table = self._tensions(tensions, generation, self.steps[0].census, census), self._table(known, generation, pin)
         shown = self._shown(table, pin)
         with atlas.ram_guard.timing_stage("sidecar_load"):
             media, store = (MediaCensus.load(self.index, first), MediaObservationStore.load(self.index, first)) if old is None else (
@@ -2096,11 +2127,11 @@ class Daemon:
                 if generation == self.replacement and not journal.transitions:  # nothing has changed since the first index
                     journal = ChangeJournal(generation)
                 traces.flush_coaccess(old.generation, old.pin.source_obs)  # it names sources of the old generation
-            for ((_, before, _), (step, after, active)), more in zip(itertools.pairwise(self.steps), details):
-                report = traces.on_corpus_delta(step, after, policy_digest=digest, active_unit_ids=active, media_alive=alive)
-                journal.record_transition(step, before, after, report, **more)
+            for (was, now), more in zip(itertools.pairwise(self.steps), details):
+                report = traces.on_corpus_delta(now.generation, now.census, policy_digest=digest, active_unit_ids=now.active, media_alive=alive)
+                journal.record_transition(now.generation, was.census, now.census, report, **more)
             # Without any step too: what was read of media may be lost although the index is the same as when it was saved.
-            traces.on_corpus_delta(generation, census, policy_digest=digest, active_unit_ids=self.steps[-1][2], media_alive=alive)
+            traces.on_corpus_delta(generation, census, policy_digest=digest, active_unit_ids=self.steps[-1].active, media_alive=alive)
             with atlas.ram_guard.timing_stage("sidecar_save"):
                 for sidecar in (traces, journal):
                     if not attached or not sidecar.is_saved():
@@ -2114,12 +2145,13 @@ class Daemon:
                                  generation, tensions, **shown, encoder_mode=self.encoder_mode, encoder_reason=self.encoder_reason,
                                  media_census=media, media_obs=store, nli_enabled=self.nli_enabled)
         if old is None or old.generation != generation:  # all commits since the last publication, however many
-            self.latest = frozenset(_changed(self.steps[0][1], census)[0])
+            self.latest = frozenset(_changed(self.steps[0].census, census)[0])
         self.table, self.fresh, self.docs, self.texts, self.room = table, {}, {}, {}, MAX_INLINE_BYTES
         self.page_sigs = {s: sigs for s, sigs in self.page_sigs.items() if media.is_active(*s[:3])}
         self.media_tries = collections.Counter({task: n for task, n in self.media_tries.items() if media.is_active(*task[0][:3])})
         self.media_waits = {s: wait for s, wait in self.media_waits.items() if media.is_active(*s[:3])}
-        del self.steps[:-1], old
+        self.steps = [self.steps[-1]._replace(units=None, derived_parts=None)]
+        del old
         if not attached:  # what was served before, and all that made this, is let go at once
             gc.collect()
 
@@ -3360,7 +3392,7 @@ class Daemon:
         self.fresh = {**{s: (e[0], e[3], list(zip((d.decode() for d in old.pin.p_sha[units[s]].tolist()), e[4])), e[6], e[7])
                          for s, e in self.table.sources.items()}, **self.fresh}
         self._committed()
-        self.replacement = self.steps[-1][0]
+        self.replacement = self.steps[-1].generation
         if not self._reopen():
             self.ready.clear()
             self.manifest_stat = None

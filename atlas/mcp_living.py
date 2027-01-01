@@ -23,6 +23,7 @@ from .traces import (_MEDIA_PTR, MAX_EVENT_UNITS, MediaRef, UnitRef, endpoint_ke
 READY_TIMEOUT_S, PDF_WAIT_S = 15.0, 30.0
 XLSX_TURN_S = 60.0  # for a thread that reads workbooks to be free; `PDF_WAIT_S` counts from then on
 FIRST_INDEX_WAIT_S = 1.2  # a call is answered within 1.5 s: the rest is for waking up and writing the reply
+FIRST_SYNC_WAIT_S = 4.0  # reopening an existing saved index gets room to finish its startup check
 LOCK_HELD_EXIT = 3  # exit code of a daemon that found another one already serving the folder
 MAX_TEXT_BYTES = 2_000_000  # the corpus scanner's own limit for a text file
 MAP_BUDGET, CHANGES_BUDGET, MAX_QUERY_CHARS = 10_000, 16000, 2000  # bytes of one whole reply line; query characters
@@ -1714,17 +1715,16 @@ def atlas_map(daemon: Any, bundle: Any, args: dict[str, Any], session: str, rid:
         payload = {**header, "hint": "Open both sides with atlas_open(ptr_id=...) before you report a conflict."}
         if bundle.tensions is not None and bundle.tensions.needs_reconcile:
             payload["scan_pending"] = True  # not every file has been searched for relationships yet
+        notes = ((" Not every file has been searched for relationships yet." if payload.get("scan_pending") else "")
+                 + ("" if bundle.nli_enabled else " NLI scoring is disabled."))
+        payload["hint"] += notes
         show = functools.partial(_dispute, bundle)
         _pack(payload, {"verified": (_disputes(bundle, "VERIFIED", args), show), "conflicts": (_recorded(bundle, args), dict),
                         "candidates": (_disputes(bundle, "CANDIDATE", args), show)}, args["k"], rid)
         if not any(payload["totals"].values()):
-            payload["hint"] = "No known conflict matches these filters. Other conflicts may exist." if asked or args["modality"] != "all" else (
-                "No verified conflicts, recorded conflict traces or candidate leads are currently available. This does not establish agreement.")
-            if payload.get("scan_pending"):
-                payload["hint"] += " Not every file has been searched for relationships yet."
-            if not bundle.nli_enabled:
-                payload["hint"] += " NLI scoring is disabled."
-            _make_room(payload, rid)
+            payload["hint"] = ("No known conflict matches these filters. Other conflicts may exist." if asked or args["modality"] != "all" else
+                               "No verified conflicts, recorded conflict traces or candidate leads are currently available. This does not establish agreement.") + notes
+        _make_room(payload, rid)
         _require_current(daemon, bundle, records=True)
         return payload
     mask = pin._pos_safe_mask
@@ -2697,7 +2697,10 @@ class LivingSession:
                 args = _args(params.get("arguments") or {}, name)
                 # Changes since a cursor are told after a check of the folder, which has a time limit of its own and makes the index ready.
                 checks = name == "atlas_changes" and bool(args["since"].strip())
-                if (bundle := None if checks else self.daemon.current_bundle(FIRST_INDEX_WAIT_S)) is None and not checks:
+                sync_wait = min(FIRST_SYNC_WAIT_S, FIRST_INDEX_WAIT_S * (FIRST_SYNC_WAIT_S / 1.2))
+                wait_s = (sync_wait if FIRST_INDEX_WAIT_S > 0 and self.daemon.bundle is None and self.daemon.state != "failed"
+                          and getattr(self.daemon, "has_saved_index", lambda: False)() else FIRST_INDEX_WAIT_S)
+                if (bundle := None if checks else self.daemon.current_bundle(wait_s)) is None and not checks:
                     error = _not_ready(self.daemon, name)
                 else:
                     answer = HANDLERS[name](self.daemon, bundle, args, self.session, rid)
