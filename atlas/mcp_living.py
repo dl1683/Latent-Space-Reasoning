@@ -37,7 +37,7 @@ MAX_OPEN_PARAGRAPHS, PARAGRAPHS_BUDGET = 12, 65_536  # of a Word file in one ans
 MAX_REDLINES = 16  # tracked changes shown with one opened paragraph
 MAX_OUTLINED = 8  # sheets of one workbook that are listed
 MAX_EXTRA, MAX_WIDER = 256, 3  # a search looks at so many more passages, in so many further steps, if some are not certified
-MAX_LINED_FILES, LEADING_FILES = 10, 2  # files of a search told with their length; those that may show a second passage
+MAX_LINED_FILES, LEADING_FILES, LEADING_PDF_FILES = 10, 2, 4  # files told with their length; those that may show a second passage
 MAX_BRIDGE_UNITS, KEPT_BRIDGES = 20_000, 3  # passages in an index whose bridges are looked for; bridges given up last
 MAX_MEDIA_FOUND, MEDIA_CHARS = 3, 200  # pictures, sounds and pages told beside the hits, and characters of each
 MAX_MOMENTS, MIN_MOMENT = 2, 0.15  # parts of videos told in a search of everything, and how well they must answer it
@@ -369,8 +369,8 @@ TOOLS = [  # with INSTRUCTIONS at most 3,000 characters: every session of every 
           k={**_whole(8), "description": "Files, 1-20"},
           view={**_STR, "enum": ["search", "conflicts", "notes"], "default": "search"},
           include_bridges=_NO),
-    _tool("atlas_open", "Exact, verified text of a ptr_id (PDF/DOCX, or without a file reader), or with render=true the picture of an "
-          "image or PDF page.",
+    _tool("atlas_open", "Exact verified text/pages of a ptr_id (targeted PDF/DOCX/spreadsheet/text spans without reading whole files), "
+          "or with render=true the picture of an image, PDF page, or video contact sheet.",
           ["ptr_id"], ptr_id=_STR, max_chars={**_whole(4000), "description": "1-16000"},
           scope={**_STR, "enum": ["auto", "unit"], "default": "auto", "description": "unit: the passage alone"},
           max_pages={**_whole(1), "description": "1-5, PDF text"}, render=_NO, dpi=_whole(150),
@@ -384,9 +384,8 @@ TOOLS = [  # with INSTRUCTIONS at most 3,000 characters: every session of every 
           pointers={"type": "array", "items": _STR}, summary={**_STR, "default": ""}),
 ]
 INSTRUCTIONS = (
-    "Atlas indexes this folder. Previews are cut short: before you cite or answer, Read source_id around :Lstart-Lend and expand only "
-    "if needed; use atlas_open(ptr_id=...) for PDF/DOCX, images, or without a file reader. Open both sides of a conflict first. On an error, "
-    "follow `hint`.")
+    "Atlas indexes this folder. Previews are cut short: before citing, Read source_id around :Lstart-Lend, or use "
+    "atlas_open(ptr_id=...) for PDF/DOCX/XLSX, images, and video. Open both sides of a conflict first. On error, follow `hint`.")
 
 
 def _result(payload: Mapping[str, Any], *, is_error: bool = False) -> dict[str, Any]:
@@ -912,6 +911,13 @@ def _dispute(bundle: Any, e: Mapping[str, Any]) -> dict[str, Any]:
     return item | ({"score": round(d["nli_contra"], 2)} if "nli_contra" in d else {})
 
 
+def _pdf_pages(pin: Any, sid: str) -> int:
+    shown = {loc for u in pin._generation.source_to_units.get(sid, ())
+             if (loc := getattr(pin.pointers[int(u)], "locator", "")).startswith("pdf:page=")}
+    unc = (pin.source_obs.get(sid) or {}).get("uncovered_pages")
+    return max((len(shown) + (unc or 0), *(int(loc[9:]) + 1 for loc in shown if loc[9:].isdigit())), default=0)
+
+
 def _spread(pointers: Sequence[Any], k: int) -> dict[str, list[Any]]:
     """The passages of up to `k` files, both in the order they were ranked: the best one of each, and of the leading files the
     second best too, of a PDF only from another page. More from a few files would leave no room for the others."""
@@ -920,9 +926,11 @@ def _spread(pointers: Sequence[Any], k: int) -> dict[str, list[Any]]:
         if (mine := files.get(p.source_id)) is None:
             if len(files) < k:
                 files[p.source_id] = [p]
-        elif len(mine) < 2 and p.source_id in itertools.islice(files, LEADING_FILES):
+        elif len(mine) < 2:
             place = getattr(p, "locator", "")  # a passage of a plain file has none
-            if not (place.startswith("pdf:page=") and any(getattr(m, "locator", "") == place for m in mine)):
+            pdf = place.startswith("pdf:page=")
+            if p.source_id in itertools.islice(files, LEADING_PDF_FILES if pdf else LEADING_FILES) and not (
+                    pdf and any(getattr(m, "locator", "") == place for m in mine)):
                 mine.append(p)
     return files
 
@@ -1048,7 +1056,12 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
         if sid in alike:
             group["similar_omitted"] = alike[sid]
         if n < MAX_LINED_FILES:  # how much there is to read, known since the file was indexed
-            group["lines"] = bundle.line_count(sid, pin.source_obs[sid]["content_sha256"])
+            lines = bundle.line_count(sid, pin.source_obs[sid]["content_sha256"])
+            if lines is None and getattr(passages[0], "locator", "").startswith("pdf:"):
+                if pages := _pdf_pages(pin, sid):
+                    group["pages"] = pages
+            else:
+                group["lines"] = lines
         for p in passages:
             words, shown = list(matched.get(p.unit_id, ())), _preview(bundle, p)
             cues = {"matches": words[:6]} if p is passages[0] else {}  # a second passage is kept short
@@ -1066,8 +1079,8 @@ def _search(bundle: Any, args: Mapping[str, Any], mask: Any) -> dict[str, Any]:
     # `text_matched` is for `atlas_map` alone. Search by meaning finds something for any query, so passages alone say nothing.
     out: dict[str, Any] = {"hits": list(groups.values()), "text_matched": any(
         matched.get(p.unit_id) for ps in files.values() for p in ps), **lost}
-    out["hint"] = ("Previews are cut short. Code/text: Read source_id around :Lstart-Lend, expand only if needed. PDF/DOCX, or no file "
-                   "reader: atlas_open(ptr_id=...).") if groups else (
+    out["hint"] = ("Previews are cut short. Code/text: Read source_id around :Lstart-Lend, expand only if needed. PDF/DOCX/media: "
+                   "atlas_open(ptr_id=...).") if groups else (
         "Nothing matched. Try other words, or call atlas_map without a query for an overview.")
     if bridged:  # one that is near withheld passages alone would tell of them
         out["bridges"] = [_entry(bundle, p, **_preview(bundle, p), near=[_entry(bundle, a)["ptr_id"] for a in anchors])
@@ -2532,6 +2545,23 @@ def atlas_changes(daemon: Any, bundle: Any, args: dict[str, Any], session: str, 
             for item in step["current_ptr_ids"]:
                 if not deliverable(item["source_id"]):
                     item["ptr_ids"] = "unknown"
+    last_live: dict[str, int] = {}
+    for idx, step in enumerate(steps):
+        for sid in (*step["added"], *(m["source_id"] for m in step["modified"])):
+            last_live[sid] = idx
+        for sid in step["removed"]:
+            last_live.pop(sid, None)
+    sha_for = lambda sid: (bundle.pin.source_obs.get(sid) or {}).get("content_sha256") if (
+        payload["to_cursor"] == bundle.cursor and deliverable(sid)) else None
+    stamped = [item for idx, step in enumerate(steps) for group in (
+        step["modified"], () if step["current_ptr_ids"] == "unknown" else step["current_ptr_ids"])
+        for item in group if last_live.get(item["source_id"]) == idx and sha_for(item["source_id"])]
+    stamped += [m for m in (payload.get("summary") or {}).get("modified", ()) if sha_for(m["source_id"])]
+    for item in stamped:
+        item["file_sha256"] = sha_for(item["source_id"])
+    if stamped and _excess(payload, CHANGES_BUDGET, rid) > 0:
+        for item in stamped:
+            item.pop("file_sha256", None)
     if current := [item for step in steps if step["current_ptr_ids"] != "unknown" for item in step["current_ptr_ids"]
                    if deliverable(item["source_id"]) and _is_current(bundle, item)]:
         plain = payload["hint"]

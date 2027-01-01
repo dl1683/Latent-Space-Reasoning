@@ -2149,3 +2149,57 @@ def test_step_details_fail_closed_on_over_cap_or_budget_truncation_while_keeping
         locs_items = {i["source_id"]: i["locators"] for i in tr_items["changed_locators"]}
         assert retired_items == {"01_multi.docx": multi_ptrs, "02_tail.md": "unknown"}
         assert locs_items["01_multi.docx"] == "unknown"
+
+
+def _make_pdf(*pages):
+    doc = pytest.importorskip("fitz").open()
+    for text in pages:
+        if page := doc.new_page():
+            if text:
+                page.insert_text((72, 72), text)
+    return doc.tobytes()
+
+
+def test_pdf_map_hits_omit_null_lines_and_report_pages(tmp_path, monkeypatch):
+    for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+        monkeypatch.setenv(name, str(tmp_path / "no-model"))
+    monkeypatch.setattr(Daemon, "_start_media", lambda self: False)
+    root = tmp_path / "pdfs"
+    put(root, {"note.md": "# Tariff\n\nQuarterly tariff ledger note.\n", **{
+        f"r{i}.pdf": _make_pdf(f"Quarterly tariff overview for harbor {i}.", f"Ledger settlement schedule for cranes {i}.", "")
+        for i in range(4)}})
+    with running(root) as live:
+        until(lambda: live.state == "watching" and live.bundle, "indexed")
+        monkeypatch.setattr(mcp_living.atlas.chunk, "_read_scanned_file", lambda *a, **k: pytest.fail("map read disk"))
+        hits = {h["source_id"]: h for h in call(live, "atlas_map", query="quarterly tariff ledger", k=8)[0]["hits"]}
+        assert hits["note.md"]["lines"] == 3 and "pages" not in hits["note.md"]
+        pdfs = call(live, "atlas_map", query="quarterly tariff ledger", modality="pdf", k=4)[0]["hits"]
+        assert len(pdfs) == 4 and all("lines" not in h and h["pages"] == 3 and type(h["pages"]) is int for h in pdfs)
+        assert all(len(h["spans"]) == 2 and len({s["locator"] for s in h["spans"]}) == 2 for h in pdfs)
+
+
+def test_open_and_changes_report_exact_file_sha256(tmp_path, monkeypatch):
+    for name in (embed.BGE_ONNX_ENV, nli_worker.MODEL_DIR_ENV):
+        monkeypatch.setenv(name, str(tmp_path / "no-model"))
+    monkeypatch.setattr(Daemon, "_start_media", lambda self: False)
+    buf, root = io.BytesIO(), tmp_path / "custody"
+    written("Quarterly chart").save(buf, format="PNG")
+    put(root, {"note.md": "# Note\n\nInitial figure.\n", "old.md": "# Old\n\nGone soon.\n", "chart.png": buf.getvalue()})
+    digest = lambda rel: hashlib.sha256((root / rel).read_bytes()).hexdigest()
+    with running(root) as live:
+        first = until(lambda: live.state == "watching" and live.bundle, "indexed")
+        txt_ptr = call(live, "atlas_map", query="Initial figure")[0]["hits"][0]["spans"][0]["ptr_id"]
+        img_ptr = call(live, "atlas_map", modality="image")[0]["media"]["found"][0]["ptr_id"]
+        for opened, rel in ((call(live, "atlas_open", ptr_id=txt_ptr)[0], "note.md"),
+                            (call(live, "atlas_open", ptr_id=img_ptr)[0], "chart.png"),
+                            (call(live, "atlas_open", ptr_id=img_ptr, render=True, allow_uninspected_visual=True)[0], "chart.png")):
+            assert re.fullmatch(r"[0-9a-f]{64}", opened["file_sha256"]) and opened["file_sha256"] == digest(rel)
+        put(root, {"note.md": "# Note\n\nUpdated figure.\n", "added.md": "# Added\n\nFresh entry.\n"})
+        (root / "old.md").unlink()
+        until(lambda: live.bundle.generation != first.generation and "added.md" in live.bundle.pin.source_obs
+              and "old.md" not in live.bundle.pin.source_obs, "delta indexed")
+        changes = call(live, "atlas_changes", since=first.cursor)[0]
+        cur = {i["source_id"]: i for t in changes["transitions"] if t["current_ptr_ids"] != "unknown" for i in t["current_ptr_ids"]}
+        assert cur["added.md"]["file_sha256"] == digest("added.md") and cur["note.md"]["file_sha256"] == digest("note.md")
+        assert changes["summary"]["modified"][0]["file_sha256"] == digest("note.md") and "old.md" not in cur
+        assert all("file_sha256" not in i for t in changes["transitions"] if t["retired_ptr_ids"] != "unknown" for i in t["retired_ptr_ids"])

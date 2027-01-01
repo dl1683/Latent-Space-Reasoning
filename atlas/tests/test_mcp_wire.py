@@ -42,10 +42,13 @@ def server(monkeypatch):
 def test_four_tool_wire_and_digest_are_pinned():
     tools_json = json.dumps(mcp_living.TOOLS, separators=(",", ":"), ensure_ascii=False)
     assert [t["name"] for t in mcp_living.TOOLS] == ["atlas_map", "atlas_open", "atlas_changes", "atlas_trace"]
-    assert (len(tools_json), len(mcp_living.INSTRUCTIONS)) == (2703, 279)
-    assert len(tools_json) + len(mcp_living.INSTRUCTIONS) == 2982 <= 3000
+    assert (len(tools_json), len(mcp_living.INSTRUCTIONS)) == (2764, 231)
+    assert len(tools_json) + len(mcp_living.INSTRUCTIONS) == 2995 <= 3000
     assert hashlib.sha256((tools_json + mcp_living.INSTRUCTIONS).encode("utf-8")).hexdigest() == (
-        "e717ef7bebb9c0f0ad50b6ba980f081dd697b21b719d54f1414cc93092512123")
+        "40f42f4bfc3fdbe17acaf6cce3ead0207cbba8a983d3d073a549137dd16fb28e")
+    open_desc = mcp_living.TOOLS[1]["description"]
+    assert all(s in open_desc for s in ("PDF/DOCX", "without reading whole files", "video contact sheet"))
+    assert "without a file reader" not in tools_json + mcp_living.INSTRUCTIONS
     assert {t["name"]: (t["inputSchema"]["required"], {
         k: (v["type"], v.get("default")) for k, v in t["inputSchema"]["properties"].items()
     }) for t in mcp_living.TOOLS} == {
