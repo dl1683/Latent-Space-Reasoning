@@ -1196,6 +1196,7 @@ class _RunReader:
         self.paragraphs: list[int] = []  # those that are open
         self.changes: list[tuple[str, int]] = []  # those that are open: (what, number)
         self.begun, self.changed, self.text = -1, 0, ""
+        self.copies = extract.SecondCopies()
 
     @staticmethod
     def _name(tag: str) -> str:
@@ -1205,6 +1206,7 @@ class _RunReader:
 
     def start(self, tag: str, _attrs: Mapping[str, str]) -> None:
         self.path.append(tag)
+        self.copies.start(tag)
         self.text, name = "", self._name(tag)
         if name == "p":
             self.begun += 1
@@ -1218,16 +1220,19 @@ class _RunReader:
 
     def end(self, tag: str) -> None:
         self.path.pop()
+        self.copies.end(tag)
         name = self._name(tag)
+        if name in ("t", "delText"):
+            self.copies.text(self.text)
         if name == "p":
             self.paragraphs.pop()
         elif name in extract.DOCX_REMOVED + extract.DOCX_ADDED:
             self.changes.pop()
-        elif text := {"t": self.text, "delText": self.text, "tab": "\t", "br": "\n", "noBreakHyphen": "-"}.get(name, ""):
+        elif not self.copies.inside and (text := {"t": self.text, "delText": self.text, **extract.DOCX_MARKS}.get(name, "")):
             kinds, last = {kind for kind, _ in self.changes}, max(self.begun, 0)
             inserted, deleted = (not kinds.isdisjoint(names) for names in (extract.DOCX_ADDED, extract.DOCX_REMOVED))
             extracted = bool(name != "delText" and not deleted and self.paragraphs and self.path[-1] == extract._W + "r")
-            if extracted or name in ("t", "delText", "noBreakHyphen"):  # a tab stop of a paragraph's layout is no text
+            if extracted or name in ("t", "delText") or self._name(self.path[-1]) == "r":  # a tab stop of a paragraph's layout is no text
                 self.runs.append(_Run(self.paragraphs[-1] if self.paragraphs else last, last, self.changes[-1][1] if self.changes else 0,
                                       inserted, deleted, extracted, text))
         self.text = ""

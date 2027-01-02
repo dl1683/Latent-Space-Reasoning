@@ -79,6 +79,21 @@ def test_docx_text_keeps_non_breaking_hyphens_and_moved_text_once():
         ("docx:para=4", "The fee is due."), ("docx:para=5", "kept")]
 
 
+def test_docx_text_gives_a_text_box_once():
+    mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+    box = lambda new, old: (f"<w:r><mc:AlternateContent {mc}><mc:Choice Requires='wps'>{new}</mc:Choice>"
+                            f"<mc:Fallback>{old}</mc:Fallback></mc:AlternateContent></w:r>")
+    held = lambda text: f"<w:txbxContent><w:p>{text}</w:p></w:txbxContent>"
+    fee, inner = held(run("Fee: 500")), box(held(run("Inner")), held(run("Inner")))
+    raw = docx(run("Terms.") + box(fee, fee) + run(" End."),
+               box("<w:drawing/>", held(run("Only for older programs"))),  # a picture, and its words
+               box(held(run("Outer") + inner), held(run("Outer") + inner)),
+               run("A") + "<w:r><w:ptab/><w:t>B</w:t><w:cr/><w:t>C</w:t></w:r>")
+    texts = [s.utf8_bytes.decode() for s in extract_docx(raw).segments]
+    assert sorted(t for t in texts if "Fee" in t or "older" in t) == ["Fee: 500", "Only for older programs"]
+    assert "".join(texts).count("Outer") == "".join(texts).count("Inner") == 1 and "Terms. End." in texts and texts[-1] == "A\tB\nC"
+
+
 def test_hostile_or_damaged_containers_are_rejected():
     good, filler = docx(run("integrity")), "<w:p/>" * (extract.MAX_XML_BYTES // 6 + 16)
     crc = zipfile.ZipFile(io.BytesIO(good)).getinfo(extract.DOCX_PART).CRC

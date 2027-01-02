@@ -62,6 +62,35 @@ _LOCATOR_RE = re.compile(r"(pdf):page=(0|[1-9][0-9]*)|(docx):para=(0|[1-9][0-9]*
 EXTRACTOR_POLICY_VERSION = 2
 # Tracked changes of a Word file: what is no longer there, and what is new. A move is recorded as both, at its two places.
 DOCX_REMOVED, DOCX_ADDED = ("del", "moveFrom"), ("ins", "moveTo")
+# Characters that a run of a Word file stores as elements of their own.
+DOCX_MARKS = {"tab": "\t", "ptab": "\t", "br": "\n", "cr": "\n", "noBreakHyphen": "-"}
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+
+
+class SecondCopies:
+    """Word stores a text box twice, as a `Choice` and as a `Fallback` for older programs, and shows one of them. Every reader
+    of a Word file passes its tags and texts here, and leaves out what comes while `inside` is not 0: a `Fallback` whose
+    `Choice` had text."""
+
+    def __init__(self) -> None:
+        self.inside = 0
+        self._had_text: list[bool] = []  # of each open AlternateContent
+
+    def start(self, tag: str) -> None:
+        if tag == _MC + "AlternateContent":
+            self._had_text.append(False)
+        elif tag == _MC + "Fallback" and (self.inside or self._had_text and self._had_text[-1]):
+            self.inside += 1
+
+    def text(self, text: str) -> None:
+        if self._had_text and text.strip():
+            self._had_text = [True] * len(self._had_text)
+
+    def end(self, tag: str) -> None:
+        if tag == _MC + "AlternateContent":
+            self._had_text.pop()
+        elif tag == _MC + "Fallback" and self.inside:
+            self.inside -= 1
 
 
 class ContainerExtractionError(ValueError):
@@ -243,12 +272,11 @@ def docx_extractor_spec() -> dict[str, Any]:
         "part": DOCX_PART,
         "accepted_xml_encoding": "utf-8",
         "paragraph_numbering": "xml_order_all_w_p_including_tables",
-        "tab": "\t",
-        "br": "\n",
+        "marks": dict(DOCX_MARKS),
+        "text_box_copies": "fallback_only_without_choice_text",
         "include_ins": True,
         "exclude_del": True,
         "exclude_move_from": True,
-        "no_break_hyphen": "-",
         "excluded_parts": list(EXCLUDED_PART_CATEGORIES),
         "encoding": "utf-8",
     }
@@ -488,6 +516,8 @@ def extract_docx(raw: bytes) -> ContainerExtract:
     parser = ET.XMLPullParser(events=("start", "end"))
     tags: list[str] = []  # open-element path; len(tags) is the current depth
     removed = {_W + name for name in DOCX_REMOVED}
+    marks = {_W + name: text for name, text in DOCX_MARKS.items()}
+    copies = SecondCopies()
     del_depth = 0
     next_ordinal = 0
     extracted_bytes = 0
@@ -497,7 +527,7 @@ def extract_docx(raw: bytes) -> ContainerExtract:
     def append(piece: str) -> None:
         nonlocal extracted_bytes
         # Only run content counts: a <w:tab/> tab-stop in <w:pPr><w:tabs> is layout, not text.
-        if not stack or not tags or tags[-1] != _W + "r" or del_depth > 0 or not piece:
+        if not stack or not tags or tags[-1] != _W + "r" or del_depth > 0 or copies.inside or not piece:
             return
         extracted_bytes += len(piece.encode("utf-8"))
         if extracted_bytes > MAX_EXTRACTED_BYTES:
@@ -510,6 +540,7 @@ def extract_docx(raw: bytes) -> ContainerExtract:
             tag = elem.tag
             if event == "start":
                 tags.append(tag)
+                copies.start(tag)
                 if len(tags) > MAX_XML_DEPTH:
                     raise ContainerExtractionError("resource_limit_docx", "XML depth exceeds max_xml_depth")
                 if tag == _W + "p":
@@ -519,14 +550,13 @@ def extract_docx(raw: bytes) -> ContainerExtract:
                     del_depth += 1
                 continue
             tags.pop()
+            copies.end(tag)
+            if tag in (_W + "t", _W + "delText"):
+                copies.text(elem.text or "")
             if tag == _W + "t":
                 append(elem.text or "")
-            elif tag == _W + "tab":
-                append("\t")
-            elif tag == _W + "br":
-                append("\n")
-            elif tag == _W + "noBreakHyphen":
-                append("-")
+            elif tag in marks:
+                append(marks[tag])
             elif tag in removed:
                 del_depth -= 1
             elif tag == _W + "p":

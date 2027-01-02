@@ -405,6 +405,14 @@ def test_moved_text_and_non_breaking_hyphens_are_read_in_tracked_changes():
         (0, 0, "moveFrom", "10-20"), (1, 1, "moveTo", "10-20"), (2, 2, "del", "10-20"), (3, 2, "ins", "10-20")]
 
 
+def test_a_change_in_a_text_box_is_recorded_once():
+    mc, who = "http://schemas.openxmlformats.org/markup-compatibility/2006", 'w:author="Kim" w:date="2024-05-01T10:00:00Z"'
+    held = f"<w:txbxContent><w:p><w:ins {who}><w:r><w:t>Fee:</w:t><w:tab/><w:t>500</w:t></w:r></w:ins></w:p></w:txbxContent>"
+    body = (f'<w:p><w:r><mc:AlternateContent xmlns:mc="{mc}"><mc:Choice Requires="wps">{held}</mc:Choice>'
+            f"<mc:Fallback>{held}</mc:Fallback></mc:AlternateContent></w:r></w:p>")
+    assert [(e["detail"]["op"], e["detail"]["text"]) for e in build({"a.docx": docx(body)}).query_edges()] == [("ins", "Fee: 500")]
+
+
 # --- text of PDF and Word files ---
 
 def para(text):

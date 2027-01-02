@@ -35,7 +35,7 @@ from xml.etree import ElementTree as ET
 
 from .chunk import _STOPWORDS_V2
 from ._open_guard import GUARD_VERSION
-from .extract import DOCX_ADDED, DOCX_REMOVED
+from .extract import DOCX_ADDED, DOCX_MARKS, DOCX_REMOVED, SecondCopies
 from .traces import Generation, TraceError, _hex, _require, _Sidecar
 
 POLICY_VERSION = f"tensions-policy-7:{GUARD_VERSION}"  # raise it whenever an extractor changes what it would find
@@ -537,6 +537,7 @@ class _RevisionReader:
     def __init__(self, max_depth: int):
         self.found: list[dict[str, Any]] = []
         self.open, self.path, self.max_depth = [], [], max_depth
+        self.copies = SecondCopies()
         self.elements = self.revisions = 0
         self.paragraph = -1
 
@@ -544,23 +545,31 @@ class _RevisionReader:
         space = next((w for w in _W_SPACES if tag.startswith(w)), None)
         name = tag[len(space):] if space else ""
         self.elements += 1
+        mark = DOCX_MARKS.get(name, "") if self.path and self.path[-1] == "r" else ""  # a tab stop is no text
         self.path.append(name)
+        self.copies.start(tag)
         if self.elements > MAX_XML_ELEMENTS or len(self.path) > self.max_depth:
             raise _TooMuch
         self.paragraph += name == "p"
-        if name == "noBreakHyphen" and self.open:
-            self.open[-1]["text"].append("-")
+        if self.copies.inside:
+            return
+        if mark and self.open:
+            self.open[-1]["text"].append(mark)
         if name in DOCX_REMOVED + DOCX_ADDED:
             self.open.append({"op": name, "author": attrs.get(f"{space}author", ""), "date": attrs.get(f"{space}date", ""),
                               "part_idx": self.revisions, "para": max(self.paragraph, 0), "text": []})
             self.revisions += 1
 
     def data(self, data: str) -> None:
-        if self.open and self.path[-1] == ("delText" if self.open[-1]["op"] == "del" else "t"):
+        if self.path[-1] in ("t", "delText"):
+            self.copies.text(data)
+        if self.open and not self.copies.inside and self.path[-1] == ("delText" if self.open[-1]["op"] == "del" else "t"):
             self.open[-1]["text"].append(data)
 
     def end(self, tag: str) -> None:
-        if self.path.pop() in DOCX_REMOVED + DOCX_ADDED and (done := self.open.pop())["text"]:  # an empty one marks formatting
+        name = self.path.pop()
+        self.copies.end(tag)
+        if name in DOCX_REMOVED + DOCX_ADDED and not self.copies.inside and (done := self.open.pop())["text"]:  # an empty one marks formatting
             if len(self.found) >= MAX_REVISIONS:
                 raise _TooMuch
             self.found.append({**done, "text": "".join(done["text"])})

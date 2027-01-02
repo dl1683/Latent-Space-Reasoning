@@ -529,7 +529,7 @@ def test_damage_never_changes_what_is_read():
 # ---------------------------------------------------------------------- identity
 def test_the_extractors_of_other_files_did_not_change():
     digest = lambda spec: extract.spec_sha256(spec)
-    assert digest(extract.docx_extractor_spec()) == "202f1fd7027c5bd98eede19f9fee3fa3005151ea7e4c1a2416bf948eaeee1c41"
+    assert digest(extract.docx_extractor_spec()) == "5370b477e675421be302acc4e456acb62c00d91886316c2cfe67f7d9087b04f2"
     spec = extract.pdf_extractor_spec()
     if spec["fitz_version"][0] == "1.24.10" or digest(spec).startswith("1aeb18be"):
         assert digest(spec) == "1aeb18be87f49f039ebc628f3cd26919736a33748a1508d3b348ccef7413e24b"
