@@ -222,6 +222,16 @@ class MediaCensus(_Sidecar):
         entry = self.sources.get(source_id)
         return entry is not None and entry[:3] == (source_id, occurrence_id, raw_sha256)
 
+    def rebind(self, generation: Generation) -> None:
+        """Bind to a non-regressing successor `generation` in the same lineage without changing entries."""
+        generation.cursor  # raises before anything changes
+        _require(
+            generation.lineage == self.generation.lineage and generation[1:3] >= self.generation[1:3],
+            "generation_mismatch",
+            "rebind requires a non-regressing successor generation in the same lineage",
+        )
+        self.generation = generation
+
     def resolve(self, pointer: str) -> MediaSource:
         """The current source behind a media pointer. TraceError `stale_media_pointer` once its bytes are not current."""
         _require(isinstance(pointer, str) and _POINTER.fullmatch(pointer), "invalid_pointer")

@@ -1262,7 +1262,8 @@ def _select_topk_row_tiebreak(
     _final_output: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return top-k columns, resolving cutoff ties by ascending column index."""
-    local_idx = np.argpartition(-scores, k - 1, axis=1)[:, :k].copy()
+    # Partition ascending at -k instead of negating the full score block (avoids a full matrix copy).
+    local_idx = np.argpartition(scores, -k, axis=1)[:, -k:].copy()
     selected_scores = np.take_along_axis(scores, local_idx, axis=1)
     selected_cols = np.take_along_axis(col_ids, local_idx, axis=1)
     kth_values = np.min(selected_scores, axis=1)
@@ -1709,6 +1710,19 @@ def pointer_canonical_identity(ptr: AnyPointer, *, file_sha256: str) -> bytes:
     return canonical_pointer_identity(pointer_r5_identity_dict(ptr, file_sha256=file_sha256))
 
 
+def pointer_location_identity(ptr: AnyPointer, *, file_sha256: str) -> bytes:
+    """Canonical native location identity excluding transport `unit_id` and `data_version`.
+
+    Unlike `pointer_content_sha256` (grouping-only digest), this binds exact raw byte offsets (or
+    derived `extractor_spec_sha256` + `locator` + UTF-8 offsets) together with the full 64-hex
+    `file_sha256` and `epoch_id`, so identical passages at distinct locators never alias during
+    UID-remap verification.
+    """
+    ident = pointer_r5_identity_dict(ptr, file_sha256=file_sha256)
+    ident.pop("data_version", None)
+    return json.dumps(ident, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
 CANONICAL_PIN_DIGEST_TAG = "v2-canonical"
 
 
@@ -1744,6 +1758,172 @@ def pointer_to_wire_dict(ptr: AnyPointer, *, include_unit_id: bool = True) -> di
 _SAVE_LOCK_NAME = ".atlas-save.lock"
 _PROCESS_SAVE_LOCKS: dict[str, threading.Lock] = {}
 _PROCESS_SAVE_LOCKS_GUARD = threading.Lock()
+
+_DAEMON_LOCK_NAME = "daemon.lock"
+_PROCESS_DAEMON_LOCKS: dict[str, threading.Lock] = {}
+_PROCESS_DAEMON_LOCKS_GUARD = threading.Lock()
+
+COMPACTION_MIGRATION_FILENAME = "compaction_migration.v1.json"
+COMPACTION_MIGRATION_SCHEMA = "atlas.compaction_migration.v1"
+_MAX_MIGRATION_RECORD_BYTES = 8 * 1024 * 1024
+
+
+def _process_daemon_lock(directory: str | Path) -> threading.Lock:
+    key = os.path.normcase(str(Path(directory).resolve()))
+    with _PROCESS_DAEMON_LOCKS_GUARD:
+        return _PROCESS_DAEMON_LOCKS.setdefault(key, threading.Lock())
+
+
+@contextlib.contextmanager
+def _exclusive_maintenance_lock(directory: str | Path, *, action: str = "maintenance") -> Iterator[None]:
+    """Non-blocking exclusive lock on `<directory>/daemon.lock`, shared with the live daemon.
+
+    Refuses immediately with `SnapshotConflict` when a live daemon or another maintenance
+    operation holds the directory (across threads AND processes). The OS releases the kernel
+    lock automatically if a holder crashes or is terminated, so there is no stale-lock state.
+    Lock ordering matches `Daemon.run()` exactly: OS `daemon.lock` -> in-process `tlock` ->
+    `.atlas-save.lock`. Releases in exact reverse order on every exit or exception path.
+    """
+    root = Path(directory)
+    tlock = _process_daemon_lock(root)
+    os_locked = False
+    tlock_held = False
+    fd = os.open(str(root / _DAEMON_LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if not _try_os_lock(fd):
+            raise SnapshotConflict(
+                f"{action} refused: {root} is currently held by a live daemon or maintenance process "
+                f"({_DAEMON_LOCK_NAME} busy)"
+            )
+        os_locked = True
+        if not tlock.acquire(blocking=False):
+            raise SnapshotConflict(
+                f"{action} refused: {root} is currently held in-process by a live daemon or maintenance operation"
+            )
+        tlock_held = True
+        yield
+    finally:
+        try:
+            if tlock_held:
+                tlock.release()
+        finally:
+            try:
+                if os_locked:
+                    _os_unlock(fd)
+            finally:
+                os.close(fd)
+
+
+def _census_digest(census: Mapping[str, Mapping[str, Any]]) -> str:
+    """Deterministic SHA-256 of canonical JSON of a `source_census` mapping."""
+    text = json.dumps(census, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def _encode_compaction_migration(payload: Mapping[str, Any]) -> bytes:
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    digest = hashlib.sha256(text.encode("ascii")).hexdigest()
+    return f'{{"payload":{text},"sha256":"{digest}"}}\n'.encode("ascii")
+
+
+def _write_compaction_migration(directory: Path, payload: Mapping[str, Any]) -> None:
+    raw = _encode_compaction_migration(payload)
+    if len(raw) > _MAX_MIGRATION_RECORD_BYTES:
+        raise ValueError(f"compaction migration record exceeds {_MAX_MIGRATION_RECORD_BYTES} bytes")
+    write_sidecar_atomic(directory / COMPACTION_MIGRATION_FILENAME, raw)
+
+
+def _read_compaction_migration(directory: Path) -> tuple[dict[str, Any] | None, str]:
+    """Read and integrity-verify `compaction_migration.v1.json`. Returns `(payload, status)`."""
+    path = directory / COMPACTION_MIGRATION_FILENAME
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(_MAX_MIGRATION_RECORD_BYTES + 1)
+    except FileNotFoundError:
+        return None, "none"
+    except OSError:
+        return None, "corrupt_migration_record"
+    if len(raw) > _MAX_MIGRATION_RECORD_BYTES:
+        return None, "corrupt_migration_record"
+    try:
+        outer = json.loads(raw)
+        if not isinstance(outer, dict) or set(outer.keys()) != {"payload", "sha256"}:
+            return None, "corrupt_migration_record"
+        payload = outer["payload"]
+        if not isinstance(payload, dict):
+            return None, "corrupt_migration_record"
+        if _encode_compaction_migration(payload) != raw:
+            return None, "corrupt_migration_record"
+        if payload.get("schema") != COMPACTION_MIGRATION_SCHEMA:
+            return None, "corrupt_migration_record"
+        from_gen = payload.get("from_generation")
+        if (
+            not isinstance(from_gen, list) or len(from_gen) != 4
+            or not isinstance(from_gen[0], str)
+            or type(from_gen[1]) is not int or type(from_gen[2]) is not int
+            or not isinstance(from_gen[3], str) or len(from_gen[3]) != 64
+        ):
+            return None, "corrupt_migration_record"
+        for k in ("to_epoch_id", "to_data_version", "to_uid_epoch", "expected_to_n_units"):
+            if type(payload.get(k)) is not int or payload[k] < 0:
+                return None, "corrupt_migration_record"
+        if not (isinstance(payload.get("from_census_sha256"), str) and len(payload["from_census_sha256"]) == 64):
+            return None, "corrupt_migration_record"
+        to_gen = payload.get("to_generation")
+        if to_gen is not None:
+            if (
+                not isinstance(to_gen, list) or len(to_gen) != 4
+                or not isinstance(to_gen[0], str)
+                or type(to_gen[1]) is not int or type(to_gen[2]) is not int
+                or not isinstance(to_gen[3], str) or len(to_gen[3]) != 64
+            ):
+                return None, "corrupt_migration_record"
+        entries = payload.get("entries")
+        if not isinstance(entries, list):
+            return None, "corrupt_migration_record"
+        seen_old: set[int] = set()
+        seen_new: set[int] = set()
+        for row in entries:
+            if not isinstance(row, list) or len(row) != 6:
+                return None, "corrupt_migration_record"
+            ou, nu, sid, occ, span_sha, loc_sha = row
+            if (
+                type(ou) is not int or ou < 0
+                or type(nu) is not int or nu < 0
+                or not isinstance(sid, str) or not sid
+                or type(occ) is not int or occ < 0
+                or not isinstance(span_sha, str) or len(span_sha) != 64
+                or not isinstance(loc_sha, str) or len(loc_sha) != 64
+            ):
+                return None, "corrupt_migration_record"
+            if ou in seen_old or nu in seen_new:
+                return None, "corrupt_migration_record"
+            seen_old.add(ou)
+            seen_new.add(nu)
+        sidecars = payload.get("sidecars")
+        if not isinstance(sidecars, dict):
+            return None, "corrupt_migration_record"
+        if not isinstance(payload.get("trace_policy_digest", ""), str):
+            return None, "corrupt_migration_record"
+        trace_report = payload.get("trace_report")
+        if trace_report is not None:
+            if (
+                not isinstance(trace_report, dict)
+                or trace_report.get("reset") not in (None, "lineage", "policy", "history")
+                or not isinstance(trace_report.get("affected_notes"), list)
+                or not all(isinstance(x, str) for x in trace_report["affected_notes"])
+                or not isinstance(trace_report.get("affected_conflicts"), list)
+                or not all(isinstance(x, str) for x in trace_report["affected_conflicts"])
+                or not isinstance(trace_report.get("affected_sources"), dict)
+                or not all(
+                    isinstance(k, str) and isinstance(v, list) and all(isinstance(s, str) for s in v)
+                    for k, v in trace_report["affected_sources"].items()
+                )
+            ):
+                return None, "corrupt_migration_record"
+        return payload, "ok"
+    except (ValueError, TypeError, LookupError, RecursionError):
+        return None, "corrupt_migration_record"
 
 
 def _try_os_lock(fd: int) -> bool:
@@ -2185,16 +2365,51 @@ def _superseded_at(out: Path, d: str, ts: float, *, swap_mtime: float | None = N
         return eff
 
 
+def _validate_retention_policy(
+    max_retained_generations: int | None,
+    retention_grace_s: float | None,
+    pinned_generations: Iterable[str],
+) -> tuple[int | None, float, frozenset[str]]:
+    """Validate bounded-retention controls for save() and expired-generation collection."""
+    if max_retained_generations is not None:
+        if (isinstance(max_retained_generations, bool)
+                or not isinstance(max_retained_generations, int)
+                or max_retained_generations < 0):
+            raise ValueError(
+                f"max_retained_generations must be a non-negative int or None (got {max_retained_generations!r})"
+            )
+    if retention_grace_s is not None:
+        if (isinstance(retention_grace_s, bool)
+                or not isinstance(retention_grace_s, (int, float))
+                or not math.isfinite(retention_grace_s)
+                or retention_grace_s < 0):
+            raise ValueError(
+                f"retention_grace_s must be a finite non-negative number or None (got {retention_grace_s!r})"
+            )
+        grace_s = float(retention_grace_s)
+    else:
+        grace_s = _ARRAYS_GRACE_S
+    pinned = frozenset(p for p in pinned_generations if isinstance(p, str) and p)
+    return max_retained_generations, grace_s, pinned
+
+
 def _collect_expired_array_generations(
     directory: str | Path, *, expected_manifest_token: str,
+    max_retained_generations: int | None = None,
+    retention_grace_s: float | None = None,
+    pinned_generations: Iterable[str] = (),
 ) -> dict[str, int]:
     """Collect only expired, manifest-recorded array generations without rewriting the manifest.
 
     A normal save preauthorizes one exact trash basename/token per retained generation before its
-    manifest swap. This sweep consumes those tickets only after the existing reader grace period.
+    manifest swap. This sweep consumes those tickets only after the existing reader grace period
+    (or beyond the newest `max_retained_generations` unpinned superseded generations when set).
     Older manifests without a ticket remain untouched; this method never guesses ownership from a
     directory-name prefix. The caller's exact manifest token is checked under the writer lock.
     """
+    max_retained_generations, grace_s, pinned_set = _validate_retention_policy(
+        max_retained_generations, retention_grace_s, pinned_generations,
+    )
     out = Path(directory)
     if not out.is_dir() or _is_link_or_junction(out):
         raise SnapshotConflict(f"cannot collect arrays from a missing or linked Atlas directory: {out}")
@@ -2209,6 +2424,7 @@ def _collect_expired_array_generations(
         "removed_generations": 0,
         "removed_retry_trash": 0,
         "skipped_unowned_trash": 0,
+        "skipped_pinned": 0,
         "failed_moves_or_deletes": 0,
     }
     final = out / "manifest.json"
@@ -2242,11 +2458,15 @@ def _collect_expired_array_generations(
         now = time.time()
         current_key = os.path.normcase(current)
         expired: dict[str, float] = {}
+        active_window: list[tuple[float, str]] = []
         for name, stamp in retained.items():
             if os.path.normcase(name) == current_key or _V3_ARRAYS_DIR_RE.fullmatch(name) is None:
                 continue
             source = out / name
             if _is_link_or_junction(source) or not source.is_dir():
+                continue
+            if name in pinned_set:
+                stats["skipped_pinned"] += 1
                 continue
             try:
                 source_mtime = source.stat().st_mtime
@@ -2259,7 +2479,13 @@ def _collect_expired_array_generations(
             )
             if not math.isfinite(effective):
                 continue
-            if now - effective >= _ARRAYS_GRACE_S:
+            if now - effective >= grace_s:
+                expired[name] = effective
+            else:
+                active_window.append((effective, name))
+        if max_retained_generations is not None:
+            active_window.sort(reverse=True)
+            for effective, name in active_window[max_retained_generations:]:
                 expired[name] = effective
         stats["expired_generations"] = len(expired)
 
@@ -2812,6 +3038,10 @@ class AtlasSnapshot:
         # Bare sha256 hex of the exact manifest bytes this instance was loaded from ("" = never loaded).
         self._loaded_manifest_sha256: str = ""
         self._serving_digest_dir: str | None = None
+        # Monotonic counter incremented when full-row compaction renumbers active numeric unit IDs.
+        # Persisted in manifest.json only when > 0 so pre-compaction manifests remain byte-identical.
+        self._uid_epoch: int = 0
+        self._last_compaction_trace_report: dict[str, Any] | None = None
 
         # Dense matrix cache (data_version, n, active_ids, Z, id_to_pos), swapped atomically
         # so concurrent readers of a frozen view never observe a half-built cache.
@@ -3946,10 +4176,9 @@ class AtlasSnapshot:
         Dense candidate retrieval scans every active candidate for each target in bounded
         blocks, so a full base build still performs quadratic pairwise work. Candidates are ordered by exact
         FP64 dot products (`_topk_exact`), so a row depends only on the active vectors, never on the shape of
-        the matrices they were scored in. Full base builds
-        (to_base with >= 64 targets) score rare-term candidates with an FP64 sparse matmul;
-        incremental repairs and small batches use the posting dicts. Both lexical paths produce
-        identical rows. _force_lexical_csr overrides the choice (tests).
+        the matrices they were scored in. Target batches of >= 64 units score rare-term candidates with an
+        FP64 sparse matmul (when all signature weights are positive); smaller batches use the posting dicts.
+        Both lexical paths produce identical rows. _force_lexical_csr overrides the choice (tests).
         """
         if len(target_uids) == 0 or self._n_active <= 1 or self.max_degree <= 0:
             for u in target_uids:
@@ -3959,7 +4188,7 @@ class AtlasSnapshot:
         valid_targets = [int(u) for u in target_uids if self._is_active(int(u))]
         use_csr = _force_lexical_csr
         if use_csr is None:
-            use_csr = to_base and len(valid_targets) >= 64 and self.lex_candidates >= 0
+            use_csr = len(valid_targets) >= 64 and self.lex_candidates >= 0
             if use_csr:
                 # Dict path keeps non-positive lex sums that the CSR path drops; signature
                 # weights are positive by construction, but stay exact if that ever breaks.
@@ -5474,11 +5703,862 @@ class AtlasSnapshot:
                 raise ValueError("compact_retired_dense_rows does not support derived generations")
             return self.save(directory, compact_retired_dense=True)
 
+    def _compaction_peak_bytes(self, directory: str | Path | None = None) -> int:
+        """Conservative incremental host-RAM peak estimate for `compact_retired_rows()`.
+
+        Accounts for every allocation created while the predecessor snapshot remains alive:
+          - active UID extraction (`old_uids`) and `old_to_new` remap tables
+          - candidate dense arrays (FP32, or INT8 codes + FP32 inverse norms; no duplicate copy)
+          - candidate pointer/provenance columns and interned source/version tables
+          - CSR offsets/data arrays (bounded by predecessor CSR lengths) and vocab remap temporaries
+          - postings, `source_to_units`, `_term_source_counts`, derived metadata, `reuse_keys`,
+            provenance dicts, and line-hash storage (either already-materialized `_line_hash_store`
+            or lazy sidecar materialization estimated from file sizes without reading the files)
+          - candidate graph adjacency arrays and `old_uids.tolist()` iteration temporary
+          - `save()` staging copies (`adj_*` merge, `sig_posted`, `term_src_counts`, overhead)
+          - migration & recovery buffers: `_census_digest()` JSON str+bytes, `TraceStore` /
+            sidecar load+encode buffers, and `compaction_migration.v1.json` envelope buffers
+
+        Does not allocate any large temporary arrays or materialize lazy line hashes; reads only
+        shapes, counts, dtypes, dict lengths, and optional sidecar file sizes.
+        """
+        n = int(self._n)
+        n_act = int(self._n_active)
+        dim = int(self.dim)
+        deg = max(0, int(self.max_degree))
+
+        # 1. Active UID extraction and old_to_new remapping (int64)
+        id_maps = (n + 3 * n_act) * 8  # flatnonzero/old_uids + arange + old_to_new
+
+        # 2. Candidate dense arrays (single allocation per matrix after removing redundant copy)
+        if self._is_q8:
+            dense = 2 * n_act * (dim + 4)  # _X/_Zb (int8) + _X_inv/_Zb_inv (float32)
+        else:
+            dense = 2 * n_act * dim * 4  # _X/_Zb (float32)
+        dense += dim * 12 + n_act  # mu_epoch (f32) + _live_x_sum (f64) + _active (bool)
+
+        # 3. Pointer columns (b0/b1/dv i64, lstart/lend/epoch/src/ver i32, sha S64) + intern tables
+        pointers = n_act * (8 * 3 + 4 * 5 + 64) + n_act * 8  # + new_src_of_uid list refs
+        intern_tables = (len(self._src_names) + len(self._ver_names)) * 160
+
+        # 4. CSR offsets/payloads (upper-bounded by predecessor lengths) + vocab remap temporaries
+        mv_len = int(self._mv_off[n]) if len(self._mv_off) > n else 0
+        sig_len = int(self._sig_off[n]) if len(self._sig_off) > n else 0
+        tok_len = int(self._tok_off[n]) if len(self._tok_off) > n else 0
+        csr = (
+            (n_act + 1) * 8 * 3  # mv_off, sig_off, tok_off
+            + mv_len * (dim + 2)  # mvq (i8) + mvs (f16)
+            + sig_len * (4 + 8)  # sig_tid (i32) + sig_w (f64)
+            + tok_len * 4  # tok_tid (i32)
+            + n_act * 128  # _pack_csr parts list + ndarray slice view headers
+        )
+        vocab_remap = 2 * (sig_len + tok_len) * 8 + len(self._vocab) * 192
+
+        # 5. Python mappings, derived metadata, reuse keys, provenance dicts, line hashes
+        postings_bytes = (
+            len(self.source_to_units) * 128 + n_act * 32
+            + len(self.postings) * 96 + sig_len * (72 + 128)  # postings + _term_source_counts
+        )
+        derived_bytes = len(self._derived) * 256
+        reuse_keys = self.__dict__.get("_reuse_keys")
+        reuse_bytes = (
+            n_act * _REUSE_KEY_BYTES
+            if (reuse_keys is not None and not self._is_q8)
+            else 0
+        )
+        provenance_bytes = (
+            len(self.source_census) * _CENSUS_ENTRY_BYTES
+            + len(self.retired_occurrences) * _RETIRED_ROW_BYTES
+            + len(self.idf_epoch) * 128
+        )
+        # `_active_line_hashes` is a lazy property backed by `_line_hash_store`. Inspect the
+        # backing dict directly so peak estimation never triggers lazy materialization.
+        line_hashes_bytes = 0
+        lh_store = self.__dict__.get("_line_hash_store")
+        if lh_store is not None:
+            # Per-source dict entry (~256 B) + per-line tuple slot (8 B) + Python bytes obj (~48 B
+            # header + _LINE_DIGEST_BYTES payload = 64 B when _LINE_DIGEST_BYTES == 16).
+            per_line_bytes = 8 + 48 + _LINE_DIGEST_BYTES
+            line_hashes_bytes = sum(256 + len(rows) * per_line_bytes for rows in lh_store.values())
+            lh_serial_bytes = sum(len(rows) * _LINE_DIGEST_BYTES for rows in lh_store.values())
+        else:
+            lh_serial_bytes = 0
+            lh_dir = self.__dict__.get("_line_hashes_file")
+            if lh_dir is not None:
+                lh_names = self.__dict__.get("_line_hashes_file_names", _LINE_HASH_FILES_LEGACY)
+                off_sz, dig_sz = 0, 0
+                with contextlib.suppress(OSError):
+                    off_sz = (Path(lh_dir) / lh_names[0]).stat().st_size
+                with contextlib.suppress(OSError):
+                    dig_sz = (Path(lh_dir) / lh_names[1]).stat().st_size
+                # Materializing uint8[R, 16] into Python bytes objects expands each 16 B row to
+                # ~64 B (48 B header + 16 B payload), plus 8 B tuple slot ~= (56 + 16) / 16 = 4.5x.
+                lh_serial_bytes = dig_sz
+                line_hashes_bytes = (
+                    off_sz + dig_sz
+                    + int(dig_sz * ((56 + _LINE_DIGEST_BYTES) / _LINE_DIGEST_BYTES))
+                    + len(self.__dict__.get("_line_hashes_sources", ())) * 256
+                )
+
+        # 6. Candidate graph adjacency arrays + old_uids.tolist() iteration temporary
+        graph = n_act * (deg * 12 + 4) + n_act * 36
+
+        # 7. save() staging, manifest JSON serialization, and lexical cache overhead
+        meta_and_json = (
+            len(self.source_census) * _CENSUS_ENTRY_BYTES
+            + len(self._vocab) * 96
+            + (len(self._src_names) + len(self._ver_names)) * 64
+        )
+        lex_cache_bytes = tok_len * 32 + n_act * 64 + len(self._vocab) * 64
+        save_staging = (
+            n_act * (deg * 12 + 4)  # merged adj_dst, adj_w, adj_len copies
+            + n_act  # active copy
+            + sig_len  # sig_posted bool array
+            + sig_len * 24  # term_src_counts (int64[k, 3])
+            + lh_serial_bytes  # b"".join(...) serialization buffer in save()
+            + meta_and_json
+            + lex_cache_bytes
+            + _DENSE_RELOAD_OVERHEAD_BYTES
+        )
+
+        # 8. Durable migration record, census digest, and sidecar recovery buffers:
+        #    - `_census_digest()` serializes source_census -> JSON str + ASCII bytes (2x census JSON).
+        #    - Each sidecar file (up to MAX_SIDECAR_BYTES) holds raw bytes + parsed dict + live
+        #      store + re-encoded bytes simultaneously (~4x file size); sidecars migrate serially.
+        #    - `compaction_migration.v1.json` (up to _MAX_MIGRATION_RECORD_BYTES) holds Python
+        #      entries + JSON str + ASCII envelope bytes (~3x serialized record size).
+        census_digest_bytes = 2 * len(self.source_census) * _CENSUS_ENTRY_BYTES
+        sidecar_work_bytes = self._sidecar_migration_peak_bytes(directory)
+        migration_bytes = census_digest_bytes + sidecar_work_bytes
+
+        return (
+            id_maps + dense + pointers + intern_tables + csr + vocab_remap
+            + postings_bytes + derived_bytes + reuse_bytes + provenance_bytes
+            + line_hashes_bytes + graph + save_staging + migration_bytes
+        )
+
+    @staticmethod
+    def _sidecar_migration_peak_bytes(directory: str | Path | None) -> int:
+        """Conservative byte bound for reading/writing sidecars and `compaction_migration.v1.json`.
+
+        Uses actual file sizes capped at protocol limits (`MAX_SIDECAR_BYTES`,
+        `_MAX_MIGRATION_RECORD_BYTES`) without reading any file contents.
+        """
+        if directory is None:
+            return 0
+        from .media_obs import MediaCensus, MediaObservationStore
+        from .tensions import TensionStore
+        from .traces import MAX_SIDECAR_BYTES, ChangeJournal, TraceStore
+
+        root = Path(directory)
+        sizes: dict[str, int] = {}
+        for fname in (
+            MediaCensus.FILENAME,
+            MediaObservationStore.FILENAME,
+            TraceStore.FILENAME,
+            ChangeJournal.FILENAME,
+            TensionStore.FILENAME,
+        ):
+            sz = 0
+            with contextlib.suppress(OSError):
+                sz = min(int((root / fname).stat().st_size), MAX_SIDECAR_BYTES)
+            sizes[fname] = sz
+
+        mig_sz = 0
+        with contextlib.suppress(OSError):
+            mig_sz = min(int((root / COMPACTION_MIGRATION_FILENAME).stat().st_size), _MAX_MIGRATION_RECORD_BYTES)
+
+        # Sidecars migrate serially: budget the largest sidecar's raw + parsed + store + encoded
+        # footprint (4x file size); media pair can hold census + obs alive together.
+        trace_sz = sizes[TraceStore.FILENAME]
+        media_pair_sz = sizes[MediaCensus.FILENAME] + sizes[MediaObservationStore.FILENAME]
+        max_sidecar_work = 4 * max(
+            trace_sz,
+            media_pair_sz,
+            sizes[ChangeJournal.FILENAME],
+            sizes[TensionStore.FILENAME],
+        )
+        # Migration record holds Python entries + canonical JSON str + ASCII bytes (3x).
+        # Derive expected serialized record size from existing file or from TraceStore size
+        # (each entry is ~220 B JSON; 2x trace JSON covers worst-case entry expansion, capped).
+        mig_json_bound = max(mig_sz, min(_MAX_MIGRATION_RECORD_BYTES, max(4096, trace_sz * 2))) if (mig_sz or trace_sz) else 4096
+        return max_sidecar_work + 3 * mig_json_bound
+
+    def compact_retired_rows(
+        self,
+        directory: str | Path,
+        *,
+        max_retained_generations: int | None = None,
+        retention_grace_s: float | None = None,
+        pinned_generations: Iterable[str] = (),
+        before_replace: Callable[[str], None] | None = None,
+    ) -> "AtlasSnapshot":
+        """Atomically publish a compacted successor generation containing active units only.
+
+        Unlike `compact_retired_dense_rows` (which packs FP32 dense rows in v6 while keeping dead
+        rows in every other column), this method rewrites all columnar arrays, postings, adjacency
+        lists, and interned source/version name tables with contiguous unit IDs `0..n_active-1`.
+        Preserves lineage_id, epoch_id, frozen mu_epoch/idf_epoch, source_census,
+        retired_occurrences, _active_line_hashes, _live_x_sum, _reuse_keys, derived metadata,
+        and exact remapped graph edges. Admits the whole candidate-construction peak before the
+        first large allocation (failing closed with MemoryError). Idempotent when no retired rows
+        and no delta exist.
+        """
+        if self.frozen:
+            raise TypeError("compact_retired_rows: frozen AtlasSnapshot views are read-only")
+        if not self.dense_loaded:
+            raise ValueError("compact_retired_rows: reload with dense columns (fail-closed)")
+        max_retained_generations, grace_s, pinned_set = _validate_retention_policy(
+            max_retained_generations, retention_grace_s, pinned_generations,
+        )
+        out = Path(directory)
+        key = _disk_key(out)
+        if key not in self.__dict__.get("_disk_bases", {}):
+            raise ValueError("compact_retired_rows requires a loaded or last-saved index directory")
+        if not _owns_serving_digest(self, out):
+            raise ValueError("compact_retired_rows is in-place only for the owning index directory")
+
+        def _pack_csr(off: np.ndarray, data: np.ndarray, uids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            starts = off[uids]
+            ends = off[uids + 1]
+            lens = ends - starts
+            new_off = np.zeros(len(uids) + 1, dtype=np.int64)
+            np.cumsum(lens, out=new_off[1:])
+            total = int(new_off[-1])
+            if total == 0:
+                return new_off, np.zeros((0, *data.shape[1:]), dtype=data.dtype)
+            parts = [data[int(s):int(e)] for s, e in zip(starts.tolist(), ends.tolist()) if e > s]
+            return new_off, np.concatenate(parts, axis=0)
+
+        with self._lock:
+            self._ensure_raw_q8_validated()
+            with _exclusive_maintenance_lock(out, action="compact_retired_rows"):
+                # Finish or reject any interrupted compaction migration BEFORE the no-op early return.
+                # Admit the bounded sidecar recovery buffer before reading/parsing migration JSON.
+                prior_migration: dict[str, Any] | None = None
+                if (out / COMPACTION_MIGRATION_FILENAME).is_file():
+                    rec_bytes = self._sidecar_migration_peak_bytes(out) + 2 * len(self.source_census) * _CENSUS_ENTRY_BYTES
+                    _admit_dense_host_bytes(rec_bytes, f"compaction migration recovery ({out.name})")
+                    prior_migration = self._recover_compaction_migration_locked(out, snapshot=self)
+                    if prior_migration["status"] == "failed_closed":
+                        raise SnapshotConflict(
+                            f"compact_retired_rows refused: interrupted compaction migration in {out} "
+                            f"failed closed ({prior_migration.get('reason', 'unknown')})"
+                        )
+                n = self._n
+                if n == self._n_active and not self._delta_adj:
+                    if prior_migration is not None:
+                        self._last_compaction_trace_report = prior_migration.get("trace_report")
+                    if max_retained_generations is not None or retention_grace_s is not None:
+                        self.collect_expired_generations(
+                            out,
+                            max_retained_generations=max_retained_generations,
+                            retention_grace_s=grace_s,
+                            pinned_generations=pinned_set,
+                        )
+                    return self
+
+                # Admit the whole candidate + staging + migration peak BEFORE allocating old_uids,
+                # old_to_new, the candidate snapshot, dense/CSR/graph arrays, or migration records.
+                peak_bytes = self._compaction_peak_bytes(out)
+                _admit_dense_host_bytes(
+                    peak_bytes,
+                    f"full-row snapshot compaction ({self._n_active}/{n} active units, "
+                    f"dim={self.dim}, storage={self.dense_storage}, max_degree={self.max_degree})",
+                )
+
+                old_uids = np.asarray(np.flatnonzero(self._active[:n]), dtype=np.int64)
+                n_act = int(old_uids.shape[0])
+                old_to_new = np.full(n, -1, dtype=np.int64)
+                old_to_new[old_uids] = np.arange(n_act, dtype=np.int64)
+
+                cand = AtlasSnapshot(
+                    dim=self.dim,
+                    encoder_id=self.encoder_id,
+                    max_degree=self.max_degree,
+                    sparse_top_l=self.sparse_top_l,
+                    posting_source_cap=self.posting_source_cap,
+                    posting_df_cap=self.posting_df_cap,
+                    dense_candidates=self.dense_candidates,
+                    lex_candidates=self.lex_candidates,
+                    edge_scorer=self.edge_scorer,
+                    include_source_context=self.include_source_context,
+                    tokenizer_version=self.tokenizer_version,
+                    dense_storage=self.dense_storage,
+                    include_containers=self.include_containers,
+                    max_subspans=self.max_subspans,
+                    min_bytes=self.min_bytes,
+                    max_bytes=self.max_bytes,
+                    overlap_bytes=self.overlap_bytes,
+                )
+                cand._graph_order_cfg = self._graph_order_cfg
+                cand._active_dense_only_persistence = self._active_dense_only_persistence
+                cand.epoch_id = self.epoch_id
+                cand.data_version = self.data_version + 1
+                cand.epoch_unit_count = self.epoch_unit_count
+                cand.mu_epoch = np.array(self.mu_epoch, dtype=np.float32, copy=True)
+                cand.idf_epoch = dict(self.idf_epoch)
+                cand._live_x_sum = np.array(self._live_x_sum, dtype=np.float64, copy=True)
+                cand._raw_q8_validated = True
+                cand._retired_in_epoch = self._retired_in_epoch
+                cand.lineage_id = self.lineage_id
+                cand.generation_instance_id = uuid.uuid4().hex
+                cand.provenance_schema = self.provenance_schema
+                cand.next_occurrence_id = self.next_occurrence_id
+                cand.source_census = {sid: dict(e) for sid, e in self.source_census.items()}
+                cand.retired_occurrences = [list(item) for item in self.retired_occurrences]
+                # `_active_line_hashes` is a lazy property after `load()`: copy `_line_hash_store`
+                # if already materialized, else read straight from `_materialize_line_hashes()` so a
+                # failed compaction never mutates `self` and persisted sidecar hashes are preserved.
+                existing_lh = self.__dict__.get("_line_hash_store")
+                if existing_lh is not None:
+                    cand._active_line_hashes = dict(existing_lh)
+                else:
+                    cand._active_line_hashes = dict(self._materialize_line_hashes())
+                cand._disk_bases = dict(self.__dict__.get("_disk_bases", {}))
+                cand._loaded_dir = getattr(self, "_loaded_dir", None)
+                cand._serving_digest_dir = getattr(self, "_serving_digest_dir", None)
+                cand._diverged_disk_keys = set(getattr(self, "_diverged_disk_keys", ()))
+                cand._loaded_manifest_sha256 = ""
+                cand._uid_epoch = int(self._uid_epoch) + 1
+                cand._last_compaction_trace_report = None
+
+                cand._n = n_act
+                cand._n_active = n_act
+                cand._active = np.ones(n_act, dtype=np.bool_)
+
+                # Integer-array advanced indexing already returns fresh, independent arrays;
+                # np.asarray avoids a redundant second full-size copy while ensuring exact dtype.
+                if self._is_q8:
+                    cand._X = np.asarray(self._X[old_uids], dtype=np.int8)
+                    cand._X_inv = np.asarray(self._X_inv[old_uids], dtype=np.float32)
+                    cand._Zb = np.asarray(self._Zb[old_uids], dtype=np.int8)
+                    cand._Zb_inv = np.asarray(self._Zb_inv[old_uids], dtype=np.float32)
+                else:
+                    cand._X = np.asarray(self._X[old_uids], dtype=np.float32)
+                    cand._Zb = np.asarray(self._Zb[old_uids], dtype=np.float32)
+                    cand._X_inv = None
+                    cand._Zb_inv = None
+
+                cand._p_b0 = np.asarray(self._p_b0[old_uids], dtype=np.int64)
+                cand._p_b1 = np.asarray(self._p_b1[old_uids], dtype=np.int64)
+                cand._p_lstart = np.asarray(self._p_lstart[old_uids], dtype=np.int32)
+                cand._p_lend = np.asarray(self._p_lend[old_uids], dtype=np.int32)
+                cand._p_sha = np.asarray(self._p_sha[old_uids], dtype="S64")
+                cand._p_epoch = np.asarray(self._p_epoch[old_uids], dtype=np.int32)
+                cand._p_dv = np.asarray(self._p_dv[old_uids], dtype=np.int64)
+
+                new_p_src = np.empty(n_act, dtype=np.int32)
+                new_p_ver = np.empty(n_act, dtype=np.int32)
+                new_src_of_uid: list[str] = []
+                for nu, ou in enumerate(old_uids.tolist()):
+                    sname = self._src_names[int(self._p_src[ou])]
+                    vname = self._ver_names[int(self._p_ver[ou])]
+                    new_p_src[nu] = _intern(cand._src_names, cand._src_lookup, sname)
+                    new_p_ver[nu] = _intern(cand._ver_names, cand._ver_lookup, vname)
+                    new_src_of_uid.append(sname)
+                cand._p_src = new_p_src
+                cand._p_ver = new_p_ver
+
+                cand._mv_off, cand._mvq = _pack_csr(self._mv_off, self._mvq, old_uids)
+                _, cand._mvs = _pack_csr(self._mv_off, self._mvs, old_uids)
+                cand._sig_off, old_sig_tid = _pack_csr(self._sig_off, self._sig_tid, old_uids)
+                _, cand._sig_w = _pack_csr(self._sig_off, self._sig_w, old_uids)
+                cand._tok_off, old_tok_tid = _pack_csr(self._tok_off, self._tok_tid, old_uids)
+
+                used_tids = np.unique(
+                    np.concatenate([
+                        old_sig_tid.astype(np.int64, copy=False),
+                        old_tok_tid.astype(np.int64, copy=False),
+                    ])
+                )
+                tid_remap: dict[int, int] = {}
+                for ot in used_tids.tolist():
+                    tid_remap[ot] = _intern(cand._vocab, cand._vocab_lookup, self._vocab[ot])
+                cand._sig_tid = (
+                    np.fromiter((tid_remap[int(t)] for t in old_sig_tid), dtype=np.int32, count=old_sig_tid.size)
+                    if old_sig_tid.size else np.zeros(0, dtype=np.int32)
+                )
+                cand._tok_tid = (
+                    np.fromiter((tid_remap[int(t)] for t in old_tok_tid), dtype=np.int32, count=old_tok_tid.size)
+                    if old_tok_tid.size else np.zeros(0, dtype=np.int32)
+                )
+
+                for sname, uids in self.source_to_units.items():
+                    mapped = [int(old_to_new[u]) for u in uids if 0 <= u < n and old_to_new[u] >= 0]
+                    if mapped:
+                        cand.source_to_units[sname] = mapped
+                for term, plist in self.postings.items():
+                    remapped: dict[int, float] = {}
+                    for ou, w in plist.items():
+                        if 0 <= ou < n:
+                            nu = int(old_to_new[ou])
+                            if nu >= 0:
+                                remapped[nu] = float(w)
+                                cand._term_source_counts[(term, new_src_of_uid[nu])] += 1
+                    if remapped:
+                        cand.postings[term] = remapped
+                if self._derived:
+                    cand._derived = {
+                        int(old_to_new[ou]): meta
+                        for ou, meta in self._derived.items()
+                        if 0 <= ou < n and old_to_new[ou] >= 0
+                    }
+                reuse_keys = self.__dict__.get("_reuse_keys")
+                if (reuse_keys is not None and not self._is_q8
+                        and reuse_keys.shape == (n_act, _REUSE_KEY_BYTES)):
+                    rk = np.array(reuse_keys, dtype=np.uint8, copy=True)
+                    rk.setflags(write=False)
+                    cand._reuse_keys = rk
+                else:
+                    cand._reuse_keys = None
+
+                deg = self.max_degree
+                adj_dst = np.full((n_act, deg), -1, dtype=np.int32)
+                adj_w = np.zeros((n_act, deg), dtype=np.float64)
+                adj_len = np.zeros(n_act, dtype=np.int32)
+                if deg > 0:
+                    delta = self._delta_adj
+                    for nu, ou in enumerate(old_uids.tolist()):
+                        if ou in delta:
+                            items = delta[ou].items()
+                        else:
+                            k = int(self._adj_len[ou])
+                            items = zip(self._adj_dst[ou, :k].tolist(), self._adj_w[ou, :k].tolist())
+                        out_pos = 0
+                        for dst, wt in items:
+                            if 0 <= dst < n:
+                                nd = int(old_to_new[dst])
+                                if nd >= 0 and nd != nu and out_pos < deg:
+                                    adj_dst[nu, out_pos] = nd
+                                    adj_w[nu, out_pos] = float(wt)
+                                    out_pos += 1
+                        adj_len[nu] = out_pos
+                cand._adj_dst = adj_dst
+                cand._adj_w = adj_w
+                cand._adj_len = adj_len
+                cand._delta_adj = {}
+
+                # Persist the durable migration intent record BEFORE replacing manifest.json so
+                # any crash after commit can recover sidecars from disk without the old snapshot.
+                old_gen = self._committed_generation()
+                intent = self._prepare_compaction_migration_record(
+                    out, cand, old_to_new, old_gen=old_gen,
+                )
+                if intent is not None:
+                    _write_compaction_migration(out, intent)
+
+                try:
+                    cand.save(
+                        out,
+                        before_replace=before_replace,
+                        max_retained_generations=max_retained_generations,
+                        retention_grace_s=grace_s,
+                        pinned_generations=pinned_set,
+                    )
+                except BaseException:
+                    # If manifest did NOT replace, clean up the aborted intent record immediately.
+                    if intent is not None:
+                        with contextlib.suppress(OSError):
+                            raw_cur = _read_manifest_bytes(out / "manifest.json")
+                            if (
+                                raw_cur is not None
+                                and old_gen is not None
+                                and hashlib.sha256(raw_cur).hexdigest() == old_gen.manifest_sha256
+                            ):
+                                (out / COMPACTION_MIGRATION_FILENAME).unlink(missing_ok=True)
+                    raise
+
+                if intent is not None:
+                    new_gen = cand._committed_generation()
+                    if new_gen is not None:
+                        intent["to_generation"] = list(new_gen)
+                        _write_compaction_migration(out, intent)
+                    rec = self._recover_compaction_migration_locked(out, snapshot=cand)
+                    cand._last_compaction_trace_report = rec.get("trace_report")
+                    if rec["status"] == "failed_closed":
+                        raise SnapshotConflict(
+                            f"compaction committed, but sidecar migration failed closed "
+                            f"({rec.get('reason', 'unknown')}); reload will refuse stale sidecars"
+                        )
+                return cand
+
+    @property
+    def uid_epoch(self) -> int:
+        """Monotonic counter incremented each time `compact_retired_rows()` renumbers active unit IDs."""
+        return int(self._uid_epoch)
+
+    def _committed_generation(self) -> Any | None:
+        from .traces import Generation, TraceError
+
+        try:
+            return Generation.of(self)
+        except (TraceError, ValueError, TypeError):
+            return None
+
+    def _prepare_compaction_migration_record(
+        self,
+        out: Path,
+        cand: "AtlasSnapshot",
+        old_to_new: np.ndarray,
+        *,
+        old_gen: Any | None,
+    ) -> dict[str, Any] | None:
+        """Build the durable write-ahead migration record persisted BEFORE manifest replacement."""
+        if old_gen is None:
+            return None
+        from .media_obs import MediaCensus, MediaObservationStore
+        from .tensions import TensionStore
+        from .traces import ChangeJournal, TraceStore
+
+        has_media = (
+            (out / MediaCensus.FILENAME).is_file()
+            and (out / MediaObservationStore.FILENAME).is_file()
+        )
+        has_traces = (out / TraceStore.FILENAME).is_file()
+        has_journal = (out / ChangeJournal.FILENAME).is_file()
+        has_tensions = (out / TensionStore.FILENAME).is_file()
+
+        entries: list[list[Any]] = []
+        trace_pd = ""
+        if has_traces:
+            pd = TraceStore.peek_policy_digest(out, old_gen)
+            if pd is not None:
+                trace_pd = pd
+                traces = TraceStore.load(out, old_gen, policy_digest=pd)
+                if traces.load_status == "ok":
+                    ref_by_uid: dict[int, tuple[str, int, str]] = {}
+                    ambiguous: set[int] = set()
+                    for k in (*traces.units.keys(), *(tuple(u) for r in (*traces.agent_notes, *traces.conflict_trails) for u in r["units"])):
+                        if len(k) != 4:
+                            continue
+                        sid, ou, occ, span_sha = str(k[0]), int(k[1]), int(k[2]), str(k[3])
+                        prev = ref_by_uid.get(ou)
+                        cur = (sid, occ, span_sha)
+                        if prev is None:
+                            ref_by_uid[ou] = cur
+                        elif prev != cur:
+                            ambiguous.add(ou)
+                    n_map = int(old_to_new.shape[0])
+                    for ou in sorted(ref_by_uid):
+                        if ou in ambiguous or not (0 <= ou < n_map and ou < self._n and bool(self._active[ou])):
+                            continue
+                        nu = int(old_to_new[ou])
+                        if not (0 <= nu < cand._n):
+                            continue
+                        sid, occ, span_sha = ref_by_uid[ou]
+                        c_entry = self.source_census.get(sid)
+                        fsha = c_entry.get("content_sha256") if isinstance(c_entry, Mapping) else None
+                        if not (isinstance(fsha, str) and len(fsha) == 64 and c_entry.get("occurrence_id") == occ):
+                            continue
+                        try:
+                            old_ptr = self.pointers[ou]
+                            new_ptr = cand.pointers[nu]
+                            if new_ptr.source_id != sid or pointer_content_sha256(new_ptr) != span_sha:
+                                continue
+                            old_loc = pointer_location_identity(old_ptr, file_sha256=fsha)
+                            new_loc = pointer_location_identity(new_ptr, file_sha256=fsha)
+                            if old_loc != new_loc:
+                                continue
+                        except (ValueError, TypeError, LookupError):
+                            continue
+                        loc_sha = hashlib.sha256(old_loc).hexdigest()
+                        entries.append([ou, nu, sid, occ, span_sha, loc_sha])
+
+        return {
+            "schema": COMPACTION_MIGRATION_SCHEMA,
+            "state": "pending",
+            "from_generation": list(old_gen),
+            "to_epoch_id": int(cand.epoch_id),
+            "to_data_version": int(cand.data_version),
+            "to_uid_epoch": int(cand.uid_epoch),
+            "expected_to_n_units": int(cand._n),
+            "from_census_sha256": _census_digest(self.source_census),
+            "to_generation": None,
+            "entries": entries,
+            "trace_policy_digest": trace_pd,
+            "trace_report": None,
+            "sidecars": {
+                "media": "pending" if has_media else "absent",
+                "traces": "pending" if has_traces else "absent",
+                "journal": "pending" if has_journal else "absent",
+                "tensions": "pending" if has_tensions else "absent",
+            },
+        }
+
+    @classmethod
+    def recover_compaction_migration(
+        cls,
+        directory: str | Path,
+        *,
+        snapshot: "AtlasSnapshot | None" = None,
+    ) -> dict[str, Any]:
+        """Recover an interrupted full-row compaction sidecar migration under exclusive `daemon.lock`.
+
+        Idempotent and disk-driven: does not require the old snapshot in memory, verifies every
+        migrated endpoint against the durable `location_identity_sha256`, never overwrites a
+        sidecar already bound to the committed generation, and fails closed on missing/corrupt
+        migration metadata or generation mismatch.
+        """
+        out = Path(directory)
+        with _exclusive_maintenance_lock(out, action="recover_compaction_migration"):
+            if (out / COMPACTION_MIGRATION_FILENAME).is_file():
+                rec_bytes = cls._sidecar_migration_peak_bytes(out)
+                if snapshot is not None:
+                    rec_bytes += 2 * len(snapshot.source_census) * _CENSUS_ENTRY_BYTES
+                _admit_dense_host_bytes(rec_bytes, f"compaction migration recovery ({out.name})")
+            return cls._recover_compaction_migration_locked(out, snapshot=snapshot)
+
+    @classmethod
+    def _recover_compaction_migration_locked(
+        cls,
+        out: Path,
+        *,
+        snapshot: "AtlasSnapshot | None" = None,
+    ) -> dict[str, Any]:
+        from .media_obs import MediaCensus, MediaObservationStore, media_alive
+        from .tensions import TensionStore
+        from .traces import ChangeJournal, Generation, TraceStore
+
+        rec, status = _read_compaction_migration(out)
+        if status == "none":
+            return {"status": "none", "sidecars": {}, "trace_report": None}
+        if status != "ok" or rec is None:
+            return {"status": "failed_closed", "reason": status, "sidecars": {}, "trace_report": None}
+
+        cur_snap = snapshot
+        if cur_snap is None or cur_snap._committed_generation() is None:
+            cur_snap = cls.load(out)
+        cur_gen = cur_snap._committed_generation()
+        if cur_gen is None:
+            return {"status": "failed_closed", "reason": "uncommitted_snapshot", "sidecars": {}, "trace_report": None}
+
+        from_gen = Generation(*rec["from_generation"])
+        mig_path = out / COMPACTION_MIGRATION_FILENAME
+
+        # Case 1: crash BEFORE manifest replacement — abort intent cleanly, old sidecars stay intact.
+        if cur_gen == from_gen:
+            with contextlib.suppress(OSError):
+                mig_path.unlink(missing_ok=True)
+            return {"status": "aborted_pre_commit", "sidecars": dict(rec["sidecars"]), "trace_report": None}
+
+        # Case 2: verify disk manifest matches the exact expected post-compaction target.
+        to_gen_raw = rec.get("to_generation")
+        if to_gen_raw is not None and list(cur_gen) != to_gen_raw:
+            return {"status": "failed_closed", "reason": "generation_mismatch", "sidecars": dict(rec["sidecars"]), "trace_report": None}
+        if (
+            cur_gen.lineage != from_gen.lineage
+            or cur_gen.epoch_id != rec["to_epoch_id"]
+            or cur_gen.data_version != rec["to_data_version"]
+            or cur_snap.uid_epoch != rec["to_uid_epoch"]
+            or cur_snap._n != rec["expected_to_n_units"]
+        ):
+            return {"status": "failed_closed", "reason": "generation_mismatch", "sidecars": dict(rec["sidecars"]), "trace_report": None}
+        if _census_digest(cur_snap.source_census) != rec["from_census_sha256"]:
+            return {"status": "failed_closed", "reason": "census_mismatch", "sidecars": dict(rec["sidecars"]), "trace_report": None}
+
+        if to_gen_raw is None:
+            rec["to_generation"] = list(cur_gen)
+            _write_compaction_migration(out, rec)
+
+        sidecar_status: dict[str, str] = {}
+        trace_report: dict[str, Any] | None = None
+        any_failed = False
+
+        # 1. Media sidecars first, recovered independently so a crash between
+        #    `media_census.save()` and `media_obs.save()` resumes cleanly without overwriting.
+        m_alive: Callable[[Sequence[Any]], bool] = lambda _k: False
+        media_path = out / MediaCensus.FILENAME
+        obs_path = out / MediaObservationStore.FILENAME
+        if media_path.is_file() or obs_path.is_file():
+            media_census: MediaCensus | None = None
+            mc_state = "absent"
+            if media_path.is_file():
+                m_cur = MediaCensus.load(out, cur_gen)
+                if m_cur.load_status == "ok":
+                    media_census, mc_state = m_cur, "already_current"
+                else:
+                    m_old = MediaCensus.load(out, from_gen)
+                    if m_old.load_status == "ok":
+                        m_old.rebind(cur_gen)
+                        m_old.save(out)
+                        media_census, mc_state = m_old, "migrated"
+                    else:
+                        mc_state = "failed_closed"
+                        any_failed = True
+
+            media_obs_store: MediaObservationStore | None = None
+            mo_state = "absent"
+            if obs_path.is_file():
+                o_cur = MediaObservationStore.load(out, cur_gen)
+                if o_cur.load_status == "ok":
+                    media_obs_store, mo_state = o_cur, "already_current"
+                elif media_census is not None:
+                    o_old = MediaObservationStore.load(out, from_gen)
+                    if o_old.load_status == "ok":
+                        o_old.on_corpus_delta(cur_gen, media_census)
+                        o_old.save(out)
+                        media_obs_store, mo_state = o_old, "migrated"
+                    else:
+                        mo_state = "failed_closed"
+                        any_failed = True
+                else:
+                    mo_state = "failed_closed"
+                    any_failed = True
+
+            sidecar_status["media_census"] = mc_state
+            sidecar_status["media_obs"] = mo_state
+            rec["sidecars"]["media_census"] = mc_state
+            rec["sidecars"]["media_obs"] = mo_state
+            if mc_state == "failed_closed" or mo_state == "failed_closed":
+                sidecar_status["media"] = "failed_closed"
+            elif "migrated" in (mc_state, mo_state):
+                sidecar_status["media"] = "migrated"
+                if media_census is not None and media_obs_store is not None:
+                    m_alive = media_alive(media_census, media_obs_store)
+            else:
+                sidecar_status["media"] = "already_current"
+                if media_census is not None and media_obs_store is not None:
+                    m_alive = media_alive(media_census, media_obs_store)
+        else:
+            sidecar_status["media"] = "absent"
+        rec["sidecars"]["media"] = sidecar_status["media"]
+        _write_compaction_migration(out, rec)
+
+        # 2. TraceStore (notes, conflicts, unit signals, coaccess, churn).
+        traces_path = out / TraceStore.FILENAME
+        trace_pd = rec.get("trace_policy_digest", "")
+        if traces_path.is_file():
+            cur_pd = TraceStore.peek_policy_digest(out, cur_gen)
+            if cur_pd is not None and TraceStore.load(out, cur_gen, policy_digest=cur_pd).load_status == "ok":
+                sidecar_status["traces"] = "already_current"
+                # Reuse the persisted trace_report so ChangeJournal still records dropped ids on retry.
+                trace_report = rec.get("trace_report")
+            else:
+                old_pd = trace_pd or TraceStore.peek_policy_digest(out, from_gen)
+                if old_pd is None:
+                    sidecar_status["traces"] = "failed_closed"
+                    any_failed = True
+                else:
+                    t_old = TraceStore.load(out, from_gen, policy_digest=old_pd)
+                    if t_old.load_status != "ok":
+                        sidecar_status["traces"] = "failed_closed"
+                        any_failed = True
+                    else:
+                        remap: dict[int, int] = {}
+                        entry_by_old: dict[int, tuple[int, str, int, str, str]] = {}
+                        for ou, nu, sid, occ, span_sha, loc_sha in rec["entries"]:
+                            remap[int(ou)] = int(nu)
+                            entry_by_old[int(ou)] = (int(nu), str(sid), int(occ), str(span_sha), str(loc_sha))
+
+                        def _verify_unit(old_key: Sequence[Any], new_uid: int) -> bool:
+                            sid, old_uid, occ, span_sha = old_key
+                            meta = entry_by_old.get(int(old_uid))
+                            if meta is None:
+                                return False
+                            exp_nu, exp_sid, exp_occ, exp_span, exp_loc = meta
+                            if (new_uid, str(sid), int(occ), str(span_sha)) != (exp_nu, exp_sid, exp_occ, exp_span):
+                                return False
+                            if not (0 <= new_uid < cur_snap._n):
+                                return False
+                            c_entry = cur_snap.source_census.get(sid)
+                            fsha = c_entry.get("content_sha256") if isinstance(c_entry, Mapping) else None
+                            if not (isinstance(fsha, str) and len(fsha) == 64 and c_entry.get("occurrence_id") == occ):
+                                return False
+                            try:
+                                new_ptr = cur_snap.pointers[new_uid]
+                                if new_ptr.source_id != sid or pointer_content_sha256(new_ptr) != span_sha:
+                                    return False
+                                cur_loc = hashlib.sha256(
+                                    pointer_location_identity(new_ptr, file_sha256=fsha)
+                                ).hexdigest()
+                                return cur_loc == exp_loc
+                            except (ValueError, TypeError, LookupError):
+                                return False
+
+                        trace_report = t_old.on_corpus_delta(
+                            cur_gen,
+                            cur_snap.source_census,
+                            active_unit_ids=range(cur_snap._n),
+                            uid_remap=remap,
+                            verify_unit=_verify_unit,
+                            uid_renumbered=True,
+                            media_alive=m_alive,
+                        )
+                        t_old.save(out)
+                        rec["trace_report"] = trace_report
+                        sidecar_status["traces"] = "migrated"
+        else:
+            sidecar_status["traces"] = "absent"
+        rec["sidecars"]["traces"] = sidecar_status["traces"]
+        _write_compaction_migration(out, rec)
+
+        # 3. ChangeJournal.
+        journal_path = out / ChangeJournal.FILENAME
+        if journal_path.is_file():
+            j_cur = ChangeJournal.load(out, cur_gen)
+            if j_cur.load_status == "ok":
+                sidecar_status["journal"] = "already_current"
+            else:
+                j_old = ChangeJournal.load(out, from_gen)
+                if j_old.load_status == "ok":
+                    j_old.record_transition(cur_gen, cur_snap.source_census, cur_snap.source_census, trace_report)
+                    j_old.save(out)
+                    sidecar_status["journal"] = "migrated"
+                else:
+                    sidecar_status["journal"] = "failed_closed"
+                    any_failed = True
+        else:
+            sidecar_status["journal"] = "absent"
+        rec["sidecars"]["journal"] = sidecar_status["journal"]
+        _write_compaction_migration(out, rec)
+
+        # 4. TensionStore.
+        tensions_path = out / TensionStore.FILENAME
+        if tensions_path.is_file():
+            tn_cur = TensionStore.load(out, cur_gen)
+            if tn_cur.load_status == "ok":
+                sidecar_status["tensions"] = "already_current"
+            else:
+                tn_old = TensionStore.load(out, from_gen)
+                if tn_old.load_status == "ok":
+                    tn_old.rebind(cur_gen)
+                    tn_old.save(out)
+                    sidecar_status["tensions"] = "migrated"
+                else:
+                    sidecar_status["tensions"] = "failed_closed"
+                    any_failed = True
+        else:
+            sidecar_status["tensions"] = "absent"
+        rec["sidecars"]["tensions"] = sidecar_status["tensions"]
+
+        if any_failed:
+            rec["state"] = "failed_closed"
+            _write_compaction_migration(out, rec)
+            return {
+                "status": "failed_closed",
+                "reason": "sidecar_migration_failed",
+                "sidecars": sidecar_status,
+                "trace_report": trace_report,
+            }
+
+        with contextlib.suppress(OSError):
+            mig_path.unlink(missing_ok=True)
+        overall = (
+            "migrated"
+            if any(v == "migrated" for v in sidecar_status.values())
+            else "already_complete"
+        )
+        return {"status": overall, "sidecars": sidecar_status, "trace_report": trace_report}
+
     def save(
         self, directory: str | Path, *, before_replace: Callable[[str], None] | None = None,
         compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
         expected_disk_key: str | None = None, expected_dir_identity: tuple[int, int] | None = None,
         rebind_serving_dir: bool = False, lexical_cache: bool = True,
+        max_retained_generations: int | None = None,
+        retention_grace_s: float | None = None,
+        pinned_generations: Iterable[str] = (),
     ) -> Path:
         """Persist the snapshot as versioned column .npy files; the manifest swap is the commit.
 
@@ -5523,6 +6603,9 @@ class AtlasSnapshot:
                 directory, before_replace=before_replace, compact_retired_dense=compact_retired_dense,
                 expected_manifest_token=expected_manifest_token, expected_disk_key=expected_disk_key,
                 expected_dir_identity=expected_dir_identity, rebind_serving_dir=rebind_serving_dir,
+                max_retained_generations=max_retained_generations,
+                retention_grace_s=retention_grace_s,
+                pinned_generations=pinned_generations,
             )
             if lexical_cache:
                 from .engine import cache_committed_lexicon
@@ -5543,10 +6626,16 @@ class AtlasSnapshot:
         compact_retired_dense: bool | None = None, expected_manifest_token: str | None = None,
         expected_disk_key: str | None = None, expected_dir_identity: tuple[int, int] | None = None,
         rebind_serving_dir: bool = False, _swap_intent: tuple[Publication, int] | None = None,
+        max_retained_generations: int | None = None,
+        retention_grace_s: float | None = None,
+        pinned_generations: Iterable[str] = (),
     ) -> Path:
         """`save()`, plus the durable commit's own `_swap_intent` (its publication and sequence id, passed only by
         `Atlas._commit_to_disk`): the new token is recorded there as the very last step before the swap, so a commit
         that never reaches it provably never landed, and one that does may have, whatever is raised afterwards."""
+        max_retained_generations, grace_s, pinned_set = _validate_retention_policy(
+            max_retained_generations, retention_grace_s, pinned_generations,
+        )
         # Compared again after the final manifest read: exact built-in types run no caller-defined code there.
         if (any(v is not None and type(v) is not str for v in (expected_manifest_token, expected_disk_key))
                 or not is_plain_identity(expected_dir_identity)):
@@ -5824,6 +6913,8 @@ class AtlasSnapshot:
                 _LINE_HASH_KEY_REDACTED: line_sources,  # never the legacy key (see _LINE_HASH_KEY_REDACTED)
                 "line_hash_version": _LINE_HASH_VERSION_REDACTED,
             }
+            if self._uid_epoch > 0:
+                meta["uid_epoch"] = int(self._uid_epoch)
             if self._graph_order_exact:
                 meta[_GRAPH_ORDER_KEY] = _GRAPH_ORDER_EXACT
                 meta[_GRAPH_ORDER_CFG_KEY] = list(self._graph_config())
@@ -5923,7 +7014,7 @@ class AtlasSnapshot:
                             out, d, ts,
                             swap_mtime=(prev_mtime if d == prev_sup_dir else None),
                         )
-                        if now - eff_ts < _ARRAYS_GRACE_S:
+                        if d in pinned_set or now - eff_ts < grace_s:
                             new_retained[d] = max(new_retained.get(d, eff_ts), eff_ts)
                         else:
                             expired[d] = max(expired.get(d, eff_ts), eff_ts)
@@ -5932,6 +7023,12 @@ class AtlasSnapshot:
                     if prev_key is not None:
                         retained[prev_key] = now
                         meta["superseded_dir"] = prev_key
+                    if max_retained_generations is not None:
+                        unpinned = [(ts, d) for d, ts in retained.items() if d not in pinned_set]
+                        unpinned.sort(reverse=True)
+                        for ts, d in unpinned[max_retained_generations:]:
+                            retained.pop(d, None)
+                            expired[d] = max(expired.get(d, ts), ts)
                     for d in (arrays_dir, *retained):
                         expired.pop(d, None)
                     meta["retained_arrays"] = {**expired, **retained}
@@ -6120,8 +7217,14 @@ class AtlasSnapshot:
                         pass
             return final
 
-    def collect_expired_generations(self, directory: str | Path) -> dict[str, int]:
-        """Physically collect manifest-ticketed generations older than the reader grace period.
+    def collect_expired_generations(
+        self, directory: str | Path, *,
+        max_retained_generations: int | None = None,
+        retention_grace_s: float | None = None,
+        pinned_generations: Iterable[str] = (),
+    ) -> dict[str, int]:
+        """Physically collect manifest-ticketed generations older than the reader grace period
+        (or beyond `max_retained_generations` unpinned superseded generations when set).
 
         This sweep never edits `manifest.json`, so its exact serving/CAS pin remains unchanged.
         It succeeds only when this snapshot's loaded token still names the directory's published
@@ -6134,7 +7237,13 @@ class AtlasSnapshot:
             raise SnapshotConflict(
                 f"this snapshot has no loaded manifest token for {out}; reload before collecting"
             )
-        return _collect_expired_array_generations(out, expected_manifest_token=token)
+        return _collect_expired_array_generations(
+            out,
+            expected_manifest_token=token,
+            max_retained_generations=max_retained_generations,
+            retention_grace_s=retention_grace_s,
+            pinned_generations=pinned_generations,
+        )
 
     @classmethod
     def load(
@@ -6244,6 +7353,7 @@ class AtlasSnapshot:
         with ram_guard.timing_stage("snapshot_derived_validation"):
             snap._load_derived(root / meta["arrays_dir"] if fmt in _DERIVED_FORMATS else None, meta, fmt)
         snap.lineage_id = str(meta.get("lineage_id", ""))
+        snap._uid_epoch = int(meta.get("uid_epoch", 0))
         # save()/refresh()/external-reader sync CAS against the exact manifest bytes this load pinned.
         snap.__dict__.setdefault("_disk_bases", {})[_disk_key(root)] = _manifest_token_from_bytes(raw_meta)
         # Bare sha256 hex of the exact manifest bytes this load parsed (generation pinning).

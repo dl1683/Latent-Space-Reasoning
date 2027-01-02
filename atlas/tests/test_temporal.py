@@ -385,3 +385,52 @@ def test_faceted_queries_overview_dense_threshold_and_physical_descriptions():
     for idx in range(5):
         long_clip["visual_features"][800 + 50 * idx:805 + 50 * idx, temporal.V["brightness"]] = 0.05
     assert len(temporal.rank_windows(long_clip, temporal.parse_temporal_query("bright"), k=20)) == 20
+
+
+def test_visual_only_description_does_not_claim_stable_volume_on_attenuation():
+    """Regression for Issue #6 (#8274701634): one-sided log_rms cohort misses drops, so
+    describe() must not claim acoustic level stayed near baseline during a measured drop."""
+    rows = temporal.empty_rows(0, 120_000)
+    rows["flags"] = (temporal.FLAG_APPEARANCE_VALID | temporal.FLAG_MOTION_VALID
+                     | temporal.FLAG_COMP_VALID | temporal.FLAG_ACOUSTIC_VALID)
+    rows["visual_features"] = 0.0
+    rows["visual_features"][:, temporal.V["brightness"]] = 0.4
+    rows["visual_features"][:, temporal.V["raw_motion_mean"]] = 0.002
+    rows["visual_features"][60, temporal.V["raw_motion_peak"]] = 0.25
+    rows["visual_features"][60, temporal.V["brightness"]] = 0.9
+    rows["acoustic_features"] = 0.0
+    rows["acoustic_features"][:, temporal.A["log_rms"]] = -25.0
+    rows["acoustic_features"][60:65, temporal.A["log_rms"]] = -52.0  # -27 dB drop
+
+    cm = temporal._measures(rows, None, ("visual_only", "av_coupled"))
+    assert float(cm["visual_only"][0][60]) >= 0.45
+    assert float(cm["av_coupled"][0][60]) == 0.0
+    signals, _ = temporal.describe(rows, 58, 63)
+    assert "visual change without detected acoustic rise" in signals
+    assert all("stayed near baseline" not in s or "acoustic level" not in s for s in signals)
+
+
+def test_av_coupled_brief_vs_sustained_rank_windows_baseline():
+    """Characterizes real rank_windows() pooling trade-off for av_coupled (Issue #6 #8276894695):
+    mean pooling currently stays default because adding av_coupled to IMPULSE globally trades off
+    sustained synchrony containment for brief impulse recall."""
+    rows = temporal.empty_rows(0, 120_000)
+    rows["flags"] = (temporal.FLAG_APPEARANCE_VALID | temporal.FLAG_MOTION_VALID
+                     | temporal.FLAG_COMP_VALID | temporal.FLAG_ACOUSTIC_VALID)
+    rows["visual_features"] = 0.0
+    rows["visual_features"][:, temporal.V["brightness"]] = 0.3
+    rows["visual_features"][:, temporal.V["raw_motion_mean"]] = 0.002
+    rows["acoustic_features"] = 0.0
+    rows["acoustic_features"][:, temporal.A["log_rms"]] = -35.0
+    # Brief 1s strong coupled spike at s=24 vs sustained 20s moderate coupled segment at s=80..100
+    rows["visual_features"][24, temporal.V["raw_motion_peak"]] = 0.30
+    rows["acoustic_features"][24, temporal.A["log_rms"]] = -8.0
+    rows["visual_features"][80:100, temporal.V["raw_motion_peak"]] = 0.14
+    rows["acoustic_features"][80:100, temporal.A["log_rms"]] = -20.0
+
+    q = temporal.TemporalQuery(weights={"av_coupled": 1.0})
+    assert "av_coupled" not in temporal.IMPULSE  # owner decision: do not add globally
+    wins = temporal.rank_windows(rows, q, k=2)
+    assert len(wins) == 2
+    # Mean pooling surfaces the sustained region inside top-2 results.
+    assert any(80_000 <= w.start_ms and w.end_ms <= 100_000 for w in wins)

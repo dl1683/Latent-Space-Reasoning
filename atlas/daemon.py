@@ -111,6 +111,7 @@ class _Step(NamedTuple):
     active: Any
     units: Mapping[str, tuple[int, ...] | None] | None = None
     derived_parts: Mapping[str, frozenset[tuple[str, int, str]] | None] | None = None
+    uid_epoch: int = 0
 
 
 class Bundle(NamedTuple):
@@ -1752,7 +1753,10 @@ class Daemon:
                         p = frozenset((str(ptr.locator), int(ptr.utf8_start), str(ptr.derived_span_sha256))
                                       for i in uids for ptr in (pointers[int(i)],))
                         keep(derived, sid, old_p if old_p is not None and old_p == p else p)
-        self.steps = [*others, _Step(gen, pin.source_obs, pin.active_set, units, derived)]
+        self.steps = [
+            *others,
+            _Step(gen, pin.source_obs, pin.active_set, units, derived, int(getattr(pin._generation, "uid_epoch", 0))),
+        ]
 
     def _committed(self) -> None:
         self.mapped = False
@@ -2123,16 +2127,36 @@ class Daemon:
         bridges = None if not full else AtlasBackend(reader, hybrid_bm25=True, lazy_anchors=True)
         digest = hashlib.sha256(f"containers={self.policy}".encode()).hexdigest()  # a new policy clears old traces
         modalities = dict(collections.Counter(modality_of(s) for s, safe in zip(pin._src_names, pin._src_safe_mask) if safe))
+        cur_uid_epoch = int(getattr(pin._generation, "uid_epoch", 0))
+        uid_jumped = old is not None and (
+            cur_uid_epoch != int(getattr(old.pin._generation, "uid_epoch", 0))
+            or any(now.uid_epoch != was.uid_epoch for was, now in itertools.pairwise(self.steps))
+        )
+        # On startup (or if an external writer bypassed daemon.lock and left a pending recovery record),
+        # finish recoverable sidecar migration while holding daemon.lock before reading sidecars.
+        mig_report: dict[str, Any] | None = None
+        if (old is None or uid_jumped) and not self.read_only and (self.index / atlas.snapshot.COMPACTION_MIGRATION_FILENAME).is_file():
+            mig_report = atlas.snapshot.AtlasSnapshot._recover_compaction_migration_locked(
+                self.index, snapshot=pin._generation,
+            )
+            if mig_report.get("status") == "failed_closed":
+                self.notices = [*self.notices, f"Compaction migration failed closed: {mig_report.get('reason', 'unknown')}"]
+        # When `uid_epoch` changed, NEVER carry stale in-memory sidecars forward (they hold old numeric
+        # UIDs and would overwrite migrated disk sidecars). Reload strictly from disk at `generation`.
+        load_fresh = old is None or uid_jumped
+        sidecar_gen = first if old is None else generation
         with atlas.ram_guard.timing_stage("sidecar_load"):
-            tensions = TensionStore.load(self.index, first) if old is None else copy.deepcopy(old.tensions)
-            known = PreviewTable.load(self.index, first) if old is None else self.table
+            tensions = TensionStore.load(self.index, sidecar_gen) if load_fresh else copy.deepcopy(old.tensions)
+            known = PreviewTable.load(self.index, sidecar_gen) if load_fresh else self.table
         loaded = {"tensions": tensions.load_status, "previews": known.load_status}
         with atlas.ram_guard.timing_stage("sidecar_reconcile"):
             tensions, table = self._tensions(tensions, generation, self.steps[0].census, census), self._table(known, generation, pin)
         shown = self._shown(table, pin)
         with atlas.ram_guard.timing_stage("sidecar_load"):
-            media, store = (MediaCensus.load(self.index, first), MediaObservationStore.load(self.index, first)) if old is None else (
-                old.media_census, old.media_obs)
+            media, store = (
+                MediaCensus.load(self.index, sidecar_gen),
+                MediaObservationStore.load(self.index, sidecar_gen),
+            ) if load_fresh else (old.media_census, old.media_obs)
         loaded |= {"media_census": media.load_status, "media_obs": store.load_status}
         followed = store.video_temporal_progress
         with atlas.ram_guard.timing_stage("sidecar_reconcile"):
@@ -2149,31 +2173,42 @@ class Daemon:
                 details.append({})
         with self.fence:
             for sidecar in (tensions, table, media, store):
+                if uid_jumped and sidecar.load_status != "ok":
+                    continue  # never overwrite an unmigrated/newer disk sidecar with stale/empty state
                 if not attached or not (known.load_status == "ok" and table.sources == known.sources if sidecar is table
                                         else sidecar.is_saved()):
                     self._save_optional(sidecar)
             # Only now: saving may have shed what a record cites. A file of another size is another file, also before it is digested.
             same = media_obs.media_alive(media, store)
             alive = lambda k: same(k) and stats.get(k[0], (0, None))[1] == media.sources[k[0]].byte_len
-            if old is None:  # a file that is damaged or belongs to another generation loads empty
+            if load_fresh:  # a file that is damaged or belongs to another generation loads empty
                 with atlas.ram_guard.timing_stage("sidecar_load"):
-                    traces = TraceStore.load(self.index, first, policy_digest=digest)
-                    journal = ChangeJournal.load(self.index, first)
+                    traces = TraceStore.load(self.index, sidecar_gen, policy_digest=digest)
+                    journal = ChangeJournal.load(self.index, sidecar_gen)
                 self.sidecars = {"traces": traces.load_status, "journal": journal.load_status, **loaded}
+                if mig_report is not None:
+                    self.sidecars["compaction_migration"] = mig_report["status"]
                 if journal.load_status != "ok" and not self.built:
-                    journal.record_gap(first)
+                    journal.record_gap(sidecar_gen)
             else:
                 traces, journal = copy.deepcopy((self.bundle.traces, self.bundle.journal))
                 if generation == self.replacement and not journal.transitions:  # nothing has changed since the first index
                     journal = ChangeJournal(generation)
                 traces.flush_coaccess(old.generation, old.pin.source_obs)  # it names sources of the old generation
-            for (was, now), more in zip(itertools.pairwise(self.steps), details):
-                report = traces.on_corpus_delta(now.generation, now.census, policy_digest=digest, active_unit_ids=now.active, media_alive=alive)
-                journal.record_transition(now.generation, was.census, now.census, report, **more)
-            # Without any step too: what was read of media may be lost although the index is the same as when it was saved.
-            traces.on_corpus_delta(generation, census, policy_digest=digest, active_unit_ids=self.steps[-1].active, media_alive=alive)
+            if uid_jumped:
+                # Disk sidecars for the new uid_epoch were loaded above (or failed closed empty).
+                # Reconcile media endpoints only; never rewrite stale numeric UIDs.
+                traces.on_corpus_delta(generation, census, policy_digest=digest, active_unit_ids=self.steps[-1].active, media_alive=alive)
+            else:
+                for (was, now), more in zip(itertools.pairwise(self.steps), details):
+                    report = traces.on_corpus_delta(now.generation, now.census, policy_digest=digest, active_unit_ids=now.active, media_alive=alive)
+                    journal.record_transition(now.generation, was.census, now.census, report, **more)
+                # Without any step too: what was read of media may be lost although the index is the same as when it was saved.
+                traces.on_corpus_delta(generation, census, policy_digest=digest, active_unit_ids=self.steps[-1].active, media_alive=alive)
             with atlas.ram_guard.timing_stage("sidecar_save"):
                 for sidecar in (traces, journal):
+                    if uid_jumped and sidecar.load_status != "ok":
+                        continue  # preserve disk sidecars when reload failed closed after a uid_epoch jump
                     if not attached or not sidecar.is_saved():
                         sidecar.save(self.index)
                 self._traces_dirty = False
@@ -3534,11 +3569,17 @@ class Daemon:
 
     def run(self) -> int:
         self.index.mkdir(parents=True, exist_ok=True)
+        tlock, tlock_held = atlas.snapshot._process_daemon_lock(self.index), False
         lock, server, threads = os.open(self.index / "daemon.lock", os.O_RDWR | os.O_CREAT, 0o600), None, []
         try:
             if not atlas.snapshot._try_os_lock(lock):
                 print(f"atlas: another process already serves {self.root}", file=sys.stderr)
                 return LOCK_HELD_EXIT
+            if not tlock.acquire(blocking=False):
+                atlas.snapshot._os_unlock(lock)
+                print(f"atlas: another process already serves {self.root}", file=sys.stderr)
+                return LOCK_HELD_EXIT
+            tlock_held = True
             self.pdf = atlas.extract.pdf_worker = atlas.extract.PdfWorker()
             self.pdf.run = self._extract_once(self.pdf.run)
             server = LoopbackServer(0, _Handler)
@@ -3549,6 +3590,8 @@ class Daemon:
                     self.pdf.close()
                     atlas.extract.pdf_worker = None
                 os.close(lock)
+                if tlock_held:
+                    tlock.release()
         try:
             _write_private(self.index / "daemon.json", {
                 "schema": "atlas.daemon.v1", "host": "127.0.0.1", "port": server.server_address[1],
@@ -3590,6 +3633,7 @@ class Daemon:
                         old.unlink()  # renamed first: Windows cannot delete a file while a client has it open
                 finally:
                     os.close(lock)  # deleting the file would let two daemons lock different files
+                    tlock.release()
         return int(not self.final_flush_done or bool(self.final_flush_error))
 
 
