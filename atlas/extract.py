@@ -86,13 +86,13 @@ WORD_UNDERSTANDS = frozenset(
 class ShownBranch:
     """Word may store one thing several times, as a `Choice` for each format and a `Fallback` for programs that know none of
     them. It shows the first `Choice` of which it understands all that is required, else the `Fallback`. Every reader of a Word
-    file passes its namespaces, tags and texts here, and leaves out what comes while `hidden` is not 0. The `Fallback` of a
-    `Choice` without text, such as a picture, is kept: its words are found nowhere else."""
+    file passes its namespaces and tags here, and leaves out what comes while `hidden` is not 0. That holds for the `Fallback` of a
+    `Choice` without text too: Word shows the picture, and the words may say something else."""
 
     def __init__(self) -> None:
         self.hidden = 0
         self._spaces: list[tuple[str, str]] = []  # the namespaces in scope
-        self._open: list[dict[str, bool]] = []  # each open AlternateContent
+        self._chosen: list[bool] = []  # each open AlternateContent: whether a branch is chosen
         self._branches: list[bool] = []  # each open branch: whether it is hidden
 
     def start_ns(self, prefix: str | None, uri: str) -> None:
@@ -103,27 +103,20 @@ class ShownBranch:
 
     def start(self, tag: str, attrs: Mapping[str, str]) -> None:
         if tag == _MC + "AlternateContent":
-            self._open.append({"chosen": False, "text": False})
-        elif tag in (_MC + "Choice", _MC + "Fallback") and self._open:
-            block = self._open[-1]
-            if tag == _MC + "Fallback":
-                hide = block["text"]
-            else:
+            self._chosen.append(False)
+        elif tag in (_MC + "Choice", _MC + "Fallback") and self._chosen:
+            hide = self._chosen[-1]
+            if tag == _MC + "Choice":
                 required, spaces = attrs.get("Requires", "").split(), dict(self._spaces)
-                hide = block["chosen"] or not required or any(spaces.get(prefix) not in WORD_UNDERSTANDS for prefix in required)
-                block["chosen"] |= not hide
+                hide = hide or not required or any(spaces.get(prefix) not in WORD_UNDERSTANDS for prefix in required)
+                self._chosen[-1] |= not hide
             self._branches.append(hide)
             self.hidden += hide
 
-    def text(self, text: str) -> None:
-        if self._open and not self.hidden and text.strip():
-            for block in self._open:
-                block["text"] = True
-
     def end(self, tag: str) -> None:
         if tag == _MC + "AlternateContent":
-            self._open.pop()
-        elif tag in (_MC + "Choice", _MC + "Fallback") and self._open:
+            self._chosen.pop()
+        elif tag in (_MC + "Choice", _MC + "Fallback") and self._chosen:
             self.hidden -= self._branches.pop()
 
 
@@ -307,7 +300,7 @@ def docx_extractor_spec() -> dict[str, Any]:
         "accepted_xml_encoding": "utf-8",
         "paragraph_numbering": "xml_order_all_w_p_including_tables",
         "marks": dict(DOCX_MARKS),
-        "alternate_content": {"choice": "first_understood", "fallback": "without_choice_text", "understood": sorted(WORD_UNDERSTANDS)},
+        "alternate_content": {"choice": "first_understood", "fallback": "when_none_understood", "understood": sorted(WORD_UNDERSTANDS)},
         "include_ins": True,
         "exclude_del": True,
         "exclude_move_from": True,
@@ -591,8 +584,6 @@ def extract_docx(raw: bytes) -> ContainerExtract:
                 continue
             tags.pop()
             branch.end(tag)
-            if tag in (_W + "t", _W + "delText"):
-                branch.text(elem.text or "")
             if tag == _W + "t":
                 append(elem.text or "")
             elif tag in marks:

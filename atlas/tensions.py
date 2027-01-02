@@ -571,8 +571,6 @@ class _RevisionReader:
             self.revisions += 1
 
     def data(self, data: str) -> None:
-        if self.path[-1] in ("t", "delText"):
-            self.branch.text(data)
         if self.open and not self.branch.hidden and self.path[-1] in REVISION_TEXT[self.open[-1]["op"]]:
             self.open[-1]["text"].append(data)
 

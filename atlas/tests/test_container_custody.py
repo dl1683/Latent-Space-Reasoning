@@ -93,11 +93,11 @@ def test_docx_text_gives_a_text_box_once():
     held = lambda text: f"<w:txbxContent><w:p>{text}</w:p></w:txbxContent>"
     fee, inner = held(run("Fee: 500")), box(held(run("Inner")), held(run("Inner")))
     raw = docx(run("Terms.") + box(fee, fee) + run(" End."),
-               box("<w:drawing/>", held(run("Only for older programs"))),  # a picture, and its words
+               box("<w:drawing/>", held(run("Only for older programs"))) + run("After the picture."),  # Word shows the picture
                box(held(run("Outer") + inner), held(run("Outer") + inner)),
                run("A") + "<w:r><w:ptab/><w:t>B</w:t><w:cr/><w:t>C</w:t></w:r>")
     texts = [s.utf8_bytes.decode() for s in extract_docx(raw).segments]
-    assert sorted(t for t in texts if "Fee" in t or "older" in t) == ["Fee: 500", "Only for older programs"]
+    assert texts.count("Fee: 500") == texts.count("After the picture.") == 1 and not any("older" in t for t in texts)
     assert "".join(texts).count("Outer") == "".join(texts).count("Inner") == 1 and "Terms. End." in texts and texts[-1] == "A\tB\nC"
 
 
@@ -105,18 +105,19 @@ def test_docx_text_gives_a_text_box_once():
     ([("wps", "first"), ("w16se", "second")], "first"),
     ([("later", "first"), ("wps", "second")], "second"),
     ([("wps later", "first"), ("wps w16se", "second"), ("wps", "third")], "second"),
+    ([("wps", ""), ("w16se", "second")], ""),
     ([("later", "first"), ("undeclared", "second"), ("", "third")], "fallback"),
-], ids=["both-understood", "first-not-understood", "all-required-must-be-understood", "none-understood"])
+], ids=["both-understood", "first-not-understood", "all-required-must-be-understood", "understood-without-text", "none-understood"])
 def test_only_the_choice_that_word_shows_is_read_and_searched(choices, shown):
     key = "AKIA" + "QX7ZJ2MNPR5TVWK3"
-    shared = alternatives(*((requires, run(f"The {text} version. ")) for requires, text in choices), fallback=run("The fallback version. "))
+    shared = alternatives(*((requires, run(f"The {text} version. ") if text else "<w:r><w:drawing/></w:r>") for requires, text in choices), fallback=run("The fallback version. "))
     raw = docx(shared + run("Use " + key[:8]) + f"<w:ins>{run(' or ')}</w:ins>" + run(key[8:] + " today."))
-    segments = extract_docx(raw).segments
-    assert [s.utf8_bytes.decode() for s in segments] == [f"The {shown} version. Use {key[:8]} or {key[8:]} today."]
+    segments, shown = extract_docx(raw).segments, f"The {shown} version. " if shown else ""
+    assert [s.utf8_bytes.decode() for s in segments] == [f"{shown}Use {key[:8]} or {key[8:]} today."]
     # the guard puts a key together from before a change, and marks its pieces where the extracted text has them
     found = _open_guard.guard_document(raw, source_id="a.docx", segments=segments)
     left = _open_guard.masked(found.joined, found.secrets).decode()
-    assert f"The {shown} version. Use " in left and " today." in left and key[:8] not in left and key[8:] not in left
+    assert f"{shown}Use " in left and " today." in left and key[:8] not in left and key[8:] not in left
 
 
 def test_hostile_or_damaged_containers_are_rejected():

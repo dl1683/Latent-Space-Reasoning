@@ -1228,8 +1228,6 @@ class _RunReader:
         self.path.pop()
         self.branch.end(tag)
         name = self._name(tag)
-        if name in ("t", "delText"):
-            self.branch.text(self.text)
         if name == "p":
             self.paragraphs.pop()
         elif name in extract.DOCX_REMOVED + extract.DOCX_ADDED:
