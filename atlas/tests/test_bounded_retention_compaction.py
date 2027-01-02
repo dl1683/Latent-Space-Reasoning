@@ -389,7 +389,7 @@ def test_compaction_refusal_happens_before_first_large_allocation_and_preserves_
         events.append(("save", self.data_version))
         return orig_save(self, *a, **kw)
 
-    expected_peak = snap._compaction_peak_bytes()
+    expected_peak = snap._compaction_peak_bytes(tmp_path)
     with patch("atlas.snapshot._admit_dense_host_bytes", side_effect=spy_admit), \
          patch("atlas.snapshot.np.flatnonzero", side_effect=spy_flatnonzero), \
          patch.object(AtlasSnapshot, "save", spy_save):
@@ -797,6 +797,14 @@ def test_compaction_crash_before_trace_migrate_fails_closed_on_reload(tmp_path):
         assert r_traces.load_status == "generation_mismatch"
         assert r_traces.agent_notes == []
 
+        # Explicit recovery using the durable migration record restores the note without the old snapshot.
+        rec = AtlasSnapshot.recover_compaction_migration(tmp_path)
+        assert rec["status"] == "migrated"
+        assert rec["sidecars"]["traces"] == "migrated"
+        r_after = TraceStore.load(tmp_path, Generation.of(reloaded))
+        assert r_after.load_status == "ok"
+        assert [r["summary"] for r in r_after.agent_notes] == ["keep"]
+
 
 def test_compaction_rebinds_media_sidecars_and_preserves_media_notes(tmp_path):
     from atlas.media_obs import MediaCensus, MediaObservationStore
@@ -851,3 +859,747 @@ def test_compaction_rebinds_media_sidecars_and_preserves_media_notes(tmp_path):
             "affected_conflicts": [],
             "affected_sources": {},
         }
+
+
+def test_compaction_preserves_lazy_line_hashes_across_load_save_reload(tmp_path):
+    """Load -> compact -> save -> reload must preserve serialized redacted line hashes and exact deltas."""
+    from atlas.snapshot import (
+        _LINE_HASH_FILES_REDACTED,
+        _LINE_HASH_KEY_REDACTED,
+    )
+
+    enc = _enc(dim=64)
+    docs = [
+        ("00_retired.txt", b"ret line 1\nret line 2\nret line 3\n"),
+        ("01_keep.txt", b"keep alpha 1\nkeep beta 2\nkeep gamma 3\nkeep delta 4\n"),
+    ]
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            docs, enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+        expected_lh = dict(snap._active_line_hashes)
+        assert list(expected_lh.keys()) == ["01_keep.txt"]
+
+        # Fresh load keeps line hashes lazy.
+        reloaded = AtlasSnapshot.load(tmp_path)
+        assert reloaded.__dict__.get("_line_hash_store") is None
+        assert reloaded.__dict__.get("_line_hashes_file") is not None
+        assert reloaded.__dict__.get("_line_hashes_sources") == ("01_keep.txt",)
+
+        # Refused compaction must NOT mutate the predecessor's lazy state.
+        with patch("atlas.snapshot._admit_dense_host_bytes", side_effect=MemoryError("refused")):
+            with pytest.raises(MemoryError, match="refused"):
+                reloaded.compact_retired_rows(tmp_path, max_retained_generations=2)
+        assert reloaded.__dict__.get("_line_hash_store") is None
+        assert reloaded.__dict__.get("_line_hashes_file") is not None
+
+        # Successful compaction materializes and persists the redacted sidecar cleanly.
+        compacted = reloaded.compact_retired_rows(tmp_path, max_retained_generations=2)
+        assert reloaded.__dict__.get("_line_hash_store") is None  # predecessor still unmutated
+        assert compacted._active_line_hashes == expected_lh
+
+        manifest = _read_manifest(tmp_path)
+        adir = tmp_path / manifest["arrays_dir"]
+        assert manifest[_LINE_HASH_KEY_REDACTED] == ["01_keep.txt"]
+        off = np.load(adir / _LINE_HASH_FILES_REDACTED[0], allow_pickle=False)
+        digests = np.load(adir / _LINE_HASH_FILES_REDACTED[1], allow_pickle=False)
+        assert off.tolist() == [0, len(expected_lh["01_keep.txt"])]
+        assert digests.shape[0] == len(expected_lh["01_keep.txt"])
+
+        # Reload and edit line 2: must classify exact delta, never "unknown".
+        r2 = AtlasSnapshot.load(tmp_path)
+        assert r2._active_line_hashes == expected_lh
+        r2.maintain(
+            add_or_edit_sources=[("01_keep.txt", b"keep alpha 1\nkeep BETA EDITED 2\nkeep gamma 3\nkeep delta 4\n")],
+            encoder=enc,
+        )
+        entry = r2.source_census["01_keep.txt"]
+        assert entry["delta_status"] == "exact"
+        assert entry["changed_line_intervals"] == ((2, 2),)
+
+
+def test_compaction_refused_while_daemon_lock_held_and_released_on_exit(tmp_path):
+    """Cross-process and in-process `daemon.lock` exclusion, plus release on success/exception/kill."""
+    import subprocess
+    import sys
+    from atlas.snapshot import SnapshotConflict, _exclusive_maintenance_lock
+
+    enc = _enc(dim=64)
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"Retired filler.\n"), ("01_keep.txt", b"Keep row.\n")],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+        manifest_before = (tmp_path / "manifest.json").read_bytes()
+        dirs_before = _arrays_dirs(tmp_path)
+
+        # 1. Cross-process lock holder (simulates live daemon).
+        holder_code = (
+            "import os, sys, time\n"
+            "from atlas.snapshot import _try_os_lock, _os_unlock\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "assert _try_os_lock(fd)\n"
+            "print('LOCKED', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "_os_unlock(fd)\n"
+            "os.close(fd)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(tmp_path / "daemon.lock")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert proc.stdout.readline().strip() == "LOCKED"
+            with pytest.raises(SnapshotConflict, match="daemon.lock busy"):
+                snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+            assert (tmp_path / "manifest.json").read_bytes() == manifest_before
+            assert _arrays_dirs(tmp_path) == dirs_before
+            # Force-terminate process: OS must release daemon.lock with no stale lock.
+            proc.kill()
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+        # 2. In-process lock holder (same-process threaded daemon).
+        # With aligned order (os_lock -> tlock), Windows rejects at daemon.lock first;
+        # holding only tlock explicitly tests the second lock stage and OS unlock on failure.
+        with _exclusive_maintenance_lock(tmp_path, action="simulated_daemon"):
+            with pytest.raises(SnapshotConflict, match="daemon.lock busy|currently held in-process"):
+                snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+        from atlas.snapshot import _process_daemon_lock
+        tlock = _process_daemon_lock(tmp_path)
+        assert tlock.acquire(blocking=False)
+        try:
+            with pytest.raises(SnapshotConflict, match="currently held in-process"):
+                snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+        finally:
+            tlock.release()
+        # OS lock must have been unlocked when tlock acquisition failed.
+        with _exclusive_maintenance_lock(tmp_path, action="verify_os_unlocked"):
+            pass
+
+        # 3. Exception inside compaction releases lock cleanly.
+        with patch("atlas.snapshot._admit_dense_host_bytes", side_effect=MemoryError("boom")):
+            with pytest.raises(MemoryError, match="boom"):
+                snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+
+        # 4. Lock is free; compaction succeeds and releases lock cleanly afterward.
+        compacted = snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+        assert compacted._n == compacted._n_active
+        with _exclusive_maintenance_lock(tmp_path, action="post_compaction_check"):
+            pass
+
+
+def test_compaction_crash_before_manifest_replace_aborts_intent_cleanly(tmp_path):
+    from atlas.snapshot import COMPACTION_MIGRATION_FILENAME
+    from atlas.traces import Generation, TraceStore
+
+    enc = _enc(dim=64)
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"Retired filler.\n"), ("01_keep.txt", b"Keep row.\n")],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+        old_gen = Generation.of(snap)
+        old_manifest = (tmp_path / "manifest.json").read_bytes()
+
+        traces = TraceStore(old_gen)
+        uid = snap.source_to_units["01_keep.txt"][0]
+        traces.record("note", [_trace_ref(snap, uid)], event_id="k1", gen_cursor=old_gen.cursor, summary="keep note")
+        traces.save(tmp_path)
+
+        def _crash(_tok):
+            # Intent record must already be persisted before manifest replacement.
+            assert (tmp_path / COMPACTION_MIGRATION_FILENAME).is_file()
+            raise RuntimeError("crash before manifest replace")
+
+        with pytest.raises(RuntimeError, match="crash before manifest replace"):
+            snap.compact_retired_rows(tmp_path, max_retained_generations=2, before_replace=_crash)
+
+        # Intent cleaned up, manifest untouched, old traces intact.
+        assert not (tmp_path / COMPACTION_MIGRATION_FILENAME).exists()
+        assert (tmp_path / "manifest.json").read_bytes() == old_manifest
+        assert TraceStore.load(tmp_path, old_gen).load_status == "ok"
+
+        # If a pre-commit intent record survived a hard kill, recovery aborts it cleanly.
+        intent = snap._prepare_compaction_migration_record(
+            tmp_path, snap, np.array([-1, 0], dtype=np.int64), old_gen=old_gen,
+        )
+        from atlas.snapshot import _write_compaction_migration
+        _write_compaction_migration(tmp_path, intent)
+        rec = AtlasSnapshot.recover_compaction_migration(tmp_path)
+        assert rec["status"] == "aborted_pre_commit"
+        assert not (tmp_path / COMPACTION_MIGRATION_FILENAME).exists()
+        assert TraceStore.load(tmp_path, old_gen).load_status == "ok"
+
+
+def test_compaction_crash_immediately_after_manifest_commit_recovers_without_old_snapshot(tmp_path):
+    """Simulate hard kill immediately after manifest swap (to_generation=None); recover from disk only."""
+    from atlas.snapshot import COMPACTION_MIGRATION_FILENAME, pointer_location_identity
+    from atlas.tensions import TensionStore
+    from atlas.traces import ChangeJournal, Generation, TraceStore
+
+    enc = _enc(dim=64)
+    digest = "a" * 64
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"Retired slot.\n"), ("01_alpha.txt", b"Alpha content.\n"), ("02_beta.txt", b"Beta content.\n")],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        gen0 = Generation.of(snap)
+        c0 = {k: dict(v) for k, v in snap.source_census.items()}
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+        old_gen = Generation.of(snap)
+
+        ua = snap.source_to_units["01_alpha.txt"][0]
+        ub = snap.source_to_units["02_beta.txt"][0]
+        fsha_a = snap.source_census["01_alpha.txt"]["content_sha256"]
+        fsha_b = snap.source_census["02_beta.txt"]["content_sha256"]
+        loc_a = pointer_location_identity(snap.pointers[ua], file_sha256=fsha_a)
+        loc_b = pointer_location_identity(snap.pointers[ub], file_sha256=fsha_b)
+
+        traces = TraceStore(old_gen, policy_digest=digest)
+        traces.record("note", [_trace_ref(snap, ua)], event_id="na", gen_cursor=old_gen.cursor, summary="alpha note")
+        traces.record("note", [_trace_ref(snap, ub)], event_id="nb", gen_cursor=old_gen.cursor, summary="beta note")
+        traces.save(tmp_path)
+        journal = ChangeJournal(gen0)
+        journal.record_transition(old_gen, c0, snap.source_census)
+        journal.save(tmp_path)
+        TensionStore(old_gen).save(tmp_path)
+
+        # Simulate crash right after cand.save() replaced manifest.json (before to_generation stamped).
+        class _HardCrash(BaseException):
+            pass
+
+        real_write = __import__("atlas.snapshot", fromlist=["_write_compaction_migration"])._write_compaction_migration
+        calls = {"n": 0}
+
+        def _write_once(d, p):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise _HardCrash("killed immediately after manifest swap")
+            return real_write(d, p)
+
+        with patch("atlas.snapshot._write_compaction_migration", side_effect=_write_once):
+            with pytest.raises(_HardCrash):
+                snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+
+        assert (tmp_path / COMPACTION_MIGRATION_FILENAME).is_file()
+        # Drop old snapshot completely; reload compacted snapshot from disk.
+        del snap
+        reloaded = AtlasSnapshot.load(tmp_path)
+        assert reloaded._n == reloaded._n_active
+        new_gen = Generation.of(reloaded)
+        # Before recovery, TraceStore fails closed with generation_mismatch.
+        assert TraceStore.load(tmp_path, new_gen, policy_digest=digest).load_status == "generation_mismatch"
+
+        # Calling compact_retired_rows() on the compacted snapshot runs recovery BEFORE no-op!
+        out_snap = reloaded.compact_retired_rows(tmp_path, max_retained_generations=2)
+        assert out_snap is reloaded
+        assert not (tmp_path / COMPACTION_MIGRATION_FILENAME).exists()
+
+        r_traces = TraceStore.load(tmp_path, new_gen, policy_digest=digest)
+        assert r_traces.load_status == "ok"
+        by_sum = {r["summary"]: r["units"][0][1] for r in r_traces.agent_notes}
+        assert pointer_location_identity(reloaded.pointers[by_sum["alpha note"]], file_sha256=fsha_a) == loc_a
+        assert pointer_location_identity(reloaded.pointers[by_sum["beta note"]], file_sha256=fsha_b) == loc_b
+        assert ChangeJournal.load(tmp_path, new_gen).load_status == "ok"
+        assert TensionStore.load(tmp_path, new_gen).load_status == "ok"
+
+        # Repeated recovery is idempotent.
+        assert AtlasSnapshot.recover_compaction_migration(tmp_path)["status"] == "none"
+
+
+def test_compaction_crash_during_journal_migration_resumes_idempotently(tmp_path):
+    from atlas.snapshot import COMPACTION_MIGRATION_FILENAME
+    from atlas.traces import ChangeJournal, Generation, TraceStore
+
+    enc = _enc(dim=64)
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"Retired slot.\n"), ("01_keep.txt", b"Keep row.\n")],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        gen0 = Generation.of(snap)
+        c0 = {k: dict(v) for k, v in snap.source_census.items()}
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+        old_gen = Generation.of(snap)
+
+        uid = snap.source_to_units["01_keep.txt"][0]
+        traces = TraceStore(old_gen)
+        traces.record("note", [_trace_ref(snap, uid)], event_id="k1", gen_cursor=old_gen.cursor, summary="keep")
+        traces.save(tmp_path)
+        journal = ChangeJournal(gen0)
+        journal.record_transition(old_gen, c0, snap.source_census)
+        journal.save(tmp_path)
+
+        with patch.object(ChangeJournal, "save", side_effect=OSError("journal disk hiccup")):
+            with pytest.raises(OSError, match="journal disk hiccup"):
+                snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+
+        assert (tmp_path / COMPACTION_MIGRATION_FILENAME).is_file()
+        traces_bytes_before = (tmp_path / TraceStore.FILENAME).read_bytes()
+
+        rec = AtlasSnapshot.recover_compaction_migration(tmp_path)
+        assert rec["status"] == "migrated"
+        assert rec["sidecars"]["traces"] == "already_current"
+        assert rec["sidecars"]["journal"] == "migrated"
+        assert (tmp_path / TraceStore.FILENAME).read_bytes() == traces_bytes_before
+        assert not (tmp_path / COMPACTION_MIGRATION_FILENAME).exists()
+
+
+def test_compaction_corrupt_migration_record_fails_closed(tmp_path):
+    from atlas.snapshot import COMPACTION_MIGRATION_FILENAME, SnapshotConflict
+    from atlas.traces import Generation, TraceStore
+
+    enc = _enc(dim=64)
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"Retired slot.\n"), ("01_keep.txt", b"Keep row.\n")],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+        old_gen = Generation.of(snap)
+
+        uid = snap.source_to_units["01_keep.txt"][0]
+        traces = TraceStore(old_gen)
+        traces.record("note", [_trace_ref(snap, uid)], event_id="k1", gen_cursor=old_gen.cursor, summary="keep")
+        traces.save(tmp_path)
+        traces_before = (tmp_path / TraceStore.FILENAME).read_bytes()
+
+        (tmp_path / COMPACTION_MIGRATION_FILENAME).write_bytes(b'{"payload":{"schema":"tampered"},"sha256":"bad"}\n')
+        rec = AtlasSnapshot.recover_compaction_migration(tmp_path)
+        assert rec["status"] == "failed_closed"
+        assert rec["reason"] == "corrupt_migration_record"
+        assert (tmp_path / TraceStore.FILENAME).read_bytes() == traces_before
+        with pytest.raises(SnapshotConflict, match="corrupt_migration_record"):
+            snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+
+
+def test_daemon_publish_after_uid_epoch_jump_adopts_migrated_sidecars_and_never_overwrites_stale(tmp_path):
+    """Realistic daemon refresh + _publish across an external uid_epoch jump with identical text at distinct offsets."""
+    import hashlib
+    from atlas.daemon import Daemon
+    from atlas.engine import Atlas
+    from atlas.snapshot import pointer_location_identity
+    from atlas.traces import Generation, TraceStore
+
+    corpus = tmp_path / "corpus"
+    index = tmp_path / "index"
+    corpus.mkdir()
+    index.mkdir()
+    block = ("alpha beta gamma delta epsilon " * 10).strip() + "\n"
+    sep = "\n\n" + ("middle separator text " * 8).strip() + "\n\n"
+    (corpus / "00_retired.txt").write_bytes(b"retired leading doc\n")
+    (corpus / "same.txt").write_bytes((block + sep + block).encode("utf-8"))
+    enc = _enc(dim=64)
+
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None), \
+         patch("atlas.ram_guard.admit_host_ram_allocation", return_value=None):
+        s0 = AtlasSnapshot.build_from_sources(
+            [
+                ("00_retired.txt", (corpus / "00_retired.txt").read_bytes()),
+                ("same.txt", (corpus / "same.txt").read_bytes()),
+            ],
+            enc, max_degree=0, max_subspans=8, min_bytes=64, max_bytes=360, overlap_bytes=0,
+            tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        s0.save(index, max_retained_generations=2)
+        s0.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        s0.save(index, max_retained_generations=2)
+        old_gen = Generation.of(s0)
+        fsha = s0.source_census["same.txt"]["content_sha256"]
+        uids = s0.source_to_units["same.txt"]
+        assert len(uids) >= 2
+        old_loc_0 = pointer_location_identity(s0.pointers[uids[0]], file_sha256=fsha)
+        old_loc_1 = pointer_location_identity(s0.pointers[uids[-1]], file_sha256=fsha)
+
+        # Build a Daemon holding the pre-compaction Atlas and traces in memory.
+        d = Daemon((corpus, index), {"poll_s": 5.0, "reconcile_every": 100})
+        d.encoder = enc
+        d.encoder_mode = "hash"
+        d.policy = False
+        d.atlas = Atlas.load(index, encoder=enc)
+        digest = hashlib.sha256(f"containers={d.policy}".encode()).hexdigest()
+        t_old = TraceStore(old_gen, policy_digest=digest)
+        t_old.record("note", [_trace_ref(s0, uids[0])], event_id="s0", gen_cursor=old_gen.cursor, summary="first")
+        t_old.record("note", [_trace_ref(s0, uids[-1])], event_id="s1", gen_cursor=old_gen.cursor, summary="last")
+        t_old.save(index)
+        stats = {
+            "same.txt": (int((corpus / "same.txt").stat().st_mtime_ns), (corpus / "same.txt").stat().st_size),
+        }
+        d._note()
+        assert d.steps[-1].uid_epoch == 0
+        d._publish(stats)
+        assert len(d.bundle.traces.agent_notes) == 2
+
+        # External process commits compacted snapshot (uid_epoch=1) and migrated traces.v1.json.
+        compacted = s0.compact_retired_rows(index, max_retained_generations=2)
+        new_gen = Generation.of(compacted)
+        assert compacted.uid_epoch == 1
+        migrated_bytes = (index / TraceStore.FILENAME).read_bytes()
+
+        # Daemon refreshes and publishes: must NOT overwrite migrated disk traces with stale in-memory traces.
+        assert d.atlas.refresh(index, allow_epoch_jump=True, allow_lineage_reset=True)
+        d._note()
+        assert d.steps[-1].uid_epoch == 1
+        d._publish(stats)
+
+        assert (index / TraceStore.FILENAME).read_bytes() == migrated_bytes
+        r_traces = TraceStore.load(index, new_gen, policy_digest=digest)
+        assert r_traces.load_status == "ok"
+        by_sum = {r["summary"]: r["units"][0][1] for r in d.bundle.traces.agent_notes}
+        pin = d.atlas.head().payload
+        assert pointer_location_identity(pin.pointers[by_sum["first"]], file_sha256=fsha) == old_loc_0
+        assert pointer_location_identity(pin.pointers[by_sum["last"]], file_sha256=fsha) == old_loc_1
+
+        # Unmigrated case: if disk traces are stale (old_gen) after a uid_epoch jump, daemon fails closed
+        # AND does NOT overwrite the old disk file.
+        stale_bytes = t_old._encode()
+        d.bundle = d.bundle._replace(traces=t_old)  # simulate stale in-memory traces
+        # Bump to a simulated uid_epoch=2 step via a second fresh external compaction.
+        # Bump to uid_epoch=2 cleanly (clearing daemon-written sidecars from uid_epoch=1 first),
+        # then plant stale old_gen traces on disk to simulate an unmigrated sidecar after a lock bypass.
+        from atlas.media_obs import MediaCensus, MediaObservationStore
+        from atlas.tensions import TensionStore
+        from atlas.traces import ChangeJournal
+        for fname in (
+            TraceStore.FILENAME,
+            ChangeJournal.FILENAME,
+            TensionStore.FILENAME,
+            MediaCensus.FILENAME,
+            MediaObservationStore.FILENAME,
+        ):
+            (index / fname).unlink(missing_ok=True)
+        s2 = AtlasSnapshot.load(index)
+        s2.maintain(withdraw_sources=["same.txt"], encoder=enc)
+        s2.save(index, max_retained_generations=2)
+        s2.maintain(add_or_edit_sources=[("same.txt", (corpus / "same.txt").read_bytes())], encoder=enc)
+        s2.save(index, max_retained_generations=2)
+        s3 = s2.compact_retired_rows(index, max_retained_generations=2)
+        assert s3.uid_epoch == 2
+        # Overwrite disk traces with stale old_gen bytes to simulate unmigrated sidecar after bypass.
+        (index / TraceStore.FILENAME).write_bytes(stale_bytes)
+        assert d.atlas.refresh(index, allow_epoch_jump=True, allow_lineage_reset=True)
+        d._note()
+        assert d.steps[-1].uid_epoch == 2
+        d._publish(stats)
+        assert d.sidecars["traces"] == "generation_mismatch"
+        assert d.bundle.traces.agent_notes == []
+        assert (index / TraceStore.FILENAME).read_bytes() == stale_bytes
+
+
+def test_daemon_startup_recovers_pending_compaction_migration(tmp_path):
+    """Daemon initial publish recovers a pending compaction migration before loading sidecars."""
+    import hashlib
+    from atlas.daemon import Daemon
+    from atlas.engine import Atlas
+    from atlas.snapshot import COMPACTION_MIGRATION_FILENAME, pointer_location_identity
+    from atlas.traces import Generation, TraceStore
+
+    corpus = tmp_path / "corpus"
+    index = tmp_path / "index"
+    corpus.mkdir()
+    index.mkdir()
+    (corpus / "00_retired.txt").write_bytes(b"retired row\n")
+    (corpus / "keep.txt").write_bytes(b"kept alpha beta content\n")
+    enc = _enc(dim=64)
+
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None), \
+         patch("atlas.ram_guard.admit_host_ram_allocation", return_value=None):
+        s0 = AtlasSnapshot.build_from_sources(
+            [
+                ("00_retired.txt", (corpus / "00_retired.txt").read_bytes()),
+                ("keep.txt", (corpus / "keep.txt").read_bytes()),
+            ],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        s0.save(index, max_retained_generations=2)
+        s0.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        s0.save(index, max_retained_generations=2)
+        old_gen = Generation.of(s0)
+        uid = s0.source_to_units["keep.txt"][0]
+        fsha = s0.source_census["keep.txt"]["content_sha256"]
+        old_loc = pointer_location_identity(s0.pointers[uid], file_sha256=fsha)
+
+        d = Daemon((corpus, index), {"poll_s": 5.0, "reconcile_every": 100})
+        d.encoder = enc
+        d.encoder_mode = "hash"
+        d.policy = False
+        digest = hashlib.sha256(f"containers={d.policy}".encode()).hexdigest()
+
+        t_old = TraceStore(old_gen, policy_digest=digest)
+        t_old.record("note", [_trace_ref(s0, uid)], event_id="n1", gen_cursor=old_gen.cursor, summary="survives crash")
+        t_old.save(index)
+
+        with patch.object(TraceStore, "save", side_effect=OSError("crash during trace migrate")):
+            with pytest.raises(OSError, match="crash during trace migrate"):
+                s0.compact_retired_rows(index, max_retained_generations=2)
+        assert (index / COMPACTION_MIGRATION_FILENAME).is_file()
+
+        d.atlas = Atlas.load(index, encoder=enc)
+        stats = {"keep.txt": (int((corpus / "keep.txt").stat().st_mtime_ns), (corpus / "keep.txt").stat().st_size)}
+        d._note()
+        d._publish(stats)
+
+        assert not (index / COMPACTION_MIGRATION_FILENAME).exists()
+        assert d.sidecars["compaction_migration"] == "migrated"
+        assert d.sidecars["traces"] == "ok"
+        assert [r["summary"] for r in d.bundle.traces.agent_notes] == ["survives crash"]
+        migrated_uid = d.bundle.traces.agent_notes[0]["units"][0][1]
+        pin = d.atlas.head().payload
+        assert pointer_location_identity(pin.pointers[migrated_uid], file_sha256=fsha) == old_loc
+
+
+def test_compaction_refused_against_live_tcp_daemon_process(tmp_path):
+    """End-to-end exclusion against a real live TCP `Daemon.run()` subprocess holding `daemon.lock`."""
+    import os
+    import socket
+    import subprocess
+    import sys
+    from atlas.snapshot import SnapshotConflict
+
+    corpus = tmp_path / "corpus"
+    index = tmp_path / "index"
+    corpus.mkdir()
+    index.mkdir()
+    (corpus / "01_keep.txt").write_bytes(b"kept alpha beta gamma content\n")
+    enc = _enc(dim=64)
+
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None), \
+         patch("atlas.ram_guard.admit_host_ram_allocation", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"retired leading row\n"), ("01_keep.txt", b"kept alpha beta gamma content\n")],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(index, max_retained_generations=2)
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(index, max_retained_generations=2)
+        manifest_before = (index / "manifest.json").read_bytes()
+        dirs_before = _arrays_dirs(index)
+
+        daemon_code = (
+            "from pathlib import Path\n"
+            "from atlas.daemon import Daemon\n"
+            "import sys\n"
+            "d = Daemon((Path(sys.argv[1]), Path(sys.argv[2])), {\n"
+            "    'poll_s': 0.5, 'reconcile_every': 100,\n"
+            "    'containers': 'off', 'encoder': 'hash', 'onnx_model': None,\n"
+            "})\n"
+            "raise SystemExit(d.run())\n"
+        )
+        env = {**os.environ, "ATLAS_RAM_RESERVE_GIB": "0.1"}
+        proc = subprocess.Popen(
+            [sys.executable, "-c", daemon_code, str(corpus), str(index)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        try:
+            desc_path = index / "daemon.json"
+            deadline = time.monotonic() + 20.0
+            while not desc_path.is_file():
+                assert proc.poll() is None, f"daemon exited early: {proc.stderr.read()}"
+                assert time.monotonic() < deadline, "timed out waiting for daemon.json"
+                time.sleep(0.05)
+            desc = json.loads(desc_path.read_text(encoding="utf-8"))
+            with socket.create_connection((desc["host"], desc["port"]), timeout=2.0):
+                pass
+
+            # While the live TCP daemon is serving, compaction MUST refuse immediately.
+            with pytest.raises(SnapshotConflict, match="daemon.lock busy"):
+                snap.compact_retired_rows(index, max_retained_generations=2)
+            assert (index / "manifest.json").read_bytes() == manifest_before
+            assert _arrays_dirs(index) == dirs_before
+            with socket.create_connection((desc["host"], desc["port"]), timeout=2.0):
+                pass
+
+            # Stop the daemon process and wait until the OS releases daemon.lock.
+            proc.terminate()
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+        # Once the daemon exits, compaction succeeds cleanly.
+        compacted = snap.compact_retired_rows(index, max_retained_generations=2)
+        assert compacted._n == compacted._n_active
+
+
+def test_compaction_peak_estimator_includes_materialized_line_hashes_and_sidecars(tmp_path):
+    """Peak estimator reads `_line_hash_store` (never lazy property) and budgets sidecar/migration buffers."""
+    from atlas.snapshot import COMPACTION_MIGRATION_FILENAME
+    from atlas.traces import Generation, TraceStore
+
+    enc = _enc(dim=64)
+    lines = "\n".join(f"line {i} unique content token_{i}" for i in range(60)).encode()
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"retired\n"), ("big.txt", lines)],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+
+        # 1. Lazy snapshot: estimator MUST NOT materialize `_line_hash_store`.
+        reloaded = AtlasSnapshot.load(tmp_path)
+        assert reloaded.__dict__.get("_line_hash_store") is None
+        est_lazy = reloaded._compaction_peak_bytes(tmp_path)
+        assert reloaded.__dict__.get("_line_hash_store") is None
+
+        # 2. Materialized in-memory store (no `_line_hashes_file`): estimate MUST include `_line_hash_store`.
+        base_est = snap._compaction_peak_bytes()
+        snap._active_line_hashes = {}
+        empty_lh_est = snap._compaction_peak_bytes()
+        assert base_est > empty_lh_est
+        # Verify delta reflects the 60 line digests + dict entry (not zero!).
+        assert base_est - empty_lh_est >= 60 * 72
+
+        # 3. Sidecar/migration buffer increases estimate when traces.v1.json is present.
+        est_no_traces = reloaded._compaction_peak_bytes(tmp_path)
+        gen = Generation.of(reloaded)
+        ts = TraceStore(gen)
+        uid = reloaded.source_to_units["big.txt"][0]
+        ts.record("note", [_trace_ref(reloaded, uid)], event_id="n1", gen_cursor=gen.cursor, summary="ordinary sample note text " * 6)
+        ts.save(tmp_path)
+        est_with_traces = reloaded._compaction_peak_bytes(tmp_path)
+        assert est_with_traces > est_no_traces
+
+        # 4. recover_compaction_migration() admits BEFORE reading migration JSON.
+        (tmp_path / COMPACTION_MIGRATION_FILENAME).write_bytes(b"{}")
+        with patch("atlas.snapshot._admit_dense_host_bytes", side_effect=MemoryError("recovery refused")) as adm:
+            with pytest.raises(MemoryError, match="recovery refused"):
+                AtlasSnapshot.recover_compaction_migration(tmp_path, snapshot=reloaded)
+        assert adm.call_count == 1
+        assert est_lazy > 0
+
+
+def test_compaction_crash_between_media_census_and_obs_saves_recovers_idempotently(tmp_path):
+    """Crash after `MediaCensus.save()` but before `MediaObservationStore.save()` resumes cleanly."""
+    from atlas.media_obs import MediaCensus, MediaObservationStore, resolve_endpoint
+    from atlas.snapshot import COMPACTION_MIGRATION_FILENAME
+    from atlas.traces import Generation, TraceStore
+
+    enc = _enc(dim=64)
+    img_sha = "c" * 64
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"Retired slot.\n"), ("01_keep.txt", b"Keep row.\n")],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+        old_gen = Generation.of(snap)
+
+        media = MediaCensus(old_gen)
+        media.update(old_gen, {"photo.png": (img_sha, 123)})
+        media.save(tmp_path)
+        obs = MediaObservationStore(old_gen)
+        obs.save(tmp_path)
+        mref = resolve_endpoint(media, obs, media.sources["photo.png"].pointer)[0]
+
+        uid = snap.source_to_units["01_keep.txt"][0]
+        traces = TraceStore(old_gen)
+        traces.record("note", [mref], event_id="m1", gen_cursor=old_gen.cursor, summary="photo note")
+        traces.record("note", [_trace_ref(snap, uid)], event_id="t1", gen_cursor=old_gen.cursor, summary="text note")
+        traces.save(tmp_path)
+
+        with patch.object(MediaObservationStore, "save", side_effect=OSError("crash before obs save")):
+            with pytest.raises(OSError, match="crash before obs save"):
+                snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+
+        assert (tmp_path / COMPACTION_MIGRATION_FILENAME).is_file()
+        reloaded = AtlasSnapshot.load(tmp_path)
+        new_gen = Generation.of(reloaded)
+        assert MediaCensus.load(tmp_path, new_gen).load_status == "ok"
+        assert MediaObservationStore.load(tmp_path, new_gen).load_status == "generation_mismatch"
+        media_bytes_before = (tmp_path / MediaCensus.FILENAME).read_bytes()
+
+        rec = AtlasSnapshot.recover_compaction_migration(tmp_path)
+        assert rec["status"] == "migrated"
+        assert rec["sidecars"]["media_census"] == "already_current"
+        assert rec["sidecars"]["media_obs"] == "migrated"
+        assert rec["sidecars"]["media"] == "migrated"
+        assert rec["sidecars"]["traces"] == "migrated"
+        assert (tmp_path / MediaCensus.FILENAME).read_bytes() == media_bytes_before
+        assert not (tmp_path / COMPACTION_MIGRATION_FILENAME).exists()
+
+        r_traces = TraceStore.load(tmp_path, new_gen)
+        assert r_traces.load_status == "ok"
+        assert {r["summary"] for r in r_traces.agent_notes} == {"photo note", "text note"}
+        assert AtlasSnapshot.recover_compaction_migration(tmp_path)["status"] == "none"
+
+
+def test_compaction_crash_during_journal_preserves_trace_report_affected_ids(tmp_path):
+    """When traces migrate (dropping an unrecoverable note) and journal crashes, retry preserves `affected_*`."""
+    from atlas.snapshot import COMPACTION_MIGRATION_FILENAME, _read_compaction_migration
+    from atlas.traces import ChangeJournal, Generation, TraceStore, UnitRef
+
+    enc = _enc(dim=64)
+    with patch("atlas.snapshot._admit_dense_host_bytes", return_value=None):
+        snap = AtlasSnapshot.build_from_sources(
+            [("00_retired.txt", b"Retired slot.\n"), ("01_keep.txt", b"Keep row.\n")],
+            enc, max_degree=0, max_subspans=1, tokenizer_version=TOKENIZER_VERSION_V3,
+        )
+        snap.save(tmp_path, max_retained_generations=2)
+        gen0 = Generation.of(snap)
+        c0 = {k: dict(v) for k, v in snap.source_census.items()}
+        snap.maintain(withdraw_sources=["00_retired.txt"], encoder=enc)
+        snap.save(tmp_path, max_retained_generations=2)
+        old_gen = Generation.of(snap)
+
+        keep_uid = snap.source_to_units["01_keep.txt"][0]
+        traces = TraceStore(old_gen)
+        traces.record("note", [_trace_ref(snap, keep_uid)], event_id="k1", gen_cursor=old_gen.cursor, summary="keep")
+        # Add a note referencing a source absent from the compacted census so migration drops & reports it.
+        ghost_ref = UnitRef("gone.txt", 999, 1, "a" * 64, "b" * 64, "")
+        dropped = traces.record("note", [ghost_ref], event_id="g1", gen_cursor=old_gen.cursor, summary="dropped")
+        dropped_id = dropped["record_id"]
+        traces.save(tmp_path)
+
+        journal = ChangeJournal(gen0)
+        journal.record_transition(old_gen, c0, snap.source_census)
+        journal.save(tmp_path)
+
+        with patch.object(ChangeJournal, "save", side_effect=OSError("journal crash")):
+            with pytest.raises(OSError, match="journal crash"):
+                snap.compact_retired_rows(tmp_path, max_retained_generations=2)
+
+        # Persisted migration record must carry the exact trace_report before retry.
+        mig, status = _read_compaction_migration(tmp_path)
+        assert status == "ok" and mig is not None
+        assert mig["sidecars"]["traces"] == "migrated"
+        assert mig["trace_report"]["affected_notes"] == [dropped_id]
+
+        # Recover from disk: traces skipped (already_current), journal receives persisted trace_report.
+        rec = AtlasSnapshot.recover_compaction_migration(tmp_path)
+        assert rec["status"] == "migrated"
+        assert rec["sidecars"]["traces"] == "already_current"
+        assert rec["sidecars"]["journal"] == "migrated"
+        assert rec["trace_report"]["affected_notes"] == [dropped_id]
+        assert not (tmp_path / COMPACTION_MIGRATION_FILENAME).exists()
+
+        reloaded = AtlasSnapshot.load(tmp_path)
+        r_journal = ChangeJournal.load(tmp_path, Generation.of(reloaded))
+        assert r_journal.load_status == "ok"
+        last_step = r_journal.transitions[-1]
+        assert last_step["affected_notes"] == [dropped_id]
+        assert last_step["affected_sources"] == {dropped_id: ["gone.txt"]}
