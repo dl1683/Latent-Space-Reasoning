@@ -529,11 +529,11 @@ def test_damage_never_changes_what_is_read():
 # ---------------------------------------------------------------------- identity
 def test_the_extractors_of_other_files_did_not_change():
     digest = lambda spec: extract.spec_sha256(spec)
-    assert digest(extract.docx_extractor_spec()) == "bef31f19e2f0931ee6bdb45749d141684708fe96627dee2fde4adfcf236a009b"
+    assert digest(extract.docx_extractor_spec()) == "202f1fd7027c5bd98eede19f9fee3fa3005151ea7e4c1a2416bf948eaeee1c41"
     spec = extract.pdf_extractor_spec()
     if spec["fitz_version"][0] == "1.24.10" or digest(spec).startswith("1aeb18be"):
         assert digest(spec) == "1aeb18be87f49f039ebc628f3cd26919736a33748a1508d3b348ccef7413e24b"
-    assert extract.EXTRACTOR_POLICY_VERSION == 2 and _open_guard.GUARD_VERSION == "open-guard-v3"
+    assert extract.EXTRACTOR_POLICY_VERSION == 2 and _open_guard.GUARD_VERSION == "open-guard-v4"
     assert extract.xlsx_extractor_spec()["name"] == "xlsx_xml_v1"
     with pytest.raises(ValueError):
         extract.container_reader("ods")

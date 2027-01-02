@@ -378,7 +378,12 @@ def runs(*parts):
     (["Use ", ("ins", KEY[:8]), KEY[8:], " today."], [KEY[:8], KEY[8:]]),
     (["Use ", KEY[:8], ("ins", " or "), ("del", KEY[8:]), " today."], [KEY[:8], KEY[8:]]),
     (["The vault pass", ("ins", "word: "), PASS], [PASS]),
-], ids=["inserted", "deleted", "half-deleted", "half-inserted", "only-before-the-changes", "name-inserted"])
+    (["The vault password: ", ("moveFrom", PASS), " applies."], [PASS]),
+    (["The vault password: ", ("moveTo", PASS), " applies."], [PASS]),
+    (["Use ", KEY[:8], ("moveTo", " or "), ("moveFrom", KEY[8:]), " today."], [KEY[:8], KEY[8:]]),
+    (["The vault password: ", ("del", PASS.replace("-", "</w:delText><w:noBreakHyphen/><w:delText>")), " applies."], [PASS, "Correct"]),
+], ids=["inserted", "deleted", "half-deleted", "half-inserted", "only-before-the-changes", "name-inserted", "moved-away", "moved-here",
+        "only-before-the-move", "deleted-with-hyphens"])
 def test_a_credential_split_by_tracked_changes_is_never_told(tmp_path, split, pieces):
     put(tmp_path, {"vault.docx": docx(runs("Vault notes for the northern region.") + runs(*split) + runs(
         "Payment is due in ", ("del", "thirty"), ("ins", "sixty"), " days."))})
@@ -397,8 +402,24 @@ def test_a_credential_split_by_tracked_changes_is_never_told(tmp_path, split, pi
                 assert piece not in json.dumps(told)
             opened, _ = call(daemon, "atlas_open", ptr_id=units["docx:para=2"])  # another paragraph is not affected
             assert [c.get("deleted", c.get("inserted")) for c in opened["track_changes"]] == ["thirty", "sixty"]
-            shown = {c.get("deleted", c.get("inserted")) for c in told[0]["verified"]}
+            shown = {c[k] for c in told[0]["verified"] for k in ("deleted", "inserted", "moved_from_here", "moved_here") if k in c}
             assert {"thirty", "sixty", "[withheld]"} == shown
+
+
+def test_a_moved_clause_is_told_at_its_new_place_and_named_at_both(tmp_path):
+    clause = "The supplier keeps all data confidential."
+    put(tmp_path, {"terms.docx": docx(runs("Part A survives termination.") + runs(("moveFrom", clause)) + runs("Part B ends at termination.")
+                                      + runs(("moveTo", clause)))})
+    with running(tmp_path) as daemon:
+        until(lambda: daemon.bundle and len(daemon.bundle.tensions.edges) == 2 and daemon.state == "watching", "its changes are known")
+        units = {daemon.bundle.pin.pointers[u].locator: make_ptr_id(daemon.bundle.cursor, u) for u in map(
+            int, daemon.bundle.pin._generation.source_to_units["terms.docx"])}
+        assert units.keys() == {"docx:para=0", "docx:para=2", "docx:para=3"}
+        opened, _ = call(daemon, "atlas_open", ptr_id=units["docx:para=3"])
+        assert opened["text"] == clause and [c["moved_here"] for c in opened["track_changes"]] == [clause]
+        told = [v for v in call(daemon, "atlas_map", view="conflicts")[0]["verified"] if v["kind"] == "track_changes"]
+        assert [(v["locator"], *(v[k] for k in ("moved_from_here", "moved_here") if k in v)) for v in told] == [
+            ("terms.docx#docx:para=1", clause), ("terms.docx#docx:para=3", clause)]
 
 
 def test_a_passage_that_is_all_secret_is_not_described_by_its_words(daemon):

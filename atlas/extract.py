@@ -60,6 +60,8 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 # Canonical locators: one non-negative decimal index, no sign, no leading zero, no whitespace.
 _LOCATOR_RE = re.compile(r"(pdf):page=(0|[1-9][0-9]*)|(docx):para=(0|[1-9][0-9]*)", re.ASCII)
 EXTRACTOR_POLICY_VERSION = 2
+# Tracked changes of a Word file: what is no longer there, and what is new. A move is recorded as both, at its two places.
+DOCX_REMOVED, DOCX_ADDED = ("del", "moveFrom"), ("ins", "moveTo")
 
 
 class ContainerExtractionError(ValueError):
@@ -245,6 +247,8 @@ def docx_extractor_spec() -> dict[str, Any]:
         "br": "\n",
         "include_ins": True,
         "exclude_del": True,
+        "exclude_move_from": True,
+        "no_break_hyphen": "-",
         "excluded_parts": list(EXCLUDED_PART_CATEGORIES),
         "encoding": "utf-8",
     }
@@ -483,6 +487,7 @@ def extract_docx(raw: bytes) -> ContainerExtract:
     xml_text = _decode_docx_xml(xml_bytes)
     parser = ET.XMLPullParser(events=("start", "end"))
     tags: list[str] = []  # open-element path; len(tags) is the current depth
+    removed = {_W + name for name in DOCX_REMOVED}
     del_depth = 0
     next_ordinal = 0
     extracted_bytes = 0
@@ -510,7 +515,7 @@ def extract_docx(raw: bytes) -> ContainerExtract:
                 if tag == _W + "p":
                     stack.append((next_ordinal, []))
                     next_ordinal += 1
-                elif tag == _W + "del":
+                elif tag in removed:
                     del_depth += 1
                 continue
             tags.pop()
@@ -520,7 +525,9 @@ def extract_docx(raw: bytes) -> ContainerExtract:
                 append("\t")
             elif tag == _W + "br":
                 append("\n")
-            elif tag == _W + "del":
+            elif tag == _W + "noBreakHyphen":
+                append("-")
+            elif tag in removed:
                 del_depth -= 1
             elif tag == _W + "p":
                 ordinal, parts = stack.pop()

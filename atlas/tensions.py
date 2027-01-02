@@ -35,9 +35,10 @@ from xml.etree import ElementTree as ET
 
 from .chunk import _STOPWORDS_V2
 from ._open_guard import GUARD_VERSION
+from .extract import DOCX_ADDED, DOCX_REMOVED
 from .traces import Generation, TraceError, _hex, _require, _Sidecar
 
-POLICY_VERSION = f"tensions-policy-6:{GUARD_VERSION}"  # raise it whenever an extractor changes what it would find
+POLICY_VERSION = f"tensions-policy-7:{GUARD_VERSION}"  # raise it whenever an extractor changes what it would find
 MAX_TENSIONS, MAX_PER_SOURCE, MAX_INLINE_DOCS, MAX_REVISIONS = 4096, 256, 32, 128
 MAX_TEXT_BYTES, MAX_PYTHON_BYTES, MAX_XML_ELEMENTS = 2 * 1024 * 1024, 512 * 1024, 1_000_000
 MAX_INLINE_PYTHON_BYTES = 64 * 1024
@@ -547,17 +548,19 @@ class _RevisionReader:
         if self.elements > MAX_XML_ELEMENTS or len(self.path) > self.max_depth:
             raise _TooMuch
         self.paragraph += name == "p"
-        if name in ("ins", "del"):
+        if name == "noBreakHyphen" and self.open:
+            self.open[-1]["text"].append("-")
+        if name in DOCX_REMOVED + DOCX_ADDED:
             self.open.append({"op": name, "author": attrs.get(f"{space}author", ""), "date": attrs.get(f"{space}date", ""),
                               "part_idx": self.revisions, "para": max(self.paragraph, 0), "text": []})
             self.revisions += 1
 
     def data(self, data: str) -> None:
-        if self.open and self.path[-1] == ("t" if self.open[-1]["op"] == "ins" else "delText"):
+        if self.open and self.path[-1] == ("delText" if self.open[-1]["op"] == "del" else "t"):
             self.open[-1]["text"].append(data)
 
     def end(self, tag: str) -> None:
-        if self.path.pop() in ("ins", "del") and (done := self.open.pop())["text"]:  # an empty one marks formatting
+        if self.path.pop() in DOCX_REMOVED + DOCX_ADDED and (done := self.open.pop())["text"]:  # an empty one marks formatting
             if len(self.found) >= MAX_REVISIONS:
                 raise _TooMuch
             self.found.append({**done, "text": "".join(done["text"])})

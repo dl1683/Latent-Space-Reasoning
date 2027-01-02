@@ -20,7 +20,7 @@ from xml.etree import ElementTree
 
 from . import _xlsx, chunk, extract
 
-GUARD_VERSION = "open-guard-v3"
+GUARD_VERSION = "open-guard-v4"
 EVERY_PART = "*"  # in `GuardedDocument.withheld`: also the parts that have no text of their own
 
 Intervals = tuple[tuple[int, int], ...]
@@ -1173,7 +1173,7 @@ def shown_sheet_names(document: GuardedDocument, sheets: Sequence[_xlsx.Sheet]) 
 
 
 # ---------------------------------------------------------------------- one judgment per document
-_REVISION = re.compile(r"<(?:[^\s<>/:]+:)?(?:ins|del)[\s/>]")  # a tag that may record a change
+_REVISION = re.compile(r"<(?:[^\s<>/:]+:)?(?:ins|del|moveFrom|moveTo)[\s/>]")  # a tag that may record a change
 
 
 class _Run(NamedTuple):
@@ -1209,7 +1209,7 @@ class _RunReader:
         if name == "p":
             self.begun += 1
             self.paragraphs.append(self.begun)
-        elif name in ("ins", "del"):
+        elif name in extract.DOCX_REMOVED + extract.DOCX_ADDED:
             self.changed += 1
             self.changes.append((name, self.changed))
 
@@ -1221,14 +1221,15 @@ class _RunReader:
         name = self._name(tag)
         if name == "p":
             self.paragraphs.pop()
-        elif name in ("ins", "del"):
+        elif name in extract.DOCX_REMOVED + extract.DOCX_ADDED:
             self.changes.pop()
-        elif text := {"t": self.text, "delText": self.text, "tab": "\t", "br": "\n"}.get(name, ""):
+        elif text := {"t": self.text, "delText": self.text, "tab": "\t", "br": "\n", "noBreakHyphen": "-"}.get(name, ""):
             kinds, last = {kind for kind, _ in self.changes}, max(self.begun, 0)
-            extracted = bool(name != "delText" and "del" not in kinds and self.paragraphs and self.path[-1] == extract._W + "r")
-            if extracted or name in ("t", "delText"):  # a tab stop of a paragraph's layout is no text
+            inserted, deleted = (not kinds.isdisjoint(names) for names in (extract.DOCX_ADDED, extract.DOCX_REMOVED))
+            extracted = bool(name != "delText" and not deleted and self.paragraphs and self.path[-1] == extract._W + "r")
+            if extracted or name in ("t", "delText", "noBreakHyphen"):  # a tab stop of a paragraph's layout is no text
                 self.runs.append(_Run(self.paragraphs[-1] if self.paragraphs else last, last, self.changes[-1][1] if self.changes else 0,
-                                      "ins" in kinds, "del" in kinds, extracted, text))
+                                      inserted, deleted, extracted, text))
         self.text = ""
 
 

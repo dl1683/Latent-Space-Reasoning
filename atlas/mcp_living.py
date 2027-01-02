@@ -846,7 +846,8 @@ def _redline(withheld: Mapping[str, frozenset], e: Mapping[str, Any]) -> dict[st
     d, sid = e["detail"], e["src"]["source_id"]
     text = "" if _is_withheld(withheld, e["src"], d) else _safe(d["text"], sid)
     return {"locator": f"{sid}#{_part(e['src'], d)}", **{k: _safe(d[k], sid) for k in ("author", "date") if d[k]},
-            "part_idx": d["part_idx"], {"del": "deleted", "ins": "inserted"}[d["op"]]: text or "[withheld]"}
+            "part_idx": d["part_idx"], {"del": "deleted", "ins": "inserted", "moveFrom": "moved_from_here",
+                                        "moveTo": "moved_here"}[d["op"]]: text or "[withheld]"}
 
 
 def _relations(bundle: Any, source_ids: Sequence[str], query: str) -> dict[str, dict[str, Any]]:

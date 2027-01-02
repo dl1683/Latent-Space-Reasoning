@@ -395,6 +395,16 @@ def test_revisions_are_never_joined_however_close_they_are():
     assert len({e["id"] for e in edges}) == 4
 
 
+def test_moved_text_and_non_breaking_hyphens_are_read_in_tracked_changes():
+    who = 'w:author="Kim" w:date="2024-05-01T10:00:00Z"'
+    hyphen = lambda tag: f"<w:r><w:{tag}>10</w:{tag}><w:noBreakHyphen/><w:{tag}>20</w:{tag}></w:r>"
+    body = (f"<w:p><w:moveFrom {who}>{hyphen('t')}</w:moveFrom></w:p><w:p><w:moveTo {who}>{hyphen('t')}</w:moveTo></w:p>"
+            f"<w:p><w:del {who}>{hyphen('delText')}</w:del><w:ins {who}>{hyphen('t')}</w:ins></w:p>")
+    edges = build({"a.docx": docx(body)}).query_edges()
+    assert [tuple(e["detail"][k] for k in ("part_idx", "para_idx", "op", "text")) for e in edges] == [
+        (0, 0, "moveFrom", "10-20"), (1, 1, "moveTo", "10-20"), (2, 2, "del", "10-20"), (3, 2, "ins", "10-20")]
+
+
 # --- text of PDF and Word files ---
 
 def para(text):

@@ -708,7 +708,7 @@ def test_an_index_that_exists_already_gives_the_same_and_is_not_changed(tmp_path
         assert [evidence(daemon, sid) for sid in names] == first  # and again, from what is kept
     index = tmp_path / "old" / ".atlas"
     saved = json.loads((index / PreviewTable.FILENAME).read_bytes())["payload"]
-    assert saved["schema"] == PreviewTable.SCHEMA == "atlas.previews.v4" and saved["preview_guard_version"] == "open-guard-v3"
+    assert saved["schema"] == PreviewTable.SCHEMA == "atlas.previews.v4" and saved["preview_guard_version"] == "open-guard-v4"
     assert "docx_xml_v1" in json.dumps(extract.docx_extractor_spec())
     files = lambda: {str(f.relative_to(index)): sha(f.read_bytes()) for f in index.rglob("*") if f.is_file() and f.suffix in (".npy", ".npz", ".bin")
                      or f.name in ("manifest.json", PreviewTable.FILENAME)}

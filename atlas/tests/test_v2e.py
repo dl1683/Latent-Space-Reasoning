@@ -799,9 +799,9 @@ def test_previews_made_by_other_rules_are_judged_again(folder, monkeypatch):
 def test_previews_of_the_former_guard_are_made_again_once_and_then_reused(folder, monkeypatch):
     prices = "Date,Open,High,Low,Close\n" + "1990-01-02,17.24,17.24,17.24,17.24\n" * 3
     put(folder, {"prices.csv": prices})
-    assert _open_guard.GUARD_VERSION == "open-guard-v3"
+    assert _open_guard.GUARD_VERSION == "open-guard-v4"
     with monkeypatch.context() as older:
-        older.setattr(_open_guard, "GUARD_VERSION", "open-guard-v2")
+        older.setattr(_open_guard, "GUARD_VERSION", "open-guard-v3")
         older.setattr(_open_guard, "guard_previews", lambda document, units, **_: _open_guard.GuardedPreviews("", ("[REDACTED]",) * len(units), "0" * len(units)))
         with running(folder) as daemon:
             assert not until(lambda: daemon.state == "watching" and daemon.bundle, "it is indexed").clean_units

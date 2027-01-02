@@ -66,6 +66,19 @@ def test_docx_text_excludes_deletions_and_side_parts():
     assert (dict(ext.excluded_parts)["headers"], dict(ext.excluded_parts)["comments"]) == (1, 1)
 
 
+def test_docx_text_keeps_non_breaking_hyphens_and_moved_text_once():
+    move = lambda op, text: f"<w:{op}>{run(text)}</w:{op}>"
+    marks = lambda op: f"<w:{op}RangeStart w:id='1' w:name='m'/>", lambda op: f"<w:{op}RangeEnd w:id='1'/>"
+    raw = docx('<w:r><w:t>Pay within 10</w:t><w:noBreakHyphen/><w:t>20 days.</w:t></w:r>',  # as LibreOffice and Word save it
+               marks[0]("moveFrom") + move("moveFrom", "Keep it secret.") + marks[1]("moveFrom"), run("Part B."),
+               marks[0]("moveTo") + move("moveTo", "Keep it secret.") + marks[1]("moveTo"),
+               run("The fee is ") + move("moveFrom", "never ") + run("due."),
+               "<w:moveTo>" + run("kept") + "<w:del>" + run(" cut") + "</w:del></w:moveTo>")
+    assert [(s.locator, s.utf8_bytes.decode()) for s in extract_docx(raw).segments] == [
+        ("docx:para=0", "Pay within 10-20 days."), ("docx:para=2", "Part B."), ("docx:para=3", "Keep it secret."),
+        ("docx:para=4", "The fee is due."), ("docx:para=5", "kept")]
+
+
 def test_hostile_or_damaged_containers_are_rejected():
     good, filler = docx(run("integrity")), "<w:p/>" * (extract.MAX_XML_BYTES // 6 + 16)
     crc = zipfile.ZipFile(io.BytesIO(good)).getinfo(extract.DOCX_PART).CRC
