@@ -20,7 +20,7 @@ from xml.etree import ElementTree
 
 from . import _xlsx, chunk, extract
 
-GUARD_VERSION = "open-guard-v3"
+GUARD_VERSION = "open-guard-v4"
 EVERY_PART = "*"  # in `GuardedDocument.withheld`: also the parts that have no text of their own
 
 Intervals = tuple[tuple[int, int], ...]
@@ -1173,7 +1173,7 @@ def shown_sheet_names(document: GuardedDocument, sheets: Sequence[_xlsx.Sheet]) 
 
 
 # ---------------------------------------------------------------------- one judgment per document
-_REVISION = re.compile(r"<(?:[^\s<>/:]+:)?(?:ins|del)[\s/>]")  # a tag that may record a change
+_REVISION = re.compile(r"<(?:[^\s<>/:]+:)?(?:ins|del|moveFrom|moveTo)[\s/>]")  # a tag that may record a change
 
 
 class _Run(NamedTuple):
@@ -1196,6 +1196,7 @@ class _RunReader:
         self.paragraphs: list[int] = []  # those that are open
         self.changes: list[tuple[str, int]] = []  # those that are open: (what, number)
         self.begun, self.changed, self.text = -1, 0, ""
+        self.branch = extract.ShownBranch()
 
     @staticmethod
     def _name(tag: str) -> str:
@@ -1203,13 +1204,20 @@ class _RunReader:
 
         return next((tag[len(space):] for space in _W_SPACES if tag.startswith(space)), "")
 
-    def start(self, tag: str, _attrs: Mapping[str, str]) -> None:
+    def start_ns(self, prefix: str | None, uri: str) -> None:
+        self.branch.start_ns(prefix, uri)
+
+    def end_ns(self, _prefix: str | None) -> None:
+        self.branch.end_ns()
+
+    def start(self, tag: str, attrs: Mapping[str, str]) -> None:
         self.path.append(tag)
+        self.branch.start(tag, attrs)
         self.text, name = "", self._name(tag)
         if name == "p":
             self.begun += 1
             self.paragraphs.append(self.begun)
-        elif name in ("ins", "del"):
+        elif name in extract.DOCX_REMOVED + extract.DOCX_ADDED:
             self.changed += 1
             self.changes.append((name, self.changed))
 
@@ -1218,17 +1226,19 @@ class _RunReader:
 
     def end(self, tag: str) -> None:
         self.path.pop()
+        self.branch.end(tag)
         name = self._name(tag)
         if name == "p":
             self.paragraphs.pop()
-        elif name in ("ins", "del"):
+        elif name in extract.DOCX_REMOVED + extract.DOCX_ADDED:
             self.changes.pop()
-        elif text := {"t": self.text, "delText": self.text, "tab": "\t", "br": "\n"}.get(name, ""):
+        elif not self.branch.hidden and (text := {"t": self.text, "delText": self.text, **extract.DOCX_MARKS}.get(name, "")):
             kinds, last = {kind for kind, _ in self.changes}, max(self.begun, 0)
-            extracted = bool(name != "delText" and "del" not in kinds and self.paragraphs and self.path[-1] == extract._W + "r")
-            if extracted or name in ("t", "delText"):  # a tab stop of a paragraph's layout is no text
+            inserted, deleted = (not kinds.isdisjoint(names) for names in (extract.DOCX_ADDED, extract.DOCX_REMOVED))
+            extracted = bool(name != "delText" and not deleted and self.paragraphs and self.path[-1] == extract._W + "r")
+            if extracted or name in ("t", "delText") or self._name(self.path[-1]) == "r":  # a tab stop of a paragraph's layout is no text
                 self.runs.append(_Run(self.paragraphs[-1] if self.paragraphs else last, last, self.changes[-1][1] if self.changes else 0,
-                                      "ins" in kinds, "del" in kinds, extracted, text))
+                                      inserted, deleted, extracted, text))
         self.text = ""
 
 

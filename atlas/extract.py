@@ -60,6 +60,64 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 # Canonical locators: one non-negative decimal index, no sign, no leading zero, no whitespace.
 _LOCATOR_RE = re.compile(r"(pdf):page=(0|[1-9][0-9]*)|(docx):para=(0|[1-9][0-9]*)", re.ASCII)
 EXTRACTOR_POLICY_VERSION = 2
+# Tracked changes of a Word file: what is no longer there, and what is new. A move is recorded as both, at its two places.
+DOCX_REMOVED, DOCX_ADDED = ("del", "moveFrom"), ("ins", "moveTo")
+# Characters that a run of a Word file stores as elements of their own.
+DOCX_MARKS = {"tab": "\t", "ptab": "\t", "br": "\n", "cr": "\n", "noBreakHyphen": "-"}
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+
+
+# The formats that a `Choice` may require and be shown: those that Microsoft 365 Word declares in every file it saves, and DrawingML.
+_MS, _OOXML = "http://schemas.microsoft.com/office/", "http://schemas.openxmlformats.org/"
+WORD_UNDERSTANDS = frozenset(
+    [_MS + "word/" + name for name in (
+        "2006/wordml", "2010/wordml", "2010/wordprocessingCanvas", "2010/wordprocessingDrawing", "2010/wordprocessingGroup",
+        "2010/wordprocessingInk", "2010/wordprocessingShape", "2012/wordml", "2015/wordml/symex", "2016/wordml/cid", "2018/wordml",
+        "2018/wordml/cex", "2020/wordml/sdtdatahash", "2023/wordml/word16du", "2024/wordml/sdtformatlock")]
+    + [_MS + "drawing/" + name for name in (
+        "2010/main", "2014/chartex", "2015/9/8/chartex", "2015/10/21/chartex", "2016/5/9/chartex", "2016/5/10/chartex",
+        "2016/5/11/chartex", "2016/5/12/chartex", "2016/5/13/chartex", "2016/5/14/chartex", "2016/ink", "2017/model3d")]
+    + [_OOXML + name for name in (
+        "drawingml/2006/main", "drawingml/2006/picture", "drawingml/2006/wordprocessingDrawing", "officeDocument/2006/math",
+        "officeDocument/2006/relationships", "wordprocessingml/2006/main")]
+    + [_MS + "2019/extlst", "urn:schemas-microsoft-com:office:office", "urn:schemas-microsoft-com:office:word", "urn:schemas-microsoft-com:vml"])
+
+
+class ShownBranch:
+    """Word may store one thing several times, as a `Choice` for each format and a `Fallback` for programs that know none of
+    them. It shows the first `Choice` of which it understands all that is required, else the `Fallback`. Every reader of a Word
+    file passes its namespaces and tags here, and leaves out what comes while `hidden` is not 0. That holds for the `Fallback` of a
+    `Choice` without text too: Word shows the picture, and the words may say something else."""
+
+    def __init__(self) -> None:
+        self.hidden = 0
+        self._spaces: list[tuple[str, str]] = []  # the namespaces in scope
+        self._chosen: list[bool] = []  # each open AlternateContent: whether a branch is chosen
+        self._branches: list[bool] = []  # each open branch: whether it is hidden
+
+    def start_ns(self, prefix: str | None, uri: str) -> None:
+        self._spaces.append((prefix or "", uri))
+
+    def end_ns(self) -> None:
+        self._spaces.pop()
+
+    def start(self, tag: str, attrs: Mapping[str, str]) -> None:
+        if tag == _MC + "AlternateContent":
+            self._chosen.append(False)
+        elif tag in (_MC + "Choice", _MC + "Fallback") and self._chosen:
+            hide = self._chosen[-1]
+            if tag == _MC + "Choice":
+                required, spaces = attrs.get("Requires", "").split(), dict(self._spaces)
+                hide = hide or not required or any(spaces.get(prefix) not in WORD_UNDERSTANDS for prefix in required)
+                self._chosen[-1] |= not hide
+            self._branches.append(hide)
+            self.hidden += hide
+
+    def end(self, tag: str) -> None:
+        if tag == _MC + "AlternateContent":
+            self._chosen.pop()
+        elif tag in (_MC + "Choice", _MC + "Fallback") and self._chosen:
+            self.hidden -= self._branches.pop()
 
 
 class ContainerExtractionError(ValueError):
@@ -241,10 +299,11 @@ def docx_extractor_spec() -> dict[str, Any]:
         "part": DOCX_PART,
         "accepted_xml_encoding": "utf-8",
         "paragraph_numbering": "xml_order_all_w_p_including_tables",
-        "tab": "\t",
-        "br": "\n",
+        "marks": dict(DOCX_MARKS),
+        "alternate_content": {"choice": "first_understood", "fallback": "when_none_understood", "understood": sorted(WORD_UNDERSTANDS)},
         "include_ins": True,
         "exclude_del": True,
+        "exclude_move_from": True,
         "excluded_parts": list(EXCLUDED_PART_CATEGORIES),
         "encoding": "utf-8",
     }
@@ -481,8 +540,11 @@ def extract_docx(raw: bytes) -> ContainerExtract:
     raw = _require_bytes(raw, "resource_limit_docx")
     xml_bytes, excluded = _read_docx_part(raw)
     xml_text = _decode_docx_xml(xml_bytes)
-    parser = ET.XMLPullParser(events=("start", "end"))
+    parser = ET.XMLPullParser(events=("start", "end", "start-ns", "end-ns"))
     tags: list[str] = []  # open-element path; len(tags) is the current depth
+    removed = {_W + name for name in DOCX_REMOVED}
+    marks = {_W + name: text for name, text in DOCX_MARKS.items()}
+    branch = ShownBranch()
     del_depth = 0
     next_ordinal = 0
     extracted_bytes = 0
@@ -492,7 +554,7 @@ def extract_docx(raw: bytes) -> ContainerExtract:
     def append(piece: str) -> None:
         nonlocal extracted_bytes
         # Only run content counts: a <w:tab/> tab-stop in <w:pPr><w:tabs> is layout, not text.
-        if not stack or not tags or tags[-1] != _W + "r" or del_depth > 0 or not piece:
+        if not stack or not tags or tags[-1] != _W + "r" or del_depth > 0 or branch.hidden or not piece:
             return
         extracted_bytes += len(piece.encode("utf-8"))
         if extracted_bytes > MAX_EXTRACTED_BYTES:
@@ -502,25 +564,31 @@ def extract_docx(raw: bytes) -> ContainerExtract:
     def drain() -> None:
         nonlocal del_depth, next_ordinal
         for event, elem in parser.read_events():
+            if event == "start-ns":
+                branch.start_ns(*elem)
+                continue
+            if event == "end-ns":
+                branch.end_ns()
+                continue
             tag = elem.tag
             if event == "start":
                 tags.append(tag)
+                branch.start(tag, elem.attrib)
                 if len(tags) > MAX_XML_DEPTH:
                     raise ContainerExtractionError("resource_limit_docx", "XML depth exceeds max_xml_depth")
                 if tag == _W + "p":
                     stack.append((next_ordinal, []))
                     next_ordinal += 1
-                elif tag == _W + "del":
+                elif tag in removed:
                     del_depth += 1
                 continue
             tags.pop()
+            branch.end(tag)
             if tag == _W + "t":
                 append(elem.text or "")
-            elif tag == _W + "tab":
-                append("\t")
-            elif tag == _W + "br":
-                append("\n")
-            elif tag == _W + "del":
+            elif tag in marks:
+                append(marks[tag])
+            elif tag in removed:
                 del_depth -= 1
             elif tag == _W + "p":
                 ordinal, parts = stack.pop()
