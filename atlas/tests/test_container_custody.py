@@ -8,7 +8,7 @@ import zipfile
 import fitz
 import pytest
 
-from atlas import extract
+from atlas import _open_guard, extract
 from atlas.__main__ import main as atlas_main
 from atlas.chunk import chunk_bytes
 from atlas.embed import HashingEncoder
@@ -79,10 +79,17 @@ def test_docx_text_keeps_non_breaking_hyphens_and_moved_text_once():
         ("docx:para=4", "The fee is due."), ("docx:para=5", "kept")]
 
 
+def alternatives(*choices, fallback=""):
+    """One thing stored for several programs: `choices` are (the formats it requires, its XML)."""
+    office = "http://schemas.microsoft.com/office/word"
+    spaces = (f'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="{office}/2010/wordprocessingShape" '
+              f'xmlns:w16se="{office}/2015/wordml/symex" xmlns:later="urn:a-later-word"')
+    held = "".join(f'<mc:Choice Requires="{requires}">{xml}</mc:Choice>' for requires, xml in choices)
+    return f"<mc:AlternateContent {spaces}>{held}<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+
+
 def test_docx_text_gives_a_text_box_once():
-    mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
-    box = lambda new, old: (f"<w:r><mc:AlternateContent {mc}><mc:Choice Requires='wps'>{new}</mc:Choice>"
-                            f"<mc:Fallback>{old}</mc:Fallback></mc:AlternateContent></w:r>")
+    box = lambda new, old: f"<w:r>{alternatives(('wps', new), fallback=old)}</w:r>"
     held = lambda text: f"<w:txbxContent><w:p>{text}</w:p></w:txbxContent>"
     fee, inner = held(run("Fee: 500")), box(held(run("Inner")), held(run("Inner")))
     raw = docx(run("Terms.") + box(fee, fee) + run(" End."),
@@ -92,6 +99,24 @@ def test_docx_text_gives_a_text_box_once():
     texts = [s.utf8_bytes.decode() for s in extract_docx(raw).segments]
     assert sorted(t for t in texts if "Fee" in t or "older" in t) == ["Fee: 500", "Only for older programs"]
     assert "".join(texts).count("Outer") == "".join(texts).count("Inner") == 1 and "Terms. End." in texts and texts[-1] == "A\tB\nC"
+
+
+@pytest.mark.parametrize("choices, shown", [
+    ([("wps", "first"), ("w16se", "second")], "first"),
+    ([("later", "first"), ("wps", "second")], "second"),
+    ([("wps later", "first"), ("wps w16se", "second"), ("wps", "third")], "second"),
+    ([("later", "first"), ("undeclared", "second"), ("", "third")], "fallback"),
+], ids=["both-understood", "first-not-understood", "all-required-must-be-understood", "none-understood"])
+def test_only_the_choice_that_word_shows_is_read_and_searched(choices, shown):
+    key = "AKIA" + "QX7ZJ2MNPR5TVWK3"
+    shared = alternatives(*((requires, run(f"The {text} version. ")) for requires, text in choices), fallback=run("The fallback version. "))
+    raw = docx(shared + run("Use " + key[:8]) + f"<w:ins>{run(' or ')}</w:ins>" + run(key[8:] + " today."))
+    segments = extract_docx(raw).segments
+    assert [s.utf8_bytes.decode() for s in segments] == [f"The {shown} version. Use {key[:8]} or {key[8:]} today."]
+    # the guard puts a key together from before a change, and marks its pieces where the extracted text has them
+    found = _open_guard.guard_document(raw, source_id="a.docx", segments=segments)
+    left = _open_guard.masked(found.joined, found.secrets).decode()
+    assert f"The {shown} version. Use " in left and " today." in left and key[:8] not in left and key[8:] not in left
 
 
 def test_hostile_or_damaged_containers_are_rejected():

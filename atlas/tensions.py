@@ -35,7 +35,7 @@ from xml.etree import ElementTree as ET
 
 from .chunk import _STOPWORDS_V2
 from ._open_guard import GUARD_VERSION
-from .extract import DOCX_ADDED, DOCX_MARKS, DOCX_REMOVED, SecondCopies
+from .extract import DOCX_ADDED, DOCX_MARKS, DOCX_REMOVED, ShownBranch
 from .traces import Generation, TraceError, _hex, _require, _Sidecar
 
 POLICY_VERSION = f"tensions-policy-7:{GUARD_VERSION}"  # raise it whenever an extractor changes what it would find
@@ -531,15 +531,25 @@ class _TooMuch(Exception):
     pass
 
 
+# Where the text of each change stands. Word writes `t` for text moved away, and other programs may write `delText`.
+REVISION_TEXT = {"del": ("delText",), "moveFrom": ("t", "delText"), "ins": ("t",), "moveTo": ("t",)}
+
+
 class _RevisionReader:
     """An XML parser target: it keeps the open revisions and their text, never a tree."""
 
     def __init__(self, max_depth: int):
         self.found: list[dict[str, Any]] = []
         self.open, self.path, self.max_depth = [], [], max_depth
-        self.copies = SecondCopies()
+        self.branch = ShownBranch()
         self.elements = self.revisions = 0
         self.paragraph = -1
+
+    def start_ns(self, prefix: str | None, uri: str) -> None:
+        self.branch.start_ns(prefix, uri)
+
+    def end_ns(self, _prefix: str | None) -> None:
+        self.branch.end_ns()
 
     def start(self, tag: str, attrs: Mapping[str, str]) -> None:
         space = next((w for w in _W_SPACES if tag.startswith(w)), None)
@@ -547,11 +557,11 @@ class _RevisionReader:
         self.elements += 1
         mark = DOCX_MARKS.get(name, "") if self.path and self.path[-1] == "r" else ""  # a tab stop is no text
         self.path.append(name)
-        self.copies.start(tag)
+        self.branch.start(tag, attrs)
         if self.elements > MAX_XML_ELEMENTS or len(self.path) > self.max_depth:
             raise _TooMuch
         self.paragraph += name == "p"
-        if self.copies.inside:
+        if self.branch.hidden:
             return
         if mark and self.open:
             self.open[-1]["text"].append(mark)
@@ -562,14 +572,14 @@ class _RevisionReader:
 
     def data(self, data: str) -> None:
         if self.path[-1] in ("t", "delText"):
-            self.copies.text(data)
-        if self.open and not self.copies.inside and self.path[-1] == ("delText" if self.open[-1]["op"] == "del" else "t"):
+            self.branch.text(data)
+        if self.open and not self.branch.hidden and self.path[-1] in REVISION_TEXT[self.open[-1]["op"]]:
             self.open[-1]["text"].append(data)
 
     def end(self, tag: str) -> None:
         name = self.path.pop()
-        self.copies.end(tag)
-        if name in DOCX_REMOVED + DOCX_ADDED and not self.copies.inside and (done := self.open.pop())["text"]:  # an empty one marks formatting
+        self.branch.end(tag)
+        if name in DOCX_REMOVED + DOCX_ADDED and not self.branch.hidden and (done := self.open.pop())["text"]:  # an empty one marks formatting
             if len(self.found) >= MAX_REVISIONS:
                 raise _TooMuch
             self.found.append({**done, "text": "".join(done["text"])})

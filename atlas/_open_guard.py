@@ -1196,7 +1196,7 @@ class _RunReader:
         self.paragraphs: list[int] = []  # those that are open
         self.changes: list[tuple[str, int]] = []  # those that are open: (what, number)
         self.begun, self.changed, self.text = -1, 0, ""
-        self.copies = extract.SecondCopies()
+        self.branch = extract.ShownBranch()
 
     @staticmethod
     def _name(tag: str) -> str:
@@ -1204,9 +1204,15 @@ class _RunReader:
 
         return next((tag[len(space):] for space in _W_SPACES if tag.startswith(space)), "")
 
-    def start(self, tag: str, _attrs: Mapping[str, str]) -> None:
+    def start_ns(self, prefix: str | None, uri: str) -> None:
+        self.branch.start_ns(prefix, uri)
+
+    def end_ns(self, _prefix: str | None) -> None:
+        self.branch.end_ns()
+
+    def start(self, tag: str, attrs: Mapping[str, str]) -> None:
         self.path.append(tag)
-        self.copies.start(tag)
+        self.branch.start(tag, attrs)
         self.text, name = "", self._name(tag)
         if name == "p":
             self.begun += 1
@@ -1220,15 +1226,15 @@ class _RunReader:
 
     def end(self, tag: str) -> None:
         self.path.pop()
-        self.copies.end(tag)
+        self.branch.end(tag)
         name = self._name(tag)
         if name in ("t", "delText"):
-            self.copies.text(self.text)
+            self.branch.text(self.text)
         if name == "p":
             self.paragraphs.pop()
         elif name in extract.DOCX_REMOVED + extract.DOCX_ADDED:
             self.changes.pop()
-        elif not self.copies.inside and (text := {"t": self.text, "delText": self.text, **extract.DOCX_MARKS}.get(name, "")):
+        elif not self.branch.hidden and (text := {"t": self.text, "delText": self.text, **extract.DOCX_MARKS}.get(name, "")):
             kinds, last = {kind for kind, _ in self.changes}, max(self.begun, 0)
             inserted, deleted = (not kinds.isdisjoint(names) for names in (extract.DOCX_ADDED, extract.DOCX_REMOVED))
             extracted = bool(name != "delText" and not deleted and self.paragraphs and self.path[-1] == extract._W + "r")
